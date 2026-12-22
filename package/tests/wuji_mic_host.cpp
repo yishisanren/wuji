@@ -606,12 +606,7 @@ static void scenarios() {
     begin("three commands without an answer end it for the boot, the sound goes on");
     ask(ShengAudioStartOutput);
     serveFor(1500);
-    ask(ShengAudioStartInput);                                          // (what a good one before had does not count for them)
-    serveFor(500);
-    ask(ShengAudioStopInput);
-    serveFor(500);
-    dsp.lose = 0x01001000; dsp.loseOn = 0x4007; dsp.loseTimes = 9;
-    dsp.refuse = 0x01001004; dsp.refuseOn = 0x4007; dsp.refuseTimes = 9;   // it was never opened
+    dsp.lose = 0x01001006; dsp.loseTimes = 9;                           // the configuration, and all of it can be given back
     for (unsigned i = 0; i < 4; ++i) {
         ask(ShengAudioStartInput);
         serveFor(3000);
@@ -671,20 +666,41 @@ static void scenarios() {
     CHECK(sent3 && count(("stale " + std::to_string(sent3) + ",").c_str()) == 1 && upAgain());
 
     static const uint32_t keeps[][2] = {{0x01001010, 0x312}, {0x01001004, 0x4007}, {0x01001004, 0x4003}};
-    for (const auto &k : keeps) {
+    for (const auto &k : keeps) for (int lost = 0; lost < 2; ++lost) {   // it says no, or nothing
         begin("the DSP does not take something back: said, and no second recording on top of it");
         ask(ShengAudioStartInput);
         serveFor(500);
         CHECK(recording());
-        dsp.refuse = k[0]; dsp.refuseOn = k[1]; dsp.refuseTimes = 1;
+        (lost ? dsp.lose : dsp.refuse) = k[0]; (lost ? dsp.loseOn : dsp.refuseOn) = k[1]; (lost ? dsp.loseTimes : dsp.refuseTimes) = 1;
         ask(ShengAudioStopInput);
-        serveFor(500);
+        serveFor(3000);
         CHECK(!recording() && regsBack() && count("result 5,") == 1 && count("LOCKED") == 1);
         const size_t sent = dsp.all.size();
         ask(ShengAudioStartInput);
         serveFor(500);
         CHECK(!recording() && dsp.all.size() == sent && control(16) == ENXIO);
     }
+
+    begin("an open without an answer, a close that is refused: what the DSP has is not known, the sound goes on");
+    ask(ShengAudioStartOutput);
+    serveFor(1500);
+    dsp.lose = 0x01001000; dsp.loseOn = 0x4007; dsp.loseTimes = 1;
+    dsp.refuse = 0x01001004; dsp.refuseOn = 0x4007; dsp.refuseTimes = 1;
+    ask(ShengAudioStartInput);
+    serveFor(3000);
+    CHECK(count("no answer") == 1 && count("LOCKED") == 1 && !recording() && control(16) == ENXIO && !dsp.starved && g->running);
+
+    begin("a stop that is refused, and its close is not: nothing is left behind, the next one records");
+    dsp.lose = 0x01001002; dsp.loseOn = 0x4007; dsp.loseTimes = 1;
+    dsp.refuse = 0x01001003; dsp.refuseOn = 0x4007; dsp.refuseTimes = 1;
+    ask(ShengAudioStartInput);
+    serveFor(3000);
+    CHECK(count("refused, status") == 1 && !count("LOCKED") && !recording());
+    ask(ShengAudioStopInput);
+    serveFor(100);
+    ask(ShengAudioStartInput);
+    serveFor(500);
+    CHECK(recording());
 
     begin("a stop in the middle of the start");
     for (unsigned ms = 1; ms < 60; ms += 2) {
