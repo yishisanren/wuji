@@ -81,6 +81,8 @@ constexpr uint32_t kLoggedCycles = 3;
 // wuji B1: the last power row (mach time) and the charge counter then; outside the class as gRing (its kalloc_type signature is __TEXT).
 uint64_t gRowAt;
 int32_t gRowUah;
+int gCharge;            // mA into the cell, averaged; negative while it runs down
+bool gDraining;
 // wuji b11 low-battery guard (guardCheck); outside the class for the same reason as gRing.
 constexpr uint32_t kLowRefreshMs = 10000, kGuardPercent = 3, kGuardMv = 3450, kGuardPercentHits = 2, kGuardMvHits = 3;
 // A gauge reading of <= 3 % counts only while the cell voltage agrees (below this, or unread): a cell that is really at 3 % and
@@ -347,6 +349,11 @@ class WujiBattery : public IOPMPowerSource {
     void publish() {
         ShengBatterySnapshot s;
         sheng_battmgr_snapshot(&bm, &s);
+        // wuji: the firmware says "charging" whenever the input is on. On a computer's port (4.4 W) a busy system takes more than that and
+        // the cell runs down: then this is "plugged in, not charging". Averaged over about four readings, with a gap, so that it does not flicker.
+        gCharge = (gCharge * 3 + s.current_ma) / 4;
+        gDraining = gDraining ? gCharge < 50 : gCharge < -150;
+        s.charging = s.charging && !gDraining;
         setBatteryInstalled(s.present);
         if (s.external_known) {
             setExternalConnected(s.external);
