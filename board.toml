@@ -220,19 +220,7 @@ include = ["ArmDTPlatform", "ArmCpu", "SoftwareAES", "XnuPrelink", "DarwinBoot",
 [os_overrides."ipados-17.7.11-21H461".payload]
 size_mib = 64
 
-# This profile targets TB324ZC 16 GB only. Keep the fallback OS on its
-# original high bank. Match UEFI, the device tree and DarwinBoot as a unit.
-[os_overrides."ipados-27.0.1-24A446".device_tree]
-source = "device:dts/wuji16.dts"
-
-[os_overrides."ipados-27.0.1-24A446".payload.adt]
-owned_memory_size = "0x300000000"
-
-[os_overrides."ipados-27.0.1-24A446".firmware]
-preflight = ["scripts/wuji-firmware-check.py"]
-
-[os_overrides."ipados-27.0.1-24A446".firmware.defines]
-WUJI_RAM16 = "1"
+# local: the 16 GB window needs a uefi-wuji that is not public, so 24A446 keeps the 5 GiB dts/wuji.dts, 0x130000000 and firmware.
 
 [os_overrides."ipados-27.0.1-24A446".kernel.prelink]
 # The profile's policy is the sheng baseline. wuji's own baseline adds the references it does not
