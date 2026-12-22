@@ -14,6 +14,7 @@ from pathlib import Path
 BASE = 0x8C0000000
 MIB = 1 << 20
 MARGIN = 256 * MIB
+OWNED = (12 << 30, 0x32FE00000)      # board.toml owned_memory_size: before 2026-12-22, and now
 
 
 def coverage_end(entries):
@@ -55,7 +56,9 @@ def read_map(directory):
 def check_iomem(dt, denied, text):
     system = []
     for line in text.splitlines():
-        if not line.strip():
+        # Indented lines are what this Linux put into its RAM (its memmap, from the top of the bank); the firmware's own
+        # reservations are top-level lines or in denied, from the device tree.
+        if not line.strip() or line[0] == ' ':
             continue
         m = re.fullmatch(r'\s*([0-9a-fA-F]+)-([0-9a-fA-F]+)\s*:\s*(.+)', line)
         if not m:
@@ -72,14 +75,15 @@ def check_boot(image, serial):
     with image.open('rb') as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as data:
         def attribute(key, value):
             return data.find(key.ljust(32, b'\0') + struct.pack('<IQ', 8, value)) >= 0
-        large = (attribute(b'darwinboot-memory-size', 12 << 30),
-                 attribute(b'dram-size', (12 << 30) + MARGIN))
-        if not any(large):
+        found = [(size, attribute(b'darwinboot-memory-size', size), attribute(b'dram-size', size + MARGIN)) for size in OWNED]
+        found = [f for f in found if any(f[1:])]
+        if not found:
             return
-        if not all(large) or not attribute(b'dram-base', BASE):
+        if len(found) != 1 or not all(found[0]) or not attribute(b'dram-base', BASE):
             raise SystemExit('REJECT: inconsistent Wuji 16 GB ADT')
+        owned = found[0][0]
     if not serial:
-        raise SystemExit('REJECT: start the 12 GiB RAM boot from Android for the memory check')
+        raise SystemExit('REJECT: start the 16 GB RAM boot from Android for the memory check')
 
     def read(path):
         return subprocess.check_output(['adb', '-s', serial, 'exec-out',
@@ -90,9 +94,14 @@ def check_boot(image, serial):
     if hashlib.sha256(reg).hexdigest() != '6211c6413daba8443ba83fb1e4cde9997384d31029147737194bacce2076db71':
         raise SystemExit('REJECT: unverified physical RAM map, do not boot the 16 GB image')
     dt = [(a, a + n) for a, n in struct.iter_unpack('>QQ', reg)]
-    if check_iomem(dt, [], read('/proc/iomem').decode()) < BASE + (12 << 30) + MARGIN:
+    # Every fixed reservation has a "reg" of <address size> pairs, two cells each.
+    fixed = read('/proc/device-tree/reserved-memory/*/reg')
+    if not fixed or len(fixed) % 16:
+        raise SystemExit('REJECT: cannot read the reserved-memory nodes')
+    denied = [(a, a + n) for a, n in struct.iter_unpack('>QQ', fixed)]
+    if check_iomem(dt, denied, read('/proc/iomem').decode()) < BASE + owned + MARGIN:
         raise SystemExit('REJECT: Android RAM does not cover the expanded high bank')
-    print('Wuji 16 GB map and 12 GiB plus loader headroom checked')
+    print(f'Wuji 16 GB map and {owned >> 20} MiB plus loader headroom checked')
 
 
 if __name__ == '__main__':

@@ -331,8 +331,9 @@ partially-occluded-display = 0
 
 [os_overrides."macos-27.3-26C5035r".payload.adt]
 chip_id = "6050"   # hex: T6050, the chip of Mac17,11
-# TB324ZC 16 GB: 12 GiB of the 12.25 GiB the firmware offers with WUJI_RAM16. UEFI, the device tree and this size go together.
-owned_memory_size = "0x300000000"
+# TB324ZC 16 GB: all but 256 MiB of what the firmware offers with WUJI_RAM16, 0x8C0000000-0xBFFE00000. UEFI, the device tree
+# (dts/wuji16.dts), scripts/wuji-firmware-check.py, scripts/wuji-memory-check.py and this size go together.
+owned_memory_size = "0x32fe00000"
 loader_inputs = true
 
 [os_overrides."macos-27.3-26C5035r".device_tree]
