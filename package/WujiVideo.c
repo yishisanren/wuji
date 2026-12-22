@@ -1,0 +1,813 @@
+/* SPDX-License-Identifier: BSD-2-Clause-Patent */
+/*
+ * wuji's video core (Iris 4, two pipes), step 1: is there a way to start its firmware and to stop it again? No decoding, no service.
+ *
+ * kern.wuji_video, write-only, root only. Until it is written nothing here runs: no power, no vote, no file, no thread.
+ *   =1  power, the signed firmware (TrustZone's PAS service, id 9), its queues, SYS_INIT, and the version it answers, in the log
+ *   =2  the firmware stopped, the core's power off
+ * Both run in the caller's thread and return its errno. Steps and the way back: docs/2026-12-23-video-step1.md of the port's workspace.
+ *
+ * A step that fails is taken back with those before it, last first. Two things end that: once the firmware has been let go and does not
+ * answer, and once a handshake or a call on the way down fails. Then nothing more is touched - no power off, no clock, no memory: a core
+ * that still has a transfer open on the bus takes the whole system with it - and kern.wuji_video refuses until the reboot.
+ *
+ * Polling only: SPI 174 is not registered and the core's interrupt mask stays as it is. The two answers of this step come within a
+ * second, armcpu_spi_attach has no way back, and an interrupt nobody serves would be one more way to stop the machine.
+ *
+ * The votes: mmcx.lvl, mxc.lvl and MM1 are the application processor's one vote each, the last writer's wins, and there is no known way
+ * to read what the boot loader left there for the display. So they are voted to the top of their range, which lowers nobody, and stay.
+ *
+ * The PAS code is WujiAudioPas.c's, the SMMU context WujiSns.c's (four streams here), the tables WujiVideoCore.h's.
+ */
+#include <sys/param.h>
+#include <sys/systm.h>
+#include <sys/errno.h>
+#include <sys/sysctl.h>
+#include <kern/clock.h>
+#include <kern/locks.h>
+#include <vm/pmap.h>
+#include <vm/vm_kern.h>
+#include <vm/vm_kern_xnu.h>
+#include <arm/caches_internal.h>
+#include "ArmSmmu4KProgram.h"
+#include "Sm8850Platform/Sm8850GeniUart.h"      /* sm8850_gcc_update32, sm8850_apps_smmu_lock */
+#include "Sm8850Platform/Sm8850Rpmh.h"
+#include "QcomScm.h"
+#include "WujiAudio.h"
+#include "WujiLog.h"
+#include "WujiSnsCore.h"                        /* wsn_smmu_check_tables */
+#include "WujiVideoCore.h"
+
+extern ppnum_t pmap_find_phys(pmap_t, addr64_t);
+extern void pmap_set_cache_attributes(ppnum_t, unsigned int);
+extern boolean_t pmap_valid_address(uint64_t addr);
+extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
+void wuji_video_init(void);
+
+#define VI_STR(id, text) static const char id[] VID_CONST = text
+VI_STR(kDir, "qcom/video");
+VI_STR(kName, "vpu40_2v");
+VI_STR(kFile, "vpu40_2v.mbn");
+VI_STR(kMxc, "mxc.lvl");
+VI_STR(kMmcx, "mmcx.lvl");
+VI_STR(kMm1, "MM1");
+VI_STR(kOidName, "wuji_video");
+VI_STR(kOidFmt, "I");
+VI_STR(kEmpty, "");
+/* enum vid_name */
+static const char kNames[VidNames][44] VID_CONST = {
+	"the bus and crystal clocks (GCC)", "the first access to the video clocks", "PLL 0", "GDSC mvs0c", "AXI1, mvs0c clocks", "PLL 1 and 2",
+	"PLL 3 (APV)", "GDSC mvs0, vpp0, vpp1", "AXI0, mvs0, mvs0b, vpp clocks", "GDSC and clock mvs0a (APV)", "THE FIRMWARE'S START",
+	"the domains to hardware control", "the domains back to software control", "the APV bus idle", "mvs0a off", "the core's bus idle",
+	"the core off", "the controller's bus idle", "the controller off", "the resets, the PLLs off",
+};
+
+#define VI_PAS          9u              /* Linux IRIS_PAS_ID */
+#define VI_GCC_PA       0x130000ull     /* the page of GCC with the four video branches */
+#define VI_GCC_BYTES    0x4000u
+#define VI_SMMU_PA      0x15000000ull
+#define VI_SMMU_BYTES   0x100000u
+#define VI_TABLE_PAGES  4u              /* 4 KiB each: levels 1 and 2, two of level 3 */
+#define VI_TABLE_BYTES  16384u
+#define VI_BCM_MAX      0x3fffu
+#define VI_BOOT_MS      1000u
+#define VI_ANSWER_MS    2000u
+#define VI_SLOW_RUNS    3u              /* starts whose every step waits for the log to get out */
+#define VI_LINES        1000u           /* log lines a boot, 600 of them for "next:" */
+
+static uint32_t vi_lines, vi_runs;
+#define VLOG(format, ...) do { \
+	if (vi_lines < VI_LINES) { \
+		vi_lines++; \
+		WUJI_LOG("video: " format "\n", ##__VA_ARGS__); \
+	} \
+} while (0)
+#define NEXT(format, ...) do { \
+	if (vi_lines < 600) { \
+		VLOG("next: " format, ##__VA_ARGS__); \
+	} \
+	if (vi_runs <= VI_SLOW_RUNS) { \
+		IOSleep(50); \
+	} \
+} while (0)
+
+enum step { StFile, StMemory, StPas, StVotes, StController, StCore, StSmmu, StLoad, StStart, StProtect, StRun, Steps };
+
+LCK_GRP_DECLARE(vi_grp, "wuji_video");
+LCK_MTX_DECLARE(vi_lock, &vi_grp);
+
+/* All of it is written by the one run that holds busy. */
+static struct {
+	bool busy, stuck, on;
+	bool clocks;                    /* the clock controller's registers may be touched */
+	bool ran;                       /* the firmware was let go: the way down needs the handshakes */
+	bool authentic;                 /* TrustZone runs it: PAS shutdown on the way down */
+	unsigned units;
+	vm_offset_t io, gcc, smmu, dma, tables;         /* mapped or allocated once, for good */
+	uint64_t dma_pa, tables_pa;
+	uint32_t context, asid, slot[VID_STREAMS], old[VID_STREAMS];    /* context 0: no streams of ours in the SMMU */
+	uint32_t smr[128], s2cr[128];
+	uint32_t message[VID_MESSAGE_WORDS];
+} vi;
+
+/* ---- registers ---- */
+/* Gunyah emulates the SMMU's global registers and cannot decode a store of the zero register: "r" is always a general one. */
+#ifndef WUJI_VIDEO_HOST_TEST
+static void barrier(void) {__asm__ volatile("dsb sy" ::: "memory");}
+static void store32(vm_offset_t at, uint32_t v) {__asm__ volatile("str %w0, [%1]" : : "r"(v), "r"(at) : "memory");}
+static void store64(vm_offset_t at, uint64_t v) {__asm__ volatile("str %0, [%1]" : : "r"(v), "r"(at) : "memory");}
+static uint32_t load32(vm_offset_t at) {const uint32_t v = *(volatile uint32_t *)at; __asm__ volatile("dsb ld" ::: "memory"); return v;}
+#endif
+
+static void
+write32(vm_offset_t at, uint32_t v)
+{
+	barrier();
+	store32(at, v);
+	barrier();
+}
+
+/* The low power handshake as Linux and the hardware's documentation have it: asked again, up to 1000 times, while the NoC refuses. */
+static bool
+low_power(uint32_t reg, uint32_t *status)
+{
+	for (unsigned n = 0; n < 1000; n++) {
+		write32(vi.io + reg, 1);
+		delay(20);
+		*status = load32(vi.io + reg + 4);
+		if (!(*status & 6) || *status & 1) {
+			break;
+		}
+		write32(vi.io + reg, 0);
+		delay(20);
+	}
+	for (unsigned us = 0; !(*status & 1) && us < 2000; us += 20) {
+		delay(20);
+		*status = load32(vi.io + reg + 4);
+	}
+	if (!(*status & 1)) {
+		return false;
+	}
+	write32(vi.io + reg, 0);        /* left set, the firmware's next start fails */
+	return true;
+}
+
+static int
+sequence(const struct vid_op *op, unsigned count)
+{
+	uint32_t name = 0;
+	for (unsigned i = 0; i < count; i++, op++) {
+		if ((op->unit & vi.units) != op->unit) {
+			continue;
+		}
+		const vm_offset_t at = op->op == VidGcc ? vi.gcc + (op->reg + 0x100000u - (uint32_t)VI_GCC_PA) : vi.io + op->reg;
+		uint32_t v = 0;
+		bool good = true;
+		switch (op->op) {
+		case VidNext:
+			name = op->val;
+			NEXT("%s", kNames[name]);
+			break;
+		case VidDelay:
+			delay(op->us);
+			break;
+		case VidWrite:
+			write32(at, op->val);
+			break;
+		case VidModify:
+			write32(at, (load32(at) & ~op->mask) | op->val);
+			break;
+		case VidGcc:
+			good = sm8850_gcc_update32((volatile uint32_t *)at, op->mask, op->val);
+			v = load32(at);
+			break;
+		case VidLpi:
+			good = low_power(op->reg, &v);
+			break;
+		default:
+			for (unsigned us = 0;; us += 10) {
+				v = load32(at);
+				good = op->op == VidWaitAny ? (v & op->mask) != 0 : (v & op->mask) == op->val;
+				if (good || us >= op->us) {
+					break;
+				}
+				delay(10);
+			}
+			if (!good && op->op == VidExpect) {
+				VLOG("%#x reads %#x, expected %#x of %#x: going on", op->reg, v, op->val, op->mask);
+				good = true;
+			}
+		}
+		if (!good) {
+			VLOG("FAILED at %s: %#x reads %#x, wanted %#x of %#x", kNames[name], op->reg, v, op->val, op->mask);
+			return EIO;
+		}
+	}
+	return 0;
+}
+#define SEQUENCE(t) sequence(t, VID_COUNT(t))
+
+/* ---- memory ---- */
+static vm_offset_t
+contiguous(uint32_t bytes, uint64_t *pa)
+{
+	vm_offset_t va = 0;
+	if (kmem_alloc_contig(kernel_map, &va, bytes, PAGE_MASK, 0, 0, KMA_DATA | KMA_ZERO | KMA_PERMANENT, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
+		return 0;
+	}
+	*pa = ptoa_64(pmap_find_phys(kernel_pmap, va));
+	return va;
+}
+
+static bool
+window(vm_offset_t *va, uint64_t pa, uint32_t bytes)
+{
+	if (!*va) {
+		*va = ml_io_map((vm_offset_t)pa, bytes);
+	}
+	return *va != 0;
+}
+
+static int
+memory(void)
+{
+	for (uint64_t at = VID_FW_PA; at < VID_FW_PA + VID_FW_SIZE; at += PAGE_SIZE) {
+		if (pmap_valid_address(at)) {
+			VLOG("%#llx is XNU's memory: refused", at);
+			return EPERM;
+		}
+	}
+	if (!window(&vi.io, VID_PA, VID_BYTES) || !window(&vi.gcc, VI_GCC_PA, VI_GCC_BYTES) || !window(&vi.smmu, VI_SMMU_PA, VI_SMMU_BYTES)) {
+		return ENOMEM;
+	}
+	if (!vi.tables && !(vi.tables = contiguous(VI_TABLE_BYTES, &vi.tables_pa))) {
+		return ENOMEM;
+	}
+	if (!vi.dma) {
+		const vm_offset_t va = contiguous(VID_UC_BYTES, &vi.dma_pa);
+		if (!va) {
+			VLOG("no %u contiguous bytes for the queues", VID_UC_BYTES);
+			return ENOMEM;
+		}
+		for (uint32_t at = 0; at < VID_UC_BYTES; at += PAGE_SIZE) {
+			pmap_set_cache_attributes((ppnum_t)atop_64(vi.dma_pa + at), VM_WIMG_WCOMB);
+		}
+		flush_dcache64((addr64_t)vi.dma_pa, VID_UC_BYTES, TRUE);
+		barrier();
+		vi.dma = va;
+	}
+	return 0;
+}
+
+/* ---- the SMMU (WujiSns.c smmuLocked, smmuTakeBack) ---- */
+static uint32_t smmu_read(uint32_t at) {return load32(vi.smmu + at);}
+static void smmu_write(uint32_t at, uint32_t v) {write32(vi.smmu + at, v);}
+static int io_read32(__unused void *c, size_t at, uint32_t *v) {if (at > VI_SMMU_BYTES - 4) return EIO; *v = smmu_read((uint32_t)at); return 0;}
+static int io_write32(__unused void *c, size_t at, uint32_t v) {if (at > VI_SMMU_BYTES - 4) return EIO; smmu_write((uint32_t)at, v); return 0;}
+static int io_read64(__unused void *c, size_t at, uint64_t *v) {if (at > VI_SMMU_BYTES - 8) return EIO; *v = *(volatile uint64_t *)(vi.smmu + at); return 0;}
+static int
+io_write64(__unused void *c, size_t at, uint64_t v)
+{
+	if (at > VI_SMMU_BYTES - 8) {
+		return EIO;
+	}
+	barrier();
+	store64(vi.smmu + at, v);
+	barrier();
+	return 0;
+}
+static int io_barrier(__unused void *c) {barrier(); return 0;}
+static const ArmSmmu4KIo kIo VID_CONST = {0, VI_SMMU_BYTES, io_read32, io_read64, io_write32, io_write64, io_barrier};
+
+/* Our streams to "fault", their slots free, the bank off: each only after the one before has read back right. 0, or what did not. */
+static uint32_t
+smmu_take_back(uint32_t cb)
+{
+	ArmSmmu4KProgramResult result = {0};
+	uint32_t left = 0;
+	for (unsigned s = 0; s < VID_STREAMS; s++) {
+		const uint32_t s2cr = 0xc00 + 4 * vi.slot[s], smr = 0x800 + 4 * vi.slot[s];
+		smmu_write(s2cr, 2u << 16);
+		if ((smmu_read(s2cr) >> 16 & 3) != 2) {
+			left |= 1u << s;
+			continue;
+		}
+		smmu_write(smr, 0);
+		if (smmu_read(smr)) {
+			left |= 16u << s;
+			continue;
+		}
+		smmu_write(s2cr, vi.old[s]);
+	}
+	if (!cb) {
+		return left;
+	}
+	if (left & 15) {
+		return left | 256;      /* a stream may still reach the bank: off, its addresses would be physical ones */
+	}
+	smmu_write(cb, 0);
+	if (smmu_read(cb)) {
+		return left | 512;
+	}
+	return ArmSmmu4KSyncContextTlb(&kIo, cb, vi.asid, 0, 1000, &result) == ArmSmmu4KSuccess ? left : left | 1024;
+}
+
+static int
+smmu_locked(void)
+{
+	const uint32_t scr0 = smmu_read(0), id0 = smmu_read(0x20), id1 = smmu_read(0x24), id2 = smmu_read(0x28);
+	const uint32_t slots = id0 & 255, banks = id1 & 255, s2banks = id1 >> 16 & 255, page = id1 >> 31 ? 0x10000 : 0x1000;
+	const uint32_t first = page << ((id1 >> 28 & 7) + 1);
+	if (!(id0 >> 27 & 1) || id0 >> 8 & 1 || !slots || slots > 128 || banks > 128 || banks < 4 ||
+	    (uint64_t)first + (uint64_t)banks * page > VI_SMMU_BYTES) {
+		VLOG("smmu: idr0 %#x idr1 %#x are not what this code knows", id0, id1);
+		return ENOTSUP;
+	}
+	/* on, global faults reported, unmatched streams fault */
+	if ((scr0 & 0x407) != 0x406) {
+		VLOG("smmu: scr0 %#x: not on, or strangers bypass it: nothing written", scr0);
+		return ENOTSUP;
+	}
+	for (uint32_t i = 0; i < slots; i++) {
+		vi.smr[i] = smmu_read(0x800 + 4 * i);
+		vi.s2cr[i] = smmu_read(0xc00 + 4 * i);
+	}
+	uint64_t used[4], asids[4] = {1, 0, 0, 0};       /* ASID 0 is never ours */
+	const int plan = vid_smmu_plan(vi.smr, vi.s2cr, slots, vi.slot, used);
+	if (plan) {
+		VLOG("smmu: plan %d (-1 a stream is taken, -2 no free slots) of %u slots", plan, slots);
+		return EBUSY;
+	}
+	for (uint32_t b = s2banks; b < banks; b++) {
+		uint64_t ttbr = 0;
+		if (!(used[b / 64] >> b % 64 & 1) || !(smmu_read(first + b * page) & 1)) {
+			continue;
+		}
+		(void)io_read64(0, first + b * page + 0x20, &ttbr);
+		if (ttbr >> 48 < 256) {
+			asids[(ttbr >> 48) / 64] |= 1ull << (ttbr >> 48) % 64;
+		}
+	}
+	/* From 78 down, as the sensors: 79 is Wi-Fi's whichever of us comes first. */
+	uint32_t bank = 0, asid = 1;
+	for (uint32_t b = banks > 81 ? 78 : banks - 3, n = 0; b >= 16 && b >= s2banks && b < banks && n < 8; b--, n++) {
+		if (!(used[b / 64] >> b % 64 & 1) && !(smmu_read(first + b * page) & 1)) {
+			bank = b;
+			break;
+		}
+	}
+	while (asid < 256 && asids[asid / 64] >> asid % 64 & 1) {
+		asid++;
+	}
+	if (!bank || asid == 256) {
+		VLOG("smmu: no free bank (%u) or ASID (%u)", bank, asid);
+		return EBUSY;
+	}
+
+	static const uint8_t widths[6] VID_CONST = {32, 36, 40, 42, 44, 48};
+	const uint32_t encoding = id2 >> 4 & 15;
+	const unsigned bits = encoding < 6 ? widths[encoding] : 0;
+	if (!bits || (vi.dma_pa + VID_UC_BYTES) >> bits || (vi.tables_pa + VI_TABLE_BYTES) >> bits) {
+		VLOG("smmu: memory at %#llx or %#llx out of its reach", vi.dma_pa, vi.tables_pa);
+		return ENOTSUP;
+	}
+	/* The queues' region alone. The firmware's own memory is no business of this context: TrustZone set that up. */
+	const ArmSmmu4KConfig config = {32, bits, vi.tables_pa, VID_DMA_PAGES};
+	const ArmSmmu4KRange range = {VID_IOVA, vi.dma_pa, VID_UC_BYTES, ArmSmmu4KRead | ArmSmmu4KWrite, 0, 2};
+	ArmSmmu4KResult built;
+	const ArmSmmu4KStatus status = ArmSmmu4KBuild(&config, &range, 1, (uint64_t *)vi.tables, VI_TABLE_PAGES, &built);
+	if (status != ArmSmmu4KSuccess || built.start_level != 1 ||
+	    wsn_smmu_check_tables((const uint64_t *)vi.tables, vi.tables_pa, VI_TABLE_PAGES, VID_IOVA, vi.dma_pa, VID_UC_BYTES)) {
+		VLOG("smmu: page tables: status %d: not what was asked for", status);
+		return EIO;
+	}
+	clean_dcache64((addr64_t)vi.tables_pa, VI_TABLE_BYTES, TRUE);
+
+	/* From here on hardware is written. */
+	const uint32_t cb = first + bank * page;
+	const ArmSmmu4KContextConfig context = {&config, 0, &built, 0, id0, id2, asid, 0, 0, 0, 0};
+	ArmSmmu4KProgramResult result = {0};
+	uint32_t bad = 0;
+	bool touched = false;
+	vi.asid = asid;
+	for (unsigned s = 0; s < VID_STREAMS; s++) {
+		vi.old[s] = vi.s2cr[vi.slot[s]];
+	}
+	for (unsigned s = 0; s < VID_STREAMS; s++) {
+		smmu_write(0xc00 + 4 * vi.slot[s], 2u << 16);
+		if ((smmu_read(0xc00 + 4 * vi.slot[s]) >> 16 & 3) != 2 || smmu_read(0x800 + 4 * vi.slot[s]) >> 31) {
+			bad |= 1;
+		}
+	}
+	if (!bad) {
+		smmu_write(cb + 4, VID_ACTLR);
+		if (smmu_read(cb + 4) != VID_ACTLR) {
+			bad |= 2;
+		}
+	}
+	if (!bad) {
+		touched = true;
+		if (ArmSmmu4KProgramDisabledContext(&kIo, bank, &context, 1000, &result) != ArmSmmu4KSuccess) {
+			bad |= 4;
+		}
+	}
+	if (!bad) {
+		const uint32_t control = smmu_read(cb) & ~(1u << 6);    /* no interrupt handler: the FSR is read */
+		smmu_write(cb, control);
+		if (smmu_read(cb) != control) {
+			bad |= 8;
+		}
+	}
+	for (unsigned s = 0; !bad && s < VID_STREAMS; s++) {
+		const uint32_t smr = 1u << 31 | vid_streams[s];
+		smmu_write(0xc00 + 4 * vi.slot[s], bank);
+		if ((smmu_read(0xc00 + 4 * vi.slot[s]) & 0x300ff) != bank) {
+			bad |= 16;
+			break;
+		}
+		smmu_write(0x800 + 4 * vi.slot[s], smr);
+		if (smmu_read(0x800 + 4 * vi.slot[s]) != smr) {
+			bad |= 32;
+		}
+	}
+	VLOG("smmu: bank %u asid %u slots %u %u %u %u: sctlr %#x fsr %#x checks %#x", bank, asid, vi.slot[0], vi.slot[1], vi.slot[2],
+	    vi.slot[3], smmu_read(cb), smmu_read(cb + 0x58), bad);
+	if (!bad) {
+		vi.context = cb;
+		return 0;
+	}
+	const uint32_t left = smmu_take_back(touched ? cb : 0);
+	VLOG("smmu: taken back, left over %#x", left);
+	vi.stuck |= left != 0;
+	return EIO;
+}
+
+static int
+smmu_down(void)
+{
+	if (!vi.context) {
+		return 0;
+	}
+	NEXT("the streams out of the SMMU");
+	if (!sm8850_apps_smmu_lock()) {
+		return ENOMEM;
+	}
+	const uint32_t fsr = smmu_read(vi.context + 0x58), left = smmu_take_back(vi.context);
+	sm8850_apps_smmu_unlock();
+	VLOG("smmu: fsr %#x, taken back, left over %#x", fsr, left);
+	if (left) {
+		return EIO;
+	}
+	vi.context = 0;
+	return 0;
+}
+
+/* ---- TrustZone ---- */
+static int
+scm(uint32_t svc, uint32_t cmd, unsigned count, uint64_t x2, uint64_t x3, uint64_t x4, uint64_t x5, uint64_t out[2])
+{
+	const uint64_t x[4] = {x2, x3, x4, x5};
+	const int err = wuji_audio_scm(svc, cmd, count, x, out);
+	VLOG("SCM %#x/%#x %#llx -> %#llx %#llx", svc, cmd, x2, out[0], out[1]);
+	return err;
+}
+
+/* ---- the firmware's answers ---- */
+/* What tells why nothing came; reads only, and only while the core has its clocks. */
+static void
+autopsy(void)
+{
+	uint32_t text[32];
+	const volatile uint32_t *sfr = (const volatile uint32_t *)(vi.dma + VID_SFR + 4);
+	char *c = (char *)text;
+	for (unsigned i = 0; i < 32; i++) {
+		text[i] = sfr[i];
+	}
+	unsigned n = 0;
+	while (n < sizeof(text) - 1 && c[n] >= ' ' && c[n] < 0x7f) {
+		n++;
+	}
+	c[n] = 0;
+	uint64_t far = 0;
+	(void)io_read64(0, vi.context + 0x60, &far);
+	VLOG("status %#x, smmu fsr %#x far %#llx fsynr0 %#x, its own words: \"%s\"", load32(vi.io + VID_STATUS),
+	    smmu_read(vi.context + 0x58), far, smmu_read(vi.context + 0x68), c);
+}
+
+static bool
+send(const struct vid_message *m)
+{
+	if (!vid_queue_put((volatile uint32_t *)vi.dma, m->w, m->n)) {
+		return false;
+	}
+	write32(vi.io + VID_DOORBELL, 1);
+	return true;
+}
+
+/* From the start of the firmware on: any error leaves everything as it is. */
+static int
+run(void)
+{
+	struct vid_message m;
+	struct vid_answer a;
+	uint32_t status = 0;
+	int n = 0;
+
+	vid_queues_init((volatile uint32_t *)vi.dma);
+	vi.ran = true;                  /* before the write: whatever it does */
+	int err = SEQUENCE(vid_boot);
+	for (unsigned ms = 0; !err && ms < VI_BOOT_MS; ms++) {
+		status = load32(vi.io + VID_STATUS);
+		if (status & 0xff) {
+			break;
+		}
+		IOSleep(1);
+	}
+	VLOG("firmware status %#x", status);
+	if (err || (status & 0xff) != 1) {
+		return err ? err : status & 0xfe ? EIO : ETIMEDOUT;
+	}
+	if ((err = SEQUENCE(vid_hw_mode))) {
+		return err;
+	}
+	NEXT("SYS_INIT and the version");
+	vid_message_init(&m);
+	if (!send(&m)) {
+		return EIO;
+	}
+	vid_message_version(&m);
+	if (!send(&m)) {
+		return EIO;
+	}
+	memset(&a, 0, sizeof(a));
+	for (unsigned ms = 0; ms < VI_ANSWER_MS && !(a.ready && a.version[0]); ms++) {
+		/* 64 a round: a firmware that never stops talking does not keep us here */
+		for (unsigned k = 0; k < 64 && (n = vid_queue_get((volatile uint32_t *)vi.dma, vi.message, VID_MESSAGE_WORDS)) > 0; k++) {
+			write32(vi.io + VID_IRQ_CLEAR, 1);
+			if (!vid_message_read(vi.message, (uint32_t)n, &a)) {
+				VLOG("a message of %d words, %#x bytes by its header: not understood", n, vi.message[0]);
+			}
+		}
+		if (n < 0 || a.error) {
+			VLOG("queue %d, the firmware reports %#x, flags %#x", n, a.error, a.error_flags);
+			return EIO;
+		}
+		IOSleep(1);
+	}
+	VLOG("SYS_INIT %s", a.ready ? "done" : "NOT ANSWERED");
+	if (!a.ready || !a.version[0]) {
+		return ETIMEDOUT;
+	}
+	VLOG("FIRMWARE VERSION %s", a.version);
+	return 0;
+}
+
+/* ---- the steps ---- */
+static int
+vote(const char *name, bool bus)
+{
+	QcomRpmhResource r = {0};
+	int err = wuji_rpmh_find(name, &r);
+	uint32_t value = 1u << 30 | 1u << 29 | VI_BCM_MAX << 14 | VI_BCM_MAX;
+	if (!err && WUJI_RPMH_SLAVE(r.address) != (bus ? WUJI_RPMH_BCM : WUJI_RPMH_ARC)) {
+		err = EINVAL;
+	}
+	if (!err && !bus && r.level_count < 2) {
+		err = EINVAL;
+	}
+	if (!err) {
+		err = bus ? wuji_rpmh_write(&r.address, &value, 1, NULL) : wuji_rpmh_arc(name, r.levels[r.level_count - 1], &value);
+	}
+	VLOG("vote %s %#x: %#x, the highest there is (the present vote cannot be read; stays until the reboot) -> %d", name, r.address, value, err);
+	return err;
+}
+
+static int
+up(enum step step)
+{
+	uint64_t out[2] = {0, 0};
+	uint8_t *file = NULL;
+	size_t size = 0;
+	int err;
+
+	switch (step) {
+	case StFile:
+		err = wuji_audio_file(kDir, kFile, &file, &size);
+		if (err) {
+			VLOG("%s/%s: %d", kDir, kFile, err);
+			return err;
+		}
+		err = vid_image_check(file, size, VID_FW_SIZE);
+		VLOG("%s: %lu bytes, check %d", kFile, (unsigned long)size, err);
+		wuji_audio_file_free(file, size);
+		return err ? EINVAL : 0;
+	case StMemory:
+		return memory();
+	case StPas:
+		NEXT("is PAS %u known (SCM 2/7)", VI_PAS);
+		err = scm(QCOM_SCM_SVC_PIL, QCOM_SCM_PAS_IS_SUPPORTED, 1, VI_PAS, 0, 0, 0, out);
+		return out[0] == 0 && out[1] == 1 ? 0 : err == ETIMEDOUT ? err : ENOTSUP;
+	case StVotes:
+		NEXT("votes for mxc.lvl, mmcx.lvl, MM1");
+		if ((err = vote(kMxc, false)) || (err = vote(kMmcx, false))) {
+			return err;
+		}
+		return vote(kMm1, true);
+	case StController:
+		vi.clocks = false;
+		if ((err = SEQUENCE(vid_bus))) {
+			return err;
+		}
+		vi.clocks = true;
+		VLOG("found: bus %#x crystal %#x, mvs0c %#x/%#x, PLLs %#x %#x %#x %#x", load32(vi.gcc + 0x32004 + 0x100000 - (uint32_t)VI_GCC_PA),
+		    load32(vi.gcc + 0x32040 + 0x100000 - (uint32_t)VI_GCC_PA), load32(vi.io + VID_GDSC_CTL), load32(vi.io + VID_GDSC_CTL + 4),
+		    load32(vi.io + VID_PLL_MODE(0)), load32(vi.io + VID_PLL_MODE(1)), load32(vi.io + VID_PLL_MODE(2)), load32(vi.io + VID_PLL_MODE(3)));
+		/* Whoever runs these PLLs has users: before the first write, so that the way back finds nothing of ours either. */
+		for (unsigned n = 0; n < 4; n++) {
+			if (load32(vi.io + VID_PLL_MODE(n)) & 1) {
+				vi.clocks = false;
+				VLOG("PLL %u already runs, not by us: refused", n);
+				return EBUSY;
+			}
+		}
+		return SEQUENCE(vid_ctl_on);
+	case StCore: {
+		const uint32_t fuses = load32(vi.io + VID_FUSES);
+		vi.units = vid_units(fuses);
+		VLOG("fuses %#x: vpp0 %d vpp1 %d apv %d", fuses, !!(vi.units & VID_VPP0), !!(vi.units & VID_VPP1), !!(vi.units & VID_APV));
+		return SEQUENCE(vid_hw_on);
+	}
+	case StSmmu:
+		NEXT("a context of the SMMU at %#llx", VI_SMMU_PA);
+		if (!sm8850_apps_smmu_lock()) {
+			return ENOMEM;
+		}
+		err = smmu_locked();
+		sm8850_apps_smmu_unlock();
+		return err;
+	case StLoad:
+		NEXT("the firmware to %#llx (SCM 2/1, 2/2)", VID_FW_PA);
+		err = wuji_audio_pas_load(kDir, kName, VI_PAS, VID_FW_PA, VID_FW_SIZE);
+		VLOG("load -> %d", err);
+		return err;
+	case StStart:
+		NEXT("auth_and_reset (SCM 2/5)");
+		err = scm(QCOM_SCM_SVC_PIL, QCOM_SCM_PAS_AUTH_AND_RESET, 1, VI_PAS, 0, 0, 0, out);
+		vi.authentic = !err;
+		return err;
+	case StProtect:
+		/* Which addresses belong to which of the core's contexts: the secure ones, then ours. There is no call that takes it back; the
+		 * next start says the same again (Linux does so on every load). */
+		NEXT("the address ranges (SCM 0xc/8)");
+		err = scm(0x0c, 0x08, 4, 1, 0, 0x01000000, 0x24800000, out);
+		return err ? err : scm(0x0c, 0x08, 4, 5, 0, 0x25800000, 0xda400000, out);
+	case StRun:
+		err = run();
+		if (err) {
+			autopsy();
+		}
+		return err;
+	default:
+		return EINVAL;
+	}
+}
+
+static int
+down(enum step step)
+{
+	uint64_t out[2] = {0, 0};
+	int err = 0;
+
+	switch (step) {
+	case StStart:
+		if (!vi.authentic) {
+			return 0;
+		}
+		VLOG("status %#x", load32(vi.io + VID_STATUS));
+		NEXT("PAS shutdown (SCM 2/6)");
+		if (!(err = scm(QCOM_SCM_SVC_PIL, QCOM_SCM_PAS_SHUTDOWN, 1, VI_PAS, 0, 0, 0, out))) {
+			vi.authentic = false;
+		}
+		return err;
+	case StSmmu:
+		return smmu_down();
+	case StCore:
+		if (vi.ran && (err = SEQUENCE(vid_apv_idle))) {
+			return err;
+		}
+		if ((err = SEQUENCE(vid_apv_off)) || (vi.ran && (err = SEQUENCE(vid_hw_idle)))) {
+			return err;
+		}
+		return SEQUENCE(vid_hw_off);
+	case StController:
+		if (!vi.clocks) {
+			return 0;               /* nothing behind the bus clock was written */
+		}
+		if ((vi.ran && (err = SEQUENCE(vid_ctl_idle))) || (err = SEQUENCE(vid_ctl_off))) {
+			return err;
+		}
+		vi.ran = vi.clocks = false;
+		vi.units = 0;
+		return 0;
+	default:
+		return 0;                       /* nothing to take back: checks, votes that stay, memory that is kept */
+	}
+}
+
+static int
+take_down(unsigned entered)
+{
+	int err = 0;
+	while (entered && !err) {
+		err = down((enum step)--entered);
+		if (err) {
+			VLOG("the way down failed at step %u: %d", entered, err);
+			vi.stuck = true;
+		}
+	}
+	return err;
+}
+
+static int
+start(void)
+{
+	unsigned entered = 0;
+	int err = 0;
+
+	while (entered < Steps && !err) {
+		err = up((enum step)entered++);
+	}
+	if (!err) {
+		vi.on = true;
+		return 0;
+	}
+	VLOG("step %u failed: %d", entered - 1, err);
+	/* The firmware runs and nobody knows what it does, or TrustZone or the AOP never finished a call. */
+	if (vi.ran || err == ETIMEDOUT) {
+		vi.stuck = true;
+	}
+	if (!vi.stuck) {
+		(void)take_down(entered);
+	}
+	return err;
+}
+
+static int
+video(int value)
+{
+	if (value != 1 && value != 2) {
+		return EINVAL;
+	}
+	lck_mtx_lock(&vi_lock);
+	int err = vi.busy ? EBUSY : vi.stuck ? EPERM : vi.on == (value == 1) ? EALREADY : 0;
+	vi.busy |= !err;
+	lck_mtx_unlock(&vi_lock);
+	if (err) {
+		return err;
+	}
+	if (value == 1) {
+		vi_runs++;
+	}
+	VLOG("BEGIN %d (run %u)", value, vi_runs);
+	if (value == 1) {
+		err = start();
+	} else {
+		vi.on = false;
+		err = take_down(Steps);
+	}
+	VLOG("END %d: result %d%s", value, err, vi.stuck ? ". LEFT AS IT IS, REFUSED UNTIL THE REBOOT" : vi.on ? ", on" : ", off");
+	lck_mtx_lock(&vi_lock);
+	vi.busy = false;
+	lck_mtx_unlock(&vi_lock);
+	return err;
+}
+
+static int
+video_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
+{
+	int value = 0;
+	if (!req->newptr) {
+		return EPERM;
+	}
+	const int err = SYSCTL_IN(req, &value, sizeof(value));
+	return err ? err : video(value);
+}
+
+SYSCTL_DECL(_kern);
+static struct sysctl_oid video_oid = {
+	.oid_parent = &sysctl__kern_children,
+	.oid_number = OID_AUTO,
+	.oid_kind = CTLTYPE_INT | CTLFLAG_WR | CTLFLAG_LOCKED | CTLFLAG_OID2,
+	.oid_name = kOidName,
+	.oid_handler = video_sysctl,
+	.oid_fmt = kOidFmt,
+	.oid_descr = kEmpty,
+	.oid_version = SYSCTL_OID_VERSION,
+};
+
+/* LegacyDisplayProbe.cpp, once. */
+void
+wuji_video_init(void)
+{
+	sysctl_register_oid(&video_oid);
+}

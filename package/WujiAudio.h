@@ -57,6 +57,11 @@ int wuji_audio_files_ready(unsigned wait_s);
 /* A whole file below /private/var/ngpu/firmware/<dir>; *data from IOMallocData (free with wuji_audio_file_free). 0 or an errno. */
 int wuji_audio_file(const char *dir, const char *name, uint8_t **data, size_t *size);
 void wuji_audio_file_free(uint8_t *data, size_t size);
+/* A signed image, <dir>/<base>.mbn (or .mdt and .bNN), to TrustZone's PAS service: init_image, mem_setup, then its segments copied to
+ * [pa, pa + size), which nothing else may map. Not started: that is PAS auth_and_reset. 0, EIO refused, ETIMEDOUT never finished. */
+int wuji_audio_pas_load(const char *dir, const char *base, unsigned pas, uint64_t pa, uint64_t size);
+/* One SCM call under the kernel's one SCM lock; out gets x0 and x1. The same errors. */
+int wuji_audio_scm(uint32_t svc, uint32_t cmd, uint64_t arginfo, const uint64_t x[4], uint64_t out[2]);
 /* qcom_q6v5_pas.c's prepare + load + start for the canoe ADSP (PAS 1 + DTB PAS 36): LP0 and CE0 bus votes, AOSS load_state "adsp" on,
  * LCX/LMX proxy votes, DTB image then main image. 0: the main image was released from reset (the caller waits for slave-kernel ready). */
 int wuji_audio_pas_start(void);
