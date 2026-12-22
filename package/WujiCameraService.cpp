@@ -28,6 +28,15 @@ void wuji_camera_service_static_init(void) __asm__("__GLOBAL__sub_I_WujiCameraSe
 
 #define SERVICE_CONST __attribute__((section("__DATA_CONST,__const")))
 static const char kUserClient[] SERVICE_CONST = "WujiCameraUserClient";     // work/t91's entitlement names it
+static const char kMayWatch[] SERVICE_CONST = "org.unixnu.wuji-camera";     // the camera extension's own: it has the user's word for its clients
+
+// Else any program outside a sandbox could watch without the user being asked.
+static bool mayWatch(task_t task) {
+    OSObject *word = IOUserClient::copyClientEntitlement(task, kMayWatch);
+    const bool has = word == kOSBooleanTrue;
+    OSSafeReleaseNULL(word);
+    return has || IOUserClient::clientHasPrivilege(task, kIOClientPrivilegeAdministrator) == kIOReturnSuccess;
+}
 
 void *wuji_cam_memory_new(void) {
     IOBufferMemoryDescriptor *memory = IOBufferMemoryDescriptor::inTaskWithOptions(
@@ -129,7 +138,7 @@ class WujiCameraUserClient : public IOUserClient {
 
 public:
     bool initWithTask(task_t task, void *security, UInt32 type) override {
-        if (!IOUserClient::initWithTask(task, security, type) || !(lock_ = IOLockAlloc())) return false;
+        if (!IOUserClient::initWithTask(task, security, type) || !mayWatch(task) || !(lock_ = IOLockAlloc())) return false;
         // Without IOKit's own locking: a close must not wait for a WujiCamWait in another thread.
         setProperty("IOUserClientDefaultLocking", kOSBooleanFalse);
         return true;
