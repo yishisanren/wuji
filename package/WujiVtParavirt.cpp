@@ -427,13 +427,18 @@ void Connection::changed(uint32_t id) {
 }
 
 // Wired and mapped for one picture only: what the kernel kept wired would be in the way when the program frees it.
+// The first pictures and every 512th say where the time goes (4K: 13 ms for 25 MB, 2026-12-23).
 bool Connection::copy(const VtSurface &s, const VtPicture &p) {
     if (!vtFits(s, p)) return false;
+    static uint32_t pictures;                   // one session at a time
+    uint64_t t[6] = {mach_absolute_time()};
     IOMemoryDescriptor *memory = IOMemoryDescriptor::withAddressRange(s.address, s.bytes, kIODirectionInOut, task_);
     if (!memory) return false;
     bool done = false;
     if (memory->prepare() == kIOReturnSuccess) {
+        t[1] = mach_absolute_time();
         IOMemoryMap *map = memory->createMappingInTask(kernel_task, 0, kIOMapAnywhere);
+        t[2] = mach_absolute_time();
         if (map && map->getLength() >= s.bytes) {
             uint8_t *const base = reinterpret_cast<uint8_t *>(map->getVirtualAddress());
             for (int i = 0; i < 2; ++i) {
@@ -443,11 +448,23 @@ bool Connection::copy(const VtSurface &s, const VtPicture &p) {
             }
             done = true;
         }
+        t[3] = mach_absolute_time();
         OSSafeReleaseNULL(map);
         memory->complete();
     }
     memory->release();
+    t[4] = mach_absolute_time();
     if (done) changed(s.id);
+    t[5] = mach_absolute_time();
+    if (done && (pictures++ < 4 || pictures % 512 == 0)) {
+        uint32_t us[5];
+        for (int i = 0; i < 5; ++i) {
+            uint64_t ns = 0;
+            absolutetime_to_nanoseconds(t[i + 1] - t[i], &ns);
+            us[i] = uint32_t(ns / 1000);
+        }
+        VTLOG("picture %u: wired %u us, mapped %u, copied %u, let go %u, told %u", pictures, us[0], us[1], us[2], us[3], us[4]);
+    }
     return done;
 }
 

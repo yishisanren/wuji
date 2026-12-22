@@ -1892,7 +1892,9 @@ cell_ping(struct mp_run *m)
 	(void)wuji_ipa_poll(cell_packet, m);
 	for (unsigned n = 0; n <= CELL_NAME; n++) {
 		uint8_t packet[CELL_PING_BYTES];
-		if (m->cell.sent & 1u << n || !(all & 1u << n) || now - m->cell.since < (n == CELL_NAME ? 0 : n * MP_CELL_PING_MS)) {
+		/* the question once more with every ping until it is answered */
+		const bool again = n == CELL_NAME && !(m->cell.back & name) && m->cell.sent != all && ms_since(m->cell.sent_at[n]) >= MP_CELL_PING_MS;
+		if ((m->cell.sent & 1u << n && !again) || !(all & 1u << n) || now - m->cell.since < (n == CELL_NAME ? 0 : n * MP_CELL_PING_MS)) {
 			continue;
 		}
 		const uint32_t bytes = n == CELL_NAME ? cell_query(packet, m->cell.net.address, m->cell.to) :

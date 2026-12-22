@@ -780,19 +780,19 @@ command_frame(const struct ipa_frame *f)
 	}
 }
 
-/* The rest of a receive buffer that is no frame. Its first eight bytes are said a few times: behind a whole packet there is no address
- * among them. */
+/* What of a receive buffer is no frame. Its first eight bytes are said a few times: an address is further behind in a packet, whether
+ * its frame's four bytes are before it or not. */
 #define IPA_RESTS 8u
 static void
-rest(const uint8_t *buffer, uint32_t length, uint32_t at, uint32_t again)
+rest(const uint8_t *buffer, uint32_t length, uint32_t code, uint32_t at, uint32_t again)
 {
 	uint8_t b[8] = {0};
-	if (ip.malformed++ >= IPA_RESTS || !at) {
+	if (ip.malformed++ >= IPA_RESTS) {
 		return;
 	}
 	memcpy(b, buffer + at, MIN(length - at, sizeof(b)));
-	ILOG("a buffer of %u bytes: from %u on no frame, %02x %02x %02x %02x %02x %02x %02x %02x; the next packet at %u (0: none)", length, at,
-	    b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], again);
+	ILOG("a buffer of %u bytes, code %u: from %u on no frame, %02x %02x %02x %02x %02x %02x %02x %02x; the next packet at %u (0: none)",
+	    length, code, at, b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], again);
 }
 
 /* What has arrived on a receiving channel: read, its buffers given back. */
@@ -813,12 +813,12 @@ receive(unsigned which, wuji_ipa_packet *packet, void *ctx)
 		if (which == ChLan) {
 			ip.unrouted++;          /* what no rule took: nobody's; read only so that the ring does not fill up */
 		} else if (length > c->buffer_bytes || code == IPA_EVENT_OVERFLOW) {
-			ip.malformed++;
+			rest(buffer, length, code, 0, 0);
 		} else {
 			while ((more = ipa_frame_next(buffer, length, &at, &f)) != 0) {
 				if (more < 0) {
 					const uint32_t again = ipa_frame_again(buffer, length, at);
-					rest(buffer, length, at, again);
+					rest(buffer, length, code, at, again);
 					if (!again) {
 						break;
 					}
