@@ -164,16 +164,19 @@ op_allocate(__unused void *context, uint32_t bytes, uint64_t *address, void **ha
 }
 static void op_release(__unused void *context, void *handle) {buffer_free(handle);}
 
+static uint64_t now_ns(void);
 static bool pump(void);
 static bool
 op_wait(__unused void *context, struct qcom_iris_session *s, unsigned milliseconds)
 {
-	for (unsigned ms = 0; !wuji_video_is_lost(); ms++) {
+	const uint64_t until = now_ns() + milliseconds * 1000000ull;
+
+	while (!wuji_video_is_lost()) {
 		(void)pump();
 		if (s->responded) {
 			break;
 		}
-		if (ms >= milliseconds) {
+		if (now_ns() >= until) {
 			VLOG("NO ANSWER to %s in %u ms", t.closing ? name(HFI_CMD_CLOSE) : name(HFI_CMD_STOP), milliseconds);
 			if (t.closing) {
 				wuji_video_autopsy();
