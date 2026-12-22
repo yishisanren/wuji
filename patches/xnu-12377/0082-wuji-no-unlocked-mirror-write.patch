@@ -1,0 +1,178 @@
+wuji: slot 0 is never rewritten while another thread or the controller owns it
+
+0038 wrote slot 0 unlocked when the lock's owner had no command in flight; that owner can start one at any moment, and a torn
+CDB would write outside the pinned files. Remove the bypass. Refuse a slot 0 command, before its data buffer is filled, while
+the last one, timed out, still has its doorbell set; a pool slot in that state leaves the pool.
+
+diff --git a/bsd/dev/wuji_ufs.c b/bsd/dev/wuji_ufs.c
+index 33c30f9..cb91dc5 100644
+--- a/bsd/dev/wuji_ufs.c
++++ b/bsd/dev/wuji_ufs.c
+@@ -190,9 +190,6 @@ static LCK_MTX_DECLARE(wuji_ufs_bounce_lock, &wuji_ufs_lock_grp);
+ volatile uint64_t wuji_cmd_owner_tid, wuji_cmd_owner_since, wuji_cmd_op_lba, wuji_cmd_op_start, wuji_cmd_count, wuji_cmd_timeouts;
+ volatile uint32_t wuji_cmd_op, wuji_cmd_waiters;
+ static char wuji_cmd_owner_name[32];
+-/* Set only by the stall report's own thread while it writes with the lock held elsewhere (wuji_log_flush_emergency). */
+-static volatile boolean_t wuji_ufs_emergency;
+-static thread_t volatile wuji_ufs_emergency_thread;
+ 
+ static void
+ wuji_cmd_owned(void)
+@@ -205,9 +202,6 @@ wuji_cmd_owned(void)
+ static void
+ wuji_cmd_lock(void)
+ {
+-	if (__improbable(wuji_ufs_emergency) && current_thread() == wuji_ufs_emergency_thread) {
+-		return;
+-	}
+ 	os_atomic_inc(&wuji_cmd_waiters, relaxed);
+ 	lck_mtx_lock(&wuji_ufs_cmd_lock);
+ 	os_atomic_dec(&wuji_cmd_waiters, relaxed);
+@@ -227,9 +221,6 @@ wuji_cmd_trylock(void)
+ static void
+ wuji_cmd_unlock(void)
+ {
+-	if (__improbable(wuji_ufs_emergency) && current_thread() == wuji_ufs_emergency_thread) {
+-		return;
+-	}
+ 	wuji_cmd_owner_tid = 0;
+ 	lck_mtx_unlock(&wuji_ufs_cmd_lock);
+ }
+@@ -425,6 +416,11 @@ ufs_command_unlocked_raw(uint8_t lun, const uint8_t *cdb, unsigned cdb_len,
+ 		wuji_ufs.diag_cmds--;
+ 	}
+ 
++	/* 0082: a command that timed out still belongs to the controller; its descriptor is not rewritten. */
++	if (ufs_read(UFS_UTRLDBR) & 1U) {
++		*ocs_out = 0xff;
++		return EBUSY;
++	}
+ 	ufs_zero_slot0();
+ 
+ 	ucd[0] = 0x01;                        /* COMMAND UPIU */
+@@ -650,11 +646,11 @@ ufs_slot_command(uint32_t s, const uint8_t *cdb, unsigned cdb_len, uint32_t leng
+ 	}
+ }
+ 
+-/* Slots serve threads that may sleep; anything else (a panic or emergency writer, interrupts off) keeps slot 0. */
++/* Slots serve threads that may sleep; anything else (a panic writer, interrupts off) keeps slot 0. */
+ static boolean_t
+ ufs_slots_usable(void)
+ {
+-	return wuji_slot_count > 1 && !wuji_ufs_emergency && ml_get_interrupts_enabled() && preemption_enabled();
++	return wuji_slot_count > 1 && ml_get_interrupts_enabled() && preemption_enabled();
+ }
+ 
+ /* READ(10) or WRITE(10) (FUA when asked) of at most dma_blocks blocks at absolute LUN 0 block lba, on a pooled slot. */
+@@ -666,6 +662,10 @@ ufs_slot_rw(uint64_t lba, uint32_t run, uint8_t *buf, boolean_t write, boolean_t
+ 		(uint8_t)(lba >> 24), (uint8_t)(lba >> 16), (uint8_t)(lba >> 8), (uint8_t)lba,
+ 		0, (uint8_t)(run >> 8), (uint8_t)run, 0 };
+ 	uint32_t s = ufs_slot_take();
++	if (ufs_read(UFS_UTRLDBR) & (1U << s)) {
++		os_atomic_inc(&wuji_slot_lost, relaxed);   /* 0082: the controller still owns it: out of the pool, its data untouched */
++		return EBUSY;
++	}
+ 	if (write) {
+ 		memcpy(ufs_slot_data(s), buf, length);
+ 	}
+@@ -690,6 +690,21 @@ ufs_command(uint8_t lun, const uint8_t *cdb, unsigned cdb_len,
+ 	return error;
+ }
+ 
++/* 0082: a slot 0 write; the data buffer is filled only once the controller has let go of a timed-out command's. */
++static int
++ufs_slot0_write(const uint8_t *cdb, const void *src, uint32_t length)
++{
++	uint32_t ocs = 0;
++	int error = EBUSY;
++	wuji_cmd_lock();
++	if ((ufs_read(UFS_UTRLDBR) & 1U) == 0) {
++		memcpy(wuji_ufs.data, src, length);
++		error = ufs_command_unlocked(0, cdb, 10, length, TRUE, &ocs);
++	}
++	wuji_cmd_unlock();
++	return error;
++}
++
+ /* Read `blocks` 4 KiB blocks at absolute LUN 0 block `lba`. */
+ static int
+ ufs_read_blocks_mode(uint64_t lba, uint32_t blocks, void *dst,
+@@ -2860,12 +2875,7 @@ ufs_write_blocks_fua(uint64_t lba, uint32_t blocks, const void *src)
+ 	uint8_t cdb[10] = { 0x2a, 0x08,       /* WRITE(10), FUA */
+ 		(uint8_t)(lba >> 24), (uint8_t)(lba >> 16), (uint8_t)(lba >> 8), (uint8_t)lba,
+ 		0, (uint8_t)(blocks >> 8), (uint8_t)blocks, 0 };
+-	uint32_t ocs = 0;
+-	wuji_cmd_lock();
+-	memcpy(wuji_ufs.data, src, (size_t)blocks * WUJI_UFS_BLOCK);
+-	int error = ufs_command_unlocked(0, cdb, sizeof(cdb), blocks * WUJI_UFS_BLOCK, TRUE, &ocs);
+-	wuji_cmd_unlock();
+-	return error;
++	return ufs_slot0_write(cdb, src, blocks * WUJI_UFS_BLOCK);
+ }
+ 
+ /* Write file blocks [file_block, file_block + blocks) of the log file, split at extent boundaries. */
+@@ -2915,7 +2925,7 @@ wuji_log_flush(boolean_t final)
+ 	lck_mtx_unlock(&wuji_log_lock);
+ }
+ 
+-/* wuji_log_lock held, or the stall report's emergency write (the lock's holder is stuck). */
++/* wuji_log_lock held. */
+ static void
+ wuji_log_flush_body(boolean_t final)
+ {
+@@ -3194,11 +3204,7 @@ wuji_ufs_vwrite(uint64_t lba, uint32_t blocks, const void *src, int fua)
+ 		uint8_t cdb[10] = { 0x2a, (uint8_t)(fua ? 0x08 : 0),
+ 			(uint8_t)(physical >> 24), (uint8_t)(physical >> 16), (uint8_t)(physical >> 8), (uint8_t)physical,
+ 			0, (uint8_t)(run >> 8), (uint8_t)run, 0 };
+-		uint32_t ocs = 0;
+-		wuji_cmd_lock();
+-		memcpy(wuji_ufs.data, in, (size_t)run * WUJI_UFS_BLOCK);
+-		int error = ufs_command_unlocked(0, cdb, sizeof(cdb), run * WUJI_UFS_BLOCK, TRUE, &ocs);
+-		wuji_cmd_unlock();
++		int error = ufs_slot0_write(cdb, in, run * WUJI_UFS_BLOCK);
+ 		if (error) {
+ 			return error;
+ 		}
+@@ -3260,8 +3266,7 @@ wuji_ufs_stall_text(char *out, size_t size)
+ 	    wuji_ufs.ready ? ufs_read(UFS_UTRLDBR) : 0, wuji_ufs.ready ? ufs_read(UFS_IS) : 0, wuji_ufs.ready ? ufs_read(UFS_HCS) : 0);
+ }
+ 
+-/* 0038: write the console mirror once more without waiting: through the lock when free, else directly when the lock's owner
+- * has no command in flight (it waits elsewhere, so the controller is idle); never while a command runs. */
++/* 0038, 0082: write the console mirror once more, only when both locks are free. */
+ uint64_t wuji_log_seq(void);
+ uint64_t
+ wuji_log_seq(void)
+@@ -3276,24 +3281,19 @@ wuji_log_flush_emergency(void)
+ 	if (!wuji_log_on) {
+ 		return;
+ 	}
+-	/* The mirror's own writer may be the one stuck (holding wuji_log_lock while it waits for the command lock): the body is
+-	 * run here without wuji_log_lock, that writer cannot move meanwhile. */
+-	boolean_t log_locked = lck_mtx_try_lock(&wuji_log_lock);
++	/* Never without the locks: the lock's owner may start a command at any moment, and two threads filling slot 0 can send a
++	 * WRITE(10) with a torn CDB to a block outside the pinned files. A held lock costs the last log lines, nothing else. */
++	if (!lck_mtx_try_lock(&wuji_log_lock)) {
++		printf("wuji-stall: the mirror's writer is stuck, the mirror is not written\n");
++		return;
++	}
+ 	if (wuji_cmd_trylock()) {
+ 		wuji_cmd_unlock();
+ 		wuji_log_flush_body(FALSE);
+-	} else if (wuji_cmd_op != 0) {
+-		printf("wuji-stall: a command is in flight, the mirror is not written\n");
+ 	} else {
+-		/* The command lock's owner waits elsewhere, the controller is idle: write directly, that lock not taken. */
+-		wuji_ufs_emergency_thread = current_thread();
+-		wuji_ufs_emergency = TRUE;
+-		wuji_log_flush_body(FALSE);
+-		wuji_ufs_emergency = FALSE;
+-	}
+-	if (log_locked) {
+-		lck_mtx_unlock(&wuji_log_lock);
++		printf("wuji-stall: the command lock is held, the mirror is not written\n");
+ 	}
++	lck_mtx_unlock(&wuji_log_lock);
+ }
+ 
+ /*

@@ -75,3 +75,4 @@ arm64-sleep-hook.patch
 0079-wuji-large-ram-kmem.patch
 0080-wuji-dyld-two-workers.patch
 0081-wuji-own-extents.patch
+0082-wuji-no-unlocked-mirror-write.patch
