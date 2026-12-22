@@ -200,6 +200,16 @@ enum {
   SHENG_AWDL_OPER_MODE_SUSPENDED = 2u,
 };
 
+/* The gets on awdl0 that any process may make: what the interface is and whether it runs. The rest (the peer table, traffic registrations, the
+ * sync template, the elected master) says who is near and is for the wireless daemons. */
+static inline int sheng_awdl_public_get(int32_t type) {
+  return type == SHENG_A80211_SSID || type == SHENG_A80211_CARD_CAPS || type == SHENG_A80211_STATE || type == SHENG_A80211_PHY_MODE ||
+         type == SHENG_A80211_OP_MODE || type == SHENG_A80211_POWER || type == SHENG_A80211_SUPPORTED_CHANNELS ||
+         type == SHENG_A80211_DRIVER_VERSION || type == SHENG_A80211_HARDWARE_VERSION || type == SHENG_A80211_COUNTRY_CODE ||
+         type == SHENG_A80211_VIRTUAL_IF_ROLE || type == SHENG_A80211_VIRTUAL_IF_PARENT || type == SHENG_A80211_CHANNELS_INFO ||
+         type == SHENG_A80211_HW_SUPPORTED_CHANS || type == SHENG_A80211_AWDL_SYNC_ENABLED || type == SHENG_A80211_AWDL_OPER_MODE;
+}
+
 /* Apple80211 event codes posted for "awdl0". */
 enum {
   SHENG_A80211_EV_POWER_CHANGED    = 1,
