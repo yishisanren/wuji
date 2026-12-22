@@ -505,20 +505,20 @@ static void testOrientation(void)
     samples(10, 0.1f, 0.2f, 9.8f); assert(wuji_sensors_degrees() == -1);
     samples(2, 0, 9.8f, 0.5f); assert(wuji_sensors_degrees() == -1);
     samples(1, 0, 9.8f, 0.5f); assert(wuji_sensors_degrees() == 0 && wuji_sensors_accel[1] == 9800);
-    samples(3, 9.8f, 0, 0); assert(wuji_sensors_degrees() == 90);
+    samples(3, 9.8f, 0, 0); assert(wuji_sensors_degrees() == 270);
     /* laid flat, either side up: the last orientation stays */
-    samples(20, 0, 0.3f, 9.8f); assert(wuji_sensors_degrees() == 90);
-    samples(20, 0, 0.3f, -9.8f); assert(wuji_sensors_degrees() == 90);
+    samples(20, 0, 0.3f, 9.8f); assert(wuji_sensors_degrees() == 270);
+    samples(20, 0, 0.3f, -9.8f); assert(wuji_sensors_degrees() == 270);
     /* flat, a diagonal and shaking break a run of samples */
-    samples(2, 0, -9.8f, 0); samples(1, 0, 0, 9.8f); samples(2, 0, -9.8f, 0); assert(wuji_sensors_degrees() == 90);
-    samples(1, 30, 0, 0); samples(2, 0, -9.8f, 0); samples(1, 7, -7, 0); samples(2, 0, -9.8f, 0); assert(wuji_sensors_degrees() == 90);
+    samples(2, 0, -9.8f, 0); samples(1, 0, 0, 9.8f); samples(2, 0, -9.8f, 0); assert(wuji_sensors_degrees() == 270);
+    samples(1, 30, 0, 0); samples(2, 0, -9.8f, 0); samples(1, 7, -7, 0); samples(2, 0, -9.8f, 0); assert(wuji_sensors_degrees() == 270);
     samples(1, 0, -9.8f, 0); assert(wuji_sensors_degrees() == 180);
-    samples(3, -9.8f, 0, 2); assert(wuji_sensors_degrees() == 270);
+    samples(3, -9.8f, 0, 2); assert(wuji_sensors_degrees() == 90);
     /* other axes: decided anew */
     wuji_sensors_set_axes(WUJI_AXES_SWAP_XY | WUJI_AXES_NEGATE_Y); assert(wuji_sensors_degrees() == -1);
     samples(3, -9.8f, 0, 2); assert(wuji_sensors_degrees() == 0 && wuji_sensors_accel[1] == 9800);
     wuji_sensors_set_axes(0);
-    samples(3, 9.8f, 0, 0); assert(wuji_sensors_degrees() == 90);
+    samples(3, 9.8f, 0, 0); assert(wuji_sensors_degrees() == 270);
 
     /* the samples stop for 5 s: -1, and the way back is a new attach */
     WsnFresh f = {0, 0};

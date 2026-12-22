@@ -351,7 +351,7 @@ class WujiBattery : public IOPMPowerSource {
         sheng_battmgr_snapshot(&bm, &s);
         // wuji: the firmware says "charging" whenever the input is on. On a computer's port (4.4 W) a busy system takes more than that and
         // the cell runs down: then this is "plugged in, not charging". Averaged over about four readings, with a gap, so that it does not flicker.
-        gCharge = (gCharge * 3 + s.current_ma) / 4;
+        if ((bm.valid >> BmCurrent) & 1) gCharge = (gCharge * 3 + s.current_ma) / 4;
         gDraining = gDraining ? gCharge < 50 : gCharge < -150;
         s.charging = s.charging && !gDraining;
         setBatteryInstalled(s.present);
