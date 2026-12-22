@@ -564,6 +564,13 @@ bool dark(uint32_t mask) {
     return drop;
 }
 #endif
+// The wait for the next frame with nobody touching: LIT ms, longer on a dark macOS panel, where two frames of a double tap's touch are enough.
+unsigned idleMs(unsigned lit) {
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+    if (wuji_display_dark()) return 16;
+#endif
+    return lit;
+}
 void publish(uint32_t mask, const int *px, const int *py) {
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
     if (dark(mask)) return;
@@ -752,7 +759,7 @@ void touchLoop() {
         if (gActive && looks >= 32 && mach_absolute_time() - lastNew > stall) liftStalled();
         // wuji: while a finger is down (or was within 150 ms) the IRQ line is looked at every millisecond, not every 4: the panel makes
         // a frame every 8.3 ms, and 4 ms of polling put up to half a frame of jitter on each report.
-        if (!irqAsserted()) {IOSleep(gActive || mach_absolute_time() - lastTouch < recent ? 1 : 4); continue;}
+        if (!irqAsserted()) {IOSleep(gActive || mach_absolute_time() - lastTouch < recent ? 1 : idleMs(4)); continue;}
         unsigned n = 0;
         // wuji: the IRQ is a falling edge on Android (one per frame); polling its level read the same frame again while the line
         // stayed low (apfs-100: about 340 "frames" a second while touched), which also undid the two-frame onset. A frame whose index
@@ -789,7 +796,7 @@ void touchLoop() {
                          gCore->reference_frames);
         }
         if (gActive) lastTouch = now;
-        IOSleep(now - lastTouch < recent ? 1 : 8);   // wuji: idle 8 ms (pudding), not 16: a new touch waited up to 16 ms for its first frame
+        IOSleep(now - lastTouch < recent ? 1 : idleMs(8));   // wuji: idle 8 ms (pudding), not 16: a new touch waited up to 16 ms for its first frame
     }
 }
 
