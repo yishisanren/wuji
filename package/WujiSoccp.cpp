@@ -188,17 +188,22 @@ volatile uint8_t *item(uint16_t id, uint32_t *size) {
     return gSmemW.va + at;
 }
 
-void readCrashReason() {
+// After a crash (Opd2515Rproc.cpp dumpCrashReason): 80 ms for the firmware to finish its text, the edge's own partition when the global
+// one has no item, and a line even when there is nothing. The survey (crashed false) only looks.
+void readCrashReason(bool crashed = true) {
     QcomSmemPartition global;
     uint32_t at = 0, size = 0;
-    if (qcom_smem_partition(&gSmem, QCOM_SMEM_HOST_GLOBAL, QCOM_SMEM_HOST_GLOBAL, &global) ||
-        qcom_smem_find(&gSmem, &global, kItemCrash, &at, &size) || !size)
-        return;
-    char text[80];
+    if (crashed) IOSleep(80);
+    if ((qcom_smem_partition(&gSmem, QCOM_SMEM_HOST_GLOBAL, QCOM_SMEM_HOST_GLOBAL, &global) ||
+         qcom_smem_find(&gSmem, &global, kItemCrash, &at, &size) || !size) &&
+        (!crashed || qcom_smem_find(&gSmem, &gPart, kItemCrash, &at, &size)))
+        size = 0;
+    char text[128];
     size_t n = 0;
     for (; n < sizeof text - 1 && n < size; ++n) {const char c = (char)gSmemW.va[at + n]; if (!c) break; text[n] = c >= 32 && c < 127 ? c : '.';}
     text[n] = 0;
     if (n) {note("crash: ", text); WUJI_LOG("wuji soccp: crash reason \"%s\"\n", text);}
+    else if (crashed) WUJI_LOG("wuji soccp: crashed without a reason\n");
 }
 
 // ---- the survey (wuji-battery=1 and the first step of 2): reads only ----
@@ -234,7 +239,7 @@ void survey() {
         wuji_soccp_stats[5] = (int32_t)((d[0] & 0xffff) | (d[1] & 0xffff) << 16);
         wuji_soccp_stats[6] = (int32_t)((d[2] & 0xffff) | (d[3] & 0xffff) << 16);
     }
-    readCrashReason();
+    readCrashReason(false);
     WUJI_LOG("soccp: survey items %#x sk %#x ours %#x theirs %#x\n", (unsigned)bits,
           (unsigned)wuji_soccp_stats[3], (unsigned)wuji_soccp_stats[5], (unsigned)wuji_soccp_stats[6]);
 }

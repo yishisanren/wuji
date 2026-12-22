@@ -12,13 +12,13 @@
  *
  * Taken over (reuse, not rewrite):
  *   - wuji's own WujiSoccpStart.c (itself pandora_adsp.c's scm_smc / pas_load / pas_auth / rpmh_write1 / arc_vote with WujiGpu.c's
- *     carveout stores): scm_smc_raw, scm_smc and its lock choice, so_wr, arc_vote (now over Sm8850Rpmh.c), fw_read,
- *     mdt_loadable, mdt_segment, carve_store, pas_load, pas_auth, pas_shutdown (WujiSoccpStart.c:72-523), with the file directory and
+ *     carveout stores, here WujiCarve.h): scm_smc_raw, scm_smc and its lock choice, so_wr, arc_vote (now over Sm8850Rpmh.c), fw_read,
+ *     mdt_loadable, mdt_segment, pas_load, pas_auth (WujiSoccpStart.c:72-523), with the file directory and
  *     the log tag as parameters. Kept identical otherwise so a fix in one ports to the other.
  *   - QcomQmp.c (sheng's, linked for WujiGpu.c) driven as WujiGpu.c gpu_aoss_acd (WujiGpu.c:1326-1349) for load_state.
  *   - pandora_adsp.c: bcm_vote and the
  *     LP0-only bus vote with its reason (pandora_adsp.c:430-455: "adsp2: no LP0 vote, no ready in 5 s; adsp3: ready in 434 ms"), and
- *     the start order of pandora_adsp.c:2772-2821 (LP0, load_state, LCX/LMX 384, DTB load+auth, main load+auth; unwind on failure).
+ *     the start order of pandora_adsp.c:2772-2821 (LP0, load_state, LCX/LMX 384, DTB load+auth, main load+auth).
  *   - TouchProbe.cpp rpmhVote's VRM command triple (voltage +0, mode +8, enable +4; TouchProbe.cpp:441-444) for the amplifier rails.
  *
  * Firmware: the tablet's own files, never in a repository, read at run time from the Data volume where the GPU addon lands
@@ -46,6 +46,7 @@
 #include "WujiAudio.h"
 #include "Sm8850Platform/Sm8850Rpmh.h"
 #include "QcomQmp.h"
+#include "WujiCarve.h"
 
 extern ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
 extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
@@ -68,6 +69,8 @@ WA_STR(kAdspDtb, "adsp_dtb");
 WA_STR(kLcx, "lcx.lvl");
 WA_STR(kLmx, "lmx.lvl");
 WA_STR(kLp0, "LP0");
+WA_STR(kCe0, "CE0");
+WA_STR(kLoadArg, "wuji-adsp-load");
 WA_STR(kQmpOn, "{class: image, res: load_state, name: adsp, val: on}");
 WA_STR(kElfMagic, "\177ELF");
 WA_STR(kReloc, " relocatable");
@@ -371,25 +374,16 @@ mdt_segment(const char *base, const uint8_t *img, size_t img_size, const struct 
 	return 0;
 }
 
-/* Bytes into the carveout with aligned 32-bit stores only (WujiGpu.c: Device at stage 2, no unaligned access, no DC ZVA). */
-static void
-carve_store(volatile uint32_t *dst, const uint8_t *src, uint32_t bytes, uint32_t zero_to)
+/* Boot-arg wuji-adsp-load, for telling the two changes apart on the tablet: what goes back to the way of before 2026-12-22. */
+#define WA_OLD_MAPPING 1u       /* the carveouts mapped as Device */
+#define WA_OLD_VOTES   2u       /* no CE0 vote */
+
+static uint32_t
+load_old(void)
 {
-	uint32_t w = 0;
-	for (; w + 4 <= bytes; w += 4) {
-		uint32_t v;
-		memcpy(&v, src + w, 4);
-		dst[w / 4] = v;
-	}
-	if (w < bytes) {
-		uint32_t v = 0;
-		memcpy(&v, src + w, bytes - w);
-		dst[w / 4] = v;
-		w += 4;
-	}
-	for (; w < zero_to; w += 4) {
-		dst[w / 4] = 0;
-	}
+	uint32_t v = 0;
+	(void)PE_parse_boot_argn(kLoadArg, &v, sizeof(v));
+	return v;
 }
 
 static int
@@ -480,16 +474,17 @@ pas_load(const char *base, unsigned pas, uint64_t region_pa, uint64_t region_siz
 		}
 	}
 	vm_size_t region = (vm_size_t)((region_size + 0xfff) & ~0xfffull);
-	WUJI_LOG("audio: next: carveout %#llx + %#lx (Device mapping)\n", region_pa, (unsigned long)region);
+	const bool device = (load_old() & WA_OLD_MAPPING) != 0;
+	WUJI_LOG("audio: next: carveout %#llx + %#lx (mapping %u: 0 write-combined, 1 Device)\n", region_pa, (unsigned long)region, device);
 	IOSleep(AD_NEXT_PAUSE_MS);
 	/* Unmapped below: an ml_io_map entry is permanent and ml_io_unmap of one panics with kernel_map locked (apfs-109, WujiAudioI2c.c
 	 * header). The cmd-db, RSC, QMP and IPCC windows above stay mapped for good, so ml_io_map is right for them. */
-	vm_offset_t dev = ml_io_map_unmappable((vm_offset_t)region_pa, region, VM_WIMG_IO);
+	vm_offset_t dev = ml_io_map_unmappable((vm_offset_t)region_pa, region, device ? VM_WIMG_IO : VM_WIMG_WCOMB);
 	if (!dev) {
 		IOFreeData(img, size);
 		return ENOMEM;
 	}
-	uint64_t reloc_base = reloc ? lo : region_pa, copied = 0;
+	uint64_t reloc_base = reloc ? lo : region_pa, copied = 0, t0 = mach_absolute_time(), ns;
 	for (unsigned i = 0; i < phnum && !err; i++) {
 		if (!mdt_loadable(&ph[i])) {
 			continue;
@@ -503,16 +498,16 @@ pas_load(const char *base, unsigned pas, uint64_t region_pa, uint64_t region_siz
 		if (ph[i].p_filesz && (err = mdt_segment(base, img, size, &ph[i], i, &seg, &owned, &owned_size))) {
 			break;
 		}
-		uint32_t end = (uint32_t)MIN((uint64_t)((ph[i].p_memsz + 3) & ~3u), region_size - off);
-		carve_store((volatile uint32_t *)(dev + off), seg, ph[i].p_filesz, end);
+		wuji_carve_store((volatile uint8_t *)(dev + off), seg, ph[i].p_filesz,
+		    MIN((uint64_t)((ph[i].p_memsz + 3) & ~3u), region_size - off));
 		if (owned) IOFreeData(owned, owned_size);
 		owned = NULL;
 		copied += ph[i].p_filesz;
 	}
-	__asm__ volatile ("dsb sy" ::: "memory");
+	absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
 	ml_io_unmap(dev, region);
 	IOFreeData(img, size);
-	WUJI_LOG("audio: %s: %d, %llu bytes at %#llx\n", name, err, copied, region_pa);
+	WUJI_LOG("audio: %s: %d, %llu bytes at %#llx in %llu ms\n", name, err, copied, region_pa, ns / 1000000);
 	return err;
 }
 
@@ -527,14 +522,6 @@ pas_auth(unsigned pas)
 	return (r.a0 || r.a1) ? EIO : 0;
 }
 
-static void
-pas_shutdown(unsigned pas)
-{
-	struct scm_res r;
-	scm_smc(SCM_FN(2, 6), SCM_ARGS(1), pas, 0, 0, 0, &r);
-	WUJI_LOG("audio: pas %u shutdown -> a0 %#llx a1 %#llx\n", pas, r.a0, r.a1);
-}
-
 /* ---- the start (pandora_adsp.c:2765-2822) ---------------------------------------------------------------------------- */
 
 static bool wa_voted;
@@ -542,7 +529,8 @@ static bool wa_voted;
 /*
  * qcom_pas_handover drops the proxy votes. Only the bus vote goes back here: under UniXNU nothing aggregates the apps DRV 2 ARC votes,
  * so an LCX/LMX vote of 0 would replace whatever the boot stages left (DT proxy consumers hold 0x180) for every apps user of those
- * rails - WujiSoccpStart.c's reason for never taking its ARC votes back. Both stay at 384, the boot proxy level.
+ * rails - WujiSoccpStart.c's reason for never taking its ARC votes back. Both stay at 384, the boot proxy level. CE0 stays too, for the
+ * same reason: TrustZone checks every other image (the GPU's, the SOCCP's) over that bus on whatever vote is there.
  */
 static void
 unvote(void)
@@ -575,6 +563,10 @@ wuji_audio_pas_start(void)
 	/* qcom_q6v5_prepare: the bus (pandora adsp2/adsp3), then load_state, then the proxy rails. */
 	wa_voted = true;
 	(void)bcm_vote(kLp0, BCM_VOTE_MAX);
+	/* DT remoteproc-adsp interconnects "crypto_ddr"; OPPO's Opd2515Rproc.cpp: without CE0 the DSP can stall on DDR. */
+	if (!(load_old() & WA_OLD_VOTES)) {
+		(void)bcm_vote(kCe0, BCM_VOTE_MAX);
+	}
 	int err = qmp_send(kQmpOn);
 	if (err) {
 		unvote();
@@ -587,7 +579,7 @@ wuji_audio_pas_start(void)
 		goto fail;
 	}
 	if ((err = pas_load(kAdspMain, AD_PAS_MAIN, AD_MEM_PA, AD_MEM_SIZE)) || (err = pas_auth(AD_PAS_MAIN))) {
-		pas_shutdown(AD_PAS_DTB);
+		/* No PAS shutdown on any failure: on this SoC it can hang TrustZone (Opd2515Rproc.cpp). The DTB image stays loaded. */
 		goto fail;
 	}
 	return 0;
@@ -601,13 +593,4 @@ void
 wuji_audio_pas_handover(void)
 {
 	unvote();
-}
-
-void
-wuji_audio_pas_stop(void)
-{
-	pas_shutdown(AD_PAS_MAIN);
-	pas_shutdown(AD_PAS_DTB);
-	unvote();
-	(void)qmp_send(kQmpOff);
 }

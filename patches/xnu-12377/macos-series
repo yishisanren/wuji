@@ -82,3 +82,6 @@ macos-0081-wuji-extents.patch
 macos-0083-wuji-builtin-boot-args.patch
 macos-0084-wuji-console-after-handoff.patch
 macos-0085-wuji-watchdog-from-arm-init.patch
+macos-0086-wuji-arm-crypto-isar0.patch
+macos-0087-wuji-pager-peek-interrupted.patch
+macos-0088-wuji-early-panic-to-log-ring.patch

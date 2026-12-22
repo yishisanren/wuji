@@ -315,17 +315,22 @@ volatile uint8_t *item(uint16_t id, uint32_t *size) {
     return g->smem.va + at;
 }
 
-void readCrashReason() {
+// After a crash (Opd2515Rproc.cpp dumpCrashReason): 80 ms for the firmware to finish its text, the edge's own partition when the global
+// one has no item, and a line even when there is nothing. The survey (crashed false) only looks.
+void readCrashReason(bool crashed = true) {
     QcomSmemPartition global;
     uint32_t at = 0, size = 0;
-    if (qcom_smem_partition(&g->sm, QCOM_SMEM_HOST_GLOBAL, QCOM_SMEM_HOST_GLOBAL, &global) ||
-        qcom_smem_find(&g->sm, &global, kItemCrash, &at, &size) || !size)
-        return;
-    char text[80];
+    if (crashed) IOSleep(80);
+    if ((qcom_smem_partition(&g->sm, QCOM_SMEM_HOST_GLOBAL, QCOM_SMEM_HOST_GLOBAL, &global) ||
+         qcom_smem_find(&g->sm, &global, kItemCrash, &at, &size) || !size) &&
+        (!crashed || qcom_smem_find(&g->sm, &g->part, kItemCrash, &at, &size)))
+        size = 0;
+    char text[128];
     size_t n = 0;
     for (; n < sizeof text - 1 && n < size; ++n) {const char c = (char)g->smem.va[at + n]; if (!c) break; text[n] = c >= 32 && c < 127 ? c : '.';}
     text[n] = 0;
     if (n) {note(kCrashPrefix, text); WUJI_LOG("audio: adsp crash reason \"%s\"\n", text);}
+    else if (crashed) WUJI_LOG("audio: adsp crashed without a reason\n");
 }
 
 // ---- survey (WujiSoccp.cpp survey, the ADSP's items): reads only ----
@@ -356,7 +361,7 @@ void survey() {
         native_adsp_stats[5] = (int32_t)((d[0] & 0xffff) | (d[1] & 0xffff) << 16);
         native_adsp_stats[6] = (int32_t)((d[2] & 0xffff) | (d[3] & 0xffff) << 16);
     }
-    readCrashReason();
+    readCrashReason(false);
     WUJI_LOG("audio: adsp survey items %#x sk %#x ours %#x theirs %#x\n", (unsigned)bits, (unsigned)native_adsp_stats[3],
              (unsigned)native_adsp_stats[5], (unsigned)native_adsp_stats[6]);
 }
@@ -549,7 +554,7 @@ bool startSmp2p() {
     return true;
 }
 
-// qcom_pas_start + qcom_q6v5_wait_for_start: up to 5 s for ready, fatal failing at once; unwind as qcom_pas_start does.
+// qcom_pas_start + qcom_q6v5_wait_for_start: up to 5 s for ready, fatal failing at once.
 bool startDsp() {
     const uint64_t t = mach_absolute_time();
     const int rc = wuji_audio_pas_start();
@@ -562,8 +567,7 @@ bool startDsp() {
     native_adsp_stats[8] = (int32_t)msSince(t);
     WUJI_LOG("audio: adsp started, slave-kernel %#x after %d ms\n", g->slave, native_adsp_stats[8]);
     if (!came || (g->slave & kFatal)) {
-        readCrashReason();
-        wuji_audio_pas_stop();
+        readCrashReason();   // nothing taken back: a PAS shutdown can hang TrustZone here, and the DSP may still run on its votes
         fail(StReady, came ? -14 : -60);
         return false;
     }

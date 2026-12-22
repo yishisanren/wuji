@@ -1,0 +1,87 @@
+wuji: a panic's reason and call stack reach the USB console
+
+The panic log goes to the panic buffer and the screen only: paniclog_append and _cnputc bypass the log ring, and once the debugger stopped the other
+cores nobody sends the ring to the USB port or the log file. Every reset seen so far therefore looks the same from the outside. First thing in
+panic_trap_to_debugger, wuji_early_panic puts the reason, the caller, the slide and up to 32 return addresses into the ring and gives the
+USB thread 300 ms. Nothing runs without a panic. After OPPO-Pad-Mini-macOS-Release's patches 0006 (sm8845_usbcon_early_panic) and 0039 (the
+call stack); not taken: 0039's longer pmap_assert_free text. macOS only.
+
+diff --git a/osfmk/console/serial_console.c b/osfmk/console/serial_console.c
+index 6839532..a177275 100644
+--- a/osfmk/console/serial_console.c
++++ b/osfmk/console/serial_console.c
+@@ -43,6 +43,8 @@
+ #include <console/video_console.h>
+ #include <console/serial_protos.h>
+ #include <kern/startup.h>
++#include <kern/backtrace.h>
++#include <mach/vm_param.h>
+ #include <kern/thread.h>
+ #include <kern/cpu_data.h>
+ #include <kern/sched_prim.h>
+@@ -215,6 +217,52 @@ wuji_log_ring_attach(char *ring)
+ 	os_atomic_store(&wuji_log_ring, ring, release);
+ }
+ 
++/*
++ * wuji: the panic's reason and call stack into the log ring, from panic_trap_to_debugger before the debugger stops the other cores. The
++ * panic log itself never reaches the ring (paniclog_append, _cnputc), and once the cores stop, nobody sends the ring to the USB port
++ * or the log file. After OPPO-Pad-Mini-macOS-Release's sm8845_usbcon_early_panic. Once a boot, no locks; static buffers, since a panic may
++ * have little stack left.
++ */
++extern int vsnprintf(char *, size_t, const char *, va_list);
++void wuji_early_panic(const char *fmt, va_list *args, unsigned long caller);
++void
++wuji_early_panic(const char *fmt, va_list *args, unsigned long caller)
++{
++	static const char head[] __attribute__((section("__DATA_CONST,__const"))) = "\n=== EARLY PANIC cpu %d caller %#lx slide %#lx\n";
++	static const char tail[] __attribute__((section("__DATA_CONST,__const"))) = "\n=== EARLY BT%s\n";
++	static const char frame[] __attribute__((section("__DATA_CONST,__const"))) = " %#lx";
++	static uint32_t seen;
++	static char line[1024];
++	static uintptr_t bt[32];
++	if (wuji_log_ring == NULL || fmt == NULL || args == NULL || os_atomic_xchg(&seen, 1, relaxed) != 0) {
++		return;
++	}
++	snprintf(line, sizeof(line), head, cpu_number(), caller, (unsigned long)vm_kernel_slide);
++	wuji_log_ring_put(line, (int)strlen(line));
++	va_list ap;
++	va_copy(ap, *args);
++	vsnprintf(line, sizeof(line), fmt, ap);
++	va_end(ap);
++	wuji_log_ring_put(line, (int)strlen(line));
++	/* On the interrupt stack: the stack it interrupted. */
++	struct backtrace_control ctl = BTCTL_INIT;
++	ctl.btc_flags = ml_at_interrupt_context() ? BTF_KERN_INTERRUPTED : BTF_NONE;
++	const unsigned int frames = backtrace(bt, 32, &ctl, NULL);
++	static char addresses[32 * 20 + 1];
++	size_t at = 0;
++	addresses[0] = '\0';
++	for (unsigned int i = 0; i < frames; i++) {
++		at += (size_t)snprintf(addresses + at, sizeof(addresses) - at, frame, (unsigned long)bt[i]);
++	}
++	snprintf(line, sizeof(line), tail, addresses);
++	wuji_log_ring_put(line, (int)strlen(line));
++	/* Time for the USB thread (WujiUsb.cpp), on another core: it reads the ring every 10 ms while a host is there. */
++	const uint64_t start = mach_absolute_time(), wait = 3 * gPEClockFrequencyInfo.timebase_frequency_hz / 10;
++	while (mach_absolute_time() - start < wait) {
++		__asm__ volatile ("yield" ::: "memory");
++	}
++}
++
+ /* Stop recording and copy the recorded bytes, oldest first, into dst; returns the number copied. */
+ size_t wuji_console_history_take(char *dst, size_t capacity);
+ size_t
+diff --git a/osfmk/kern/debug.c b/osfmk/kern/debug.c
+index 7550548..3270a86 100644
+--- a/osfmk/kern/debug.c
++++ b/osfmk/kern/debug.c
+@@ -1309,6 +1309,8 @@ panic_trap_to_debugger(const char *panic_format_str, va_list *panic_args, unsign
+ 		if (&wuji_audio_quiesce) {
+ 			wuji_audio_quiesce();
+ 		}
++		extern void wuji_early_panic(const char *fmt, va_list *args, unsigned long caller);
++		wuji_early_panic(panic_format_str, panic_args, panic_caller);
+ 	}
+ 	PE_panic_hook(panic_format_str);
+ 

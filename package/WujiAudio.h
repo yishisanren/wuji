@@ -57,13 +57,11 @@ int wuji_audio_files_ready(unsigned wait_s);
 /* A whole file below /private/var/ngpu/firmware/<dir>; *data from IOMallocData (free with wuji_audio_file_free). 0 or an errno. */
 int wuji_audio_file(const char *dir, const char *name, uint8_t **data, size_t *size);
 void wuji_audio_file_free(uint8_t *data, size_t size);
-/* qcom_q6v5_pas.c's prepare + load + start for the canoe ADSP (PAS 1 + DTB PAS 36): LP0 bus vote, AOSS load_state "adsp" on, LCX/LMX
- * proxy votes, DTB image then main image. 0: the main image was released from reset (the caller waits for slave-kernel ready). */
+/* qcom_q6v5_pas.c's prepare + load + start for the canoe ADSP (PAS 1 + DTB PAS 36): LP0 and CE0 bus votes, AOSS load_state "adsp" on,
+ * LCX/LMX proxy votes, DTB image then main image. 0: the main image was released from reset (the caller waits for slave-kernel ready). */
 int wuji_audio_pas_start(void);
 /* The DSP raised handover (or ready without it): the proxy votes go back (qcom_pas_handover). */
 void wuji_audio_pas_handover(void);
-/* Ready never came: both images shut down, votes and load_state back. */
-void wuji_audio_pas_stop(void);
 /* RPMh VRM vote through a free active TCS of apps DRV 2: res (cmd-db name, e.g. "L1G_E0") enabled at mv millivolts. 0 or an errno. */
 int wuji_audio_vrm_on(const char *res, uint32_t mv);
 
