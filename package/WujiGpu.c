@@ -3100,6 +3100,8 @@ static struct {
 	char name[24];                  /* the opening process (patch 0189: the watch log) */
 	uint32_t allocs, imports, maps, submits, frees, fence;
 	uint32_t opens;                 /* how often this number was given out: tells a client from the next one with its number */
+	uint32_t before[2];             /* the fences before `fence`, the newest first (gpu_pace) */
+	bool slow;                      /* its submissions run for long: one at a time (gpu_pace) */
 } gpu_clients[GPU_MAX_CLIENTS];
 /*
  * 0219: client windows. With the GPU context's input at 36 bits (GPU_INPUT_BITS) each client gets 4 GiB from
@@ -3431,6 +3433,8 @@ pandora_gpu_open(void)
 			gpu_window_of((unsigned)window, &gpu_clients[i].va_start, &gpu_clients[i].va_size);
 			gpu_clients[i].allocs = gpu_clients[i].imports = gpu_clients[i].maps = 0;
 			gpu_clients[i].submits = gpu_clients[i].frees = gpu_clients[i].fence = 0;
+			gpu_clients[i].before[0] = gpu_clients[i].before[1] = 0;
+			gpu_clients[i].slow = false;
 			proc_selfname(gpu_clients[i].name, sizeof(gpu_clients[i].name));
 			c = (int)i;
 		}
@@ -3934,6 +3938,51 @@ pandora_gpu_check_handles(int client, const uint64_t *handle, const uint64_t *io
 	lck_mtx_unlock(&gpu_lock);
 }
 
+/* wuji: the ring is one FIFO, so what an app queues ahead is what the desktop waits for: a third-party keyboard's model queued ten submissions of
+ * seconds each and no frame was drawn for 50 s. An app has at most three submissions on the ring, and one once it was seen to wait
+ * more than 50 ms for its own; the display's process is not held. With gpu_lock held, given up while waiting: 0, or EBADF when the
+ * client was closed meanwhile. Off with wuji-gpu-pace=0.
+ * shortcut: a single submission still runs to its end, upgrade to CP preemption (KGSL adreno_gen8_preempt.c) if that is too long. */
+static int
+gpu_pace(int client)
+{
+	static int pace = -1;
+	if (pace < 0) {
+		int on = 1;
+		(void)PE_parse_boot_argn("wuji-gpu-pace", &on, sizeof(on));
+		pace = on;
+	}
+	const uint32_t opens = gpu_clients[client].opens;
+	const char *name = gpu_clients[client].name;
+	if (!pace || !strcmp(name, "WindowServer") || !strcmp(name, "backboardd")) {
+		return 0;
+	}
+	uint32_t seq;
+	/* (looked at again after each wait: another thread of the app may have submitted meanwhile) */
+	while ((seq = gpu_clients[client].slow ? gpu_clients[client].fence : gpu_clients[client].before[1]) != 0 &&
+	    !gpu_fence_done(seq)) {
+		lck_mtx_unlock(&gpu_lock);
+		const uint64_t t0 = mach_absolute_time();
+		uint64_t ns;
+		const int err = pandora_gpu_wait(seq, 10ull * NSEC_PER_SEC);
+		absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
+		lck_mtx_lock(&gpu_lock);
+		if (!gpu_clients[client].used || gpu_clients[client].opens != opens) {
+			return EBADF;
+		}
+		if (err) {
+			return 0;       /* the GPU hangs or was reset: as without this rule, the fence check tells the app */
+		}
+		const bool slow = ns > 50ull * NSEC_PER_MSEC;
+		if (slow != gpu_clients[client].slow) {
+			gpu_clients[client].slow = slow;
+			GPU_LOG("[PUGPU] PACE: client %d (%s) %s, waited %llu ms\n", client, name,
+			    slow ? "one submission at a time" : "three again", ns / NSEC_PER_MSEC);
+		}
+	}
+	return 0;
+}
+
 /* wuji: ACCESS is the submit manifest's list when it is complete, else NULL: 16 bytes each, handle, first 4 KiB page, page count with the
  * read and write bits on top (NativeAdrenoAbiSubmitAccessLegacy). The flush walk then looks only at those pages. A page left out keeps
  * its modified bit, so the submission that does use it flushes it. */
@@ -3946,7 +3995,7 @@ pandora_gpu_submit(int client, const uint64_t *iova, const uint64_t *bytes, cons
 	if (!n || n > GPU_MAX_IBS) {
 		return EINVAL;
 	}
-	const uint64_t t0 = mach_absolute_time();
+	uint64_t t0 = mach_absolute_time();
 	/* Off the kernel stack: 128 IBs (0194). */
 	uint64_t *ib = kalloc_data(n * sizeof(uint64_t), Z_WAITOK);
 	uint32_t *dw = kalloc_data(n * sizeof(uint32_t), Z_WAITOK), first = 0;
@@ -3955,10 +4004,13 @@ pandora_gpu_submit(int client, const uint64_t *iova, const uint64_t *bytes, cons
 		kfree_data(dw, n * sizeof(uint32_t));
 		return ENOMEM;
 	}
-	int err = 0;
-	const uint64_t t_alloc = mach_absolute_time();
+	uint64_t t_alloc = mach_absolute_time();
 	lck_mtx_lock(&gpu_lock);
+	const uint64_t t_pace = mach_absolute_time();
+	int err = gpu_pace(client);
 	const uint64_t t_locked = mach_absolute_time();
+	t0 += t_locked - t_pace;        /* (the times below are the submission's own) */
+	t_alloc += t_locked - t_pace;
 	unsigned hint = 0;   /* wuji: the buffer the IB's handle names, else the previous IB's, looked at first */
 	for (unsigned i = 0; i < n && !err; i++) {
 		err = EINVAL;
@@ -4109,15 +4161,18 @@ pandora_gpu_submit(int client, const uint64_t *iova, const uint64_t *bytes, cons
 			h->dws[i] = dw[i];
 		}
 		gpu_clients[client].submits++;
+		gpu_clients[client].before[1] = gpu_clients[client].before[0];
+		gpu_clients[client].before[0] = gpu_clients[client].fence;
 		gpu_clients[client].fence = (uint32_t)*fence;
 		gpu_clients[client].reset = false;
 		uint64_t gap;
-		absolutetime_to_nanoseconds(t0 - gpu_last_submit_abs, &gap);
+		/* (another client may have submitted while this one waited for the lock or in gpu_pace) */
+		absolutetime_to_nanoseconds(t0 > gpu_last_submit_abs ? t0 - gpu_last_submit_abs : 0, &gap);
 		if (gpu_last_submit_abs && gap >= 50ull * NSEC_PER_MSEC) {
 			__atomic_store_n(&gpu_dcvs_kick, 1, __ATOMIC_RELAXED);
 			thread_wakeup(&gpu_dcvs_chan);
 		}
-		gpu_last_submit_abs = t0;
+		gpu_last_submit_abs = MAX(t0, gpu_last_submit_abs);
 		uint64_t ns;
 		absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
 		gpu_stat_ns += ns;
