@@ -1,0 +1,28 @@
+wuji: awdl=1 lets wifip2pd run
+
+macos-droidvm-k27-parity.patch keeps wifip2pd from running, and awdl0, so AirDrop, needs it. deny-exec= can override the list, but the
+whole list does not fit XNU's 1024-byte command line next to the rest. After GuangYiDing/OPPO-Pad-Mini-macOS-Release 0015-opd2515.
+macOS only.
+
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+index 0a8c5a2..e124094 100644
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -7614,6 +7614,8 @@ bad:
+  * the stand-in the exec fails with EPERM as before.
+  */
+ static TUNABLE_STR(native_deny_exec, 256, "deny-exec", "/usr/libexec/mobileactivationd,/usr/libexec/cryptexd,/usr/libexec/wifip2pd");
++/* wuji: awdl=1 lets wifip2pd run (AirDrop's awdl0); a whole deny-exec= does not fit the command line any more. */
++static TUNABLE(uint32_t, wuji_awdl, "awdl", 0);
+ static bool
+ native_exec_denied(struct vnode *vp)
+ {
+@@ -7623,7 +7625,7 @@ native_exec_denied(struct vnode *vp)
+ 	char *path = zalloc(ZV_NAMEI);
+ 	int len = MAXPATHLEN;
+ 	bool denied = false;
+-	if (vn_getpath(vp, path, &len) == 0) {
++	if (vn_getpath(vp, path, &len) == 0 && !(wuji_awdl == 1 && strcmp(path, "/usr/libexec/wifip2pd") == 0)) {
+ 		for (const char *n = native_deny_exec; *n;) {
+ 			size_t l = 0;
+ 			while (n[l] && n[l] != ',') {

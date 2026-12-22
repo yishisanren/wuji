@@ -86,3 +86,4 @@ macos-0086-wuji-arm-crypto-isar0.patch
 macos-0087-wuji-pager-peek-interrupted.patch
 macos-0088-wuji-early-panic-to-log-ring.patch
 macos-0089-wuji-necp-signing-identifier.patch
+macos-0090-wuji-awdl-wifip2pd.patch
