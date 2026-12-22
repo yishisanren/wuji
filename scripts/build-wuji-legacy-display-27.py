@@ -1045,6 +1045,11 @@ if MACOS:
     input_objects += [ETH_OUT / 'eth-bindings.o', ETH_OUT / 'eth-addresses.o']
     print(f'Ethernet: {len(eth_used)} original bindings, {eth_vt} and {cell_vt} match the original {len(eth_slots)} diversities, '
           f'{interface_vt} the {len(interface_slots)} of IOEthernetInterface')
+if MACOS:
+    # The USB-C ports' messages on the battery's channel (kits/wuji/WujiPmicGlink.cpp): kern.wuji_typec, kern.wuji_dp.
+    compile_cpp(ROOT / 'kits/wuji/WujiPmicGlink.cpp', OUT / 'WujiPmicGlink.o', ['-fno-jump-tables'])
+    data_const_strings(OUT / 'WujiPmicGlink.o')
+    input_objects.append(OUT / 'WujiPmicGlink.o')
 # Panel standby (kits/wuji/WujiDisplayStandby.cpp, disp-standby=1/2): GopFramebuffer's display power hooks, as UniXNU-sheng PR #183.
 compile_cpp(ROOT / 'kits/wuji/WujiDisplayStandby.cpp', OUT / 'WujiDisplayStandby.o')
 input_objects.append(OUT / 'WujiDisplayStandby.o')
@@ -1090,6 +1095,7 @@ sources = [
     WIFI / 'tools/source-lock.json', *sorted(WIFI_PATCHES.glob('*.patch')),
 ]
 if MACOS:
+    sources += [ROOT / f'kits/wuji/{name}' for name in ('WujiPmicGlink.cpp', 'WujiPmicGlink.h', 'WujiPmicGlinkCore.h')]
     sources += [ROOT / 'kits/wuji/ShengEthernet.cpp', ROOT / 'kits/wuji/WifiAwdlIoucRing.h',
                 ROOT / 'kits/wuji/WujiCell.cpp', ROOT / 'kits/wuji/WujiCellNet.h',
                 Path(__file__).resolve().with_name(f'net-ether-{BUILD}.json')]

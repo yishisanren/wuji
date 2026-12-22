@@ -172,6 +172,7 @@ struct StandbyState {
     bool active;
     bool workerStarted;
     uint64_t offRequestedAt;
+    uint64_t heldUntil;             // wuji_display_hold
     uint32_t workEvent;
     uint32_t awakeEvent;
     volatile uint32_t waitNeeded;   // sheng's gStandbyWaitNeeded: the present path must wait for the panel
@@ -348,6 +349,15 @@ void standbyWorkerThread(void *arg, wait_result_t) {
             if (d.action == SHENG_DISP_ACTION_ENTER_SOFT || d.action == SHENG_DISP_ACTION_ENTER_CLKGATE) {
                 // Honor 500 ms debounce on screen-off (skip debounce on urgent system WillSleep).
                 const uint64_t now = mach_absolute_time();
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+                if (now < st->heldUntil) {
+                    assert_wait_deadline(reinterpret_cast<event_t>(&st->workEvent), THREAD_UNINT, st->heldUntil);
+                    IOLockUnlock(st->lock);
+                    thread_block(THREAD_CONTINUE_NULL);
+                    IOLockLock(st->lock);
+                    continue;
+                }
+#endif
                 if (!st->inSystemSleep && targetSleep && st->offRequestedAt != 0 &&
                     now < st->offRequestedAt + debounceAbs) {
                     assert_wait_deadline(reinterpret_cast<event_t>(&st->workEvent), THREAD_UNINT, st->offRequestedAt + debounceAbs);
@@ -516,6 +526,21 @@ extern "C" void sheng_display_standby_probe(void) {
     WUJI_LOG("wuji disp standby: disp-standby=%u: mode %u, stage %d, err %d, dsi0 ctrl %x (backlight stage %d)\n", asked, st->mode,
              st->audit.stage, st->audit.last_err, st->audit.dsi_ctrl, native_backlight_stats[0]);
 }
+
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+// WujiPmicGlink.h, for reads that need the display's clocks: true when the panel is on and nobody wants it off; then it is not turned off
+// for a second, whoever asks. The caller asks again before each step, and gives it back (false).
+extern "C" bool wuji_display_hold(bool hold) {
+    StandbyState *st = __atomic_load_n(&gState, __ATOMIC_ACQUIRE);
+    if (!st || !st->lock) return hold && dsiReady();   // nothing turns the panel off
+    IOLockLock(st->lock);
+    const bool steady = hold && dsiReady() && st->state == SHENG_DISP_STATE_AWAKE && !st->wantOff && !st->inSystemSleep;
+    st->heldUntil = steady ? deadlineIn(1000) : 0;
+    if (!steady) thread_wakeup(reinterpret_cast<event_t>(&st->workEvent));
+    IOLockUnlock(st->lock);
+    return steady;
+}
+#endif
 
 // Get (set 0) or set the mode at run time (sheng: kern.unixnu_disp_standby). 0..2 here; a write resets FAULTED.
 extern "C" int sheng_display_standby_control(int set, int value) {

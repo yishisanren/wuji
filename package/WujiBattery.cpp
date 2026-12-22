@@ -50,6 +50,9 @@ extern "C" {
 #include "ShengAdsp.h"
 #include "ShengBattmgr.h"
 }
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+#include "WujiPmicGlink.h"   // the USB-C ports' messages on this channel, and a reading when it asks
+#endif
 
 extern "C" void wuji_soccp_probe(unsigned mode);  // WujiSoccp.cpp
 extern "C" uint32_t wuji_dpu_transfers(void);         // WujiDpu.c
@@ -96,6 +99,12 @@ volatile uint32_t gGuardState, gGuardCancel, gGuardSyncDone;
 bool gGuardFast, gGuardDryShown;
 uint32_t gGuardPercentHits, gGuardMvHits;
 uint64_t gGuardLastNs, gGuardRowNs;
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+// WujiPmicGlink.cpp's wish for a reading (wuji_battery_ask): the last one, the one taken up, and the cycle that began after it.
+volatile uint32_t gAsk;
+uint32_t gAskTaken, gAskCycle, gAskDone;
+IOInterruptEventSource *gInbox;
+#endif
 }
 extern "C" void wuji_autoreset_note_reboot(void) __attribute__((weak_import));   // 0035 (bsd/kern/kern_xxx.c): reset 5 s later
 extern "C" int sync(void *p, void *uap, int32_t *retval);                         // bsd/vfs/vfs_syscalls.c: every mount, MNT_NOWAIT
@@ -188,6 +197,9 @@ class WujiBattery : public IOPMPowerSource {
 
     static void dspState(void *context, int up) {
         WujiBattery *self = static_cast<WujiBattery *>(context);
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+        wuji_pmic_state(up);
+#endif
         if (!up) {
             IOSimpleLockLock(self->ringLock);
             __atomic_store_n(&self->channelLost, 1u, __ATOMIC_RELEASE);
@@ -200,6 +212,9 @@ class WujiBattery : public IOPMPowerSource {
     }
     static void dspReceive(void *context, const uint8_t *data, uint32_t length) {
         WujiBattery *self = static_cast<WujiBattery *>(context);
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+        if (wuji_pmic_receive(data, length)) return;   // before the ring: a burst of theirs takes none of its slots
+#endif
         IOSimpleLockLock(self->ringLock);
         if (self->ringCount < kRing && length <= kMessage) {
             auto &slot = gRing[(self->ringHead + self->ringCount) % kRing];
@@ -425,8 +440,35 @@ class WujiBattery : public IOPMPowerSource {
         native_battery_stats[9] = (int32_t)bm.notifications;
         native_battery_stats[14] = (native_battery_stats[14] & 0xffff) | (int32_t)(bm.ignored << 16);
     }
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+    void tellPower() {
+        static const int fields[7] = {BmVoltage, BmCurrent, BmUsbOnline, BmStatus, BmUsbType, BmUsbVoltage, BmUsbCurrent};
+        if (gAskTaken && (int32_t)(bm.cycles_done - gAskCycle) >= 0) gAskDone = gAskTaken;
+        int32_t v[7];
+        uint32_t valid = 0;
+        for (unsigned i = 0; i < 7; ++i) {
+            const bool have = (bm.valid >> fields[i]) & 1;
+            valid |= (uint32_t)have << i;
+            v[i] = have ? bm.value[fields[i]] : 0;
+        }
+        // The current as the snapshot has it: positive while the cell takes charge.
+        const struct wuji_power p = {gAskDone, bm.cycles_done, valid, v[0] / 1000, -v[1] / 1000, v[2], v[3], v[4], v[5] / 1000, v[6] / 1000};
+        wuji_pmic_power(&p);
+    }
+    void takeAsk() {
+        const uint32_t ask = __atomic_load_n(&gAsk, __ATOMIC_ACQUIRE);
+        if (!wasUp || ask == gAskTaken) return;
+        gAskTaken = ask;
+        gAskCycle = bm.cycles_done + (bm.cursor < BmFields ? 2 : 1);   // the one that runs began before
+        sheng_battmgr_refresh(&bm, 0);
+        handle(BmAnswer);
+    }
+#endif
     void handle(int result) {
         if (result == BmCycleDone) publish();
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+        if (result == BmCycleDone) tellPower();
+#endif
         pump();
         counters();
     }
@@ -444,6 +486,9 @@ class WujiBattery : public IOPMPowerSource {
                 IOSimpleLockUnlock(self->ringLock);
                 self->resetCodec();
                 self->wasUp = false;
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+                gAskTaken = gAskDone;   // the cycles count from 0 again: take the wish up anew
+#endif
             }
             const bool before = self->wasUp;
             self->wasUp = up;
@@ -460,6 +505,9 @@ class WujiBattery : public IOPMPowerSource {
                 self->resetCodec();
             }
         }
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+        self->takeAsk();
+#endif
         for (;;) {
             uint8_t data[kMessage];
             uint32_t length = 0;
@@ -473,7 +521,6 @@ class WujiBattery : public IOPMPowerSource {
             }
             IOSimpleLockUnlock(self->ringLock);
             if (!length) break;
-            // sheng hands the USB-C owner's messages (32779) to QcomDwc3's UCSI here; wuji has no USB driver yet, so the codec ignores them.
             const int result = sheng_battmgr_receive(&self->bm, data, length);
             if (result == BmAnswer || result == BmCycleDone) self->request->cancelTimeout();
             self->handle(result);
@@ -513,12 +560,21 @@ public:
             loop->addEventSource(request) != kIOReturnSuccess || loop->addEventSource(refresh) != kIOReturnSuccess)
             return false;
         native_battery_stats[0] = 1;
-        const ShengAdspClient client = {&WujiBattery::dspState, &WujiBattery::dspReceive};
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+        wuji_pmic_start();
+        __atomic_store_n(&gInbox, inbox, __ATOMIC_RELEASE);
+        const ShengAdspClient client = {&WujiBattery::dspState, &WujiBattery::dspReceive, &wuji_pmic_sent};
+#else
+        const ShengAdspClient client = {&WujiBattery::dspState, &WujiBattery::dspReceive, nullptr};
+#endif
         // wuji: the SOCCP's channel (sheng: "PMIC_RTR_ADSP_APPS" on its DSP); sheng's four 1 KiB receive intents, not the initiator.
         ShengAdspChannel *opened = sheng_adsp_channel("PMIC_RTR_SOCCP_APPS", 1024, 4, 0, &client, this);
         if (!opened) return false;
         native_battery_stats[0] = 2;   // before the store: the work loop sets 3 once it sees the channel up
         __atomic_store_n(&channel, opened, __ATOMIC_RELEASE);
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+        wuji_pmic_channel(opened);
+#endif
         // The channel may have come up (dspState) before `channel` was set, when inboxAction returned without consuming the event:
         // look again now (channelChanged is still set in that case; otherwise the action only drains the empty ring).
         inbox->interruptOccurred(nullptr, nullptr, 0);
@@ -526,6 +582,12 @@ public:
     }
 };
 OSDefineMetaClassAndStructors(WujiBattery, IOPMPowerSource)
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+extern "C" void wuji_battery_ask(uint32_t number) {
+    __atomic_store_n(&gAsk, number, __ATOMIC_RELEASE);
+    if (IOInterruptEventSource *inbox = __atomic_load_n(&gInbox, __ATOMIC_ACQUIRE)) inbox->interruptOccurred(nullptr, nullptr, 0);
+}
+#endif
 
 // LegacyDisplayProbe.cpp's late probe. wuji-battery: 0 (default) nothing, 1 the SOCCP survey only (reads), 2 the SOCCP attach and this
 // service, 3 as 2 with the SOCCP loaded and started first when it is not ready (WujiSoccpStart.c).
