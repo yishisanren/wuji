@@ -53,7 +53,7 @@ bool wuji_dpu_refresh(bool on);   // WujiDpu.c
 void sheng_wifi_wake(void);       // WujiWifiProbe.cpp: its thread looks at wuji_wifi_save now
 // kern.wuji_idle: what stops when nothing needs it. 1: the DPU's transfers while the panel sleeps, 2: the Wi-Fi receiver between beacons
 // (power save) while it sleeps, 4: the DPU's transfers while the picture stays the same.
-int32_t wuji_idle;
+int32_t wuji_idle = 6;
 volatile uint32_t wuji_wifi_save;
 void wuji_display_frame(void);
 // GopFramebuffer NativeLegacyDisplay.cpp: [8] counts the compositor's blank frames (the blank transfer calls notify(true) right after).

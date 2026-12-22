@@ -1090,6 +1090,13 @@ wuji_dpu_counts(uint64_t out[8])
 	out[7] = sc.map_failures;
 }
 
+/* Pictures sent to the panel since the bootloader (the interface's own counter), for the "wuji power" row. */
+uint32_t
+wuji_dpu_transfers(void)
+{
+	return dpu_va ? dpu_rd(DPU_INTF(1) + INTF_FRAME_COUNT) : 0u;
+}
+
 /*
  * The boot loader's autorefresh sends the frame buffer to the panel on every tear effect, also when the panel sleeps or the picture has not
  * changed (it shows its own memory). off: it stops, with dpu_autorefresh_set's steps (the DPU then reads no memory and the DSI link carries
