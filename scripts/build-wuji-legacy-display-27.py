@@ -865,7 +865,7 @@ input_objects.append(OUT / 'WujiCameraService.late.o')
 # late too, and registers only with the boot-arg.
 if MACOS:
     compile_cpp(ROOT / 'kits/wuji/WujiExtDisplay.cpp', OUT / 'WujiExtDisplay.o',
-                ['-fno-jump-tables', '-I', str(OUT), '-I', str(ROOT / 'drivers/GopFramebuffer')])
+                ['-fno-jump-tables', '-I', str(OUT), '-I', str(ROOT / 'drivers/GopFramebuffer'), *([] if gpu_objects else ['-DWUJI_NO_GPU'])])
     check_ext_display((OUT / 'WujiExtDisplay.o').read_bytes(), bindings)
     run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func', '--globalize-symbol=__GLOBAL__sub_I_WujiExtDisplay.cpp',
          OUT / 'WujiExtDisplay.o', OUT / 'WujiExtDisplay.late.o'])

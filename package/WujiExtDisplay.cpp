@@ -5,9 +5,10 @@
 //
 // Boot-arg wuji-dp=2 makes it, unplugged; without it nothing here runs, not even the class's registration.
 // kern.wuji_extdisp (root): 1 plugs a 1920 x 1080 display in, 2 a 2560 x 1440 one, 0 takes it out; read: state and counters. A change is made
-// on the display's own workloop; the writer waits for it, 2 s at most. When WindowServer exits with it plugged in (wuji_extdisp_windowserver_exit,
-// patches/xnu-12377/macos-0092) it is taken out and stays out for the rest of the boot, so that a display WindowServer cannot take does
-// not send it into a loop.
+// on the display's own workloop; the writer waits for it, 2 s at most, and what it asked for goes on without it. 1 and 2 are EAGAIN until
+// makeMonitor's thread is through, so that nothing slow is left for a write. When WindowServer exits with the display plugged in or on its
+// way in (wuji_extdisp_windowserver_exit, patches/xnu-12377/macos-0092) it is taken out and stays out for the rest of the boot, so that a
+// display WindowServer cannot take does not send it into a loop.
 //
 // gLock: gExt and gCtl. Taken inside the workloop's gate, so nobody waits for the gate with it held.
 //
@@ -26,6 +27,7 @@
 #include <IOKit/IOWorkLoop.h>
 #include <IOKit/pwr_mgt/IOPMpowerState.h>
 #include <kern/clock.h>
+#include <kern/thread.h>
 #include <libkern/OSKextLib.h>
 #include <libkern/c++/OSArray.h>
 #include <libkern/c++/OSData.h>
@@ -47,6 +49,7 @@ void wuji_extdisp_static_init(void) __asm__("__GLOBAL__sub_I_WujiExtDisplay.cpp"
 void wuji_extdisp_start(void);                   // LegacyDisplayProbe.cpp, once, after the built-in display
 void wuji_extdisp_windowserver_exit(void);       // the kernel, for every exit of a process of that name
 uint64_t mach_continuous_time(void);
+kern_return_t thread_terminate(thread_t);
 void flush_dcache64(addr64_t addr, unsigned count, int phys);
 // The original family and IOSurface, bound by the build (legacy-display-26C5035r.json).
 IOMemoryDescriptor *native_legacy_surface_descriptor(OSObject *);
@@ -62,8 +65,12 @@ OSObject *native_legacy_ioav_timing(const void *data, uint32_t standardType, uin
 void native_legacy_ioav_timing_colors(OSObject *timing, OSArray *colors);
 OSObject *native_legacy_ioav_color(uint32_t standardType, uint32_t depth, uint32_t encoding, uint32_t range, uint32_t eotf,
     uint32_t colorimetry, bool, const OSDictionary *, const OSDictionary *, const OSDictionary *, const OSSet *);
-// What the GPU was given and has finished: two counters, read only. The compositor submits a frame when its commands are scheduled.
-bool native_adreno_fences(uint32_t *submitted, uint32_t *retired) __attribute__((weak_import));
+// WujiGpu.c. The compositor submits a frame when its commands are scheduled, so a frame's own work is in what was issued by then. Not
+// native_adreno_fences: this board's is a stub that says no (the built-in display hands its frames to the GPU and needs none).
+#ifndef WUJI_NO_GPU                                      // the build has no GPU firmware and links no WujiGpu.c
+uint32_t pandora_gpu_issued(void);                       // the last fence, 0 while the GPU is not up
+int pandora_gpu_wait(uint64_t fence, uint64_t timeout_ns);   // 0: finished; ETIMEDOUT: not yet; else no such fence. Timeout 0 only looks
+#endif
 }
 IOReturn extSendAsyncResult(io_user_reference_t *reference, IOReturn result, io_user_reference_t *args, UInt32 count, IOOptionBits options)
     __asm("__ZN12IOUserClient28sendAsyncResult64WithOptionsEPyiS0_jj");
@@ -74,14 +81,15 @@ enum : uint32_t {
     kWaitMs = 2000,             // the writer of kern.wuji_extdisp
     kGpuPollUs = 1000, kGpuWaitUs = 250000,
     kColorID = 100, kTimingID = 2000,            // the built-in display's timing is 1000
-    kRefusalsLogged = 4,        // a plug
+    kLogged = 4,                // of each kind of bad frame, a plug
+    kRetireTries = 60,          // refreshes; then only a new frame tries again, or the family's 5 s limit clears its queue
 };
 const char kUuid[] = "57554A49-4558-5444-8053-500000000001";   // IOMFBUUID; without one QuartzCore makes one up at every plug
 
 IOLock *gLock;
 WujiExtDisplay *gExt;
 ext_ctl gCtl;
-struct { uint32_t received, copied, same, dropped, refused, buffers; uint64_t digest; } gStat;   // written on the workloop only
+struct { uint32_t received, copied, same, dropped, refused, buffers, gateUs, gateOver; uint64_t digest; } gStat;   // written on the workloop only
 
 template <typename T> void put(T &field, T value) { __atomic_store_n(&field, value, __ATOMIC_RELAXED); }
 template <typename T> T get(const T &field) { return __atomic_load_n(&field, __ATOMIC_RELAXED); }
@@ -118,7 +126,7 @@ class WujiExtDisplay : public IOMobileFramebufferLegacy {
     typedef const OriginalLegacySwapRequest *Request;
     IOTimerEventSource *timer;
     IOInterruptEventSource *doorbell;            // rung under gLock: gCtl has something to do
-    IOService *monitor;                          // an IODisplay with the EDID, where CoreDisplay looks for one; made at the first plug
+    IOService *monitor;                          // an IODisplay with the EDID, where CoreDisplay looks for one; there once gCtl.ready, if at all
     bool powered, ending;
     // The workloop's, from here on.
     uint32_t mode;                               // EXT_*; 0: unplugged, no timer runs and no memory is held
@@ -129,19 +137,26 @@ class WujiExtDisplay : public IOMobileFramebufferLegacy {
     unsigned front;
     bool shown;                                  // buffers[front] holds a picture
     uint8_t *half;
-    Request accepted[8];
+    struct Taken {                               // a request in the family's queue
+        Request r;
+        uint32_t fence, mode;                    // what the GPU had been given when it came; the display it was made for
+        uint64_t since;
+        bool seen;                               // copied or dropped, only to be finished
+    } accepted[8];
     Request done;                                // in the picture on show; its owner hears of it at the next refresh
-    Request waiting;                             // for the GPU, until its counter reaches target or since is kGpuWaitUs ago
-    uint32_t target, refusals, colorRemap;
-    uint64_t since, retiredAt, retiredAtContinuous;
+    bool waiting;                                // the next frame, for the GPU
+    bool ticking;                                // the frame on show is being finished; the next one is looked at after that
+    uint32_t published;                          // the mode the properties describe, plugged in or not
+    uint32_t refusals, late, failures, colorRemap;   // failures: of retire(), in a row
+    uint64_t retiredAt, retiredAtContinuous;
     struct SwapInfo { uint32_t swapID, pad; uint64_t words[5]; } swapInfo[6];
     unsigned swapInfoRead, swapInfoWrite;
 
-    bool isAccepted(Request r) const {
-        for (Request a : accepted) if (r && a == r) return true;
-        return false;
+    Taken *taken(Request r) {
+        for (Taken &a : accepted) if (r && a.r == r) return &a;
+        return nullptr;
     }
-    void forget(Request r) { for (Request &a : accepted) if (a == r) a = nullptr; }
+    void forget(Request r) { if (Taken *a = taken(r)) *a = {}; }
     static uint64_t ticks(uint64_t ns) { uint64_t t = 0; nanoseconds_to_absolutetime(ns, &t); return t; }
     bool vsyncWanted() const {
         const void *client;
@@ -160,50 +175,80 @@ class WujiExtDisplay : public IOMobileFramebufferLegacy {
     void refresh() {
         armed = false;
         if (!mode) return;
-        const uint64_t now = mach_absolute_time();
+        const uint64_t now = mach_absolute_time(), continuous = mach_continuous_time();
         if (now >= next) {
             next += period;
             if (next <= now) next = now + period;
-            if (Request r = done) { done = nullptr; retire(r); }
-            if (vsyncWanted()) native_legacy_vsync_notify(this, now, mach_continuous_time(), period);
+            if (Request r = done) {
+                done = nullptr;
+                ticking = true;
+                retire(r);
+                ticking = false;
+            }
+            if (vsyncWanted()) native_legacy_vsync_notify(this, now, continuous, period);
         }
         armed = true;                            // next is good
         present();
         arm();
+        gateHeld(now);
+    }
+    // How long one call kept the workloop's gate: the longest, and how many took more than a refresh.
+    void gateHeld(uint64_t from) {
+        const uint64_t t = mach_absolute_time() - from;
+        uint64_t ns = 0;
+        absolutetime_to_nanoseconds(t, &ns);
+        if (ns / 1000 > gStat.gateUs) put(gStat.gateUs, static_cast<uint32_t>(ns / 1000));
+        if (t > period) count(gStat.gateOver);
     }
     // The head of the family's queue is finished: the family releases it and tells whoever waits. This may come back to kickSwapQueue.
+    // False: the family is at another frame or has another one at the head. The request is kept as long as the queue has it.
     bool retire(Request r) {
+        if (!activateOnlyPendingSwap(r)) {
+            Request q = pendingSwapRequest();
+            if (!failures++) WUJI_LOG("wuji dp: a frame cannot be finished yet: %s\n", q == r ? "the family is at another" : "it is not the first");
+            while (q && q != r) q = queuedAfter(q);
+            if (!q) forget(r);
+            return false;
+        }
         forget(r);
-        if (!activateOnlyPendingSwap(r)) return false;
+        failures = 0;
         retiredAt = mach_absolute_time();
         retiredAtContinuous = mach_continuous_time();
         IOMobileFramebufferLegacy::completeCurrentSwap();
         return true;
     }
-    // Unplugged: what was accepted ends at once, unseen.
+    // Unplugged: what was accepted ends at once, unseen, and no notice of this display's frames is left for the next one's.
     void drain() {
         if (ending) return;
         ending = true;
-        done = waiting = nullptr;
-        for (Request r; (r = pendingSwapRequest()) && isAccepted(r); ) {
-            count(gStat.dropped);
+        done = nullptr;
+        for (Request r; Taken *t = taken(r = pendingSwapRequest()); ) {
+            const bool seen = t->seen;
             if (!retire(r)) break;
+            if (!seen) count(gStat.dropped);
         }
+        tellSwapInfo();
         ending = false;
     }
     void present() {
-        if (done) return;
+        waiting = false;
+        if (done || failures > kRetireTries) return;
         Request r = pendingSwapRequest();
-        if (!isAccepted(r)) { waiting = nullptr; return; }
-        uint32_t submitted = 0, retired = 0;
-        if (&native_adreno_fences && native_adreno_fences(&submitted, &retired)) {
-            const uint64_t now = mach_absolute_time();
-            if (waiting != r) { waiting = r; target = submitted; since = now; }
-            if (static_cast<int32_t>(retired - target) < 0 && now - since < ticks(kGpuWaitUs * 1000ull)) return;
+        Taken *t = taken(r);
+        if (!t) return;
+        if (!t->seen) {
+            bool good = t->mode == mode;
+#ifndef WUJI_NO_GPU
+            if (const int error = good && t->fence ? pandora_gpu_wait(t->fence, 0) : 0) {
+                if (error == ETIMEDOUT && mach_absolute_time() - t->since < ticks(kGpuWaitUs * 1000ull)) { waiting = true; return; }
+                good = false;                    // never what the GPU may still be writing
+                if (late++ < kLogged) WUJI_LOG("wuji dp: frame dropped, the GPU %s %u\n", error == ETIMEDOUT ? "has not finished" : "does not know", t->fence);
+            }
+#endif
+            t->seen = true;
+            if (!good || !compose(r)) count(gStat.dropped);
         }
-        waiting = nullptr;
         done = r;                                // shown or not: it must not hold up those after it
-        if (!compose(r)) count(gStat.dropped);
     }
     // The frame's way to where it is shown. A real output takes this function's place (and memoryUp's).
     // shortcut: the surface is mapped for every frame and read by the CPU, good for 1440p at 60 Hz; a larger or faster display needs the
@@ -287,11 +332,19 @@ class WujiExtDisplay : public IOMobileFramebufferLegacy {
         const struct ext_mode *m = ext_mode(to);
         if (!memoryUp(m)) { memoryDown(); return ENOMEM; }
         installBootDimensions(m->w, m->h);
-        if (!publishMode(to)) { memoryDown(); return EIO; }
+        if (!publishMode(to)) {                  // as it was before
+            const struct ext_mode *was = ext_mode(published);
+            installBootDimensions(was->w, was->h);
+            if (!publishMode(published)) WUJI_LOG("wuji dp: nor can the properties of before be set\n");
+            memoryDown();
+            return EIO;
+        }
+        published = to;
         period = ticks(ext_period_ns(m));
         next = 0;
         armed = false;
-        refusals = 0;
+        refusals = late = 0;
+        put(gStat.gateUs, 0u); put(gStat.gateOver, 0u);
         put(gStat.received, 0u); put(gStat.copied, 0u); put(gStat.same, 0u); put(gStat.dropped, 0u); put(gStat.refused, 0u);
         put(gStat.digest, uint64_t(0));
         mode = to;
@@ -309,8 +362,8 @@ class WujiExtDisplay : public IOMobileFramebufferLegacy {
         drain();
         native_legacy_hotplug_notify(this, 0);
         memoryDown();
-        WUJI_LOG("wuji dp: unplugged after %u frames: %u copied, %u the same, %u dropped, %u refused\n", gStat.received, gStat.copied, gStat.same,
-                 gStat.dropped, gStat.refused);
+        WUJI_LOG("wuji dp: unplugged after %u frames: %u copied, %u the same, %u dropped, %u refused; at most %u us at a time, %u times over a refresh\n",
+                 gStat.received, gStat.copied, gStat.same, gStat.dropped, gStat.refused, gStat.gateUs, gStat.gateOver);
     }
     void serve() {
         uint32_t to;
@@ -319,6 +372,7 @@ class WujiExtDisplay : public IOMobileFramebufferLegacy {
             IOLockUnlock(gLock);
             int error = 0;
             if (to) error = plug(to); else unplug();
+            if (error) WUJI_LOG("wuji dp: %u not plugged in: error %d\n", to, error);
             IOLockLock(gLock);
             ext_did(&gCtl, to, error);
         }
@@ -328,11 +382,22 @@ class WujiExtDisplay : public IOMobileFramebufferLegacy {
     static void timerFired(OSObject *me, IOTimerEventSource *) { static_cast<WujiExtDisplay *>(me)->refresh(); }
     static void doorbellRung(OSObject *me, IOInterruptEventSource *, int) { static_cast<WujiExtDisplay *>(me)->serve(); }
 
-    // The display as macOS reads it: the properties of NativeLegacyDisplay::publishDisplayAttributes, for an external display.
-    bool publishMode(uint32_t to) {
+    // What CoreDisplay reads of the monitor, and read back: half of it would be another display.
+    static bool identify(IOService *monitor, uint32_t to) {
         const struct ext_mode *m = ext_mode(to);
         uint8_t raw[128];
         ext_edid(m, raw);
+        OSData *edid = OSData::withBytes(raw, sizeof raw);
+        const bool set = edid && monitor->setProperty("IODisplayEDID", edid) && monitor->setProperty("DisplayVendorID", EXT_VENDOR, 32) &&
+                         monitor->setProperty("DisplayProductID", m->product, 32);
+        OSSafeReleaseNULL(edid);
+        const OSData *has = OSDynamicCast(OSData, monitor->getProperty("IODisplayEDID"));
+        const OSNumber *vendor = OSDynamicCast(OSNumber, monitor->getProperty("DisplayVendorID")), *product = OSDynamicCast(OSNumber, monitor->getProperty("DisplayProductID"));
+        return set && has && has->isEqualTo(raw, sizeof raw) && vendor && vendor->unsigned32BitValue() == EXT_VENDOR && product && product->unsigned32BitValue() == m->product;
+    }
+    // The display as macOS reads it: the properties of NativeLegacyDisplay::publishDisplayAttributes, for an external display.
+    bool publishMode(uint32_t to) {
+        const struct ext_mode *m = ext_mode(to);
         uint32_t timingData[20] = {};
         timingData[1] = ext_htotal(m); timingData[2] = m->w; timingData[3] = m->hsync; timingData[4] = m->hback; timingData[5] = m->hfront;
         timingData[7] = 1;
@@ -344,9 +409,8 @@ class WujiExtDisplay : public IOMobileFramebufferLegacy {
         OSDictionary *white = OSDictionary::withCapacity(3), *transport = OSDictionary::withCapacity(2), *source = OSDictionary::withCapacity(5);
         OSDictionary *scaling = OSDictionary::withCapacity(2), *layers = OSDictionary::withCapacity(1);
         OSArray *colors = OSArray::withCapacity(1), *timings = OSArray::withCapacity(1);
-        OSData *edid = OSData::withBytes(raw, sizeof raw);
         bool ok = false;
-        if (timing && color && attributes && product && chromaticity && white && transport && source && scaling && layers && colors && timings && edid) {
+        if (timing && color && attributes && product && chromaticity && white && transport && source && scaling && layers && colors && timings) {
             auto ident = [](OSObject *element, uint64_t id, uint32_t score) {   // IOAVElement: its ID at 16, its score at 24
                 memcpy(reinterpret_cast<uint8_t *>(element) + 16, &id, sizeof id);
                 memcpy(reinterpret_cast<uint8_t *>(element) + 24, &score, sizeof score);
@@ -372,32 +436,40 @@ class WujiExtDisplay : public IOMobileFramebufferLegacy {
                  setProperty("DisplayAttributes", attributes) && setProperty("Transport", transport) && setProperty("ColorElements", colors) &&
                  setProperty("TimingElements", timings) && setProperty("IOMFBMaxSrcPixels", source) && setProperty("IOMFBScalingLimits", scaling) &&
                  setProperty("IOMFBNumLayers", layers) && setProperty("IOMFBUUID", kUuid);
-            if (ok && monitor) {
-                monitor->setProperty("IODisplayEDID", edid);
-                monitor->setProperty("DisplayVendorID", EXT_VENDOR, 32);
-                monitor->setProperty("DisplayProductID", m->product, 32);
-            }
+            ok = ok && (!monitor || identify(monitor, to));
         }
         OSSafeReleaseNULL(timing); OSSafeReleaseNULL(color); OSSafeReleaseNULL(attributes); OSSafeReleaseNULL(product); OSSafeReleaseNULL(chromaticity);
         OSSafeReleaseNULL(white); OSSafeReleaseNULL(transport); OSSafeReleaseNULL(source); OSSafeReleaseNULL(scaling); OSSafeReleaseNULL(layers);
-        OSSafeReleaseNULL(colors); OSSafeReleaseNULL(timings); OSSafeReleaseNULL(edid);
+        OSSafeReleaseNULL(colors); OSSafeReleaseNULL(timings);
         return ok;
     }
 
 public:
     void ring() { doorbell->interruptOccurred(nullptr, nullptr, 0); }   // under gLock
-    // The writer's thread, before it rings: IOGraphicsFamily may have to be loaded first, which is nothing for the workloop.
-    void makeMonitor() {
-        if (monitor) return;
+    // On a thread of its own, once, right after the start (IOGraphicsFamily may have to be loaded first). The IODisplay then stays, whatever is
+    // plugged in: a mode only changes its properties, as OPPO's external display and the built-in one keep theirs. It is handed over
+    // under gLock, and only to a display that is still there.
+    static void makeMonitor(void *me, wait_result_t) {
+        WujiExtDisplay *d = static_cast<WujiExtDisplay *>(me);
         const OSReturn loaded = OSKextLoadKextWithIdentifier("com.apple.iokit.IOGraphicsFamily");
         OSObject *object = loaded == kOSReturnSuccess || loaded == kOSKextReturnStartStopError ? OSMetaClass::allocClassWithName("IODisplay") : nullptr;
         IOService *display = OSDynamicCast(IOService, object);
-        if (display && display->init()) {
+        bool made = display && display->init();
+        if (made) {
             display->setName("WujiExtMonitor");
-            if (display->attach(this)) { monitor = display; return; }
+            made = identify(display, EXT_1080P) && display->attach(d);
         }
-        WUJI_LOG("wuji dp: no IODisplay (%x), the display goes without\n", loaded);
-        OSSafeReleaseNULL(object);
+        IOLockLock(gLock);
+        const bool here = gExt == d;
+        if (here && made) d->monitor = display;
+        gCtl.ready = 1;
+        IOLockUnlock(gLock);
+        if (made && !here) display->detach(d);
+        if (!made || !here) OSSafeReleaseNULL(object);
+        if (made) WUJI_LOG("wuji dp: ready for kern.wuji_extdisp\n");
+        else WUJI_LOG("wuji dp: ready for kern.wuji_extdisp, but no IODisplay (%x), the display goes without\n", loaded);
+        d->release();
+        thread_terminate(current_thread());
     }
 
     IOService *probe(IOService *provider, SInt32 *score) override {
@@ -407,6 +479,7 @@ public:
         const struct ext_mode *m = ext_mode(EXT_1080P);
         installBootDimensions(m->w, m->h);
         if (!installDefaultSurface(m->w, m->h) || !publishMode(EXT_1080P)) return false;
+        published = EXT_1080P;
         setProperty("SupportRelbufInfoCb", 1ULL, 32);
         native_legacy_hotplug_notify(this, 0);
         return true;
@@ -490,8 +563,12 @@ public:
 
     void kickSwapQueue() override {
         if (!mode) { drain(); return; }
+        if (ticking) return;
+        const uint64_t from = mach_absolute_time();
+        if (failures > kRetireTries) failures = kRetireTries;   // one more try
         present();
         arm();
+        gateHeld(from);
     }
     bool validateSwap(Request r) override {
         const uint8_t *q = reinterpret_cast<const uint8_t *>(r);
@@ -526,22 +603,35 @@ public:
         forget(r);
         if (ok) {
             ok = false;
-            for (Request &a : accepted) if (!a) { a = r; ok = true; break; }
+            for (Taken &a : accepted) if (!a.r) {
+                a = { r, 0, mode, mach_absolute_time(), false };
+#ifndef WUJI_NO_GPU
+                a.fence = pandora_gpu_issued();
+#endif
+                ok = true;
+                break;
+            }
         }
         if (ok) { count(gStat.received); return true; }
         count(gStat.refused);
-        if (refusals++ < kRefusalsLogged)
+        if (refusals++ < kLogged)
             WUJI_LOG("wuji dp: swap refused: %u,%u %u x %u to %u,%u %u x %u of %u x %u, masks %x %x %x, format %x\n", from[0], from[1], from[2], from[3], to[0], to[1],
                      to[2], to[3], width, height, masks[0], masks[1], masks[2], surface && surface->metaCast("IOSurface") ? native_legacy_surface_format(surface) : 0);
         return false;
     }
     // The family gave up on a swap after 5 s and empties its queue next. The answer: no timing generator to reprogram.
     bool cancelSwapsAfterTimeout() override {
-        done = waiting = nullptr;
-        for (Request &a : accepted) a = nullptr;
+        done = nullptr;
+        failures = 0;
+        for (Taken &a : accepted) a = {};
+        tellSwapInfo();
         return false;
     }
 
+    // The notices held back so far go to those who asked for them; none is left (read == write).
+    void tellSwapInfo() {
+        for (; swapInfoRead != swapInfoWrite; swapInfoRead = (swapInfoRead + 1) % 6) native_legacy_swap_info_dispatch(this, &swapInfo[swapInfoRead]);
+    }
     // From here on the family's hooks as NativeLegacyDisplay has them; its comments say what each is for.
     IOReturn collectCompletionReports(uint32_t swapID, void *, uint32_t *, uint32_t) override {
         static_assert(sizeof(SwapInfo) == 48, "IOMobileFramebufferLegacy::SwapInfoBlob");
@@ -551,6 +641,9 @@ public:
         if (swap) memcpy(&dropped, swap + kRequestDropReasons, sizeof dropped);
         if (!swap || dropped) return kIOReturnUnsupported;
         if (swapID) (void)native_legacy_relbufinfo_notify_dispatch(this, swapID, retiredAt, retiredAt);
+        uint16_t held;
+        memcpy(&held, self + kLegacySwapInfoHeld, sizeof held);
+        if (!held) tellSwapInfo();
         SwapInfo &info = swapInfo[swapInfoWrite];
         info = {};
         info.swapID = swapID;
@@ -558,15 +651,12 @@ public:
         memcpy(&info.words[2], swap + kRequestSwapInfoA, 8);
         memcpy(&second, swap + kRequestSwapInfoB, 4);
         info.words[3] = second;
-        uint16_t held;
-        memcpy(&held, self + kLegacySwapInfoHeld, sizeof held);
         if (held) {
             swapInfoWrite = (swapInfoWrite + 1) % 6;
             if (swapInfoWrite == swapInfoRead) swapInfoRead = (swapInfoRead + 1) % 6;
-            return kIOReturnSuccess;
+        } else {
+            native_legacy_swap_info_dispatch(this, &info);
         }
-        for (; swapInfoRead != swapInfoWrite; swapInfoRead = (swapInfoRead + 1) % 6) native_legacy_swap_info_dispatch(this, &swapInfo[swapInfoRead]);
-        native_legacy_swap_info_dispatch(this, &info);
         return kIOReturnSuccess;
     }
     IOReturn doSwapInfoNotify(void *request, const void *blob) override {
@@ -635,46 +725,39 @@ OSDefineMetaClassAndStructors(WujiExtDisplay, IOMobileFramebufferLegacy)
 
 namespace {
 int extAsk(uint32_t to) {
-    IOLockLock(gLock);
-    WujiExtDisplay *d = gExt;
-    int error = d ? ext_ask(&gCtl, to) : ENXIO;
-    if (error) { IOLockUnlock(gLock); return error; }
-    const uint32_t ticket = gCtl.asked;
-    d->retain();
-    IOLockUnlock(gLock);
-    if (to) d->makeMonitor();                    // one writer at a time comes here
     uint64_t deadline;
     clock_interval_to_deadline(kWaitMs, NSEC_PER_MSEC, &deadline);
+    uint32_t ticket = 0;
     IOLockLock(gLock);
-    if (gExt == d) d->ring();
-    while (static_cast<int32_t>(gCtl.done - ticket) < 0) {
-        if (IOLockSleepDeadline(gLock, &gCtl, deadline, THREAD_UNINT) != THREAD_TIMED_OUT) continue;
-        if (static_cast<int32_t>(gCtl.done - ticket) >= 0) break;
-        ext_give_up(&gCtl);
-        error = ETIMEDOUT;
-        break;
+    int error = gExt ? ext_ask(&gCtl, to, &ticket) : ENXIO;
+    if (!error) {
+        gExt->ring();
+        for (bool late = false; (error = ext_result(&gCtl, to, ticket)) == EINPROGRESS; ) {
+            if (late) { ext_leave(&gCtl, to); error = ETIMEDOUT; break; }
+            late = IOLockSleepDeadline(gLock, &gCtl, deadline, THREAD_UNINT) == THREAD_TIMED_OUT;
+        }
     }
-    if (!error) error = gCtl.status;
     IOLockUnlock(gLock);
-    d->release();
     if (error) WUJI_LOG("wuji dp: %u: error %d\n", to, error);
     return error;
 }
 
 int extSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
-    static const char kFormat[] = "state=%s received=%u copied=%u same=%u dropped=%u refused=%u digest=%016llx buffers=%u lock=%s";
+    static const char kFormat[] = "state=%s received=%u copied=%u same=%u dropped=%u refused=%u digest=%016llx buffers=%u gate_us=%u gate_over=%u lock=%s";
     if (!kauth_cred_issuser(kauth_cred_get())) return EPERM;   // the kernel itself keeps others from writing only
-    char text[224];
+    char text[288];
     if (req->newptr) {
         if (req->newlen != 1 && req->newlen != 2) return EINVAL;   // a digit, with or without its NUL
         const int error = SYSCTL_IN(req, text, 1);
         return error ? error : text[0] < '0' ? EINVAL : extAsk(static_cast<uint32_t>(text[0] - '0'));
     }
     IOLockLock(gLock);
-    const uint32_t now = gCtl.now, why = gCtl.why;
+    const char *state = ext_state(&gCtl);
+    const uint32_t why = gCtl.why;
     IOLockUnlock(gLock);
-    snprintf(text, sizeof text, kFormat, now ? ext_mode(now)->name + 10 : "off", get(gStat.received), get(gStat.copied), get(gStat.same), get(gStat.dropped),
-             get(gStat.refused), static_cast<unsigned long long>(get(gStat.digest)), get(gStat.buffers), why ? "WindowServer exited" : "none");
+    snprintf(text, sizeof text, kFormat, state, get(gStat.received), get(gStat.copied), get(gStat.same), get(gStat.dropped),
+             get(gStat.refused), static_cast<unsigned long long>(get(gStat.digest)), get(gStat.buffers), get(gStat.gateUs), get(gStat.gateOver),
+             why ? "WindowServer exited" : "none");
     return SYSCTL_OUT(req, text, strlen(text) + 1);
 }
 struct sysctl_oid gOid;
@@ -721,6 +804,16 @@ void wuji_extdisp_start(void) {
     if (started) {
         gExt = display;                          // for good, as is the nub
         gLock = lock;
+        WUJI_LOG("wuji dp: second display is there, unplugged\n");
+        thread_t thread;
+        display->retain();
+        if (kernel_thread_start(WujiExtDisplay::makeMonitor, display, &thread) == KERN_SUCCESS) {
+            thread_deallocate(thread);
+        } else {
+            WUJI_LOG("wuji dp: no thread, the display goes without an IODisplay\n");
+            gCtl.ready = 1;
+            display->release();
+        }
         gOid.oid_parent = &sysctl__kern_children;
         gOid.oid_number = OID_AUTO;
         gOid.oid_kind = CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2;
@@ -730,7 +823,6 @@ void wuji_extdisp_start(void) {
         gOid.oid_descr = "";
         gOid.oid_version = SYSCTL_OID_VERSION;
         sysctl_register_oid(&gOid);
-        WUJI_LOG("wuji dp: second display is there, unplugged; kern.wuji_extdisp=1 plugs it in\n");
     } else {
         WUJI_LOG("wuji dp: NO second display: %s\n", step);
         if (attached) display->detach(nub);
