@@ -431,6 +431,9 @@ class WujiBattery : public IOPMPowerSource {
             // A down/up pair may coalesce into one event. Remember the loss so the codec starts over.
             if (__atomic_exchange_n(&self->channelLost, 0u, __ATOMIC_ACQ_REL)) {
                 self->request->cancelTimeout();
+                IOSimpleLockLock(self->ringLock);
+                self->ringCount = 0;        // what came before the break is no answer to what is asked after it
+                IOSimpleLockUnlock(self->ringLock);
                 self->resetCodec();
                 self->wasUp = false;
             }
