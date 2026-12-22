@@ -1277,16 +1277,80 @@ int main() {
   const std::string mac = "02:Ab:cd:0E:9f:10", gone = "xx:xx:xx:xx:xx:xx";
   is("", ""); is("awdl: runtime enabled mode=0 mac=" + mac, "awdl: runtime enabled mode=0 mac=" + gone);
   is(mac, gone); is("peer 1:" + mac + " up, " + mac + "->" + mac, "peer 1:" + gone + " up, " + gone + "->" + gone);
-  is(mac + ":22", gone + ":22");                                        // a longer address: its first six bytes
-  is("at 12:34:56 02:ab:cd:0e:9f", "at 12:34:56 02:ab:cd:0e:9f");       // a time, five bytes: no address
+  is(mac + ":22", gone + ":xx");
+  is("awdl: ub sf=3/1/02:ab:cd oc=1/2/3/4 sv=100 rc=10", "awdl: ub sf=3/1/xx:xx:xx oc=1/2/3/4 sv=100 rc=10");   // the driver's own line
+  is("awdl: rx 05 02abcd0e", "awdl: rx 05 xxxxxxxx"); is("awdl: rx 18 0", "awdl: rx 18 x"); is("awdl: rx 05 ", "awdl: rx 05 ");
+  is("awdl: rx st3 len98: 04:12 05:30 18:200", "awdl: rx st3 len98: 04:12 05:30 18:200");   // the TLV list: types and lengths stay
+  is("2:ab:cd 1ab:cd:ef 02:ab 02:ab:cde", "2:ab:cd 1ab:cd:ef 02:ab 02:ab:cde");
+  is("awdl: rx 05 02ab", "awdl: rx 05 xx", 15); { char keep = 'k'; wuji_log_scrub("a", &keep, 0); if (keep != 'k') exit(1); }
   is("fw 0x1108811c vector 1a2b3c4d5e6f", "fw 0x1108811c vector 1a2b3c4d5e6f");
-  is("awdl: rx 05 0123456789abcdef01234567 end", "awdl: rx 05 " + std::string(24, 'x') + " end");
-  is("awdl: rx 05 0123456789abcdef0123456", "awdl: rx 05 0123456789abcdef0123456");
+  is("key 0123456789abcdef01234567 end", "key " + std::string(24, 'x') + " end");
+  is("key 0123456789abcdef0123456", "key 0123456789abcdef0123456");
   is("mac " + mac, "mac xx:xx", 10);                                    // cut inside the address: still masked
   is("mac " + mac, "", 1);
   puts("PASS: log scrub");
 }
 """
+
+# The link functions of ShengEthernet.cpp themselves, with a controller that only notes what it was told: the attach, the first request
+# (which raises the link as soon as the handler is visible) and the family's enable() in three threads. The last word has to be "up".
+LINK = r"""
+#include <atomic>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <sched.h>
+#include <thread>
+typedef struct mbuf *mbuf_t;
+typedef int IOReturn;
+struct IONetworkInterface;
+enum { kIOReturnSuccess = 0 };
+static int (*volatile gWifiOutput)(mbuf_t); static int (*volatile gAwdlOutput)(mbuf_t);
+static int (*volatile gWifiRequest)(unsigned long, void *); static int (*volatile gAwdlRequest)(unsigned long, void *);
+static int (*volatile gWifiKernelRequest)(unsigned long, void *, void *, uint32_t);
+static int (*volatile gAwdlKernelRequest)(unsigned long, void *, void *, uint32_t);
+static volatile bool gWifiLink, gAwdlLink;
+static void pause(unsigned &seed) { seed = seed * 1103515245u + 12345u; if (seed >> 28 < 4) sched_yield(); else for (volatile unsigned i = 0; i < (seed >> 20 & 255); ++i) {} }
+#define override
+struct ShengEthernet {
+    bool isAwdl = false; volatile bool enabled = false; std::atomic<int> told{-1};
+    void link(bool up) { static std::atomic<unsigned> next{1}; static thread_local unsigned seed = next.fetch_add(2654435761u); pause(seed); told = up; pause(seed); }
+@CLASS@
+};
+static ShengEthernet *volatile gController, *volatile gAwdlController;
+@FREE@
+static int out(mbuf_t) { return 0; }
+static int req(unsigned long, void *) { return 0; }
+static int kreq(unsigned long, void *, void *, uint32_t) { return 0; }
+int main() {
+    for (unsigned round = 0; round < 6000; ++round) {
+        const bool awdl = round & 1;
+        ShengEthernet c; c.isAwdl = awdl;
+        gWifiOutput = gAwdlOutput = nullptr; gWifiRequest = gAwdlRequest = nullptr; gWifiKernelRequest = gAwdlKernelRequest = nullptr;
+        gWifiLink = gAwdlLink = false; gController = gAwdlController = &c;
+        if (round & 2) c.enable(nullptr);
+        std::thread a([&] { awdl ? sheng_ethernet_awdl_attach(out, req, kreq) : sheng_ethernet_wifi_attach(out, req, kreq); });
+        std::thread b([&] { while (!(awdl ? gAwdlKernelRequest : gWifiKernelRequest)) {} awdl ? sheng_ethernet_awdl_link(true) : sheng_ethernet_wifi_link(true); });
+        std::thread d([&] { if (!(round & 2)) c.enable(nullptr); });
+        a.join(); b.join(); d.join();
+        if (c.told != 1) { fprintf(stderr, "FAIL link order: round %u, %s ends down\n", round, awdl ? "awdl0" : "en0"); return 1; }
+    }
+    puts("PASS: link order");
+}
+"""
+
+
+def link_source(text, change=lambda part: part):
+    def body(start):   # from the line that has start to the closing brace at its indent
+        at = text.rindex("\n", 0, text.index(start)) + 1
+        pad = text[at:len(text)].split(start)[0]
+        indent = pad[:len(pad) - len(pad.lstrip())]
+        return text[at:text.index(f"\n{indent}}}\n", at) + len(indent) + 3]
+    inside = "".join(body(s) for s in ("IOReturn enable(IONetworkInterface *)", "void syncLink()"))
+    want = re.search(r"^ *bool wantLink\(\) const .*\n", text, re.M).group(0)
+    free = "".join(body(s) for s in ('bool sheng_ethernet_wifi_attach(int (*output)', "void sheng_ethernet_wifi_link(bool up)",
+                                     'bool sheng_ethernet_awdl_attach(int (*output)', "void sheng_ethernet_awdl_link(bool up)"))
+    return LINK.replace("@CLASS@", want + change(inside)).replace("@FREE@", change(free))
 
 
 def main():
@@ -1325,6 +1389,19 @@ def main():
         subprocess.run([compiler, "-std=c++17", "-g", "-Wall", "-Wextra", "-Werror", "-fsanitize=address,undefined",
                         "-I", str(ROOT / "package"), str(src), "-o", str(exe)], check=True)
         subprocess.run([str(exe)], check=True, timeout=30)
+
+    with tempfile.TemporaryDirectory(prefix="wuji-link-test-") as td:
+        text = (ROOT / "package/ShengEthernet.cpp").read_text()
+        for name, change, good in (("link", lambda part: part, True),
+                                   ("old", lambda part: part.replace("if (controller->enabled) controller->syncLink();", "if (controller->enabled) controller->link(false);"), False)):
+            src, exe = Path(td) / f"{name}.cpp", Path(td) / name
+            src.write_text(link_source(text, change))
+            subprocess.run([compiler, "-std=c++17", "-O1", "-pthread", "-Wall", "-Wno-unused-variable", str(src), "-o", str(exe)], check=True)
+            r = subprocess.run([str(exe)], capture_output=True, text=True, timeout=60)
+            if (r.returncode == 0) != good:
+                raise SystemExit(f"FAIL: link order, {name}: {r.stdout}{r.stderr}")
+            if good:
+                print(r.stdout, end="")
 
     awdl_core_src = (ROOT / "package/WifiAwdlCore.h").read_text()
     for enum_name, enum_val in (

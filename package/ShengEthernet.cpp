@@ -24,8 +24,10 @@
 #include <pexpert/pexpert.h>
 #include <IOKit/IODeviceTreeSupport.h>
 #include <kern/clock.h>
+#include <kern/task.h>
 #include <kern/thread.h>
 #include <sys/errno.h>
+#include <sys/proc.h>
 #include <sys/systm.h>
 #include <net/kpi_interface.h>
 #include <IOKit/IOUserClient.h>
@@ -101,6 +103,7 @@ static_assert(sizeof(sheng_awdl_iouc_event_meta) == 0x30u, "IO80211 event pipe m
 static_assert(sizeof(sheng_awdl_iouc_ring_state) == 8u, "IO80211 event pipe ring state size");
 
 extern "C" void sheng_wifi_net_client_opened(void);   // WifiNet.cpp
+extern "C" bool sheng_awdl_get_is_public(int type);      // WifiAwdl.cpp: a request on awdl0 that tells nothing about who is near
 extern "C" uint32_t wuji_wifi_board_flags(void);         // WujiWifi.c: wuji-f
 class ShengWifiUserClient;
 static IOLock *gAwdlEventPipeLock = nullptr;
@@ -162,10 +165,24 @@ bool radioAddress(uint8_t m[6]) {
 //   4  halt awdl0 event pipe and release async notification port
 //   5  one byte: events come through this connection's event pipe (0 on en0 -> KEV socket; 1 on awdl0 -> IOUC pipe)
 //   7  one byte: the driver is a DriverKit one (no)
-// A set needs the administrator privilege, as the wireless daemon has.
+// A set needs the administrator privilege, as the wireless daemons (airportd, wifip2pd) have. So do awdl0's event pipe, which carries the
+// received action frames, and the gets on awdl0 that name peers. The ioctls follow the same rule (allowed()).
 // The original sandbox profiles of the wireless daemons allow the class IO80211APIUserClient only (IO80211Family's, which is in the
 // collection, so the name cannot be taken here); the interface names those daemons in NativeSandboxGrantProcess, the kernel's grant
 // in place of the profile's verdict (IOUserClient.cpp, native_sandbox_grant).
+// Whether this process may make the request; administrator is its privilege. A refusal is logged once per direction and type.
+static bool allowed(bool isAwdl, bool set, int32_t type, bool administrator) {
+    if (administrator || (!set && (!isAwdl || sheng_awdl_get_is_public(type)))) return true;
+    static uint32_t logged[2][20];
+    const uint32_t i = static_cast<uint32_t>(type);
+    if (i < 640 && !(__atomic_fetch_or(&logged[set][i / 32], 1u << (i % 32), __ATOMIC_RELAXED) & (1u << (i % 32)))) {
+        char name[24] = {};
+        proc_selfname(name, sizeof name);
+        IOLog("ShengEthernet: %s %s type %d refused to %s\n", isAwdl ? "awdl0" : "en0", set ? "set" : "get", type, name);
+    }
+    return false;
+}
+
 class ShengWifiUserClient : public IOUserClient {
     OSDeclareDefaultStructors(ShengWifiUserClient)
     enum { kInputSize = 0x3c30, kRequestAt = 0x3c08, kDataAt = 8, kDataMax = 0x3c00 };
@@ -213,6 +230,7 @@ public:
     }
     IOReturn initEventPipe() {
         if (!isAwdl) return kIOReturnUnsupported;
+        if (!administrator) return kIOReturnNotPrivileged;
         IOLock *lock = awdlEventPipeLock();
         if (!lock) return kIOReturnNoMemory;
         IOBufferMemoryDescriptor *ring = nullptr;
@@ -257,6 +275,7 @@ public:
     }
     IOReturn registerEventAsync(IOExternalMethodArguments *args) {
         if (!isAwdl) return kIOReturnUnsupported;
+        if (!administrator) return kIOReturnNotPrivileged;
         if (!args || !args->asyncReference || args->asyncWakePort == MACH_PORT_NULL) return kIOReturnBadArgument;
         IOLock *lock = awdlEventPipeLock();
         if (!lock) return kIOReturnNoMemory;
@@ -295,6 +314,7 @@ public:
     ShengWifiUserClient *nextEventPipeClient() const { return eventPipeNext; }
     IOReturn clientMemoryForType(UInt32 type, IOOptionBits *options, IOMemoryDescriptor **memory) override {
         if (!isAwdl || !options || !memory) return kIOReturnUnsupported;
+        if (!administrator) return kIOReturnNotPrivileged;
         IOLock *lock = gAwdlEventPipeLock;
         if (!lock) return kIOReturnNotReady;
         IOReturn rc = kIOReturnBadArgument;
@@ -359,11 +379,11 @@ public:
                 memcpy(input + kRequestAt + 24, &length, 4);
             }
             if ((set || code == SHENG_SIOCGA80211) && length <= kDataMax && sent <= kDataMax) {
-                if (set && !administrator) result = kIOReturnNotPrivileged;
+                int32_t reqType = 0;
+                memcpy(&reqType, input + kRequestAt + 16, 4);
+                if (!allowed(isAwdl, set, reqType, administrator)) result = kIOReturnNotPrivileged;
                 else {
                     if (sent < length) memset(input + kDataAt + sent, 0, length - sent);   // what the caller did not send is zero
-                    int32_t reqType = 0;
-                    memcpy(&reqType, input + kRequestAt + 16, 4);
                     // When boot-arg awdl=1 is active, en0 advertises APPLE80211_CAP_AWDL (bit 32) and
                     // answers VIRTUAL_IF_CREATE/DELETE so wifip2pd discovers the pre-attached awdl0
                     // interface without modifying WifiNet.cpp or affecting awdl=0 boots.
@@ -446,6 +466,9 @@ public:
         if (cmd == SHENG_SIOCSA80211 || cmd == SHENG_SIOCGA80211) {
             int (*request)(unsigned long, void *) = isAwdl ? gAwdlRequest : gWifiRequest;
             if (!request || !arg1) return ENXIO;
+            // In the caller's thread, and nobody above has checked: a set could leave the network or drive awdl0's radio.
+            if (!allowed(isAwdl, cmd == SHENG_SIOCSA80211, static_cast<sheng_apple80211req_wire *>(arg1)->req_type,
+                         IOUserClient::clientHasPrivilege(current_task(), kIOClientPrivilegeAdministrator) == kIOReturnSuccess)) return EPERM;
             if (!isAwdl && gAwdlEnabled) {
                 sheng_apple80211req_wire *rq = static_cast<sheng_apple80211req_wire *>(arg1);
                 if (cmd == SHENG_SIOCSA80211 && rq->req_type == SHENG_A80211_IOC_VIRTUAL_IF_CREATE) {
@@ -576,7 +599,7 @@ public:
     }
     IOReturn enable(IONetworkInterface *) override {
         enabled = true;
-        link(isAwdl ? (gAwdlOutput && gAwdlLink) : (!gWifiOutput || gWifiLink));
+        syncLink();
         return kIOReturnSuccess;
     }
     IOReturn disable(IONetworkInterface *) override {
@@ -605,6 +628,13 @@ public:
     void link(bool up) {
         if (up) setLinkStatus(kIONetworkLinkValid | kIONetworkLinkActive, medium, linkSpeedBps);
         else setLinkStatus(kIONetworkLinkValid, nullptr);
+    }
+    // Tells the family what the module last said. enable(), the attach and the module's own link reports run in different threads: whoever
+    // told the family an answer that has changed meanwhile tells it again, so an old "down" cannot stay on top of a newer "up".
+    bool wantLink() const { return isAwdl ? (gAwdlOutput && gAwdlLink) : (!gWifiOutput || gWifiLink); }
+    void syncLink() {
+        bool up;
+        do { up = wantLink(); link(up); __atomic_thread_fence(__ATOMIC_SEQ_CST); } while (up != wantLink());
     }
     void updateSpeed(uint64_t bps) {
         const uint64_t clamped = bps > 1000ULL * 1000 * 1000 ? bps : 1000ULL * 1000 * 1000;
@@ -719,15 +749,16 @@ extern "C" bool sheng_ethernet_wifi_attach(int (*output)(mbuf_t), int (*request)
     gWifiRequest = request;
     gWifiKernelRequest = kernelRequest;
     gWifiOutput = output;
-    if (controller->enabled) controller->link(false);
+    if (controller->enabled) controller->syncLink();   // a request may already have come in and raised the link
     return true;
 }
 // The module's link: up after a join, down when it is lost or left.
 extern "C" void sheng_ethernet_wifi_link(bool up)
 {
     gWifiLink = up;
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
     ShengEthernet *controller = gController;
-    if (controller && controller->enabled) controller->link(up);
+    if (controller && controller->enabled) controller->syncLink();
 }
 extern "C" void sheng_ethernet_wifi_speed(uint64_t bps)
 {
@@ -747,17 +778,19 @@ extern "C" bool sheng_ethernet_awdl_attach(int (*output)(mbuf_t), int (*request)
     ShengEthernet *controller = gAwdlController;
     if (!controller || !output) return false;
     gAwdlLink = false;
-    gAwdlRequest = request;
-    gAwdlKernelRequest = kernelRequest;
-    gAwdlOutput = output;
-    if (controller->enabled) controller->link(false);
+    // The output function first: the link counts only with it. From the first request on, awdl0 is in use.
+    __atomic_store_n(&gAwdlOutput, output, __ATOMIC_RELEASE);
+    __atomic_store_n(&gAwdlRequest, request, __ATOMIC_RELEASE);
+    __atomic_store_n(&gAwdlKernelRequest, kernelRequest, __ATOMIC_RELEASE);
+    if (controller->enabled) controller->syncLink();
     return true;
 }
 extern "C" void sheng_ethernet_awdl_link(bool up)
 {
     gAwdlLink = up;
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
     ShengEthernet *controller = gAwdlController;
-    if (controller && controller->enabled) controller->link(up);
+    if (controller && controller->enabled) controller->syncLink();
 }
 extern "C" ifnet_t sheng_ethernet_awdl_ifnet(void)
 {
