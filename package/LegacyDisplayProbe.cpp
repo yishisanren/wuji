@@ -568,6 +568,7 @@ extern "C" void wuji_bt_start(void);              // WujiBt.cpp (wuji-f 0x80)
 extern "C" void wuji_bt_early(void);              // WujiBt.cpp (wuji-f 0x80): address, service, UART.SK transport; no hardware
 extern "C" void wuji_thermal_level_publish(void); // WujiThermalLevel.cpp (wuji-f 0x800000): thermalmonitord's mTPL service; no hardware
 extern "C" void wuji_ui_probe_start(void);        // WujiUiProbe.c ("/" fsid check; read-only census with wuji-f 0x8000)
+extern "C" void wuji_mpss_init(void);             // WujiMpss.c (boot-arg wuji-mpss=1): registers kern.wuji_mpss only; no thread, no hardware
 // New features start late and one at a time, each named first (WUJI_LOG): apfs-103 and apfs-105 hung within a second of the
 // late probe, before the disk log or the USB serial console (wuji-f 0x1) could show which one. By 40 s the console is live, so the
 // last name before a hang is the culprit.
@@ -716,6 +717,7 @@ void native_legacy_display_late_probe(void) {
     // The thermal pressure level the same way (b11): thermalmonitord looks for AppleSMCSensorDispatcher once, at its start.
     wuji_thermal_level_publish();
     {thread_t t = nullptr; if (kernel_thread_start(wujiFeatureThread, nullptr, &t) == KERN_SUCCESS) thread_deallocate(t);}
+    wuji_mpss_init();
     if (&pudding_gpu_init) pudding_gpu_init();
     wuji_wifi_reserve_early();   // right after the GPU pool, before launchd fragments memory (b7; sheng reserves at storage start)
     wuji_adreno_publish();

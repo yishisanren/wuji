@@ -1,0 +1,1113 @@
+/* SPDX-License-Identifier: BSD-2-Clause-Patent */
+/*
+ * wuji cellular, experiment 1: does TrustZone let the modem (MPSS) run under our UEFI, Gunyah and XNU? The modem is started, watched
+ * until it asks for its storage server (rmtfs), told "no", and stopped again, 15 s at most after its start. No EFS, no IPA, no radio.
+ *
+ * Boot-arg wuji-mpss=1 registers the write-only, root-only sysctl kern.wuji_mpss; without it nothing here runs. From the computer:
+ *   =1  the checks: firmware files, PAS support, SMEM, DSM segment 2 to the modem and back, the rmtfs buffer shared and back
+ *   =2  the modem started and stopped; once a boot, only after =1 has passed
+ * Both run in the caller's thread and return its errno: no thread is made here. Steps, parameters and the way back:
+ * docs/2026-12-22-cellular-exp1.md of the port's workspace.
+ *
+ * Sources: Android's wuji.dts (remoteproc-mss@04080000, qcom,smp2p-modem, /reserved-memory); Linux qcom_q6v5_pas.c for the order;
+ * scm_smc*, qmp_send, carve_store and the PAS calls are WujiAudioPas.c's (static there), proven on this tablet with the ADSP.
+ */
+#include <sys/param.h>
+#include <sys/systm.h>
+#include <sys/errno.h>
+#include <sys/proc.h>
+#include <sys/vnode.h>
+#include <sys/fcntl.h>
+#include <sys/uio.h>
+#include <sys/kauth.h>
+#include <sys/sysctl.h>
+#include <mach/mach_time.h>
+#include <kern/clock.h>
+#include <kern/locks.h>
+#include <kern/kalloc.h>
+#include <pexpert/pexpert.h>
+#include <vm/pmap.h>
+#include "WujiLog.h"
+#include "WujiAudio.h"
+#include "Sm8850Platform/Sm8850Rpmh.h"
+#include "QcomQmp.h"
+#include "QcomScm.h"
+#include "QcomSmem.h"
+#include "QcomSmp2p.h"
+#include "QcomGlink.h"
+#include "QcomQrtr.h"
+#include "WujiMpssCore.h"
+
+extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
+extern vm_offset_t ml_io_map_unmappable(vm_offset_t, vm_size_t, unsigned int);
+extern void ml_io_unmap(vm_offset_t, vm_size_t);
+extern boolean_t pmap_valid_address(uint64_t addr);
+extern lck_mtx_t pg_scm_lock __attribute__((weak_import));  /* WujiGpu.c */
+extern lck_mtx_t so_scm_lock __attribute__((weak_import));  /* WujiSoccpStart.c */
+void wuji_mpss_init(void);
+
+/* Constants outside __TEXT, as WujiAudioPas.c's WA_STR. */
+#define MP_STR(id, text) static const char id[] __attribute__((section("__DATA_CONST,__const"))) = text
+MP_STR(kFwRoot, "/private/var/ngpu/firmware");
+MP_STR(kDir, "qcom/modem");
+MP_STR(kPathFmt, "%s/%s/%s");
+MP_STR(kMdtFmt, "%s.mdt");
+MP_STR(kSegFmt, "%s.b%02u");
+MP_STR(kMain, "modem");
+MP_STR(kDtb, "modem_dtb");
+MP_STR(kCx, "cx.lvl");
+MP_STR(kMss, "mss.lvl");
+MP_STR(kSh0, "SH0");
+MP_STR(kSh1, "SH1");
+MP_STR(kMc0, "MC0");
+MP_STR(kQmpOn, "{class: image, res: load_state, name: modem, val: on}");
+MP_STR(kQmpOff, "{class: image, res: load_state, name: modem, val: off}");
+MP_STR(kMasterKernel, "master-kernel");
+MP_STR(kSlaveKernel, "slave-kernel");
+MP_STR(kIpcrtr, "IPCRTR");
+MP_STR(kBootArg, "wuji-mpss");
+MP_STR(kFs1, "/boot/modem_fs1");
+MP_STR(kFs2, "/boot/modem_fs2");
+MP_STR(kFsg, "/boot/modem_fsg");
+MP_STR(kFsc, "/boot/modem_fsc");
+MP_STR(kTunning, "/boot/modem_tunning");
+MP_STR(kOther, "(another name, not printed)");
+MP_STR(kOidName, "wuji_mpss");
+MP_STR(kOidFmt, "I");
+MP_STR(kEmpty, "");
+MP_STR(kToModem, "to the modem");
+MP_STR(kBack, "back to us");
+MP_STR(kShared, "shared with the modem");
+
+#define MP_PAS_MAIN      4u              /* Linux sm8750_mpss_resource, Kaanapali the same */
+#define MP_PAS_DTB       0x26u
+#define MP_SMEM_PA       0x81d00000ull   /* as WujiSoccp.cpp, WujiAudio.cpp */
+#define MP_SMEM_SIZE     0x200000u
+#define MP_MUTEX_PA      0x1f43000ull    /* TCSR mutex 3 (DT hwlock 3 of syscon@1f40000) */
+#define MP_IPCC_PA       0x1106000ull
+#define MP_QMP_PA        0xc300000ull
+#define MP_IPCC_CLIENT   2u              /* DT mboxes <&ipcc 2 0>, <&ipcc 2 2> */
+#define MP_PID           1u
+#define MP_ITEM_OUT      428u            /* DT qcom,smem <435 428> */
+#define MP_ITEM_IN       435u
+#define MP_ITEM_CRASH    421u
+#define MP_ITEM_DESC     478u            /* GLINK, as every edge */
+#define MP_ITEM_TX       479u
+#define MP_ITEM_RX       480u
+#define MP_GLINK_FIFO    0x4000u
+#define MP_INTENT_SIZE   0x4400u         /* the largest of DT's IPCRTR intents, for all of them */
+#define MP_INTENTS       10u
+#define MP_CX_LEVEL      0x180u          /* DT cx-uV-uA */
+#define MP_MSS_LEVEL     0x140u          /* DT mx-uV-uA (mss.lvl) */
+/* slave-kernel bits, DT interrupts-extended of remoteproc-mss */
+#define MP_FATAL         (1u << 0)
+#define MP_READY         (1u << 1)
+#define MP_STOP_ACK      (1u << 3)
+/* VMIDs: 3 HLOS, 15 MSS_MSA */
+#define MP_HLOS          3u
+#define MP_MSA           15u
+/*
+ * TrustZone takes no modem header above 4 GB (ios-hyper, same SoC), and XNU owns only 0x8c0000000 up: a corner of UEFI's DBI_Dump
+ * range (0xaa980000 + 0x5770000, NoHob), 1 MB behind WujiAudio.cpp's buffer, whose reasoning at kBufferPa holds here too.
+ */
+#define MP_LOW_PA        0xaf100000ull
+#define MP_LOW_SIZE      0x10000u
+#define MP_LOW_MAIN      0x0000u         /* the modem's header and hash */
+#define MP_LOW_DTB       0x4000u
+#define MP_LOW_ARGS      0x8000u         /* the memory assignment's lists */
+#define MP_LOW_SLOT      0x4000u
+
+/* From auth_and_reset: watched up to 8 s, the stop acknowledged by 12 s, TrustZone's shutdown retried up to 15 s. */
+#define MP_RUN_MS        8000u
+#define MP_STOP_MS       12000u
+#define MP_OFF_MS        15000u
+#define MP_AFTER_OPEN_MS 1000u           /* once rmtfs has been asked and answered */
+
+#define NEXT(format, ...) do { WUJI_LOG("mpss: next: " format "\n", ##__VA_ARGS__); IOSleep(50); } while (0)
+
+enum { StFiles, StMemory, StPas, StSmem, StBus, StRails, StLoadState, StDsm1, StDsm2, StRmtfs, StSmp2p, StDtb, StLoad, StStart, StWatch };
+static const uint8_t kChecks[] = {StFiles, StMemory, StPas, StSmem, StDsm2, StRmtfs};
+static const uint8_t kStart[] = {StFiles, StMemory, StPas, StSmem, StBus, StRails, StLoadState, StDsm1, StDsm2, StRmtfs, StSmp2p,
+	StDtb, StLoad, StStart, StWatch};
+
+/* One packet waiting for the modem's intent or FIFO room. */
+#define MP_QUEUE 16u
+struct mp_packet {uint32_t length; uint8_t data[512];};
+
+struct mp_run {
+	int value;                      /* 1 or 2 */
+	uint32_t held;                  /* 1 << step: something of that step has to be taken back */
+	bool auth_ok, ready, asked, sent;
+	bool stuck;                     /* it could not be shut down: nothing is taken from under it any more */
+	uint32_t slave;                 /* the modem's slave-kernel, last seen */
+	uint64_t started, asked_at;     /* mach time */
+	struct mpss_image main, dtb;
+	uint8_t *main_mdt, *dtb_mdt;
+	size_t main_bytes, dtb_bytes;
+	QcomSmp2p p2p;
+	int stop_entry;
+	QcomGlink glink;
+	QcomGlinkChannel *channel;
+	uint8_t *intents;
+	bool linked;
+	QcomQrtr qrtr;
+	struct mp_packet queue[MP_QUEUE];
+	uint32_t q_head, q_count, q_lost;
+	unsigned opens, others;
+};
+
+static vm_offset_t mp_smem, mp_mutex, mp_ipcc, mp_qmp, mp_low;   /* ml_io_map windows: mapped once, for good */
+static QcomSmem mp_sm;
+static QcomSmemPartition mp_part;
+static QcomQmp mp_q;
+static bool mp_qmp_open;
+static struct mpss_gate mp_gate;
+LCK_GRP_DECLARE(mp_grp, "wuji_mpss");
+LCK_MTX_DECLARE(mp_lock, &mp_grp);       /* mp_gate only */
+LCK_MTX_DECLARE(mp_scm_lock, &mp_grp);
+
+static void
+settle(void)
+{
+#ifndef WUJI_MPSS_HOST_TEST
+	__asm__ volatile ("dsb sy" ::: "memory");
+#endif
+}
+
+static void
+wr32(vm_offset_t b, uint32_t o, uint32_t v)
+{
+	settle();
+	*(volatile uint32_t *)(b + o) = v;
+	settle();
+}
+
+static uint32_t
+ms_since(uint64_t t)
+{
+	uint64_t ns;
+	absolutetime_to_nanoseconds(mach_absolute_time() - t, &ns);
+	return (uint32_t)(ns / 1000000);
+}
+
+static bool
+mp_window(vm_offset_t *va, uint64_t pa, vm_size_t size)
+{
+	if (!*va) {
+		*va = ml_io_map((vm_offset_t)pa, size);
+	}
+	return *va != 0;
+}
+
+/* ---- SCM (WujiAudioPas.c scm_smc_raw, scm_smc) ---- */
+
+struct scm_res {
+	uint64_t a0, a1, a2, a3;
+};
+#ifdef WUJI_MPSS_HOST_TEST
+void scm_smc_raw(uint64_t fn, uint64_t arginfo, uint64_t x2, uint64_t x3, uint64_t x4, uint64_t x5, struct scm_res *res);
+#else
+static void
+scm_smc_raw(uint64_t fn, uint64_t arginfo, uint64_t x2, uint64_t x3, uint64_t x4, uint64_t x5, struct scm_res *res)
+{
+	uint64_t a0 = fn, a6 = 0;
+	for (int tries = 0; tries < 100000; tries++) {
+		register uint64_t r0 __asm__("x0") = a0;
+		register uint64_t r1 __asm__("x1") = arginfo;
+		register uint64_t r2 __asm__("x2") = x2;
+		register uint64_t r3 __asm__("x3") = x3;
+		register uint64_t r4 __asm__("x4") = x4;
+		register uint64_t r5 __asm__("x5") = x5;
+		register uint64_t r6 __asm__("x6") = a6;
+		register uint64_t r7 __asm__("x7") = 0;
+		__asm__ volatile ("smc #0"
+		    : "+r"(r0), "+r"(r1), "+r"(r2), "+r"(r3), "+r"(r4), "+r"(r5), "+r"(r6), "+r"(r7)
+		    :
+		    : "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17", "memory");
+		res->a0 = r0;
+		res->a1 = r1;
+		res->a2 = r2;
+		res->a3 = r3;
+		if (r0 != QCOM_SCM_INTERRUPTED) {
+			return;
+		}
+		a0 = 1;
+		a6 = r6;
+	}
+}
+#endif
+
+#define SCM_FN(svc, cmd)  ((uint64_t)qcom_scm_fn(svc, cmd))
+#define SCM_WAITQ_SLEEP   2u
+#define SCM_SVC_WAITQ     0x24u
+#define SCM_WAITQ_RESUME  0x02u
+#define SCM_WAITQ_GET_CTX 0x03u
+#define SCM_WAKE_ONE      1u
+#define SCM_SVC_MP        0x0cu
+#define SCM_MP_ASSIGN     0x16u
+#define SCM_ASSIGN_ARGS   0x1117u        /* seven arguments; 0, 2 and 4 are read-only buffers */
+
+/* One SCM call at a time in the whole kernel: the lock order of WujiAudioPas.c. TrustZone's "busy" is asked again, as Linux does. */
+static void
+scm_smc(uint64_t fn, uint64_t arginfo, uint64_t x2, uint64_t x3, uint64_t x4, uint64_t x5, struct scm_res *res)
+{
+	lck_mtx_t *lock = &pg_scm_lock ? &pg_scm_lock : (&so_scm_lock ? &so_scm_lock : &mp_scm_lock);
+	for (unsigned busy = 0; busy < 20; busy++) {
+		lck_mtx_lock(lock);
+		scm_smc_raw(fn, arginfo, x2, x3, x4, x5, res);
+		for (unsigned n = 0; res->a0 == SCM_WAITQ_SLEEP && n < 16; n++) {
+			uint64_t call = res->a2;
+			struct scm_res w = {0, 0, 0, 0};
+			for (unsigned ms = 0; ms < 5000; ms++) {
+				scm_smc_raw(SCM_FN(SCM_SVC_WAITQ, SCM_WAITQ_GET_CTX), 0, 0, 0, 0, 0, &w);
+				if (w.a0 == 0 && w.a2 == SCM_WAKE_ONE) {
+					break;
+				}
+				IOSleep(1);
+			}
+			scm_smc_raw(SCM_FN(SCM_SVC_WAITQ, SCM_WAITQ_RESUME), 1, call, 0, 0, 0, res);
+		}
+		lck_mtx_unlock(lock);
+		if ((int32_t)res->a0 != QCOM_SCM_V2_EBUSY) {
+			return;
+		}
+		IOSleep(30);
+	}
+}
+
+static int
+pas_call(uint32_t cmd, uint32_t pas, struct scm_res *r)
+{
+	scm_smc(SCM_FN(QCOM_SCM_SVC_PIL, cmd), qcom_scm_args(1, 0, 0, 0), pas, 0, 0, 0, r);
+	return r->a0 ? EIO : 0;
+}
+
+/* ---- memory between HLOS and the modem (Linux qcom_scm_assign_mem) ---- */
+
+static int
+assign_once(uint64_t pa, uint64_t size, const uint32_t *from, unsigned nfrom, const uint32_t *to, unsigned nto, struct scm_res *r)
+{
+	const uint32_t at = MP_LOW_ARGS;
+	const uint64_t base = MP_LOW_PA + at;
+	for (uint32_t o = 0; o < 224; o += 4) {
+		wr32(mp_low, at + o, 0);
+	}
+	for (unsigned i = 0; i < nfrom; i++) {
+		wr32(mp_low, at + 4 * i, from[i]);
+	}
+	wr32(mp_low, at + 64, (uint32_t)pa);            /* {address, size} */
+	wr32(mp_low, at + 72, (uint32_t)size);
+	for (unsigned i = 0; i < nto; i++) {            /* {vmid, permission, context, context size, 0} */
+		wr32(mp_low, at + 128 + 24 * i, to[i]);
+		wr32(mp_low, at + 132 + 24 * i, 6);         /* read, write */
+	}
+	wr32(mp_low, at + 192, 4 * nfrom);              /* the arguments past the third register */
+	wr32(mp_low, at + 200, (uint32_t)(base + 128));
+	wr32(mp_low, at + 208, 24 * nto);
+	scm_smc(SCM_FN(SCM_SVC_MP, SCM_MP_ASSIGN), SCM_ASSIGN_ARGS, base + 64, 16, base, base + 192, r);
+	return (r->a0 || r->a1) ? EIO : 0;
+}
+
+/* TrustZone wants the current owners named exactly; a warm boot may have left others, so the known sets are tried in turn. */
+static int
+assign(uint64_t pa, uint64_t size, bool share, bool give)
+{
+	static const uint32_t hlos[] = {MP_HLOS}, both[] = {MP_HLOS, MP_MSA}, msa[] = {MP_MSA};
+	const uint32_t *from[3] = {hlos, share ? both : msa, msa};
+	unsigned nfrom[3] = {1, share ? 2 : 1, 1}, sets = share ? 3 : 2;
+	const uint32_t *to = !give ? hlos : share ? both : msa;
+	struct scm_res r = {0, 0, 0, 0};
+	int err = EIO;
+
+	if (!mpss_may_assign(pa, size)) {
+		return EINVAL;
+	}
+	if (!give) {                    /* on the way back the first guess is what we gave */
+		from[0] = from[1];
+		nfrom[0] = nfrom[1];
+		from[1] = hlos;
+		nfrom[1] = 1;
+	}
+	NEXT("memory assignment (SCM 0xc/0x16) %#llx + %#llx %s", pa, size, !give ? kBack : share ? kShared : kToModem);
+	for (unsigned i = 0; i < sets && err; i++) {
+		err = assign_once(pa, size, from[i], nfrom[i], to, give && share ? 2 : 1, &r);
+		WUJI_LOG("mpss: assign %#llx %s, owner set %u -> a0 %#llx a1 %#llx\n", pa, !give ? kBack : share ? kShared : kToModem, i,
+		    r.a0, r.a1);
+	}
+	return err;
+}
+
+/* ---- RPMh and the AOP ---- */
+
+static int
+arc_vote(const char *name, uint32_t level)
+{
+	uint32_t index = 0;
+	const int err = wuji_rpmh_arc(name, level, &index);
+	WUJI_LOG("mpss: ARC %s level %u -> index %u, %d\n", name, level, index, err);
+	return err;
+}
+
+static int
+bcm_vote(const char *name, uint32_t x, uint32_t y)
+{
+	QcomRpmhResource r = {0};
+	int err = wuji_rpmh_find(name, &r);
+	if (!err) {
+		const uint32_t value = (1u << 30) | (1u << 29) | (x & 0x3fff) << 14 | (y & 0x3fff);   /* commit, valid */
+		err = wuji_rpmh_write(&r.address, &value, 1, NULL);
+	}
+	WUJI_LOG("mpss: BCM %s %#x/%#x -> %d\n", name, x, y, err);
+	return err;
+}
+
+static void
+qmp_kick(void *ctx)
+{
+	(void)ctx;
+	wr32(mp_ipcc, QCOM_IPCC_SEND, qcom_ipcc_id(QCOM_IPCC_CLIENT_AOP, QCOM_IPCC_SIGNAL_GLINK_QMP));
+}
+
+/* WujiAudioPas.c qmp_send: the channel WujiGpu.c opened at boot is found open; nobody else sends this long after the boot. */
+static int
+qmp_send(const char *msg)
+{
+	int st = QcomQmpOpen;
+	if (!mp_qmp_open) {
+		qcom_qmp_init(&mp_q, (volatile uint32_t *)mp_qmp, 0x400, qmp_kick, NULL);
+		st = QcomQmpIdle;
+		for (unsigned t = 0; t < 1000 && (st = qcom_qmp_step(&mp_q)) != QcomQmpOpen && st >= 0; t++) {
+			IOSleep(1);
+		}
+		if (st != QcomQmpOpen) {
+			WUJI_LOG("mpss: AOSS QMP channel not open (state %d)\n", st);
+			return ETIMEDOUT;
+		}
+		mp_qmp_open = true;
+	}
+	st = qcom_qmp_send(&mp_q, msg);
+	for (unsigned t = 0; t < 1000 && st == QcomQmpSending; t++) {
+		IOSleep(1);
+		st = qcom_qmp_step(&mp_q);
+	}
+	WUJI_LOG("mpss: QMP \"%s\" -> state %d\n", msg, st);
+	if (st != QcomQmpOpen) {
+		qcom_qmp_abandon(&mp_q);
+		return ETIMEDOUT;
+	}
+	return 0;
+}
+
+/* ---- firmware files: /private/var/ngpu/firmware/qcom/modem/{modem,modem_dtb}.{mdt,bNN}, the tablet's own, never in a repository ---- */
+
+/* The segment's file, open, its size checked. */
+static int
+seg_open(const char *base, unsigned i, uint32_t want, vnode_t *vp)
+{
+	char name[32], path[128];
+	struct vnode_attr va;
+	vfs_context_t ctx = vfs_context_kernel();
+
+	snprintf(name, sizeof(name), kSegFmt, base, i);
+	snprintf(path, sizeof(path), kPathFmt, kFwRoot, kDir, name);
+	int err = vnode_open(path, FREAD, 0, 0, vp, ctx);
+	if (err) {
+		WUJI_LOG("mpss: %s: %d\n", name, err);
+		return err;
+	}
+	VATTR_INIT(&va);
+	VATTR_WANTED(&va, va_data_size);
+	err = vnode_getattr(*vp, &va, ctx);
+	if (!err && (vnode_vtype(*vp) != VREG || va.va_data_size != want)) {
+		WUJI_LOG("mpss: %s: %llu bytes, the header says %u\n", name, (unsigned long long)va.va_data_size, want);
+		err = EINVAL;
+	}
+	if (err) {
+		vnode_close(*vp, FREAD, ctx);
+	}
+	return err;
+}
+
+static int
+image_open(const char *base, uint64_t pa, uint64_t size, struct mpss_image *m, uint8_t **mdt, size_t *bytes)
+{
+	char name[32];
+	snprintf(name, sizeof(name), kMdtFmt, base);
+	int err = wuji_audio_file(kDir, name, mdt, bytes);
+	if (err) {
+		WUJI_LOG("mpss: %s: %d (staged under %s/%s?)\n", name, err, kFwRoot, kDir);
+		return err;
+	}
+	err = mpss_image_parse(*mdt, *bytes, pa, size, m);
+	if (err || *bytes > MP_LOW_SLOT) {
+		WUJI_LOG("mpss: %s: refused, check %d (%lu bytes)\n", name, err, (unsigned long)*bytes);
+		return EINVAL;
+	}
+	for (unsigned i = 0; i < m->phnum; i++) {
+		vnode_t vp = NULL;
+		if (!mpss_loadable(&m->ph[i]) || !m->ph[i].filesz) {
+			continue;
+		}
+		if ((err = seg_open(base, i, m->ph[i].filesz, &vp))) {
+			return err;
+		}
+		vnode_close(vp, FREAD, vfs_context_kernel());
+	}
+	WUJI_LOG("mpss: %s: %u headers, loads %#llx + %#llx, all files there\n", name, m->phnum, pa, m->span);
+	return 0;
+}
+
+/* Aligned 32-bit stores only (Device memory): bytes, then zeroes up to zero_to. */
+static void
+carve_store(volatile uint32_t *dst, const uint8_t *src, uint32_t bytes, uint32_t zero_to)
+{
+	uint32_t w = 0;
+	for (; w < bytes; w += 4) {
+		uint32_t v = 0;
+		memcpy(&v, src + w, MIN(4u, bytes - w));
+		dst[w / 4] = v;
+	}
+	for (; w < zero_to; w += 4) {
+		dst[w / 4] = 0;
+	}
+}
+
+#define MP_CHUNK (1u << 20)              /* modem.b08 is 43 MB: read in pieces */
+
+static int
+seg_load(const char *base, unsigned i, const struct mpss_phdr *p, vm_offset_t dst, uint8_t *chunk)
+{
+	vfs_context_t ctx = vfs_context_kernel();
+	vnode_t vp = NULL;
+	int err = p->filesz ? seg_open(base, i, p->filesz, &vp) : 0;
+	if (err) {
+		return err;
+	}
+	for (uint32_t at = 0; at < p->filesz && !err; at += MP_CHUNK) {
+		const uint32_t n = MIN(MP_CHUNK, p->filesz - at);
+		int resid = 0;
+		err = vn_rdwr(UIO_READ, vp, (caddr_t)chunk, (int)n, (off_t)at, UIO_SYSSPACE, IO_NOAUTH, vfs_context_ucred(ctx), &resid,
+		    vfs_context_proc(ctx));
+		if (!err && resid) {
+			err = EIO;
+		}
+		if (!err) {
+			carve_store((volatile uint32_t *)(dst + at), chunk, n, 0);
+		}
+	}
+	if (vp) {
+		vnode_close(vp, FREAD, ctx);
+	}
+	if (!err) {
+		const uint32_t from = (p->filesz + 3) & ~3u;
+		carve_store((volatile uint32_t *)(dst + from), NULL, 0, p->memsz > from ? p->memsz - from : 0);
+	}
+	return err;
+}
+
+/* init_image, mem_setup, then the segments (Linux qcom_mdt_pas_init, qcom_mdt_load_no_init). */
+static int
+image_load(const char *base, uint32_t pas, uint64_t pa, const struct mpss_image *m, const uint8_t *mdt, size_t bytes, uint32_t low)
+{
+	struct scm_res r = {0, 0, 0, 0};
+	int err = 0;
+
+	carve_store((volatile uint32_t *)(mp_low + low), mdt, (uint32_t)bytes, MP_LOW_SLOT);
+	settle();
+	NEXT("pas %#x init_image (SCM 2/1), header at %#llx", pas, MP_LOW_PA + low);
+	scm_smc(SCM_FN(QCOM_SCM_SVC_PIL, QCOM_SCM_PAS_INIT_IMAGE), qcom_scm_args(2, 0, QCOM_SCM_RW, 0), pas, MP_LOW_PA + low, 0, 0, &r);
+	WUJI_LOG("mpss: pas %#x init_image -> a0 %#llx (%d) a1 %#llx\n", pas, r.a0, (int)(int32_t)r.a0, r.a1);
+	if (r.a0 || r.a1) {
+		return EIO;
+	}
+	NEXT("pas %#x mem_setup (SCM 2/2) %#llx + %#llx", pas, pa, m->span);
+	scm_smc(SCM_FN(QCOM_SCM_SVC_PIL, QCOM_SCM_PAS_MEM_SETUP), qcom_scm_args(3, 0, 0, 0), pas, pa, m->span, 0, &r);
+	WUJI_LOG("mpss: pas %#x mem_setup -> a0 %#llx a1 %#llx\n", pas, r.a0, r.a1);
+	if (r.a0 || r.a1) {
+		return EIO;
+	}
+	const vm_size_t size = (vm_size_t)((m->span + PAGE_MASK) & ~(uint64_t)PAGE_MASK);
+	NEXT("first access to the carveout %#llx + %#lx", pa, (unsigned long)size);
+	uint8_t *chunk = (uint8_t *)IOMallocData(MP_CHUNK);
+	const vm_offset_t dev = chunk ? ml_io_map_unmappable((vm_offset_t)pa, size, VM_WIMG_IO) : 0;
+	if (!dev) {
+		if (chunk) {
+			IOFreeData(chunk, MP_CHUNK);
+		}
+		return ENOMEM;
+	}
+	const uint64_t t = mach_absolute_time();
+	for (unsigned i = 0; i < m->phnum && !err; i++) {
+		if (mpss_loadable(&m->ph[i])) {
+			err = seg_load(base, i, &m->ph[i], dev + (vm_offset_t)mpss_seg_offset(m, i), chunk);
+		}
+	}
+	settle();
+	ml_io_unmap(dev, size);
+	IOFreeData(chunk, MP_CHUNK);
+	WUJI_LOG("mpss: %s: segments copied: %d (%u ms)\n", base, err, ms_since(t));
+	return err;
+}
+
+static int
+pas_auth(uint32_t pas)
+{
+	struct scm_res r = {0, 0, 0, 0};
+	NEXT("pas %#x auth_and_reset (SCM 2/5)", pas);
+	const uint64_t t = mach_absolute_time();
+	const int err = pas_call(QCOM_SCM_PAS_AUTH_AND_RESET, pas, &r);
+	WUJI_LOG("mpss: pas %#x auth_and_reset -> a0 %#llx a1 %#llx (%u ms)\n", pas, r.a0, r.a1, ms_since(t));
+	return (err || r.a1) ? EIO : 0;
+}
+
+static int
+pas_off(uint32_t pas)
+{
+	struct scm_res r = {0, 0, 0, 0};
+	const int err = pas_call(QCOM_SCM_PAS_SHUTDOWN, pas, &r);
+	WUJI_LOG("mpss: pas %#x shutdown -> a0 %#llx a1 %#llx\n", pas, r.a0, r.a1);
+	return (err || r.a1) ? EIO : 0;
+}
+
+/* ---- SMEM ---- */
+
+static volatile uint8_t *
+item(uint16_t id, uint32_t *size)
+{
+	uint32_t at = 0;
+	return qcom_smem_find(&mp_sm, &mp_part, id, &at, size) ? NULL : mp_sm.base + at;
+}
+
+/* The hardware mutex bounded and with owner value 1, as WujiAudio.cpp lockSmem. */
+static volatile uint8_t *
+item_make(uint16_t id, uint32_t want)
+{
+	uint32_t size = 0;
+	unsigned tries = 0;
+	for (; tries < 1000; tries++) {
+		wr32(mp_mutex, 0, 1);
+		if (*(volatile uint32_t *)mp_mutex == 1) {
+			break;
+		}
+		delay(10);
+	}
+	if (tries == 1000) {
+		WUJI_LOG("mpss: the SMEM mutex is not free\n");
+		return NULL;
+	}
+	const int rc = qcom_smem_alloc(&mp_sm, &mp_part, id, want);
+	wr32(mp_mutex, 0, 0);
+	volatile uint8_t *at = rc == QcomSmemOk || rc == QcomSmemExists ? item(id, &size) : NULL;
+	if (!at || size < want) {
+		WUJI_LOG("mpss: SMEM item %u: %d (%u bytes)\n", id, rc, size);
+		return NULL;
+	}
+	return at;
+}
+
+static void
+crash_reason(void)
+{
+	QcomSmemPartition global;
+	uint32_t at = 0, size = 0;
+	char text[96];
+	size_t n = 0;
+
+	if (qcom_smem_partition(&mp_sm, QCOM_SMEM_HOST_GLOBAL, QCOM_SMEM_HOST_GLOBAL, &global) ||
+	    qcom_smem_find(&mp_sm, &global, MP_ITEM_CRASH, &at, &size)) {
+		volatile uint8_t *own = item(MP_ITEM_CRASH, &size);
+		if (!own) {
+			WUJI_LOG("mpss: no crash reason item\n");
+			return;
+		}
+		at = (uint32_t)(own - mp_sm.base);
+	}
+	for (; n < sizeof(text) - 1 && n < size; n++) {
+		const uint8_t c = mp_sm.base[at + n];
+		if (!c) {
+			break;
+		}
+		text[n] = c >= 32 && c < 127 ? (char)c : '.';
+	}
+	text[n] = 0;
+	WUJI_LOG("mpss: crash reason \"%s\"\n", text);
+}
+
+/* ---- the link: SMP2P state, GLINK, QRTR, and the rmtfs service that says no ---- */
+
+static void
+ring(uint32_t signal)
+{
+	wr32(mp_ipcc, QCOM_IPCC_SEND, qcom_ipcc_id(MP_IPCC_CLIENT, signal));
+}
+
+static void
+glink_kick(void *ctx)
+{
+	(void)ctx;
+	ring(QCOM_IPCC_SIGNAL_GLINK_QMP);
+}
+
+static int
+qrtr_out(void *ctx, const uint8_t *packet, uint32_t length)
+{
+	struct mp_run *m = (struct mp_run *)ctx;
+	if (m->q_count == MP_QUEUE || length > sizeof(m->queue[0].data)) {
+		m->q_lost++;
+		return -1;
+	}
+	struct mp_packet *p = &m->queue[(m->q_head + m->q_count++) % MP_QUEUE];
+	p->length = length;
+	memcpy(p->data, packet, length);
+	return 0;
+}
+
+static void
+rmtfs_request(void *ctx, QcomQrtr *q, uint32_t port, uint32_t node, uint32_t from, const uint8_t *data, uint32_t length)
+{
+	static const char *const known[] __attribute__((section("__DATA_CONST,__const"))) = {kFs1, kFs2, kFsg, kFsc, kTunning};
+	struct mp_run *m = (struct mp_run *)ctx;
+	QcomQmiMessage msg;
+	uint8_t answer[MPSS_REFUSAL_BYTES];
+
+	if (qcom_qmi_parse(data, length, &msg) || msg.type != QCOM_QMI_REQUEST) {
+		return;
+	}
+	if (msg.message == 1) {          /* open: TLV 1 is the name */
+		uint32_t size = 0;
+		const uint8_t *path = qcom_qmi_tlv(&msg, 1, &size);
+		const char *name = path ? mpss_known_path(path, size, known, sizeof(known) / sizeof(known[0])) : NULL;
+		if (m->opens++ < 8) {
+			WUJI_LOG("mpss: RMTFS: the modem opens %s after %u ms: told there is none\n", name ? name : kOther, ms_since(m->started));
+		}
+	} else {
+		m->others++;
+	}
+	if (!m->asked) {
+		m->asked = true;
+		m->asked_at = mach_absolute_time();
+	}
+	mpss_refusal(answer, msg.transaction, msg.message);
+	(void)qcom_qrtr_send_data(q, port, node, from, answer, sizeof(answer));
+}
+
+static void
+channel_state(void *ctx, QcomGlinkChannel *c, int up)
+{
+	struct mp_run *m = (struct mp_run *)ctx;
+	(void)c;
+	WUJI_LOG("mpss: GLINK IPCRTR %d after %u ms\n", up, ms_since(m->started));
+	if (up) {
+		qcom_qrtr_start(&m->qrtr);
+	}
+}
+
+static void
+channel_data(void *ctx, QcomGlinkChannel *c, const uint8_t *data, uint32_t length)
+{
+	struct mp_run *m = (struct mp_run *)ctx;
+	(void)c;
+	(void)qcom_qrtr_receive(&m->qrtr, data, length);
+}
+
+/* One look at everything the modem may have written. The doorbells to us only have to be enabled: WujiSoccp.cpp's handler clears them. */
+static void
+service(struct mp_run *m)
+{
+	uint32_t size = 0, changed = 0;
+	if (!m->p2p.in) {
+		volatile uint32_t *in = (volatile uint32_t *)(volatile void *)item(MP_ITEM_IN, &size);
+		if (in && !qcom_smp2p_check_in(in, 0, MP_PID)) {
+			m->p2p.in = in;
+			WUJI_LOG("mpss: the modem's SMP2P item is there after %u ms\n", ms_since(m->started));
+		}
+	}
+	if (m->p2p.in) {
+		const uint32_t was = m->slave;
+		if (qcom_smp2p_service(&m->p2p, kSlaveKernel, &m->slave, &changed)) {
+			ring(QCOM_IPCC_SIGNAL_SMP2P);
+		}
+		if (m->slave != was) {
+			WUJI_LOG("mpss: slave-kernel %#x after %u ms\n", m->slave, ms_since(m->started));
+		}
+	}
+	if (!m->linked) {
+		return;
+	}
+	if (!m->glink.rx.data) {
+		volatile uint8_t *rx = item(MP_ITEM_RX, &size);
+		if (rx) {
+			qcom_glink_set_rx(&m->glink, rx, size);
+		}
+	}
+	(void)qcom_glink_poll(&m->glink);
+	while (m->q_count) {
+		struct mp_packet *p = &m->queue[m->q_head];
+		if (qcom_glink_send(&m->glink, m->channel, p->data, p->length) != QcomGlinkOk) {
+			break;                  /* no intent or no room yet: the next look */
+		}
+		m->q_head = (m->q_head + 1) % MP_QUEUE;
+		m->q_count--;
+	}
+	m->sent = m->asked && !m->q_count;
+}
+
+static int
+link_start(struct mp_run *m)
+{
+	volatile uint32_t *d = (volatile uint32_t *)(volatile void *)item_make(MP_ITEM_DESC, 32);
+	volatile uint8_t *fifo = d ? item_make(MP_ITEM_TX, MP_GLINK_FIFO) : NULL;
+	const QcomGlinkClient client = {channel_state, channel_data};
+	if (!fifo || !(m->intents = (uint8_t *)IOMallocData(MP_INTENT_SIZE * MP_INTENTS))) {
+		return ENOMEM;
+	}
+	const QcomGlinkFifo tx = {&d[1], &d[0], fifo, MP_GLINK_FIFO}, rx = {&d[3], &d[2], NULL, 0};
+	qcom_glink_init(&m->glink, tx, rx, glink_kick, NULL);
+	qcom_qrtr_init(&m->qrtr, 1, qrtr_out, m);
+	(void)qcom_qrtr_add_service(&m->qrtr, 14, 1, 1, rmtfs_request, m);   /* rmtfs, version 1, instance 0; our port 1 */
+	m->channel = qcom_glink_channel(&m->glink, kIpcrtr, MP_INTENT_SIZE, MP_INTENTS, m->intents, &client, m, 0);
+	m->linked = true;
+	return 0;
+}
+
+static int
+watch(struct mp_run *m)
+{
+	while (ms_since(m->started) < MP_RUN_MS) {
+		service(m);
+		if (m->slave & MP_FATAL) {
+			WUJI_LOG("mpss: THE MODEM FAILED after %u ms\n", ms_since(m->started));
+			crash_reason();
+			return EIO;
+		}
+		if ((m->slave & MP_READY) && !m->ready) {
+			m->ready = true;
+			WUJI_LOG("mpss: THE MODEM IS UP after %u ms\n", ms_since(m->started));
+			NEXT("GLINK over SMEM items %u to %u", MP_ITEM_DESC, MP_ITEM_RX);
+			const int err = link_start(m);
+			if (err) {
+				return err;
+			}
+		}
+		if (m->sent && ms_since(m->asked_at) > MP_AFTER_OPEN_MS) {
+			return 0;
+		}
+		IOSleep(5);
+	}
+	WUJI_LOG("mpss: %u ms are over: ready %d, rmtfs asked %d, answered %d\n", MP_RUN_MS, m->ready, m->asked, m->sent);
+	if (!m->ready) {
+		crash_reason();
+	}
+	return m->sent ? 0 : ETIMEDOUT;
+}
+
+/* qcom_q6v5_request_stop, then the PAS shutdown, both within the time left from the start. */
+static int
+modem_stop(struct mp_run *m)
+{
+	int err = 0;
+	if (m->auth_ok) {
+		NEXT("stop bit to the modem, up to %u ms from its start", MP_STOP_MS);
+		(void)qcom_smp2p_update(&m->p2p, m->stop_entry, 1, 1);
+		ring(QCOM_IPCC_SIGNAL_SMP2P);
+		while (m->ready && !(m->slave & (MP_STOP_ACK | MP_FATAL)) && ms_since(m->started) < MP_STOP_MS) {
+			service(m);
+			IOSleep(2);
+		}
+		WUJI_LOG("mpss: stop acknowledged %d (slave-kernel %#x) after %u ms\n", (m->slave & MP_STOP_ACK) != 0, m->slave,
+		    ms_since(m->started));
+		(void)qcom_smp2p_update(&m->p2p, m->stop_entry, 1, 0);
+		ring(QCOM_IPCC_SIGNAL_SMP2P);
+	}
+	NEXT("pas %#x shutdown (SCM 2/6)", MP_PAS_MAIN);
+	while ((err = pas_off(MP_PAS_MAIN)) && m->auth_ok && ms_since(m->started) < MP_OFF_MS) {
+		IOSleep(100);
+	}
+	if (err && !m->auth_ok) {
+		uint32_t size = 0;
+		if (!item(MP_ITEM_IN, &size)) {
+			WUJI_LOG("mpss: the modem was never let run: nothing to shut down\n");
+			err = 0;
+		}
+	}
+	if (err) {
+		WUJI_LOG("mpss: THE MODEM IS NOT SHUT DOWN: power the tablet off now\n");
+	} else {
+		WUJI_LOG("mpss: the modem is off, %u ms after its start\n", ms_since(m->started));
+	}
+	return err;
+}
+
+/* ---- the steps ---- */
+
+static bool
+unused_by_xnu(uint64_t pa, uint64_t size)
+{
+	for (uint64_t at = pa; at < pa + size; at += PAGE_SIZE) {
+		if (pmap_valid_address(at)) {
+			WUJI_LOG("mpss: %#llx is XNU's memory: refused\n", at);
+			return false;
+		}
+	}
+	return true;
+}
+
+static int
+pas_supported(uint32_t pas)
+{
+	struct scm_res r = {0, 0, 0, 0};
+	NEXT("pas_is_supported(%#x) (SCM 2/7)", pas);
+	const int err = pas_call(QCOM_SCM_PAS_IS_SUPPORTED, pas, &r);
+	WUJI_LOG("mpss: pas_is_supported(%#x) -> a0 %#llx a1 %#llx\n", pas, r.a0, r.a1);
+	return err ? err : r.a1 == 1 ? 0 : ENOTSUP;
+}
+
+static int
+smem_open(void)
+{
+	uint32_t size = 0;
+	NEXT("SMEM %#llx, read only", MP_SMEM_PA);
+	if (!mp_window(&mp_smem, MP_SMEM_PA, MP_SMEM_SIZE)) {
+		return ENOMEM;
+	}
+	mp_sm = (QcomSmem){(volatile uint8_t *)mp_smem, MP_SMEM_SIZE};
+	const int rc = qcom_smem_partition(&mp_sm, QCOM_SMEM_HOST_APPS, MP_PID, &mp_part);
+	WUJI_LOG("mpss: SMEM partition 0/%u: %d\n", MP_PID, rc);
+	if (rc) {
+		return ENXIO;
+	}
+	if (item(MP_ITEM_IN, &size)) {
+		WUJI_LOG("mpss: item %u is there already: the modem has run since power-on, not started again\n", MP_ITEM_IN);
+		return EALREADY;
+	}
+	return 0;
+}
+
+static int
+smp2p_start(struct mp_run *m)
+{
+	NEXT("SMEM mutex %#llx, SMP2P item %u, doorbells of IPCC client %u", MP_MUTEX_PA, MP_ITEM_OUT, MP_IPCC_CLIENT);
+	volatile uint8_t *out = mp_window(&mp_mutex, MP_MUTEX_PA, 0x1000) ? item_make(MP_ITEM_OUT, QCOM_SMP2P_ITEM_BYTES) : NULL;
+	if (!out) {
+		return ENOMEM;
+	}
+	qcom_smp2p_init_out(&m->p2p, (volatile uint32_t *)(volatile void *)out, 0, MP_PID);
+	/* "ipa" is left out on purpose: the modem then waits with its IPA driver instead of touching an IPA nobody has set up. */
+	m->stop_entry = qcom_smp2p_add_entry(&m->p2p, kMasterKernel);
+	m->held |= 1u << StSmp2p;
+	wr32(mp_ipcc, QCOM_IPCC_RECV_ENABLE, qcom_ipcc_id(MP_IPCC_CLIENT, QCOM_IPCC_SIGNAL_SMP2P));
+	wr32(mp_ipcc, QCOM_IPCC_RECV_ENABLE, qcom_ipcc_id(MP_IPCC_CLIENT, QCOM_IPCC_SIGNAL_GLINK_QMP));
+	return m->stop_entry < 0 ? ENOSPC : 0;
+}
+
+static int
+rmtfs_share(struct mp_run *m)
+{
+	if (m->value == 2) {             /* a warm boot may have left Android's modem files in it */
+		NEXT("zeroes into the rmtfs buffer %#llx + %#llx", MP_RMTFS_PA, MP_RMTFS_SIZE);
+		const vm_offset_t va = ml_io_map_unmappable((vm_offset_t)MP_RMTFS_PA, (vm_size_t)MP_RMTFS_SIZE, VM_WIMG_IO);
+		if (!va) {
+			return ENOMEM;
+		}
+		carve_store((volatile uint32_t *)va, NULL, 0, (uint32_t)MP_RMTFS_SIZE);
+		settle();
+		ml_io_unmap(va, (vm_size_t)MP_RMTFS_SIZE);
+	}
+	return assign(MP_RMTFS_PA, MP_RMTFS_SIZE, true, true);
+}
+
+static int
+step_up(void *ctx, unsigned step)
+{
+	struct mp_run *m = (struct mp_run *)ctx;
+	int err = 0;
+
+	switch (step) {
+	case StFiles:
+		err = image_open(kDtb, MP_DTB_PA, MP_DTB_SIZE, &m->dtb, &m->dtb_mdt, &m->dtb_bytes);
+		return err ? err : image_open(kMain, MP_MAIN_PA, MP_MAIN_SIZE, &m->main, &m->main_mdt, &m->main_bytes);
+	case StMemory:
+		if (!unused_by_xnu(MP_DSM1_PA, MP_DSM1_SIZE) || !unused_by_xnu(MP_DSM2_PA, MP_DSM2_SIZE) ||
+		    !unused_by_xnu(MP_MAIN_PA, MP_MAIN_SIZE) || !unused_by_xnu(MP_DTB_PA, MP_DTB_SIZE) ||
+		    !unused_by_xnu(MP_RMTFS_PA, MP_RMTFS_SIZE) || !unused_by_xnu(MP_LOW_PA, MP_LOW_SIZE)) {
+			return EPERM;
+		}
+		NEXT("first access to %#llx + %#x (call arguments below 4 GB)", MP_LOW_PA, MP_LOW_SIZE);
+		return mp_window(&mp_low, MP_LOW_PA, MP_LOW_SIZE) ? 0 : ENOMEM;
+	case StPas:
+		err = pas_supported(MP_PAS_MAIN);
+		return err ? err : pas_supported(MP_PAS_DTB);
+	case StSmem:
+		return smem_open();
+	case StBus:
+		/* The modem's way to memory. Shared with everything, and what the boot stages voted is unknown: the largest vote never lowers
+		 * it, and it stays until the restart. SH1 is one enable bit. */
+		NEXT("RPMh votes SH0, MC0, SH1");
+		err = bcm_vote(kSh0, 0x3fff, 0x3fff);
+		err = err ? err : bcm_vote(kMc0, 0x3fff, 0x3fff);
+		return err ? err : bcm_vote(kSh1, 1, 1);
+	case StRails:
+		NEXT("RPMh votes cx.lvl, mss.lvl");
+		m->held |= 1u << step;
+		err = arc_vote(kCx, MP_CX_LEVEL);
+		return err ? err : arc_vote(kMss, MP_MSS_LEVEL);
+	case StLoadState:
+		NEXT("AOSS QMP %#llx, IPCC %#llx", MP_QMP_PA, MP_IPCC_PA);
+		if (!mp_window(&mp_qmp, MP_QMP_PA, 0x1000) || !mp_window(&mp_ipcc, MP_IPCC_PA, 0x1000)) {
+			return ENOMEM;
+		}
+		m->held |= 1u << step;
+		return qmp_send(kQmpOn);
+	case StDsm1:
+		err = assign(MP_DSM1_PA, MP_DSM1_SIZE, false, true);
+		break;
+	case StDsm2:
+		err = assign(MP_DSM2_PA, MP_DSM2_SIZE, false, true);
+		break;
+	case StRmtfs:
+		err = rmtfs_share(m);
+		break;
+	case StSmp2p:
+		return smp2p_start(m);
+	case StDtb:
+		err = image_load(kDtb, MP_PAS_DTB, MP_DTB_PA, &m->dtb, m->dtb_mdt, m->dtb_bytes, MP_LOW_DTB);
+		err = err ? err : pas_auth(MP_PAS_DTB);
+		break;
+	case StLoad:
+		return image_load(kMain, MP_PAS_MAIN, MP_MAIN_PA, &m->main, m->main_mdt, m->main_bytes, MP_LOW_MAIN);
+	case StStart:
+		m->held |= 1u << step;          /* before the call: whatever it answers, the modem is then asked to be off */
+		m->started = mach_absolute_time();
+		err = pas_auth(MP_PAS_MAIN);
+		m->auth_ok = !err;
+		return err;
+	case StWatch:
+		return watch(m);
+	}
+	if (!err) {
+		m->held |= 1u << step;
+	}
+	return err;
+}
+
+static int
+step_down(void *ctx, unsigned step)
+{
+	struct mp_run *m = (struct mp_run *)ctx;
+	int err = 0;
+
+	if (!(m->held & 1u << step)) {
+		return 0;
+	}
+	if (m->stuck) {
+		WUJI_LOG("mpss: step %u stays as it is under the modem\n", step);
+		return EBUSY;
+	}
+	switch (step) {
+	case StRails:                       /* cx.lvl is everybody's and stays, as in WujiSoccpStart.c; mss.lvl is the modem's own */
+		NEXT("RPMh vote mss.lvl off");
+		err = arc_vote(kMss, 0);
+		break;
+	case StLoadState:
+		NEXT("AOSS load_state off");
+		err = qmp_send(kQmpOff);
+		break;
+	case StDsm1:
+		err = assign(MP_DSM1_PA, MP_DSM1_SIZE, false, false);
+		break;
+	case StDsm2:
+		err = assign(MP_DSM2_PA, MP_DSM2_SIZE, false, false);
+		break;
+	case StRmtfs:
+		err = assign(MP_RMTFS_PA, MP_RMTFS_SIZE, true, false);
+		break;
+	case StSmp2p:
+		NEXT("doorbells of IPCC client %u off", MP_IPCC_CLIENT);
+		wr32(mp_ipcc, QCOM_IPCC_RECV_DISABLE, qcom_ipcc_id(MP_IPCC_CLIENT, QCOM_IPCC_SIGNAL_SMP2P));
+		wr32(mp_ipcc, QCOM_IPCC_RECV_DISABLE, qcom_ipcc_id(MP_IPCC_CLIENT, QCOM_IPCC_SIGNAL_GLINK_QMP));
+		break;
+	case StDtb:
+		NEXT("pas %#x shutdown (SCM 2/6)", MP_PAS_DTB);
+		err = pas_off(MP_PAS_DTB);
+		break;
+	case StStart:
+		err = modem_stop(m);
+		m->stuck = err != 0;
+		break;
+	}
+	if (err) {
+		WUJI_LOG("mpss: TAKING BACK STEP %u FAILED: %d\n", step, err);
+	}
+	return err;
+}
+
+static int
+run(int value)
+{
+	struct mp_run *m = (struct mp_run *)IOMallocZero(sizeof(*m));
+	int undo = 0;
+
+	lck_mtx_lock(&mp_lock);
+	int err = m ? mpss_gate_enter(&mp_gate, value) : ENOMEM;
+	lck_mtx_unlock(&mp_lock);
+	if (err) {
+		WUJI_LOG("mpss: kern.wuji_mpss=%d refused: %d\n", value, err);
+		if (m) {
+			IOFree(m, sizeof(*m));
+		}
+		return err;
+	}
+	m->value = value;
+	WUJI_LOG("mpss: BEGIN %d\n", value);
+	err = value == 1 ? mpss_run(kChecks, sizeof(kChecks), step_up, step_down, m, &undo) :
+	    mpss_run(kStart, sizeof(kStart), step_up, step_down, m, &undo);
+	if (value == 2) {
+		WUJI_LOG("mpss: authenticated %d, ready %d, IPCRTR packets in %u out %u lost %u, rmtfs opens %u others %u, answered %d\n",
+		    m->auth_ok, m->ready, m->qrtr.rx_packets, m->qrtr.tx_packets, m->q_lost, m->opens, m->others, m->sent);
+	}
+	wuji_audio_file_free(m->main_mdt, m->main_bytes);
+	wuji_audio_file_free(m->dtb_mdt, m->dtb_bytes);
+	if (m->intents) {
+		IOFreeData(m->intents, MP_INTENT_SIZE * MP_INTENTS);
+	}
+	IOFree(m, sizeof(*m));
+	lck_mtx_lock(&mp_lock);
+	mpss_gate_leave(&mp_gate, value, err, undo);
+	lck_mtx_unlock(&mp_lock);
+	WUJI_LOG("mpss: END %d: result %d, taken back %d\n", value, err, undo);
+	return err ? err : undo;
+}
+
+static int
+mpss_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
+{
+	int value = 0;
+	if (!req->newptr) {
+		return EPERM;
+	}
+	const int err = SYSCTL_IN(req, &value, sizeof(value));
+	return err ? err : run(value);
+}
+
+SYSCTL_DECL(_kern);
+static struct sysctl_oid mpss_oid = {
+	.oid_parent = &sysctl__kern_children,
+	.oid_number = OID_AUTO,
+	.oid_kind = CTLTYPE_INT | CTLFLAG_WR | CTLFLAG_LOCKED | CTLFLAG_OID2,
+	.oid_name = kOidName,
+	.oid_handler = mpss_sysctl,
+	.oid_fmt = kOidFmt,
+	.oid_descr = kEmpty,
+	.oid_version = SYSCTL_OID_VERSION,
+};
+
+/* LegacyDisplayProbe.cpp, once: without the boot-arg nothing is registered, mapped or started. */
+void
+wuji_mpss_init(void)
+{
+	uint32_t on = 0;
+	if (PE_parse_boot_argn(kBootArg, &on, sizeof(on)) && on == 1) {
+		sysctl_register_oid(&mpss_oid);
+		WUJI_LOG("mpss: kern.wuji_mpss is there: 1 checks, 2 starts and stops the modem\n");
+	}
+}

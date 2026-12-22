@@ -684,6 +684,10 @@ input_objects.append(OUT / 'WujiAudio.o')
 # Read-only census for the home indicator / Dock folder crash (kits/wuji/WujiUiProbe.c, wuji-f 0x8000).
 compile_c(ROOT / 'kits/wuji/WujiUiProbe.c', OUT / 'WujiUiProbe.o', 'bsd/DEVELOPMENT/wuji_ufs.o.json')
 input_objects.append(OUT / 'WujiUiProbe.o')
+# Cellular, experiment 1 (kits/wuji/WujiMpss.c, boot-arg wuji-mpss=1): kern.wuji_mpss starts and stops the modem. QcomQrtr.c is
+# UniXNU-sheng's, unchanged.
+compile_c(ROOT / 'kits/wuji/WujiMpss.c', OUT / 'WujiMpss.o', 'bsd/DEVELOPMENT/wuji_ufs.o.json')
+input_objects.append(OUT / 'WujiMpss.o')
 # Bluetooth (wuji-f 0x80): UniXNU/QcaBluetooth's qbt core and UART.SK transport (+ patches/QcaBluetooth) over WujiBt.cpp's polled UART,
 # the SE5 clock from kits/wuji/Sm8850Platform (UniXNU's Sm8550GeniUart.c for wrapper 3 SE5), Peach firmware via QcaBtFirmware.c.
 # The QcaBluetooth checkout, in sheng's lookup order: QCA_BLUETOOTH_DIR (e.g. QCA_BLUETOOTH_DIR=~/code/unixnu/refs/QcaBluetooth on the
@@ -1023,6 +1027,7 @@ sources = [
     ROOT / 'kits/wuji/WujiWifi.c', ROOT / 'kits/wuji/WujiWifiProbe.cpp', ROOT / 'kits/wuji/WifiNet.cpp', ROOT / 'scripts/build-ath12k-wifi.py',
     ROOT / 'kits/wuji/ShengAudioService.cpp', ROOT / 'kits/wuji/ShengAudioAbi.h', ROOT / 'kits/wuji/WujiAudio.cpp',
     ROOT / 'kits/wuji/WujiThermalLevel.cpp', ROOT / 'kits/wuji/WujiThermalLevel.h',
+    ROOT / 'kits/wuji/WujiMpss.c', ROOT / 'kits/wuji/WujiMpssCore.h',
     ROOT / 'kits/wuji/QcomRpmh.c', ROOT / 'kits/wuji/Sm8850Platform/Sm8850Rpmh.c', ROOT / 'kits/wuji/WujiWcnPower.c',
     WIFI / 'tools/source-lock.json', *sorted(WIFI_PATCHES.glob('*.patch')),
 ]
