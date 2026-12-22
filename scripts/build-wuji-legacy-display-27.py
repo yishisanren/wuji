@@ -724,8 +724,8 @@ def data_const_strings(obj):
 
 
 # wuji sensors (kits/wuji/WujiSensors*.c, WujiSns*.c, QcomQrtr.c, wuji-f 0x40): the ADSP's IPC router and FastRPC file service on
-# WujiAudio.cpp's GLINK, and the SEE client on them. Cellular, experiments 1 to 5 (kits/wuji/WujiMpss.c, boot-arg wuji-mpss=1):
-# kern.wuji_mpss starts and stops the modem, =3 with its files served (QcomTftp.c: its configuration), =4 to =6 with the IPA beside it. The microphones (kits/wuji/WujiMic.c,
+# WujiAudio.cpp's GLINK, and the SEE client on them. Cellular, experiments 1 to 5 and 7 (kits/wuji/WujiMpss.c, boot-arg wuji-mpss=1):
+# kern.wuji_mpss starts and stops the modem, =3 with its files served (QcomTftp.c: its configuration), =4 to =6 with the IPA beside it, =7 dials and pings. The microphones (kits/wuji/WujiMic.c,
 # wuji-mic=0 leaves them out), on WujiAudio.cpp's thread. The front camera (kits/wuji/WujiCamera.c, WujiCameraIsp.c and
 # WujiCameraStream.c, boot-arg wuji-cam=1): kern.wuji_cam and, with WujiCameraService.cpp below, the service WujiCamera.
 # QcomQrtr.c is UniXNU-sheng's with lookups, DEL_CLIENT and a control callback added. The hardware clock
@@ -1073,7 +1073,7 @@ sources = [
     ROOT / 'kits/wuji/WujiRtc.c', ROOT / 'kits/wuji/WujiRtcCore.h',
     ROOT / 'kits/wuji/WujiCamera.c', ROOT / 'kits/wuji/WujiCameraCore.h',
     ROOT / 'kits/wuji/WujiIpa.c', ROOT / 'kits/wuji/WujiIpa.h', ROOT / 'kits/wuji/WujiIpaCore.h',
-    ROOT / 'kits/wuji/WujiIpaQmi.h',
+    ROOT / 'kits/wuji/WujiIpaQmi.h', ROOT / 'kits/wuji/WujiIpaData.h', ROOT / 'kits/wuji/WujiCellQmi.h', ROOT / 'kits/wuji/WujiCellPing.h',
     ROOT / 'kits/wuji/WujiVideo.c', ROOT / 'kits/wuji/WujiVideoCore.h', ROOT / 'kits/wuji/WujiVideo.h', *video_sources, ROOT / 'kits/wuji/WujiAudioPas.c', ROOT / 'kits/wuji/WujiAudio.h',
     ROOT / 'kits/wuji/WujiCameraIsp.c', ROOT / 'kits/wuji/WujiCameraIsp.h',
     ROOT / 'kits/wuji/WujiCameraStream.c', ROOT / 'kits/wuji/WujiCameraService.cpp', ROOT / 'kits/wuji/WujiCameraProto.h',

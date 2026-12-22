@@ -140,11 +140,12 @@ static const uint32_t ipa_limits[IPA_TYPES][4] IPA_CONST = {
 #define IPA_LONG_RING   64u
 #define IPA_LAN_BUFFER  0x1000u
 #define IPA_DATA_BUFFER 0x4000u         /* the IPA closes one at 12 KiB; a packet more has to fit */
+#define IPA_OUT_BUFFER  0x800u          /* one packet with its QMAP header */
 #define IPA_PAYLOAD     64u
 enum {
 	PoolCommandRing = 0x0000, PoolCommandEvents = 0x1000, PoolLanRing = 0x2000, PoolLanEvents = 0x3000, PoolOutRing = 0x4000,
 	PoolOutEvents = 0x5000, PoolInRing = 0x6000, PoolInEvents = 0x7000, PoolTable = 0x8000, PoolZeroes = 0x9000, PoolPayloads = 0xa000,
-	PoolLanBuffers = 0x10000, PoolInBuffers = 0x20000, PoolBytes = 0x120000,
+	PoolLanBuffers = 0x10000, PoolInBuffers = 0x20000, PoolOutBuffers = 0x120000, PoolBytes = 0x140000,
 };
 #define IPA_FITS(from, bytes, next) _Static_assert((from) % 0x1000 == 0 && (from) + (bytes) <= (next), #from " runs into " #next)
 IPA_FITS(PoolCommandRing, IPA_SHORT_RING * IPA_ELEMENT, PoolCommandEvents);
@@ -159,7 +160,8 @@ IPA_FITS(PoolTable, 16 + IPA_ROUTE_BYTES, PoolZeroes);
 IPA_FITS(PoolZeroes, IPA_HEADER_BYTES, PoolPayloads);
 IPA_FITS(PoolPayloads, IPA_SHORT_RING * IPA_PAYLOAD, PoolLanBuffers);
 IPA_FITS(PoolLanBuffers, IPA_SHORT_RING * IPA_LAN_BUFFER, PoolInBuffers);
-IPA_FITS(PoolInBuffers, IPA_LONG_RING * IPA_DATA_BUFFER, PoolBytes);
+IPA_FITS(PoolInBuffers, IPA_LONG_RING * IPA_DATA_BUFFER, PoolOutBuffers);
+IPA_FITS(PoolOutBuffers, IPA_LONG_RING * IPA_OUT_BUFFER, PoolBytes);
 /* An address above it on this bus stops the storage (NX 0120). */
 _Static_assert((uint64_t)IPA_IOVA + PoolBytes <= 0x40000000ull && PoolBytes >= 0x30000, "the IPA's DMA addresses");
 
@@ -177,7 +179,7 @@ enum { ChCommand, ChLan, ChOut, ChIn, Channels };
 static const struct ipa_channel ipa_channels[Channels] IPA_CONST = {
 	{12, 0, 14, 20, IPA_SHORT_RING, true, 0, PoolCommandRing, PoolCommandEvents, 0, 1u << 24 | 15},
 	{14, 1, 17, 9, IPA_SHORT_RING, false, IPA_LAN_BUFFER, PoolLanRing, PoolLanEvents, PoolLanBuffers, 1u << 24 | 1u << 10},
-	{11, 2, 2, 25, IPA_LONG_RING, true, 0, PoolOutRing, PoolOutEvents, 0, 1u << 24 | 3u << 16 | 2u << 10 | 1},
+	{11, 2, 2, 25, IPA_LONG_RING, true, 0, PoolOutRing, PoolOutEvents, PoolOutBuffers, 1u << 24 | 3u << 16 | 2u << 10 | 1},
 	{1, 3, 24, 9, IPA_LONG_RING, false, IPA_DATA_BUFFER, PoolInRing, PoolInEvents, PoolInBuffers, 1u << 24 | 3u << 16 | 2u << 10 | 1},
 };
 #define IPA_CHANNELS_NEEDED 15u         /* the highest number and one */

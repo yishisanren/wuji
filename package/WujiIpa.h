@@ -29,6 +29,16 @@ int wuji_ipa_watch(void);
 uint32_t wuji_ipa_offset(void);
 /* What the microcontroller says of itself: 1 once it runs. Only after IpaReady. */
 uint32_t wuji_ipa_loaded(void);
+/* A data session is there (true: before its first packet; the filter tables are told of our endpoints again) or not any more (false: what
+ * has been sent may still be read by the IPA, its memory stays). By the caller of wuji_ipa_poll(). */
+void wuji_ipa_data(bool on);
+/* One bare IP packet to the modem, copied. From any thread, several at once; it neither waits for room nor allocates. 0, ENOBUFS: the
+ * ring is full, ENETDOWN, EMSGSIZE. */
+int wuji_ipa_transmit(const uint8_t *packet, size_t length);
+/* What has come in since, packet by packet, to `packet`: no lock is held, it may transmit; the bytes are the IPA's and only there until
+ * it returns. By one caller, every millisecond or so. true: there is room again after an ENOBUFS. */
+typedef void wuji_ipa_packet(void *ctx, const uint8_t *packet, uint32_t length);
+bool wuji_ipa_poll(wuji_ipa_packet *packet, void *ctx);
 /* The modem is off: its channels of the GSI, 0 to 8, stopped, all within limit_ms. 0, or the error of the first that did not. */
 int wuji_ipa_stop_modem(uint32_t limit_ms);
 
