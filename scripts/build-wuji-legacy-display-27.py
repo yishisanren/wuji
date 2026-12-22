@@ -422,9 +422,6 @@ extern "C" __attribute__((weak)) volatile uint32_t native_ufs_dpu_state = 0;
 // weak definition with no strong one leaves a weak-def-coalesce chained import in the kernel, which XnuPrelink refuses.
 extern "C" bool native_adreno_ring_done_lockfree(uint32_t *, uint32_t *) { return false; }
 extern "C" void sheng_gpu_note_display_wait(void) {}
-// WujiCell.cpp's weak import, until the modem side (kits/wuji/WujiCell.h) is in the kernel: that one's arrival is a duplicate symbol here,
-// and this line goes. ENETDOWN: no session.
-extern "C" int wuji_cell_transmit(const uint8_t *, size_t) { return 50; }
 // macOS: the display driver (NativeLegacyDisplay.cpp) defines its own request layout, as UniXNU-sheng's stubs leave it to.
 #if !(defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX)
 extern "C" const unsigned native_legacy_request_layout[6] = {
@@ -724,8 +721,8 @@ def data_const_strings(obj):
 
 
 # wuji sensors (kits/wuji/WujiSensors*.c, WujiSns*.c, QcomQrtr.c, wuji-f 0x40): the ADSP's IPC router and FastRPC file service on
-# WujiAudio.cpp's GLINK, and the SEE client on them. Cellular, experiments 1 to 5 and 7 (kits/wuji/WujiMpss.c, boot-arg wuji-mpss=1):
-# kern.wuji_mpss starts and stops the modem, =3 with its files served (QcomTftp.c: its configuration), =4 to =6 with the IPA beside it, =7 dials and pings. The microphones (kits/wuji/WujiMic.c,
+# WujiAudio.cpp's GLINK, and the SEE client on them. Cellular, experiments 1 to 5 and 7 and the service (kits/wuji/WujiMpss.c, boot-arg wuji-mpss=1):
+# kern.wuji_mpss starts and stops the modem, =3 with its files served (QcomTftp.c: its configuration), =4 to =6 with the IPA beside it, =7 dials and pings, =8 stays connected. The microphones (kits/wuji/WujiMic.c,
 # wuji-mic=0 leaves them out), on WujiAudio.cpp's thread. The front camera (kits/wuji/WujiCamera.c, WujiCameraIsp.c and
 # WujiCameraStream.c, boot-arg wuji-cam=1): kern.wuji_cam and, with WujiCameraService.cpp below, the service WujiCamera.
 # QcomQrtr.c is UniXNU-sheng's with lookups, DEL_CLIENT and a control callback added. The hardware clock
@@ -1085,7 +1082,7 @@ sources = [
     ROOT / 'kits/wuji/WujiRtc.c', ROOT / 'kits/wuji/WujiRtcCore.h',
     ROOT / 'kits/wuji/WujiCamera.c', ROOT / 'kits/wuji/WujiCameraCore.h',
     ROOT / 'kits/wuji/WujiIpa.c', ROOT / 'kits/wuji/WujiIpa.h', ROOT / 'kits/wuji/WujiIpaCore.h',
-    ROOT / 'kits/wuji/WujiIpaQmi.h', ROOT / 'kits/wuji/WujiIpaData.h', ROOT / 'kits/wuji/WujiCellQmi.h', ROOT / 'kits/wuji/WujiCellPing.h',
+    ROOT / 'kits/wuji/WujiIpaQmi.h', ROOT / 'kits/wuji/WujiIpaData.h', ROOT / 'kits/wuji/WujiCellQmi.h', ROOT / 'kits/wuji/WujiCell.h', ROOT / 'kits/wuji/WujiCellPing.h',
     ROOT / 'kits/wuji/WujiVideo.c', ROOT / 'kits/wuji/WujiVideoCore.h', ROOT / 'kits/wuji/WujiVideo.h', *video_sources, ROOT / 'kits/wuji/WujiAudioPas.c', ROOT / 'kits/wuji/WujiAudio.h',
     ROOT / 'kits/wuji/WujiCameraIsp.c', ROOT / 'kits/wuji/WujiCameraIsp.h',
     ROOT / 'kits/wuji/WujiCameraStream.c', ROOT / 'kits/wuji/WujiCameraService.cpp', ROOT / 'kits/wuji/WujiCameraProto.h',
@@ -1094,7 +1091,7 @@ sources = [
 ]
 if MACOS:
     sources += [ROOT / 'kits/wuji/ShengEthernet.cpp', ROOT / 'kits/wuji/WifiAwdlIoucRing.h',
-                ROOT / 'kits/wuji/WujiCell.cpp', ROOT / 'kits/wuji/WujiCell.h', ROOT / 'kits/wuji/WujiCellNet.h',
+                ROOT / 'kits/wuji/WujiCell.cpp', ROOT / 'kits/wuji/WujiCellNet.h',
                 Path(__file__).resolve().with_name(f'net-ether-{BUILD}.json')]
 (OUT / 'build-report.json').write_text(json.dumps(dict(
     source_sha256={source_name(p): sha(p) for p in sources},

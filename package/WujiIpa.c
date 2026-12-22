@@ -117,7 +117,7 @@ static struct {
 	int stopped;                            /* the error it stopped at */
 	bool voted;                             /* without that no register of the IPA or the GSI is touched */
 	bool look;                              /* the GSI's status may be read, and its bit 0 has to be `running` */
-	bool running, marked, ready;
+	bool running, marked, ready, opened;    /* opened: the filter tables are wuji_ipa_data()'s */
 	bool with_modem, let_go;                /* wuji_ipa_with_modem(), wuji_ipa_let_go() */
 	uint32_t ticket;                        /* the log's, for the "next:" line */
 	uint32_t shared, off;
@@ -874,13 +874,16 @@ wuji_ipa_data(bool on)
 		return;
 	}
 	for (unsigned i = 0; on && i < IPA_COUNT(tables); i++) {
-		const uint32_t was = mem_rd(tables[i]) | mem_rd(tables[i] + 4);
-		ILOG("the filter table at %#x was%s zero", tables[i], was ? kNot : kEmpty);
+		if (!ip.opened) {                       /* later ones may be our own */
+			const uint32_t was = mem_rd(tables[i]) | mem_rd(tables[i] + 4);
+			ILOG("the filter table at %#x was%s zero", tables[i], was ? kNot : kEmpty);
+		}
 		mem_wr(tables[i], IPA_FILTERING);
 		mem_wr(tables[i] + 4, 0);
 	}
 	if (on) {
 		wr(WinIpa, IPA_FLUSH, 0x11);
+		ip.opened = true;
 	}
 	lck_mtx_lock(&ip_send_lock);
 	const uint32_t sent = ip_out.sent, refused = ip_out.refused, waiting = ip.rings[ChOut].next - ip.rings[ChOut].done;
