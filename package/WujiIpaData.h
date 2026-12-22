@@ -87,6 +87,10 @@ ipa_frame_next(const uint8_t *buffer, uint32_t length, uint32_t *at, struct ipa_
 	}
 	const uint8_t *h = buffer + *at;
 	const uint32_t whole = (uint32_t)h[2] << 8 | h[3], pad = h[0] & 0x3f;
+	if (!whole && length - *at == IPA_QMAP) {
+		*at = length;                   /* an empty one of the hardware (2026-12-23: a buffer each); Linux's rmnet drops them too */
+		return 0;
+	}
 	if (whole <= pad || whole > length - *at - IPA_QMAP) {
 		return -1;
 	}
