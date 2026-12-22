@@ -612,8 +612,9 @@ void msiFindLine() {
     gDbi[kMsiMask0 / 4] = 0xffffffffu;
     __asm__ volatile("dsb sy" ::: "memory");
     IODelay(100);
-    if (wuji_wifi_board_msi_lines(after, &enabled, parf)) return;
+    const int rc = wuji_wifi_board_msi_lines(after, &enabled, parf);
     gDbi[kMsiMask0 / 4] = 0;
+    if (rc) return;
     native_wifi_logf(3, K("wifi: MSI probe: PARF status %08x mask %08x, SPI 128-159 pending %08x enabled %08x"), parf[0], parf[1], before[5], enabled);
     unsigned found = 0;
     for (unsigned i = 1; i < 31; i++)

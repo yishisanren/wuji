@@ -6349,7 +6349,7 @@ new file mode 100644
 index 0000000..3fd26c4
 --- /dev/null
 +++ b/bsd/miscfs/apfs/apfs_vfsops.c
-@@ -0,0 +1,1639 @@
+@@ -0,0 +1,1644 @@
 +/*
 + * apfs mount-level operations.  See apfs.h; the format is in apfs_lib.c.
 + */
@@ -6626,7 +6626,7 @@ index 0000000..3fd26c4
 +sysctl_apfs_stats SYSCTL_HANDLER_ARGS
 +{
 +#pragma unused(oidp, arg1, arg2)
-+	struct apfs_mount *am = apfs_stats_mount();
++	struct apfs_mount *am;
 +	size_t cap = 16384;
 +	char *text = kalloc_data(cap, Z_WAITOK | Z_ZERO);
 +	int error;
@@ -6634,6 +6634,8 @@ index 0000000..3fd26c4
 +	if (text == NULL) {
 +		return ENOMEM;
 +	}
++	lck_mtx_lock(&apfs_pool_lock);  /* an unmount takes the volume off the list under it, then frees it */
++	am = apfs_stats_mount();
 +	if (am == NULL) {
 +		strlcpy(text, "apfs: nothing mounted\n", cap);
 +	} else {
@@ -6678,13 +6680,16 @@ index 0000000..3fd26c4
 +		    (unsigned long long)nx->unlocked_fills);
 +		apfs_lock_report(am, text, cap);
 +	}
++	lck_mtx_unlock(&apfs_pool_lock);
 +	error = SYSCTL_OUT(req, text, strlen(text) + 1);
 +	kfree_data(text, cap);
 +	if (error || req->newptr == USER_ADDR_NULL) {
 +		return error;
 +	}
++	/* (not the volume's own lock: its holder may be waiting for the pool; a count lost to a race does not matter) */
++	lck_mtx_lock(&apfs_pool_lock);
++	am = apfs_stats_mount();
 +	if (am != NULL) {
-+		apfs_lock(am);
 +		am->am_pagein_calls = am->am_pagein_ticks = am->am_pagein_bytes = 0;
 +		am->am_read_calls = am->am_read_ticks = am->am_read_bytes = 0;
 +		am->am_nx.dev_calls = am->am_nx.dev_ticks = am->am_nx.dev_bytes = 0;
@@ -6722,8 +6727,8 @@ index 0000000..3fd26c4
 +			memset(&am->am_sites[i], 0, sizeof(am->am_sites[i]));
 +			am->am_sites[i].name = name;
 +		}
-+		apfs_unlock(am);
 +	}
++	lck_mtx_unlock(&apfs_pool_lock);
 +	return 0;
 +}
 +
@@ -7859,10 +7864,10 @@ index 0000000..3fd26c4
 +	if (error) {
 +		return error;
 +	}
++	lck_mtx_lock(&apfs_pool_lock);
 +	if (apfs_the_mount == am) {
 +		apfs_the_mount = NULL;
 +	}
-+	lck_mtx_lock(&apfs_pool_lock);
 +	for (struct apfs_mount **pp = &apfs_mounts; *pp != NULL; pp = &(*pp)->am_next) {
 +		if (*pp == am) {
 +			*pp = am->am_next;
