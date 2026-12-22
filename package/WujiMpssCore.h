@@ -134,6 +134,7 @@ mpss_run(const uint8_t *plan, unsigned count, mpss_step_fn up, mpss_step_fn down
 /* ---- who may start what: 1 = the checks, 2 and 3 = the modem, one of them once a boot and only after 1 has passed ---- */
 struct mpss_gate {
 	bool busy, passed, started, locked;
+	bool ipa;                       /* the IPA's own experiments have run (WujiIpa.c): no modem on this boot */
 };
 
 static inline int
@@ -145,7 +146,7 @@ mpss_gate_enter(struct mpss_gate *g, int value)
 	if (g->busy) {
 		return EBUSY;
 	}
-	if (g->locked) {
+	if (g->locked || (g->ipa && value != 1)) {
 		return EPERM;
 	}
 	if (g->started) {
@@ -157,6 +158,20 @@ mpss_gate_enter(struct mpss_gate *g, int value)
 	g->busy = true;
 	g->passed = false;
 	g->started = value != 1;
+	return 0;
+}
+
+/* For the IPA's experiments: the modem is kept off from here on, or it is too late for them. */
+static inline int
+mpss_gate_keep_off(struct mpss_gate *g)
+{
+	if (g->busy) {
+		return EBUSY;
+	}
+	if (g->started || g->locked) {
+		return EPERM;
+	}
+	g->ipa = true;
 	return 0;
 }
 
