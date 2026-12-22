@@ -5219,7 +5219,7 @@ gpu_dcvs_thread(void *arg, wait_result_t result)
 		const uint32_t floor = since < boost_until ? gpu_level_for(boost_hz, top) : 1;
 		/* wuji: the frequency that would have kept this window 70 % busy, not 50: a video wallpaper at 120 Hz held 1050 MHz at 46 %.
 		 * One level down at a time, while the lower one would stay below 63 %; over 85 % still goes to the top. */
-		const uint64_t need = (uint64_t)busy_ns * gpu_opps[cur - 1].hz * 10 / (7 * ns);
+		const uint64_t need = (uint64_t)busy_ns * gpu_opps[cur - 1].hz / ns * 10 / 7;
 		run_ns = busy_ns * 100 >= ns * 95 ? run_ns + ns : 0;
 		uint32_t want = cur;
 		if (busy_ns * 100 > ns * 85 || run_ns >= DCVS_CEILING_NS) {
