@@ -726,17 +726,36 @@ def data_const_strings(obj):
 # wuji-mic=0 leaves them out), on WujiAudio.cpp's thread. The front camera, steps 1 and 2 (kits/wuji/WujiCamera.c and
 # WujiCameraIsp.c, boot-arg wuji-cam=1): kern.wuji_cam. QcomQrtr.c is UniXNU-sheng's with lookups, DEL_CLIENT and a control callback added. The hardware clock
 # (kits/wuji/WujiRtc.c). No jump tables, and every literal in __DATA_CONST: __TEXT is full.
+# The video core (kits/wuji/WujiVideo.c): kern.wuji_video starts and stops its firmware. WUJI_VIDEO=1 on the build command line adds the
+# decoder and its self test, whose session code (kits/wuji/qcom_iris, PROVENANCE.md there) is GPL-2.0-only: such a kernel is for the
+# device of whoever built it and not to be passed on. Without it nothing of that is compiled.
+VIDEO = os.environ.get('WUJI_VIDEO') == '1'
 for stem, recipe in (('WujiSensorsCore', 'osfmk/DEVELOPMENT/startup.o.json'), ('WujiSensors', 'osfmk/DEVELOPMENT/startup.o.json'),
                      ('WujiSnsCore', 'osfmk/DEVELOPMENT/startup.o.json'), ('QcomQrtr', 'osfmk/DEVELOPMENT/startup.o.json'),
                      ('QcomTftp', 'osfmk/DEVELOPMENT/startup.o.json'),
                      ('WujiSns', 'bsd/DEVELOPMENT/wuji_ufs.o.json'), ('WujiMpss', 'bsd/DEVELOPMENT/wuji_ufs.o.json'),
                      ('WujiCamera', 'bsd/DEVELOPMENT/wuji_ufs.o.json'), ('WujiCameraIsp', 'bsd/DEVELOPMENT/wuji_ufs.o.json'),
                      ('WujiIpa', 'bsd/DEVELOPMENT/wuji_ufs.o.json'),     # kern.wuji_ipa: the modem's packet engine, without the modem yet
-                     ('WujiVideo', 'bsd/DEVELOPMENT/wuji_ufs.o.json'),   # kern.wuji_video: the video core's firmware, no decoding yet
+                     ('WujiVideo', 'bsd/DEVELOPMENT/wuji_ufs.o.json'),   # kern.wuji_video: the video core's firmware; WUJI_VIDEO=1: test clips decoded
                      ('WujiMic', 'bsd/DEVELOPMENT/wuji_ufs.o.json'), ('WujiRtc', 'osfmk/DEVELOPMENT/startup.o.json')):
-    compile_c(ROOT / f'kits/wuji/{stem}.c', OUT / f'{stem}.o', recipe, ['-fno-jump-tables'])
+    compile_c(ROOT / f'kits/wuji/{stem}.c', OUT / f'{stem}.o', recipe,
+              ['-fno-jump-tables', *(['-DWUJI_VIDEO=1'] if VIDEO and stem == 'WujiVideo' else [])])
     data_const_strings(OUT / f'{stem}.o')
     input_objects.append(OUT / f'{stem}.o')
+video_sources = []
+if VIDEO:
+    IRIS = ROOT / 'kits/wuji/qcom_iris'
+    IRIS_LINUX = IRIS / 'deps/linux/drivers/media/platform/qcom/iris'
+    iris_flags = ['-fno-jump-tables', '-I', str(IRIS / 'include'), '-I', str(IRIS / 'shim'), '-I', str(IRIS_LINUX),
+                  '-Wno-unused-parameter', '-Wno-sign-compare']      # Linux's buffer calculator
+    video_sources = [ROOT / 'kits/wuji/WujiVideoDecode.c', *(IRIS / f'src/{n}.c' for n in ('IrisSession', 'IrisBuffers', 'IrisHfi')),
+                     IRIS_LINUX / 'iris_vpu_buffer.c']
+    for src in video_sources:
+        compile_c(src, OUT / f'{src.stem}.o', 'bsd/DEVELOPMENT/wuji_ufs.o.json', iris_flags)
+        data_const_strings(OUT / f'{src.stem}.o')
+        input_objects.append(OUT / f'{src.stem}.o')
+    video_sources += [p for p in sorted(IRIS.rglob('*')) if p.suffix == '.h']
+    print('video: decoder and self test linked (GPL-2.0-only: not to be passed on)')
 qbt_flags = ['-I', str(bt_src / 'include'), '-I', str(bt_src / 'src'), '-I', str(bt_src / 'shim'), '-I', str(bt_src / 'out/linux'),
              '-Wno-sign-compare', '-Wno-unused-parameter', '-Wno-shadow']
 # The front end the OS's bluetoothd uses, as sheng's build-qca-bluetooth.py selects it: src/qbt_transport.c on iPadOS (UART.SK kernel
@@ -1037,7 +1056,7 @@ sources = [
     ROOT / 'kits/wuji/WujiRtc.c', ROOT / 'kits/wuji/WujiRtcCore.h',
     ROOT / 'kits/wuji/WujiCamera.c', ROOT / 'kits/wuji/WujiCameraCore.h',
     ROOT / 'kits/wuji/WujiIpa.c', ROOT / 'kits/wuji/WujiIpa.h', ROOT / 'kits/wuji/WujiIpaCore.h',
-    ROOT / 'kits/wuji/WujiVideo.c', ROOT / 'kits/wuji/WujiVideoCore.h', ROOT / 'kits/wuji/WujiAudioPas.c', ROOT / 'kits/wuji/WujiAudio.h',
+    ROOT / 'kits/wuji/WujiVideo.c', ROOT / 'kits/wuji/WujiVideoCore.h', ROOT / 'kits/wuji/WujiVideo.h', *video_sources, ROOT / 'kits/wuji/WujiAudioPas.c', ROOT / 'kits/wuji/WujiAudio.h',
     ROOT / 'kits/wuji/WujiCameraIsp.c', ROOT / 'kits/wuji/WujiCameraIsp.h',
     ROOT / 'kits/wuji/QcomRpmh.c', ROOT / 'kits/wuji/Sm8850Platform/Sm8850Rpmh.c', ROOT / 'kits/wuji/WujiWcnPower.c',
     WIFI / 'tools/source-lock.json', *sorted(WIFI_PATCHES.glob('*.patch')),

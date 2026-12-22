@@ -291,11 +291,12 @@ vid_queue_put(volatile uint32_t *uc, const uint32_t *words, uint32_t n)
 	return true;
 }
 
-/* The next message: its words, 0 none, -1 the queue makes no sense. One longer than the buffer is dropped (its first words are given). */
+/* The next message, or entry of the debug queue: its words, 0 none, -1 the queue makes no sense. One longer than the buffer is dropped
+ * (its first words are given). */
 static inline int
-vid_queue_get(volatile uint32_t *uc, uint32_t *words, uint32_t capacity)
+vid_queue_get(volatile uint32_t *uc, unsigned q, uint32_t *words, uint32_t capacity)
 {
-	volatile uint32_t *h = uc + VID_QUEUE_HDR(VidMessages), *ring = uc + VID_RING_AT(VidMessages) / 4;
+	volatile uint32_t *h = uc + VID_QUEUE_HDR(q), *ring = uc + VID_RING_AT(q) / 4;
 	const uint32_t rd = h[VidQueueReadAt], wr = h[VidQueueWriteAt];
 	if (rd >= VID_RING_WORDS || wr >= VID_RING_WORDS) {
 		return -1;
@@ -305,7 +306,7 @@ vid_queue_get(volatile uint32_t *uc, uint32_t *words, uint32_t capacity)
 	}
 	WUJI_CARVE_BARRIER();
 	const uint32_t bytes = ring[rd], n = bytes / 4, used = (wr + VID_RING_WORDS - rd) % VID_RING_WORDS;
-	if (bytes & 3 || n < 8 || n > used) {
+	if (bytes & 3 || n < (q == VidDebug ? 4 : 8) || n > used) {
 		return -1;
 	}
 	const uint32_t take = n < capacity ? n : capacity;
@@ -321,7 +322,7 @@ vid_queue_get(volatile uint32_t *uc, uint32_t *words, uint32_t capacity)
 /* ---- messages: a header of 8 words, then packets of 8 words and their payload ---- */
 #define VID_INIT          0x01000001u
 #define VID_VERSION       0x03000001u
-#define VID_MESSAGE_WORDS 512u
+#define VID_MESSAGE_WORDS 1024u          /* the firmware's longest */
 struct vid_message {
 	uint32_t w[8 + 8 * 9];
 	uint32_t n;
@@ -409,6 +410,33 @@ vid_message_read(const uint32_t *w, uint32_t n, struct vid_answer *a)
 }
 
 /* ---- the apps SMMU ---- */
+/* The decoder's buffers: 1 GiB, one entry of the first table, above the 600 MB the streams must not touch (Linux iris 0275: a stream
+ * that is not the pixel one resets the machine there) and below the queues. Its tables of levels 2 and 3 are filled in while the bank is
+ * off and stay; at work only leaves change, between "nothing" and a page. */
+#define VID_WINDOW        0x40000000u
+#define VID_WINDOW_BYTES  0x40000000u
+#define VID_WINDOW_GAP    0x4000u        /* nothing between two buffers: an overrun faults, and its address tells whose it is */
+#define VID_BUFFERS       128u
+#define VID_LEAF_ADDRESS  0x0000fffffffff000ull
+struct vid_span {
+	uint32_t iova, bytes;           /* bytes 0: a free entry */
+};
+/* The first place where bytes and the gaps around them fit; 0 none. */
+static inline uint32_t
+vid_window_find(const struct vid_span *s, uint32_t bytes)
+{
+	const uint64_t end = (uint64_t)VID_WINDOW + VID_WINDOW_BYTES;
+	uint64_t at = VID_WINDOW + VID_WINDOW_GAP;
+	for (unsigned i = 0; i < VID_BUFFERS; i++) {
+		if (s[i].bytes && at < (uint64_t)s[i].iova + s[i].bytes + VID_WINDOW_GAP && s[i].iova < at + bytes + VID_WINDOW_GAP) {
+			at = (uint64_t)s[i].iova + s[i].bytes + VID_WINDOW_GAP;
+			i = ~0u;                /* at only grows: at most VID_BUFFERS rounds */
+		}
+	}
+	return at + bytes + VID_WINDOW_GAP <= end ? (uint32_t)at : 0;
+}
+#define VID_FAULTS        0xc00001feu     /* of a bank's FSR; bits 9 and 10 only say how the tables are */
+
 #define VID_STREAMS 4u
 static const uint16_t vid_streams[VID_STREAMS] VID_CONST = {0x1940, 0x1943, 0x1944, 0x1a20};    /* DT iommus, no mask */
 #define VID_ACTLR 0x103u                /* DT qcom,actlr, the same for the four */

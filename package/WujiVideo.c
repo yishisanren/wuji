@@ -1,11 +1,14 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 /*
- * wuji's video core (Iris 4, two pipes), step 1: is there a way to start its firmware and to stop it again? No decoding, no service.
+ * wuji's video core (Iris 4, two pipes): its firmware started and stopped, and what a decoder needs of the platform. No service.
  *
  * kern.wuji_video, write-only, root only. Until it is written nothing here runs: no power, no vote, no file, no thread.
  *   =1  power, the signed firmware (TrustZone's PAS service, id 9), its queues, SYS_INIT, and the version it answers, in the log
  *   =2  the firmware stopped, the core's power off
- * Both run in the caller's thread and return its errno. Steps and the way back: docs/2026-12-23-video-step1.md of the port's workspace.
+ *   =31, 32, 33  with the firmware on: a test clip decoded and every picture compared (WujiVideoDecode.c), =3 all of them, up to the
+ *       first that fails. Only in a build with WUJI_VIDEO=1, which links GPL-2.0-only code; ENOTSUP in any other
+ * All run in the caller's thread and return its errno. Steps and the way back: docs/2026-12-23-video-step1.md and -step2.md of the
+ * port's workspace.
  *
  * A step that fails is taken back with those before it, last first. Two things end that: once the firmware has been let go and does not
  * answer, and once a handshake or a call on the way down fails. Then nothing more is touched - no power off, no clock, no memory: a core
@@ -37,11 +40,13 @@
 #include "WujiLog.h"
 #include "WujiSnsCore.h"                        /* wsn_smmu_check_tables */
 #include "WujiVideoCore.h"
+#include "WujiVideo.h"
 
 extern ppnum_t pmap_find_phys(pmap_t, addr64_t);
 extern void pmap_set_cache_attributes(ppnum_t, unsigned int);
 extern boolean_t pmap_valid_address(uint64_t addr);
 extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
+extern unsigned int vm_page_free_count, vm_page_inactive_count;
 void wuji_video_init(void);
 
 #define VI_STR(id, text) static const char id[] VID_CONST = text
@@ -69,27 +74,10 @@ static const char kNames[VidNames][44] VID_CONST = {
 #define VI_SMMU_BYTES   0x100000u
 #define VI_TABLE_PAGES  4u              /* 4 KiB each: levels 1 and 2, two of level 3 */
 #define VI_TABLE_BYTES  16384u
-#define VI_BCM_MAX      0x3fffu
 #define VI_BOOT_MS      1000u
 #define VI_ANSWER_MS    2000u
-#define VI_SLOW_RUNS    3u              /* starts whose every step waits for the log to get out */
-#define VI_LINES        1000u           /* log lines a boot, 600 of them for "next:" */
 
-static uint32_t vi_lines, vi_runs;
-#define VLOG(format, ...) do { \
-	if (vi_lines < VI_LINES) { \
-		vi_lines++; \
-		WUJI_LOG("video: " format "\n", ##__VA_ARGS__); \
-	} \
-} while (0)
-#define NEXT(format, ...) do { \
-	if (vi_lines < 600) { \
-		VLOG("next: " format, ##__VA_ARGS__); \
-	} \
-	if (vi_runs <= VI_SLOW_RUNS) { \
-		IOSleep(50); \
-	} \
-} while (0)
+uint32_t wuji_video_lines, wuji_video_runs;
 
 enum step { StFile, StMemory, StPas, StVotes, StController, StCore, StSmmu, StLoad, StStart, StProtect, StRun, Steps };
 
@@ -108,7 +96,18 @@ static struct {
 	uint32_t context, asid, slot[VID_STREAMS], old[VID_STREAMS];    /* context 0: no streams of ours in the SMMU */
 	uint32_t smr[128], s2cr[128];
 	uint32_t message[VID_MESSAGE_WORDS];
+#if WUJI_VIDEO
+	bool faulted;
+	unsigned reach;                 /* bits of a physical address the SMMU can put out */
+	vm_offset_t window;             /* VI_WINDOW_LEAVES of leaves, then the table above them */
+	uint64_t leaf;                  /* a leaf's attributes */
+	struct vid_span span[VID_BUFFERS];
+	struct wuji_video_buffer buffer[VID_BUFFERS];
+#endif
 } vi;
+#if WUJI_VIDEO
+#define VI_WINDOW_LEAVES (VID_WINDOW_BYTES / 4096u * 8u)
+#endif
 
 /* ---- registers ---- */
 /* Gunyah emulates the SMMU's global registers and cannot decode a store of the zero register: "r" is always a general one. */
@@ -256,8 +255,46 @@ memory(void)
 		barrier();
 		vi.dma = va;
 	}
+#if WUJI_VIDEO
+	if (!vi.window && kmem_alloc(kernel_map, &vi.window, VI_WINDOW_LEAVES + PAGE_SIZE, KMA_DATA | KMA_ZERO | KMA_PERMANENT,
+	    VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
+		vi.window = 0;
+		return ENOMEM;
+	}
+#endif
 	return 0;
 }
+
+#if WUJI_VIDEO
+static uint64_t physical(vm_offset_t va) {return ptoa_64(pmap_find_phys(kernel_pmap, va & ~PAGE_MASK)) | (va & PAGE_MASK);}
+
+/* The window's tables below the root that was just built, before the bank goes on: all leaves empty. */
+static bool
+window_tables(unsigned bits)
+{
+	const vm_offset_t second = vi.window + VI_WINDOW_LEAVES;
+	uint64_t *root = (uint64_t *)vi.tables;
+	/* A leaf of the queues' region gives the attributes: not cached, read and write, no execution. */
+	const uint64_t l2 = root[VID_IOVA >> 30] & VID_LEAF_ADDRESS;
+	const uint64_t l3 = root[(l2 - vi.tables_pa) / 8 + (VID_IOVA >> 21 & 511)] & VID_LEAF_ADDRESS;
+	vi.leaf = root[(l3 - vi.tables_pa) / 8 + (VID_IOVA >> 12 & 511)] & ~VID_LEAF_ADDRESS;
+	vi.reach = bits;
+	memset((void *)vi.window, 0, VI_WINDOW_LEAVES);
+	for (unsigned i = 0; i < 512; i++) {
+		const uint64_t pa = physical(vi.window + 4096 * i);
+		if ((pa + 4095) >> bits) {
+			return false;
+		}
+		((uint64_t *)second)[i] = pa | 3;
+	}
+	if ((physical(second) + 4095) >> bits) {
+		return false;
+	}
+	FlushPoC_DcacheRegion(vi.window, VI_WINDOW_LEAVES + 4096);
+	root[VID_WINDOW >> 30] = physical(second) | 3;
+	return true;
+}
+#endif
 
 /* ---- the SMMU (WujiSns.c smmuLocked, smmuTakeBack) ---- */
 static uint32_t smmu_read(uint32_t at) {return load32(vi.smmu + at);}
@@ -381,6 +418,12 @@ smmu_locked(void)
 		VLOG("smmu: page tables: status %d: not what was asked for", status);
 		return EIO;
 	}
+#if WUJI_VIDEO
+	if (!window_tables(bits)) {
+		VLOG("smmu: the window's tables are out of its reach");
+		return ENOTSUP;
+	}
+#endif
 	clean_dcache64((addr64_t)vi.tables_pa, VI_TABLE_BYTES, TRUE);
 
 	/* From here on hardware is written. */
@@ -495,9 +538,9 @@ autopsy(void)
 }
 
 static bool
-send(const struct vid_message *m)
+send(const uint32_t *words, uint32_t n)
 {
-	if (!vid_queue_put((volatile uint32_t *)vi.dma, m->w, m->n)) {
+	if (!vid_queue_put((volatile uint32_t *)vi.dma, words, n)) {
 		return false;
 	}
 	write32(vi.io + VID_DOORBELL, 1);
@@ -532,17 +575,17 @@ run(void)
 	}
 	NEXT("SYS_INIT and the version");
 	vid_message_init(&m);
-	if (!send(&m)) {
+	if (!send(m.w, m.n)) {
 		return EIO;
 	}
 	vid_message_version(&m);
-	if (!send(&m)) {
+	if (!send(m.w, m.n)) {
 		return EIO;
 	}
 	memset(&a, 0, sizeof(a));
 	for (unsigned ms = 0; ms < VI_ANSWER_MS && !(a.ready && a.version[0]); ms++) {
 		/* 64 a round: a firmware that never stops talking does not keep us here */
-		for (unsigned k = 0; k < 64 && (n = vid_queue_get((volatile uint32_t *)vi.dma, vi.message, VID_MESSAGE_WORDS)) > 0; k++) {
+		for (unsigned k = 0; k < 64 && (n = vid_queue_get((volatile uint32_t *)vi.dma, VidMessages, vi.message, VID_MESSAGE_WORDS)) > 0; k++) {
 			write32(vi.io + VID_IRQ_CLEAR, 1);
 			if (!vid_message_read(vi.message, (uint32_t)n, &a)) {
 				VLOG("a message of %d words, %#x bytes by its header: not understood", n, vi.message[0]);
@@ -562,23 +605,156 @@ run(void)
 	return 0;
 }
 
+#if WUJI_VIDEO
+/* ---- for the decoder (WujiVideo.h) ----
+ * Why plain leaves and one invalidation of the whole ASID, not ArmSmmu4KLive: that wants every master quiet while it changes a mapping
+ * and walks the whole graph each time, and the core is at work when its input buffers are replaced. Here the upper tables never change,
+ * a leaf goes from nothing to a page without an invalidation (an SMMU does not keep what faulted), and back with one. */
+void
+wuji_video_flush(const struct wuji_video_buffer *b, uint32_t offset, uint32_t bytes)
+{
+	FlushPoC_DcacheRegion((vm_offset_t)b->cpu + offset, bytes);     /* ends in a dsb sy */
+}
+
+void
+wuji_video_lost(void)
+{
+	vi.stuck = true;
+}
+
+bool
+wuji_video_is_lost(void)
+{
+	return vi.stuck;
+}
+
+int
+wuji_video_allocate(uint32_t bytes, uint32_t kind, struct wuji_video_buffer **out)
+{
+	vm_offset_t va = 0;
+	unsigned n = 0;
+
+	*out = NULL;
+	if (!bytes || bytes > VID_WINDOW_BYTES / 2) {
+		return EINVAL;
+	}
+	bytes = (bytes + (uint32_t)PAGE_MASK) & ~(uint32_t)PAGE_MASK;
+	while (n < VID_BUFFERS && vi.span[n].bytes) {
+		n++;
+	}
+	const uint32_t iova = n < VID_BUFFERS ? vid_window_find(vi.span, bytes) : 0;
+	/* Wired memory waits for pages: only while the system can find twice as many without paging out the working ones. */
+	if (!iova || bytes / PAGE_SIZE * 2 > (uint64_t)vm_page_free_count + vm_page_inactive_count ||
+	    kmem_alloc(kernel_map, &va, bytes, KMA_DATA | KMA_ZERO, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
+		VLOG("no memory for %u bytes (address %#x, %u free pages)", bytes, iova, vm_page_free_count);
+		return ENOMEM;
+	}
+	uint64_t *leaves = (uint64_t *)vi.window + (iova - VID_WINDOW) / 4096;
+	for (uint32_t at = 0; at < bytes; at += PAGE_SIZE) {
+		if ((physical(va + at) + PAGE_MASK) >> vi.reach) {
+			VLOG("memory out of the SMMU's reach");
+			kmem_free(kernel_map, va, bytes);
+			return ENOMEM;
+		}
+	}
+	FlushPoC_DcacheRegion(va, bytes);
+	for (uint32_t at = 0; at < bytes; at += 4096) {
+		leaves[at / 4096] = physical(va + at) | vi.leaf;
+	}
+	FlushPoC_DcacheRegion((vm_offset_t)leaves, bytes / 4096 * 8);
+	vi.span[n] = (struct vid_span){iova, bytes};
+	vi.buffer[n] = (struct wuji_video_buffer){(uint8_t *)va, iova, bytes, kind};
+	*out = &vi.buffer[n];
+	return 0;
+}
+
+void
+wuji_video_release(struct wuji_video_buffer *b)
+{
+	const unsigned n = (unsigned)(b - vi.buffer);
+	uint64_t *leaves = (uint64_t *)vi.window + (b->iova - VID_WINDOW) / 4096;
+	ArmSmmu4KProgramResult result = {0};
+
+	if (vi.stuck) {
+		return;
+	}
+	memset(leaves, 0, b->bytes / 4096 * 8);
+	FlushPoC_DcacheRegion((vm_offset_t)leaves, b->bytes / 4096 * 8);
+	if (ArmSmmu4KSyncContextTlb(&kIo, vi.context, vi.asid, 0, 1000, &result) != ArmSmmu4KSuccess) {
+		VLOG("smmu: the TLB does not let go of %#x: its memory stays", b->iova);
+		wuji_video_lost();
+		return;
+	}
+	kmem_free(kernel_map, (vm_offset_t)b->cpu, b->bytes);
+	vi.span[n].bytes = 0;
+}
+
+int
+wuji_video_send(const void *message, uint32_t bytes)
+{
+	return !(bytes & 3) && send(message, bytes / 4) ? 0 : EIO;
+}
+
+int
+wuji_video_receive(bool log, const uint32_t **words)
+{
+	const int n = vid_queue_get((volatile uint32_t *)vi.dma, log ? VidDebug : VidMessages, vi.message, VID_MESSAGE_WORDS);
+	if (n > 0 && !log) {
+		write32(vi.io + VID_IRQ_CLEAR, 1);
+	}
+	*words = vi.message;
+	return n;
+}
+
+bool
+wuji_video_faulted(void)
+{
+	uint64_t far = 0;
+	const uint32_t fsr = smmu_read(vi.context + 0x58);
+	if (!(fsr & VID_FAULTS) || vi.faulted) {
+		return vi.faulted;
+	}
+	vi.faulted = true;
+	(void)io_read64(0, vi.context + 0x60, &far);
+	VLOG("SMMU FAULT: fsr %#x (2 nothing mapped, 8 not allowed) at %#llx, fsynr0 %#x (0x10 a write)", fsr, far,
+	    smmu_read(vi.context + 0x68));
+	for (unsigned i = 0; i < VID_BUFFERS; i++) {
+		if (vi.span[i].bytes && far + VID_WINDOW_GAP >= vi.span[i].iova && far < (uint64_t)vi.span[i].iova + vi.span[i].bytes + VID_WINDOW_GAP) {
+			VLOG("  %lld bytes into the buffer at %#x, kind %u, %u bytes", (long long)(far - vi.span[i].iova), vi.span[i].iova,
+			    vi.buffer[i].kind, vi.span[i].bytes);
+		}
+	}
+	return true;
+}
+
+void
+wuji_video_autopsy(void)
+{
+	/* bit 3 of the wrapper's interrupt status: the firmware's watchdog bit */
+	VLOG("wrapper interrupts %#x", load32(vi.io + 0xb000c));
+	autopsy();
+}
+
+/* =3x: one clip, or all of them up to the first that fails. */
+static int
+decode(int value)
+{
+	int err = 0;
+	for (unsigned clip = 1; clip <= 3 && !err; clip++) {
+		if (value == 3 || value == 30 + (int)clip) {
+			err = wuji_video_decode(clip);
+		}
+	}
+	return err;
+}
+#endif
+
 /* ---- the steps ---- */
 static int
-vote(const char *name, bool bus)
+vote(const char *name)
 {
-	QcomRpmhResource r = {0};
-	int err = wuji_rpmh_find(name, &r);
-	uint32_t value = 1u << 30 | 1u << 29 | VI_BCM_MAX << 14 | VI_BCM_MAX;
-	if (!err && WUJI_RPMH_SLAVE(r.address) != (bus ? WUJI_RPMH_BCM : WUJI_RPMH_ARC)) {
-		err = EINVAL;
-	}
-	if (!err && !bus && r.level_count < 2) {
-		err = EINVAL;
-	}
-	if (!err) {
-		err = bus ? wuji_rpmh_write(&r.address, &value, 1, NULL) : wuji_rpmh_arc(name, r.levels[r.level_count - 1], &value);
-	}
-	VLOG("vote %s %#x: %#x, the highest there is (the present vote cannot be read; stays until the reboot) -> %d", name, r.address, value, err);
+	const int err = wuji_rpmh_vote(RpmhVideo, name, UINT32_MAX);
+	VLOG("vote %s: the highest there is (the boot loader's cannot be read; stays until the reboot) -> %d", name, err);
 	return err;
 }
 
@@ -609,10 +785,10 @@ up(enum step step)
 		return out[0] == 0 && out[1] == 1 ? 0 : err == ETIMEDOUT ? err : ENOTSUP;
 	case StVotes:
 		NEXT("votes for mxc.lvl, mmcx.lvl, MM1");
-		if ((err = vote(kMxc, false)) || (err = vote(kMmcx, false))) {
+		if ((err = vote(kMxc)) || (err = vote(kMmcx))) {
 			return err;
 		}
-		return vote(kMm1, true);
+		return vote(kMm1);
 	case StController:
 		vi.clocks = false;
 		if ((err = SEQUENCE(vid_bus))) {
@@ -755,22 +931,32 @@ start(void)
 static int
 video(int value)
 {
-	if (value != 1 && value != 2) {
+	const bool clip = value == 3 || (value >= 31 && value <= 33);
+	if (value != 1 && value != 2 && !clip) {
 		return EINVAL;
 	}
+#if !WUJI_VIDEO
+	if (clip) {
+		return ENOTSUP;
+	}
+#endif
 	lck_mtx_lock(&vi_lock);
-	int err = vi.busy ? EBUSY : vi.stuck ? EPERM : vi.on == (value == 1) ? EALREADY : 0;
+	int err = vi.busy ? EBUSY : vi.stuck ? EPERM : clip ? (vi.on ? 0 : ENXIO) : vi.on == (value == 1) ? EALREADY : 0;
 	vi.busy |= !err;
 	lck_mtx_unlock(&vi_lock);
 	if (err) {
 		return err;
 	}
 	if (value == 1) {
-		vi_runs++;
+		wuji_video_runs++;
 	}
-	VLOG("BEGIN %d (run %u)", value, vi_runs);
+	VLOG("BEGIN %d (run %u)", value, wuji_video_runs);
 	if (value == 1) {
 		err = start();
+#if WUJI_VIDEO
+	} else if (clip) {
+		err = decode(value);
+#endif
 	} else {
 		vi.on = false;
 		err = take_down(Steps);
