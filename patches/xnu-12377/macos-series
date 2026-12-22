@@ -5,7 +5,7 @@
 #   0079  the profile has its own zone budget (macos-4k-zone-va-budget); macos-0079 lowers it for 12 GiB of RAM
 #   0080  the profile checks shared cache pages in parallel (cshash-native4k-parallel)
 #   0081  the iPadOS block tables; macos-0081 has the tables of the macOS files
-arm64-sleep-hook.patch
+#   arm64-sleep-hook  the hook that is defined but never called; macos-0094 defines and calls it, after the patches it builds on
 0001-wuji-fbcon-console.patch
 0002-wuji-dt-interrupt-null-guards.patch
 0003-wuji-smp-oryon-aff2.patch
@@ -88,3 +88,8 @@ macos-0087-wuji-pager-peek-interrupted.patch
 macos-0088-wuji-early-panic-to-log-ring.patch
 macos-0089-wuji-necp-signing-identifier.patch
 macos-0090-wuji-awdl-wifip2pd.patch
+macos-0094-sheng-platform-sleep.patch
+macos-0095-wuji-sleep-permit.patch
+macos-0096-wuji-ufs-sleep.patch
+macos-0097-wuji-psci-sleep-query.patch
+macos-0098-wuji-governor-after-sleep.patch

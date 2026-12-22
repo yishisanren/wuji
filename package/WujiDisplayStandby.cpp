@@ -37,6 +37,7 @@
 #include <kern/clock.h>
 #include <kern/sched_prim.h>
 #include <mach/mach_time.h>
+#include <sys/errno.h>
 #include <pexpert/pexpert.h>
 #include <libkern/libkern.h>
 #include "WujiLog.h"
@@ -50,6 +51,7 @@ uint32_t wuji_backlight_wake_level(void);
 uint32_t wuji_backlight_dsi0_read(uint32_t reg);
 extern volatile int32_t native_backlight_stats[16];
 bool wuji_dpu_refresh(bool on);   // WujiDpu.c
+bool wuji_dpu_busy(void);         // WujiDpuPresent.cpp
 void wuji_cam_stream_dark(bool dark);   // WujiCameraStream.c
 void sheng_wifi_wake(void);       // WujiWifiProbe.cpp: its thread looks at wuji_wifi_save now
 // kern.wuji_idle: what stops when nothing needs it. 1: the DPU's transfers while the panel sleeps, 2: the Wi-Fi receiver between beacons
@@ -177,6 +179,7 @@ struct StandbyState {
     volatile uint32_t waitNeeded;   // sheng's gStandbyWaitNeeded: the present path must wait for the panel
     uint32_t lastBlank;             // native_legacy_swapstat[8] at the last notify
     uint32_t hints;                 // wuji_display_standby_hint: 1 frame without layers, 2 backlight 0
+    volatile bool held;             // wuji_display_sleep: a late frame does not wake the panel
     Audit audit;
     Audit cachedRow;
 };
@@ -440,9 +443,13 @@ void standbyWaitAwakeSlow(StandbyState *st) {
         __atomic_store_n(&st->waitNeeded, 0u, __ATOMIC_RELEASE);
         return;
     }
+    // The caller is the display's work loop, which the system's own power change needs: it is not kept waiting, its frame goes to a dark
+    // panel and the one after the wake shows.
+    if (__atomic_load_n(&st->held, __ATOMIC_ACQUIRE)) return;
     const uint64_t deadline = deadlineIn(kWaitAwakeMs);
     bool timedOut = false;
     IOLockLock(st->lock);
+    if (st->held) {IOLockUnlock(st->lock); return;}
     ++st->audit.wait_slow;
     st->wantOff = false;
     st->inSystemSleep = false;
@@ -683,4 +690,53 @@ extern "C" unsigned sheng_display_standby_diag_row(unsigned index, char *row, un
         return 0u;
     }
     return (unsigned)n >= size ? size - 1u : (unsigned)n;
+}
+
+// ---- the whole machine's sleep (WujiSleep.cpp) ----
+// Panel off, and no flip under way for 60 ms. limit: a panel that is just waking takes about 500 ms, then 130 ms to go off.
+// 0; ENXIO: no panel sleep on this boot or it has failed; ETIMEDOUT. wuji_display_wake undoes it, after an error too.
+extern "C" int wuji_display_sleep(uint32_t limit) {
+    StandbyState *st = __atomic_load_n(&gState, __ATOMIC_ACQUIRE);
+    if (!st || !st->lock || !st->workerStarted) return ENXIO;
+    const uint64_t deadline = deadlineIn(limit);
+    IOLockLock(st->lock);
+    if (st->mode < SHENG_DISP_MODE_SOFT) {IOLockUnlock(st->lock); return ENXIO;}
+    st->held = true;
+    st->inSystemSleep = true;
+    thread_wakeup(reinterpret_cast<event_t>(&st->workEvent));
+    while (st->state != SHENG_DISP_STATE_ASLEEP && st->state != SHENG_DISP_STATE_FAULTED && mach_absolute_time() < deadline) {
+        assert_wait_deadline(reinterpret_cast<event_t>(&st->awakeEvent), THREAD_UNINT, deadline);
+        IOLockUnlock(st->lock);
+        thread_block(THREAD_CONTINUE_NULL);
+        IOLockLock(st->lock);
+    }
+    const uint32_t state = st->state;
+    IOLockUnlock(st->lock);
+    if (state != SHENG_DISP_STATE_ASLEEP) return state == SHENG_DISP_STATE_FAULTED ? ENXIO : ETIMEDOUT;
+    uint32_t seen = __atomic_load_n(&gFrames, __ATOMIC_SEQ_CST);
+    for (unsigned quiet = 0; quiet < 6;) {
+        if (mach_absolute_time() >= deadline) return ETIMEDOUT;
+        IOSleep(10);
+        const uint32_t now = __atomic_load_n(&gFrames, __ATOMIC_SEQ_CST);
+        quiet = now == seen && !wuji_dpu_busy() ? quiet + 1 : 0;
+        seen = now;
+    }
+    return 0;
+}
+
+// Panel on again, whatever macOS asked for before the sleep. Does not wait.
+extern "C" void wuji_display_wake(void) {
+    StandbyState *st = __atomic_load_n(&gState, __ATOMIC_ACQUIRE);
+    if (!st || !st->lock || !st->workerStarted) return;
+    IOLockLock(st->lock);
+    st->inSystemSleep = false;
+    st->wantOff = false;
+    st->offRequestedAt = 0;
+    st->held = false;
+    thread_wakeup(reinterpret_cast<event_t>(&st->workEvent));
+    IOLockUnlock(st->lock);
+}
+extern "C" bool wuji_display_awake(void) {
+    StandbyState *st = __atomic_load_n(&gState, __ATOMIC_ACQUIRE);
+    return st && __atomic_load_n(&st->state, __ATOMIC_ACQUIRE) == SHENG_DISP_STATE_AWAKE;
 }

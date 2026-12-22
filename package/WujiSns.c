@@ -119,6 +119,7 @@ struct sns {
     uint32_t logged[WSN_NOTES];
     uint64_t file_at, listen_at, lookup_at, fault_at;
     uint32_t lookups, recoveries;
+    volatile uint32_t asleep;                                    /* 1 asked to stop, 2 stopped, 0 on */
     WsnFresh fresh;
     /* SMMU */
     vm_offset_t dma, tables, smmu;
@@ -794,6 +795,11 @@ static void report(void)
 static void sensors(uint64_t now)
 {
     struct sns *l = gL;
+    const uint32_t asleep = __atomic_load_n(&l->asleep, __ATOMIC_ACQUIRE);
+    if (asleep) {                                                /* attached stays: the messages under way are still taken */
+        if (asleep == 1 && !wuji_sensors_quiet()) (void)__atomic_compare_exchange_n(&l->asleep, &(uint32_t){1}, 2u, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+        return;
+    }
     /* the DSP asks for hundreds of files in a row; quiet for a while means done. Without any request for 10 s: ask anyway. */
     const int quiet = l->listening && (l->next_calls ? now - l->file_at >= QuietMs : now - l->listen_at >= 10000);
     if (!l->attached) {
@@ -887,4 +893,30 @@ int wuji_sns_command(int c)
     __atomic_store_n(&gL->command, (uint32_t)c, __ATOMIC_RELEASE);
     wakeThread();
     return 0;
+}
+
+/* ==== the machine's sleep ==== */
+int wuji_sns_sleep(uint32_t limit_ms)
+{
+    struct sns *l = gL;
+    if (!l || l->dead) return 0;
+    __atomic_store_n(&l->asleep, 1u, __ATOMIC_RELEASE);
+    wakeThread();
+    int32_t seen = wuji_sensors_accel[3];
+    for (uint32_t ms = 0, quiet = 0; ms < limit_ms; ms += 20) {
+        IOSleep(20);
+        if (l->dead) return 0;
+        const int32_t now = wuji_sensors_accel[3];
+        quiet = __atomic_load_n(&l->asleep, __ATOMIC_ACQUIRE) == 2 && now == seen ? quiet + 20 : 0;
+        seen = now;
+        if (quiet >= 300) return 0;
+    }
+    return ETIMEDOUT;
+}
+void wuji_sns_wake(void)
+{
+    struct sns *l = gL;
+    if (!l || l->dead || !__atomic_exchange_n(&l->asleep, 0u, __ATOMIC_ACQ_REL)) return;
+    /* command 1 at a later step only detaches: sensors() attaches again and asks for the SUIDs */
+    if (l->attached) (void)wuji_sns_command(1);
 }

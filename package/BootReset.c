@@ -161,6 +161,20 @@ static uint64_t wdt_frequency(void) {
   return f ? f : 19200000;
 }
 static uint64_t guards[BR_GUARDS];
+// One ping, its answer kept: 0 once the hypervisor has taken it. A count alone would not tell a ping that was refused.
+static uint64_t wdt_taken_at;
+static int32_t wdt_ping(void) {
+  const int32_t rc = (int32_t)smc2(BR_WDT_PING, 0, 0, NULL);
+  boot_reset_wdt_stats[3] = boot_reset_wdt_stats[3] + 1;
+  if (!rc) __atomic_store_n(&wdt_taken_at, watchdog_ticks(), __ATOMIC_RELEASE);
+  return rc;
+}
+// The watchdog is ours, its thread pings, and the hypervisor has taken a ping within the last S seconds.
+int boot_reset_watchdog_alive(uint32_t s) {
+  const uint64_t at = __atomic_load_n(&wdt_taken_at, __ATOMIC_ACQUIRE);
+  return __atomic_load_n(&wdt_pinging, __ATOMIC_ACQUIRE) && !__atomic_load_n(&wdt_stopped, __ATOMIC_ACQUIRE) && !boot_reset_wdt_stats[2] &&
+         at && watchdog_ticks() - at <= s * wdt_frequency();
+}
 // Arms one of the guards for so many seconds from now, 0 disarms it; the other guards stay as they are. Any context. The reset comes at most
 // 15 s after the guard has run out (the thread below looks every 10 s, then asks for an orderly one), 40 s if only the watchdog is left.
 int boot_reset_guard(unsigned which, uint32_t seconds) {
@@ -182,23 +196,21 @@ static void wdt_thread(void *arg, wait_result_t wr) {
   __atomic_store_n(&wdt_pinging, 1, __ATOMIC_RELEASE);
   while (!__atomic_load_n(&wdt_stopped, __ATOMIC_ACQUIRE) &&
          (!wdt_deadline || (watchdog_ticks() - start) / f < wdt_deadline)) {
-    smc2(BR_WDT_PING, 0, 0, NULL);
-    boot_reset_wdt_stats[3] = boot_reset_wdt_stats[3] + 1;
+    wdt_ping();
     const unsigned ms = br_guard_sleep_ms(guards, watchdog_ticks(), f);
     if (!ms) {boot_reset_watchdog_stop(); if (&wuji_autoreset_note_reboot) wuji_autoreset_note_reboot(); break;}
     IOSleep(ms);
   }
   __atomic_store_n(&wdt_pinging, 0, __ATOMIC_RELEASE);
 }
-// Platform sleep (ShengSleep.cpp, through ArmCpu's board tick every 10 s): the ping wdt_thread cannot send while the system sleeps, sent
+// Platform sleep (WujiSleep.cpp, through ArmCpu's board tick every 10 s): the ping wdt_thread cannot send while the system sleeps, sent
 // from the boot core with interrupts masked. Nothing unless that thread is pinging (the watchdog taken over, not stopped, its deadline
-// not passed) and no guard has run out.
-void boot_reset_watchdog_ping(void) {
+// not passed) and no guard has run out. 0 taken, 1 a guard has run out, 2 nobody pings any more, else the hypervisor's refusal.
+int boot_reset_watchdog_ping(void) {
   const uint64_t first = br_guard_first(guards);
-  if (first && first <= watchdog_ticks()) return;
-  if (!__atomic_load_n(&wdt_pinging, __ATOMIC_ACQUIRE) || __atomic_load_n(&wdt_stopped, __ATOMIC_ACQUIRE)) return;
-  smc2(BR_WDT_PING, 0, 0, NULL);
-  boot_reset_wdt_stats[3] = boot_reset_wdt_stats[3] + 1;
+  if (first && first <= watchdog_ticks()) return 1;
+  if (!__atomic_load_n(&wdt_pinging, __ATOMIC_ACQUIRE) || __atomic_load_n(&wdt_stopped, __ATOMIC_ACQUIRE)) return 2;
+  return wdt_ping();
 }
 int boot_reset_watchdog(uint32_t deadline, char *text, unsigned cap) {
   uint64_t since = 0;

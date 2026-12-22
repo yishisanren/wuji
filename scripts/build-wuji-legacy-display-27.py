@@ -1048,6 +1048,16 @@ if MACOS:
 # Panel standby (kits/wuji/WujiDisplayStandby.cpp, disp-standby=1/2): GopFramebuffer's display power hooks, as UniXNU-sheng PR #183.
 compile_cpp(ROOT / 'kits/wuji/WujiDisplayStandby.cpp', OUT / 'WujiDisplayStandby.o')
 input_objects.append(OUT / 'WujiDisplayStandby.o')
+# The whole machine's timed sleep (kits/wuji/WujiSleep.cpp, boot-arg wuji-sleep=1), macOS only: it needs xnu patches macos-0094 to 0098. The
+# source refuses a kernel built with hibernation or without CONFIG_SLEEP; the same question to osfmk's flags, where ml_arm_sleep is.
+if MACOS:
+    sleep_config = OUT / 'WujiSleepConfig.c'
+    sleep_config.write_text('#if !CONFIG_SLEEP || HIBERNATION\n#error "the timed sleep needs CONFIG_SLEEP=1 and HIBERNATION=0"\n#endif\n')
+    compile_c(sleep_config, OUT / 'WujiSleepConfig.o')
+    usb_restart = 'int wuji_usb_cdc_restart(void)' in (ROOT / 'kits/wuji/WujiUsbCdc.h').read_text()
+    compile_cpp(ROOT / 'kits/wuji/WujiSleep.cpp', OUT / 'WujiSleep.o', ['-fno-jump-tables', *(['-DWUJI_USB_RESTART=1'] if usb_restart else [])])
+    data_const_strings(OUT / 'WujiSleep.o')
+    input_objects.append(OUT / 'WujiSleep.o')
 archive = OUT / 'libNativeLegacyDisplay.late.a'
 archive.unlink(missing_ok=True)
 run(['xcrun', 'ar', 'rcs', archive, late, OUT / 'original-bindings.o', OUT / 'original-addresses.o',
@@ -1090,7 +1100,8 @@ sources = [
     WIFI / 'tools/source-lock.json', *sorted(WIFI_PATCHES.glob('*.patch')),
 ]
 if MACOS:
-    sources += [ROOT / 'kits/wuji/ShengEthernet.cpp', ROOT / 'kits/wuji/WifiAwdlIoucRing.h',
+    sources += [*(ROOT / f'kits/wuji/{name}' for name in ('WujiSleep.cpp', 'WujiSleep.h', 'WujiSleepCore.h', 'WujiPark.h')),
+                ROOT / 'kits/wuji/ShengEthernet.cpp', ROOT / 'kits/wuji/WifiAwdlIoucRing.h',
                 ROOT / 'kits/wuji/WujiCell.cpp', ROOT / 'kits/wuji/WujiCellNet.h',
                 Path(__file__).resolve().with_name(f'net-ether-{BUILD}.json')]
 (OUT / 'build-report.json').write_text(json.dumps(dict(

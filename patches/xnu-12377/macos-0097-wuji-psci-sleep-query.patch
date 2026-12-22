@@ -1,0 +1,18 @@
+wuji: ask PSCI whether SYSTEM_SUSPEND and AFFINITY_INFO exist (asked, never called)
+
+diff --git a/osfmk/arm/wuji_cpu_idle.c b/osfmk/arm/wuji_cpu_idle.c
+index 30f177e..6a81f8b 100644
+--- a/osfmk/arm/wuji_cpu_idle.c
++++ b/osfmk/arm/wuji_cpu_idle.c
+@@ -144,6 +144,11 @@ pidle_psci_probe(void)
+ 	    "SET_SUSPEND_MODE %d, STAT_RESIDENCY %d\n");
+ 	printf(fmt, version >> 16, version & 0xffff, (uint32_t)suspend,
+ 	    suspend >= 0 && (suspend & 1) ? "yes" : "no", suspend >= 0 && (suspend & 2) ? "yes" : "no", set_mode, residency);
++	/* Asked for whole-system sleep, never called here: 0 or more = there (-1 = not). */
++	const int32_t system_suspend = pidle_psci(0x8400000au, 0xc400000eu);       /* PSCI_FEATURES(SYSTEM_SUSPEND) */
++	const int32_t affinity_info = pidle_psci(0x8400000au, 0xc4000004u);        /* PSCI_FEATURES(AFFINITY_INFO) */
++	PIDLE_FMT(sleep_fmt, "PANDORA IDLE: PSCI SYSTEM_SUSPEND %d, AFFINITY_INFO %d (asked only)\n");
++	printf(sleep_fmt, system_suspend, affinity_info);
+ }
+ 
+ void pandora_idle_start(void);

@@ -582,3 +582,8 @@ extern "C" void wuji_soccp_probe(unsigned mode) {
     if (!gClientLock || kernel_thread_start(soccpThread, nullptr, &thread) != KERN_SUCCESS) {fail(StMapped, -7); return;}
     thread_deallocate(thread);
 }
+
+// The machine woke (WujiSleep.cpp): serve the link once whether or not a doorbell was kept.
+extern "C" void wuji_soccp_look(void) {
+    if (gMode >= 2) wake(kEvGlink | kEvSmp2p | kEvSend);
+}

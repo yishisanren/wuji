@@ -61,6 +61,9 @@ extern "C" {volatile int32_t native_battery_stats[16];}
 // mach_absolute_time of the last refresh cycle that read the capacity and the temperature; 0: none since the channel came up. The words
 // above keep their last values when the channel goes or the firmware stops answering.
 extern "C" {volatile uint64_t native_battery_at;}
+static volatile uint32_t gAskNow;   // wuji_battery_ask
+class WujiBattery;
+static WujiBattery *volatile gBattery;
 // The raw readings behind the values: [0] capacity property (hundredths of a percent), [1] gauge 1 remaining, [2] gauge 1 full, [3] gauge 2
 // remaining, [4] gauge 2 full, [5] temperature property, [6] current property (uA, discharge positive), [7] valid field bits, [8] the field
 // the last timeout skipped (-1 none)
@@ -460,6 +463,7 @@ class WujiBattery : public IOPMPowerSource {
                 self->resetCodec();
             }
         }
+        if (__atomic_exchange_n(&gAskNow, 0u, __ATOMIC_ACQ_REL)) refreshAction(self, self->refresh);
         for (;;) {
             uint8_t data[kMessage];
             uint32_t length = 0;
@@ -495,6 +499,7 @@ class WujiBattery : public IOPMPowerSource {
     }
 
 public:
+    void poke() {inbox->interruptOccurred(nullptr, nullptr, 0);}
     bool startBattery() {
         // wuji: reads only unless asked (pandora's rule); sheng's codec defaults to 900 mA on a computer's port.
         uint32_t ma = 0;
@@ -521,7 +526,8 @@ public:
         __atomic_store_n(&channel, opened, __ATOMIC_RELEASE);
         // The channel may have come up (dspState) before `channel` was set, when inboxAction returned without consuming the event:
         // look again now (channelChanged is still set in that case; otherwise the action only drains the empty ring).
-        inbox->interruptOccurred(nullptr, nullptr, 0);
+        poke();
+        gBattery = this;
         return true;
     }
 };
@@ -553,4 +559,21 @@ extern "C" void wuji_battery_start(void) {
         return;
     }
     battery->release();  // the platform's attachment keeps it
+}
+
+// ---- the whole machine's sleep (WujiSleep.cpp) ----
+// Seconds since the last reading of charge and temperature; -1: none, or no battery service on this boot.
+extern "C" int32_t wuji_battery_age(void) {
+    const uint64_t at = __atomic_load_n(&native_battery_at, __ATOMIC_ACQUIRE), now = mach_absolute_time();
+    uint64_t ns = 0;
+    if (!at) return -1;
+    if (now > at) absolutetime_to_nanoseconds(now - at, &ns);
+    return ns / 1000000000ull > 0x7fffffffull ? 0x7fffffff : (int32_t)(ns / 1000000000ull);
+}
+// A new round of readings now, not at the next minute.
+extern "C" void wuji_battery_ask(void) {
+    WujiBattery *battery = gBattery;
+    if (!battery) return;
+    __atomic_store_n(&gAskNow, 1u, __ATOMIC_RELEASE);
+    battery->poke();
 }

@@ -757,6 +757,12 @@ wuji_mic_idle_ms(uint32_t ms)
 	return mic->step == StIdle ? ms : MIN(ms, mic->step == StRun ? 10u : 2u);
 }
 
+int
+wuji_mic_idle(void)
+{
+	return mic->step == StIdle;
+}
+
 /* ---- the askers' threads ---- */
 
 int

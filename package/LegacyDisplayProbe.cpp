@@ -563,6 +563,7 @@ extern "C" void wuji_backlight_start(void);       // WujiBacklight.cpp
 extern "C" void wuji_battery_start(void);         // WujiBattery.cpp
 extern "C" void wuji_usb_start(void);             // WujiUsb.cpp (wuji-f bit 0x1)
 extern "C" void wuji_usb_xdci_start(void);        // WujiUsbXdci.cpp (wuji-f bit 0x100)
+extern "C" void wuji_sleep_probe(void);              // WujiSleep.cpp
 extern "C" void sheng_display_standby_probe(void);   // WujiDisplayStandby.cpp (disp-standby=1/2), as UniXNU-sheng PR #183
 extern "C" void wuji_wifi_probe(void);            // WujiWifiProbe.cpp (wuji-f 0x2; 0x20000: Ath12kWifi, the official stack)
 extern "C" void wuji_wifi_reserve_early(void);   // WujiWifi.c (wuji-f 0x2|0x20000, not 0x10000: the DMA arena before launchd)
@@ -738,6 +739,9 @@ void native_legacy_display_late_probe(void) {
     wuji_wifi_reserve_early();   // right after the GPU pool, before launchd fragments memory (b7; sheng reserves at storage start)
     wuji_adreno_publish();
     sheng_display_standby_probe();   // after the backlight (its DSI0 FIFO); sheng PR #183 order: after the DPU, before HID input
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+    wuji_sleep_probe();   // kern.wuji_sleep, with wuji-sleep=1; after everything it stops and starts
+#endif
     native_hid_input_probe();
     IOService *display=pendingLegacyDisplay;if(!display){native_legacy_display_checkpoint();return;}pendingLegacyDisplay=nullptr;
     native_legacy_surface_status=OSKextLoadKextWithIdentifier("com.apple.iokit.IOSurface");

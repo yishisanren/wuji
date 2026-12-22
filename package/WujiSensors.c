@@ -203,6 +203,15 @@ void wuji_sensors_lookup(void)
             (void)sendMessage(message, wsn_build_suid_lookup(message, sizeof message, nextTransaction(), kKinds[k].type));
 }
 int wuji_sensors_streaming(void) {return gS.streaming[kAccel];}
+int wuji_sensors_quiet(void)
+{
+    uint8_t message[128];
+    int bad = 0;
+    for (unsigned k = 0; k < kSensors; ++k)
+        if (gS.streaming[k])
+            bad |= sendMessage(message, wsn_build_request(message, sizeof message, nextTransaction(), &gS.suid[k], WSN_MSGID_CLIENT_DISABLE, 0, 0));
+    return bad;
+}
 int32_t wuji_sensors_degrees(void) {return wsn_orientation_degrees(wuji_sensors_orientation);}
 void wuji_sensors_set_axes(uint32_t axes)
 {

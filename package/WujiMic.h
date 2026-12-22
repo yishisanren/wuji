@@ -32,6 +32,8 @@ void wuji_mic_turn(int want, uint32_t gen, int quiet, int gone);
 int wuji_mic_answer(const WarAnswer *a);
 /* How long an idle audio thread may sleep, given what it would sleep without us. */
 uint32_t wuji_mic_idle_ms(uint32_t ms);
+/* No recording, nor one that starts or ends. */
+int wuji_mic_idle(void);
 
 /* ---- WujiAudio.cpp ---- */
 /* One packet to the DSP now: 1 sent, 0 no room yet, -1 the channel is down. */

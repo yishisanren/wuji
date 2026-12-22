@@ -39,6 +39,7 @@ extern "C" bool wuji_display_dark(void);   // WujiDisplayStandby.cpp
 #endif
 extern "C" {
 #include "WujiTouchCore.h"
+#include "WujiPark.h"
 }
 
 extern "C" {
@@ -727,13 +728,35 @@ void thpFrame(const uint8_t *d, unsigned rows, unsigned cols) {
 // one index, the panel not scanning) every reported finger stayed down in backboardd. touchLoop lifts them all after 250 ms without a
 // new frame (120 Hz while touched: 30 frames), and only after 32 looks at the line, so a loop that was not scheduled for a while
 // reads the waiting frame first.
+void liftAll() {
+    if (gCore) for (unsigned s = 0; s < NVT_SLOTS; s++) gCore->slots[s].active = 0;
+    report(0, nullptr, nullptr);
+}
 void liftStalled() {
     static unsigned logs;
     if (logs++ < 20)
         WUJI_LOG("wuji touch: no new frame for 250 ms with contacts %#x down: lifted (%d bad frames, SPI dead %d)\n", gActive,
                  wuji_touch_frames[1], gDead ? 1 : 0);
-    if (gCore) for (unsigned s = 0; s < NVT_SLOTS; s++) gCore->slots[s].active = 0;
-    report(0, nullptr, nullptr);
+    liftAll();
+}
+// ---- the whole machine's sleep (WujiSleep.cpp) ----
+struct wuji_park gPark;
+volatile int32_t gWoke;   // since the last wake: 0 no frame yet, 1 the first came by itself, 2 after a reset, -1 none
+bool detected() {
+    static const uint8_t aa[5] __attribute__((section("__DATA_CONST,__const"))) = {0xaa, 0xaa, 0xaa, 0xaa, 0xaa};
+    for (unsigned n = 0; n < 3; n++) {
+        uint8_t back[5] = {};
+        if (!gdixWrite(0x10000, aa, 5) && !gdixRead(0x10000, back, 5) && !memcmp(back, aa, 5)) return true;
+        IOSleep(5);
+    }
+    return false;
+}
+// No frame 1.5 s after the wake: the GPII from its start, the controller's reset pulse and the detect handshake, as step2 did at boot.
+void touchRevive() {
+    const int err = gpiInit();
+    gDead = err != 0;
+    wr(gPin[4], 4, 0u); IOSleep(10); wr(gPin[4], 4, 2u); IOSleep(105);
+    WUJI_LOG("wuji touch: no frame after the wake: GPII %d, reset, controller %s\n", err, !err && detected() ? "answers" : "silent");
 }
 // The running loop: a frame whenever the IRQ line is low; while touched every frame, otherwise at most 60 a second (apfs-45 read every frame the panel made, about 120 a
 // second, each 3402 bytes with the CPU spinning on the DMA: the tablet ran hot); the grid's range every 2 s.
@@ -754,7 +777,14 @@ void touchLoop() {
     uint64_t lastTouch = 0, recent; nanoseconds_to_absolutetime(150ull * 1000 * 1000, &recent);
     uint64_t lastNew = mach_absolute_time(), stall; nanoseconds_to_absolutetime(250ull * 1000 * 1000, &stall);
     unsigned looks = 0, lastIndex = 0x10000u;
-    for (;;) {
+    uint64_t firstFrame; nanoseconds_to_absolutetime(1500ull * 1000 * 1000, &firstFrame);
+    for (int waking = 0;;) {
+        if (__atomic_load_n(&gPark.want, __ATOMIC_ACQUIRE) && gActive) liftAll();
+        if (wuji_park_point(&gPark)) {looks = 0; lastIndex = 0x10000u; lastNew = lastTouch = mach_absolute_time(); waking = 1;}
+        if (waking && mach_absolute_time() - lastNew > firstFrame) {
+            if (waking == 1) {touchRevive(); waking = 2; lastNew = mach_absolute_time();}
+            else {waking = 0; gWoke = -1;}
+        }
         if (looks < 1000) looks++;
         if (gActive && looks >= 32 && mach_absolute_time() - lastNew > stall) liftStalled();
         // wuji: while a finger is down (or was within 150 ms) the IRQ line is looked at every millisecond, not every 4: the panel makes
@@ -769,6 +799,7 @@ void touchLoop() {
         if (got) {wuji_touch_frames[1] = wuji_touch_frames[1] + 1; IOSleep(got == -5 ? 1 : 8); continue;}
         lastIndex = (unsigned)(frame[1] | frame[2] << 8);
         looks = 0; lastNew = mach_absolute_time();
+        if (waking) {gWoke = waking; waking = 0;}
         wuji_touch_frames[0] = wuji_touch_frames[0] + 1;
         for (unsigned o = 16, k = 0; o + 4 <= n && k < frame[10]; k++) {
             const unsigned plen = frame[o] | frame[o + 1] << 8, ptype = frame[o + 2] | frame[o + 3] << 8;
@@ -945,3 +976,7 @@ extern "C" void wuji_touch_probe(void) {
     thread_t thread = nullptr;
     if (kernel_thread_start(touchThread, nullptr, &thread) == KERN_SUCCESS) thread_deallocate(thread);
 }
+// The machine's sleep: fingers lifted and the loop stopped between two transfers; then on again, with a look whether frames come.
+extern "C" int wuji_touch_sleep(uint32_t limit) {return wuji_park_ask(&gPark, limit);}
+extern "C" void wuji_touch_wake(void) {gWoke = 0; wuji_park_go(&gPark);}
+extern "C" int wuji_touch_woke(void) {return __atomic_load_n(&gPark.alive, __ATOMIC_ACQUIRE) ? gWoke : 1;}

@@ -1,0 +1,26 @@
+wuji: the CPU governor drops the window a system sleep happened in
+
+diff --git a/bsd/dev/wuji_cpu.c b/bsd/dev/wuji_cpu.c
+index 7044794..d3d87aa 100644
+--- a/bsd/dev/wuji_cpu.c
++++ b/bsd/dev/wuji_cpu.c
+@@ -798,6 +798,9 @@ cpu_activity_start(void)
+ 	}
+ }
+ 
++/* The machine slept (the board's WujiSleep.cpp): the window it happened in says nothing about the load. */
++volatile uint32_t wuji_cpu_slept;
++
+ static void
+ cpu_governor(void)
+ {
+@@ -864,6 +867,9 @@ cpu_governor(void)
+ 			busy_pm[c] = span ? (uint32_t)(di >= span ? 0 : 1000 - di * 1000 / span) : 0;
+ 			cpu_busy_sum[c] += busy_pm[c];
+ 		}
++		if (__atomic_exchange_n(&wuji_cpu_slept, 0, __ATOMIC_RELAXED)) {
++			continue;
++		}
+ 		if (round % 6 == 0) {
+ 			cpu_thermal();   /* 0213: every ~100 ms */
+ 		}

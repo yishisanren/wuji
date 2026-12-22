@@ -57,7 +57,7 @@ struct Slot {
 // [7] fence timeouts, [8] surfaces mapped, [9] surfaces let go, [10] back to the panel after a prepare without an offer.
 struct State {
     IOLock *lock;
-    bool on, pending;
+    bool on, pending, presenting;
     Frame frame;
     uint64_t prepareSeq, offeredSeq, restoredSeq, prepareAt;
     uint64_t *pages;
@@ -188,10 +188,12 @@ void worker(void *, wait_result_t) {
         if (g.pending) {
             const Frame f = g.frame;
             g.pending = false;
+            g.presenting = true;
             IOLockUnlock(g.lock);
             present(f);
             f.memory->release();
             IOLockLock(g.lock);
+            g.presenting = false;
             continue;
         }
         if (g.prepareSeq != g.offeredSeq && g.prepareSeq != g.restoredSeq) {
@@ -284,4 +286,13 @@ extern "C" bool wuji_dpu_offer(IOService *presenter, void *display, IOMemoryDesc
     }
     IOLockUnlock(g.lock);
     return taken;
+}
+
+// A frame is taken and not on the screen yet (the whole machine's sleep waits for it).
+extern "C" bool wuji_dpu_busy(void) {
+    if (!__atomic_load_n(&g.on, __ATOMIC_ACQUIRE)) return false;
+    IOLockLock(g.lock);
+    const bool busy = g.pending || g.presenting;
+    IOLockUnlock(g.lock);
+    return busy;
 }
