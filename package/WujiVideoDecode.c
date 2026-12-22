@@ -75,7 +75,6 @@ static struct {
 	uint32_t answers, fw_errors, fw_rest;
 	struct {uint32_t id, type, port, what;} sent[VD_SENT];
 } t;
-static uint32_t session_id;
 
 /* ---- names for the log ---- */
 struct name {
@@ -101,8 +100,8 @@ static const struct name kNames[] VD_CONST = {
 	{HFI_INFO_BUFFER_OVERFLOW, "buffer overflow"}, {HFI_INFO_HFI_FLAG_DRAIN_LAST, "last of the drain"},
 	{HFI_INFO_HFI_FLAG_PSC_LAST, "last before the change"}, {0, "?"},
 };
-static const char *
-name(uint32_t id)
+const char *
+wuji_video_name(uint32_t id)
 {
 	const struct name *n = kNames;
 	while (n->id && n->id != id) {
@@ -140,7 +139,7 @@ op_send(__unused void *context, const void *message, uint32_t size)
 	t.sent[slot].what = p->size > sizeof(*p) ? p->payload[0] : 0;
 	if (wuji_video_is_lost() || wuji_video_send(message, size)) {
 		if (!wuji_video_is_lost()) {
-			VLOG("the command queue takes nothing more: %s", name(p->type));
+			VLOG("the command queue takes nothing more: %s", wuji_video_name(p->type));
 			wuji_video_lost();
 		}
 		return -EIO;
@@ -177,7 +176,7 @@ op_wait(__unused void *context, struct qcom_iris_session *s, unsigned millisecon
 			break;
 		}
 		if (now_ns() >= until) {
-			VLOG("NO ANSWER to %s in %u ms", t.closing ? name(HFI_CMD_CLOSE) : name(HFI_CMD_STOP), milliseconds);
+			VLOG("NO ANSWER to %s in %u ms", t.closing ? wuji_video_name(HFI_CMD_CLOSE) : wuji_video_name(HFI_CMD_STOP), milliseconds);
 			if (t.closing) {
 				wuji_video_autopsy();
 				wuji_video_lost();
@@ -236,7 +235,7 @@ op_settings_change(__unused void *context, __unused struct qcom_iris_session *s,
 static void
 op_failed(__unused void *context, __unused struct qcom_iris_session *s, uint32_t error)
 {
-	VLOG("SESSION FAILED: %#x %s", error, name(error));
+	VLOG("SESSION FAILED: %#x %s", error, wuji_video_name(error));
 	failed(EIO);
 }
 
@@ -245,6 +244,19 @@ static const struct qcom_iris_session_ops kOps VD_CONST = {
 };
 
 /* ---- what the firmware says ---- */
+void
+wuji_video_fw_text(const uint32_t *w, int n, char *text, uint32_t size)
+{
+	const char *from = (const char *)(w + 4);
+	uint32_t to = 0;
+	for (uint32_t i = 0; n > 4 && i < 4 * ((uint32_t)n - 4) && to < size - 1; i++) {
+		if (from[i] >= ' ' && from[i] < 0x7f) {
+			text[to++] = from[i];
+		}
+	}
+	text[to] = 0;
+}
+
 static void
 firmware_log(void)
 {
@@ -260,14 +272,7 @@ firmware_log(void)
 			continue;
 		}
 		static char text[200];
-		const char *from = (const char *)(w + 4);
-		uint32_t to = 0;
-		for (uint32_t i = 0; i < 4 * ((uint32_t)n - 4) && to < sizeof(text) - 1; i++) {
-			if (from[i] >= ' ' && from[i] < 0x7f) {
-				text[to++] = from[i];
-			}
-		}
-		text[to] = 0;
+		wuji_video_fw_text(w, n, text, sizeof(text));
 		VLOG("fw %#x: %s", w[1], text);
 	}
 }
@@ -286,12 +291,12 @@ answer(const struct qcom_iris_hfi_packet *p)
 		return;
 	}
 	if (!error || drained) {
-		VLOG("answer: %s port %u flags %#x", name(p->type), p->port, p->flags);
+		VLOG("answer: %s port %u flags %#x", wuji_video_name(p->type), p->port, p->flags);
 	} else if (t.sent[slot].id == p->packet_id && t.sent[slot].type) {
-		VLOG("FIRMWARE REPORTS %#x %s, port %u flags %#x, packet %u: %s (%#x) port %u, first word %#x", p->type, name(p->type), p->port,
-		    p->flags, p->packet_id, name(t.sent[slot].type), t.sent[slot].type, t.sent[slot].port, t.sent[slot].what);
+		VLOG("FIRMWARE REPORTS %#x %s, port %u flags %#x, packet %u: %s (%#x) port %u, first word %#x", p->type, wuji_video_name(p->type), p->port,
+		    p->flags, p->packet_id, wuji_video_name(t.sent[slot].type), t.sent[slot].type, t.sent[slot].port, t.sent[slot].what);
 	} else {
-		VLOG("FIRMWARE REPORTS %#x %s, port %u flags %#x, packet %u", p->type, name(p->type), p->port, p->flags, p->packet_id);
+		VLOG("FIRMWARE REPORTS %#x %s, port %u flags %#x, packet %u", p->type, wuji_video_name(p->type), p->port, p->flags, p->packet_id);
 	}
 }
 
@@ -480,7 +485,7 @@ start(void)
 		.max_mbpf = 8192 * 4352 / 256};
 	int r;
 
-	NEXT("debug and power properties, session %u: OPEN", session_id);
+	NEXT("debug and power properties, session %u: OPEN", t.s.session_id);
 	if ((r = system_properties()) || (r = qcom_iris_session_open(&t.s)) ||
 	    /* pictures out as decoded, as VideoToolbox will want them (Linux iris 0293); the comparison takes either order */
 	    (r = qcom_iris_session_set_cap(&t.s, QcomIrisCapOutputOrder, 1)) || (r = qcom_iris_decoder_set_format(&t.s, c->width, c->height)) ||
@@ -690,7 +695,7 @@ wuji_video_decode(unsigned number)
 		return EINVAL;
 	}
 	const uint64_t begin = now_ns();
-	qcom_iris_session_init(&t.s, &kOps, &t.header_id, &t.packet_id, ++session_id, false, t.c.codec, VD_PIPES);
+	qcom_iris_session_init(&t.s, &kOps, &t.header_id, &t.packet_id, wuji_video_session_id(), false, t.c.codec, VD_PIPES);
 	r = start();
 	if (!r) {
 		r = decode();

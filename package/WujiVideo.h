@@ -1,32 +1,63 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
-/* What the video core's platform (WujiVideo.c) gives the decoder on top of it (WujiVideoDecode.c), built with WUJI_VIDEO=1 only.
+/* What the video core's platform (WujiVideo.c) gives the two that decode on top of it, built with WUJI_VIDEO=1 only: the self test
+ * (WujiVideoDecode.c) and the sessions of VideoToolbox's channel (WujiVideoMedia.c).
  *
- * The shapes follow QcomIrisDevice.h of the OPPO port, so that its IrisMedia can come here later: allocate / release are
- * QcomIrisDeviceAllocate / Release (wired, zeroed, mapped for the core and the kernel), send is QcomIrisDeviceSend. There is no wait and
- * no signal: one caller, polling, so the decoder's own loop does both. */
+ * The shapes follow QcomIrisDevice.h of the OPPO port: allocate / release are QcomIrisDeviceAllocate / Release (wired, zeroed, mapped for
+ * the core and the kernel), send is QcomIrisDeviceSend. There is no wait and no signal: whoever has the core polls.
+ *
+ * WujiVideo.c is the core's one owner: its power, its queues, its SMMU context, its memory and the word "lost". It lends the core to one
+ * user at a time, and nothing below may be called without that:
+ *   kern.wuji_video     the loan is "busy" for the length of the write; its thread is the only one there is, it needs no lock
+ *   the channel         wuji_video_claim() to wuji_video_unclaim(); it has several threads, so every call is made with the core lock held
+ *
+ * The locks, outermost first. No thread takes one with a later one held:
+ *   1  the transport's buffer lock (WujiVtParavirt.cpp)     while a message is copied out of the memory shared with the program
+ *   2  the surface lock (WujiVtParavirt.cpp)                around the calls into IOSurface
+ *   3  the client lock (WujiVtHost.cpp)                     a program's decoders and sessions; only 4 is ever taken under it
+ *   4  the transport's queue lock, a session's event lock   leaves: nothing is called with one held
+ *   5  the core lock (here)                                 registers, queues, sessions, the core's memory; taken with none of the above
+ *   6  the system SMMU's lock (sm8850_apps_smmu_lock)       only on the way up and down, never by a session
+ * The thread that listens to the firmware takes 5, lets go of it, and then at most the event lock. Waiting for the firmware happens with
+ * none of them held: the core lock is dropped for each millisecond of it. */
 #ifndef WUJI_VIDEO_H
 #define WUJI_VIDEO_H
 #include <stdint.h>
 #include <stdbool.h>
 #include "WujiLog.h"
+#ifdef __cplusplus
+extern "C" {
+#endif
 
 #define VI_LINES        3000u           /* log lines a boot, 600 of them for "next:" */
 #define VI_SLOW_RUNS    3u              /* starts whose every step waits for the log to get out */
 extern uint32_t wuji_video_lines, wuji_video_runs;
-#define VLOG(format, ...) do { \
-	if (wuji_video_lines < VI_LINES) { \
-		wuji_video_lines++; \
-		WUJI_LOG("video: " format "\n", ##__VA_ARGS__); \
+#define VI_LOG(prefix, format, ...) do { \
+	if (__atomic_load_n(&wuji_video_lines, __ATOMIC_RELAXED) < VI_LINES) { \
+		__atomic_fetch_add(&wuji_video_lines, 1, __ATOMIC_RELAXED); \
+		WUJI_LOG(prefix format "\n", ##__VA_ARGS__); \
 	} \
 } while (0)
+#define VLOG(format, ...) VI_LOG("video: ", format, ##__VA_ARGS__)
 #define NEXT(format, ...) do { \
-	if (wuji_video_lines < 600) { \
+	if (__atomic_load_n(&wuji_video_lines, __ATOMIC_RELAXED) < 600) { \
 		VLOG("next: " format, ##__VA_ARGS__); \
 	} \
 	if (wuji_video_runs <= VI_SLOW_RUNS) { \
 		IOSleep(50); \
 	} \
 } while (0)
+
+/* The loan: 0, EBUSY (kern.wuji_video or a session has it), EPERM (lost), ENXIO (off). */
+int wuji_video_claim(void);
+void wuji_video_unclaim(void);
+/* On, and not lost: a claim may work. No lock, no register. */
+bool wuji_video_ready(void);
+void wuji_video_lock(void);
+void wuji_video_unlock(void);
+/* Would wuji_video_allocate() find so much in all? A first look: it asks again itself. */
+bool wuji_video_room(uint64_t bytes);
+/* Never the same twice: the firmware knows a session by it. */
+uint32_t wuji_video_session_id(void);
 
 /* Memory the core can address. Its pages are scattered; the kernel's mapping is cached, the core reads and writes the memory itself. */
 struct wuji_video_buffer {
@@ -55,4 +86,13 @@ void wuji_video_autopsy(void);
 
 /* WujiVideoDecode.c: clip 1..3 of the self test, decoded and compared. 0 or an errno. */
 int wuji_video_decode(unsigned clip);
+/* Of its log, for WujiVideoMedia.c: what a number of the firmware's is called, and a line of the firmware's own log as text. */
+const char *wuji_video_name(uint32_t id);
+void wuji_video_fw_text(const uint32_t *words, int n, char *text, uint32_t size);
+
+/* WujiVtParavirt.cpp: the service VideoToolbox looks for, once a boot. 0 or an errno. */
+int wuji_vt_publish(void);
+#ifdef __cplusplus
+}
+#endif
 #endif

@@ -7,6 +7,8 @@
  *   =2  the firmware stopped, the core's power off
  *   =31, 32, 33  with the firmware on: a test clip decoded and every picture compared (WujiVideoDecode.c), =3 all of them, up to the
  *       first that fails. Only in a build with WUJI_VIDEO=1, which links GPL-2.0-only code; ENOTSUP in any other
+ * kern.vt_paravirt, write-only, root only, in a build with WUJI_VIDEO=1 only: =1, with the firmware on, publishes the service through
+ * which programs started from then on decode with this core (WujiVtParavirt.cpp). While one does, kern.wuji_video says EBUSY.
  * All run in the caller's thread and return its errno. Steps and the way back: docs/2026-12-23-video-step1.md and -step2.md of the
  * port's workspace.
  *
@@ -47,6 +49,7 @@ extern void pmap_set_cache_attributes(ppnum_t, unsigned int);
 extern boolean_t pmap_valid_address(uint64_t addr);
 extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
 extern unsigned int vm_page_free_count, vm_page_inactive_count;
+extern char osversion[];
 void wuji_video_init(void);
 
 #define VI_STR(id, text) static const char id[] VID_CONST = text
@@ -59,6 +62,10 @@ VI_STR(kMm1, "MM1");
 VI_STR(kOidName, "wuji_video");
 VI_STR(kOidFmt, "I");
 VI_STR(kEmpty, "");
+#if WUJI_VIDEO
+VI_STR(kVtOidName, "vt_paravirt");
+VI_STR(kSystem, "26C5035r");             /* whose VideoToolbox and IOSurface the channel was read from */
+#endif
 /* enum vid_name */
 static const char kNames[VidNames][44] VID_CONST = {
 	"the bus and crystal clocks (GCC)", "the first access to the video clocks", "PLL 0", "GDSC mvs0c", "AXI1, mvs0c clocks", "PLL 1 and 2",
@@ -84,9 +91,11 @@ enum step { StFile, StMemory, StPas, StVotes, StController, StCore, StSmmu, StLo
 LCK_GRP_DECLARE(vi_grp, "wuji_video");
 LCK_MTX_DECLARE(vi_lock, &vi_grp);
 
-/* All of it is written by the one run that holds busy. */
+/* busy, under the lock, says that the core is lent (WujiVideo.h). The rest is its user's to write: kern.wuji_video's one thread, or the
+ * channel's with the lock held. */
 static struct {
 	bool busy, stuck, on;
+	bool ready;                     /* on and not stuck, for those who have neither the core nor the lock */
 	bool clocks;                    /* the clock controller's registers may be touched */
 	bool ran;                       /* the firmware was let go: the way down needs the handshakes */
 	bool authentic;                 /* TrustZone runs it: PAS shutdown on the way down */
@@ -98,6 +107,7 @@ static struct {
 	uint32_t message[VID_MESSAGE_WORDS];
 #if WUJI_VIDEO
 	bool faulted;
+	uint32_t sessions;              /* so many had an identity */
 	unsigned reach;                 /* bits of a physical address the SMMU can put out */
 	vm_offset_t window;             /* VI_WINDOW_LEAVES of leaves, then the table above them */
 	uint64_t leaf;                  /* a leaf's attributes */
@@ -620,12 +630,42 @@ void
 wuji_video_lost(void)
 {
 	vi.stuck = true;
+	__atomic_store_n(&vi.ready, false, __ATOMIC_RELEASE);
 }
 
 bool
 wuji_video_is_lost(void)
 {
 	return vi.stuck;
+}
+
+void wuji_video_lock(void) {lck_mtx_lock(&vi_lock);}
+void wuji_video_unlock(void) {lck_mtx_unlock(&vi_lock);}
+bool wuji_video_ready(void) {return __atomic_load_n(&vi.ready, __ATOMIC_ACQUIRE);}
+uint32_t wuji_video_session_id(void) {return ++vi.sessions;}
+
+int
+wuji_video_claim(void)
+{
+	lck_mtx_lock(&vi_lock);
+	const int err = vi.busy ? EBUSY : vi.stuck ? EPERM : vi.on ? 0 : ENXIO;
+	vi.busy |= !err;
+	lck_mtx_unlock(&vi_lock);
+	return err;
+}
+
+void
+wuji_video_unclaim(void)
+{
+	lck_mtx_lock(&vi_lock);
+	vi.busy = false;
+	lck_mtx_unlock(&vi_lock);
+}
+
+bool
+wuji_video_room(uint64_t bytes)
+{
+	return bytes / PAGE_SIZE * 2 <= (uint64_t)vm_page_free_count + vm_page_inactive_count;
 }
 
 int
@@ -645,7 +685,7 @@ wuji_video_allocate(uint32_t bytes, uint32_t kind, struct wuji_video_buffer **ou
 	const uint32_t iova = n < VID_BUFFERS ? vid_window_find(vi.span, bytes) : 0;
 	/* The kernel's addresses for private data are all but used up, 25 MB in one piece are not to be had (boot 53); those for what is shared
 	 * with hardware are not. Wired memory waits for pages: only while the system can find twice as many without paging out the working ones. */
-	if (!iova || bytes / PAGE_SIZE * 2 > (uint64_t)vm_page_free_count + vm_page_inactive_count ||
+	if (!iova || !wuji_video_room(bytes) ||
 	    kmem_alloc(kernel_map, &va, bytes, KMA_DATA_SHARED | KMA_ZERO, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
 		VLOG("no memory for %u bytes (address %#x, %u free pages)", bytes, iova, vm_page_free_count);
 		return ENOMEM;
@@ -959,11 +999,13 @@ video(int value)
 		err = decode(value);
 #endif
 	} else {
+		__atomic_store_n(&vi.ready, false, __ATOMIC_RELEASE);
 		vi.on = false;
 		err = take_down(Steps);
 	}
 	VLOG("END %d: result %d%s", value, err, vi.stuck ? ". LEFT AS IT IS, REFUSED UNTIL THE REBOOT" : vi.on ? ", on" : ", off");
 	lck_mtx_lock(&vi_lock);
+	__atomic_store_n(&vi.ready, vi.on && !vi.stuck, __ATOMIC_RELEASE);
 	vi.busy = false;
 	lck_mtx_unlock(&vi_lock);
 	return err;
@@ -992,9 +1034,47 @@ static struct sysctl_oid video_oid = {
 	.oid_version = SYSCTL_OID_VERSION,
 };
 
+#if WUJI_VIDEO
+/* The channel speaks to two private interfaces of the system. They were read from one version of it, so it is for that one alone. */
+static int
+paravirt_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
+{
+	int value = 0;
+	if (!req->newptr) {
+		return EPERM;
+	}
+	int err = SYSCTL_IN(req, &value, sizeof(value));
+	if (!err && value != 1) {
+		err = EINVAL;
+	}
+	if (!err && strncmp(osversion, kSystem, sizeof(kSystem))) {
+		VLOG("kern.vt_paravirt: this system is %s, the channel is %s's: refused", osversion, kSystem);
+		err = ENOTSUP;
+	}
+	if (!err && !wuji_video_ready()) {
+		err = ENXIO;                    /* kern.wuji_video=1 first */
+	}
+	return err ? err : wuji_vt_publish();
+}
+
+static struct sysctl_oid paravirt_oid = {
+	.oid_parent = &sysctl__kern_children,
+	.oid_number = OID_AUTO,
+	.oid_kind = CTLTYPE_INT | CTLFLAG_WR | CTLFLAG_LOCKED | CTLFLAG_OID2,
+	.oid_name = kVtOidName,
+	.oid_handler = paravirt_sysctl,
+	.oid_fmt = kOidFmt,
+	.oid_descr = kEmpty,
+	.oid_version = SYSCTL_OID_VERSION,
+};
+#endif
+
 /* LegacyDisplayProbe.cpp, once. */
 void
 wuji_video_init(void)
 {
 	sysctl_register_oid(&video_oid);
+#if WUJI_VIDEO
+	sysctl_register_oid(&paravirt_oid);
+#endif
 }
