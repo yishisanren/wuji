@@ -295,8 +295,8 @@ power_step(const struct isp_power *p, uint32_t *old)
 		/* With hardware gating (bit 1) the status may read "off" on a good clock. */
 		if (p->wait && !wait_for(p->block, p->reg, CLOCK_OFF, 0, 2000) && !(rd(p->block, p->reg) & 2)) {
 			err = ETIMEDOUT;
-		} else if (!(rd(p->block, p->reg) & p->val)) {
-			err = EIO;
+		} else if (!(rd(p->block, p->reg) & p->val) && (p->block == Gcc || p->wait || (rd(p->block, p->reg) & CLOCK_OFF))) {
+			err = EIO;                      /* 0x21348 (core AHB) does not take the bit, but runs: it reads 0x8000000, on or off */
 		}
 		break;
 	case OpWrite:
