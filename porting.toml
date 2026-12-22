@@ -636,6 +636,25 @@ evidence = [
 ]
 
 [[area]]
+id = "camera"
+status = "planned"
+components = []
+paths = ["package/WujiCamera*"]
+inputs = [
+  "Front sensor SC820ACS (identity 0xd154 at 0x3107, I2C 0x36 on TLMM GPIO 115/116), reset PMH0110 SID 8 GPIO 12, 19.2 MHz from RPMh C11A_E0 through PMK8850 GPIO 8.",
+  "Its three rails come from a regulator chip on TLMM GPIO 28/29, enabled by PMH0110 SID 6 GPIO 9: vio ldo_7 1.800 V, vdig ldo_2 1.284 V, vana ldo_3 2.880 V. Android identifies a WL2868C at 0x2f on this tablet; the devicetree says et5907.",
+]
+configuration = ["Boot-arg wuji-cam=1 registers kern.wuji_cam; without it the camera code touches nothing."]
+procedure = ["Write kern.wuji_cam=1, then 2, then 3; each step needs the one before it. Write 0 to stop and restore."]
+findings = ["package/WujiCamera.c identifies the chip, writes the voltages with hard limits, powers the sensor to read its identity and restores everything: host tests only, not run on the tablet yet."]
+completion = ["The front camera delivers pictures to macOS applications."]
+limits = ["No picture path yet: no camera clock controller, CSIPHY, CSID or TFE."]
+next_action = ["Run kern.wuji_cam=1, 2 and 3 on the tablet."]
+evidence = [
+  { kind = "source", reference = "package/WujiCamera.c", result = "Regulator chip, power sequence and sensor identity." },
+]
+
+[[area]]
 id = "power"
 status = "implemented"
 components = []
