@@ -80,7 +80,7 @@ volatile int32_t wuji_wifi_stats[8];   /* [0] phase (negative: failed in it), [1
 
 /* ---- windows (pudding_wifi.c:408-419, wuji DT addresses; the apps RSC and cmd-db belong to Sm8850Platform/Sm8850Rpmh.c) ---- */
 enum { W_GCC, W_PARF, W_PHY, W_SM, W_CRM, W_COMMON, W_DBI, W_ATU, W_CFG, W_BAR, W_SMMU, W_EN, W_SW, W_PERST, W_SOL,
-       W_NWIN };
+       W_GICD, W_NWIN };
 struct wifi_window { uint64_t pa; uint32_t bytes; char name[20]; };
 static const struct wifi_window wifi_windows[W_NWIN] WIFI_CONST = {
     {0x00100000, 0xb0000, "GCC"},           {0x01c00000, 0x3000, "PCIe0 PARF"},
@@ -90,7 +90,7 @@ static const struct wifi_window wifi_windows[W_NWIN] WIFI_CONST = {
     {0x400100000, 0x4000, "PCIe0 bus 1 cfg"}, {0x40400000, 0x200000, "Peach BAR0"},
     {0x15000000, 0x100000, "apps SMMU"},    {0x0f110000, 0x1000, "TLMM 16 WLAN_EN"},
     {0x0f112000, 0x2000, "TLMM 18-19 SW_CTRL"}, {0x0f166000, 0x3000, "TLMM 102-104 PCIe0"},
-    {0x0f1cc000, 0x2000, "TLMM 204-205 SOL"},
+    {0x0f1cc000, 0x2000, "TLMM 204-205 SOL"}, {0x17000000, 0x10000, "GICD (reads only)"},
 };
 static vm_offset_t wifi_va[W_NWIN];
 static int wifi_fault;
@@ -459,7 +459,9 @@ wifi_pcie_link(void)
 	WIFI_TRY(wifi_modify(W_PARF, 0x40, 1, 0));
 	WIFI_TRY(wifi_wr(W_PARF, 0, 0x365e));
 	WIFI_TRY(wifi_modify(W_PARF, 0x174, 0, 1u << 4));
-	WIFI_TRY(wifi_wr(W_PARF, 0x22c, 0));   /* polling only: no unhandled PCIe interrupts */
+	/* INT_ALL_MASK: only the MSI groups 0-7 (Linux pcie-qcom.c PARF_INT_MSI_DEV_0_7). With 0 the iMSI receiver latches an MSI
+	 * but its line never reaches the GIC. Nothing fires until msiAttach turns the receiver on. */
+	WIFI_TRY(wifi_wr(W_PARF, 0x22c, 0x7f800000));
 	WIFI_TRY(wifi_wr(W_PARF, 0x508, 0));
 	WIFI_TRY(wifi_wr(W_PARF, 0x350, 0));
 	WIFI_TRY(wifi_wr(W_PARF, 0x354, 4));
@@ -996,6 +998,18 @@ wuji_wifi_board_flags(void)
 		read = 1;
 	}
 	return wifi_flags;
+}
+
+/* Reads only: GICD_ISPENDR1..30 (one bit per SPI, a level line that is asserted shows there even while masked), the enable bits of
+ * SPIs 128-159 (PCIe0's) and PARF INT_ALL_STATUS/MASK. */
+int
+wuji_wifi_board_msi_lines(uint32_t pending[31], uint32_t *enabled, uint32_t parf[2])
+{
+	WIFI_STEP("MSI line probe");
+	for (unsigned i = 1; i < 31; i++) WIFI_TRY(wifi_rd(W_GICD, 0x200 + 4 * i, &pending[i]));
+	WIFI_TRY(wifi_rd(W_GICD, 0x100 + 4 * 5, enabled));
+	WIFI_TRY(wifi_rd(W_PARF, 0x224, &parf[0]));
+	return wifi_rd(W_PARF, 0x22c, &parf[1]);
 }
 
 int

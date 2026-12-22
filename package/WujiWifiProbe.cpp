@@ -592,6 +592,8 @@ int msiAttach() {
     uint32_t readback = 0; uint64_t router = 0;
     const int rc = armcpu_spi_attach(32 + kMsiSpi, false, msiIrq, nullptr, &readback, &router);
     gMsiAttached = rc == 0;
+    // on its own line: the next one is cut at 100 characters. readback bit 1 clear: the hypervisor does not give us this SPI
+    native_wifi_logf(6, K("wifi: SPI %u readback %x router %llx"), kMsiSpi, readback, (unsigned long long)router);
     native_wifi_logf(6, K("wifi: iMSI addr %08x:%08x enable %08x mask %08x status %08x; SPI %u attach %d readback %x router %llx"),
                      gDbi[kMsiAddrHi / 4], gDbi[kMsiAddrLo / 4], gDbi[kMsiEnable0 / 4], gDbi[kMsiMask0 / 4], gDbi[kMsiStatus0 / 4], kMsiSpi, rc,
                      readback, (unsigned long long)router);
@@ -602,6 +604,23 @@ int msiAttach() {
 // and one line says what the receiver latched and what reached the MSI page (which half failed: the SM8850 MSI routing study).
 uint64_t gMsiAttachedAt;
 bool gMsiChecked;
+// Which GIC line follows the receiver: the pending bits with an MSI latched, then with the receiver's output masked. A line that drops
+// is the one. Runs once, after the 10 s without an MSI; GICD is only read, and only iMSI registers this file already owns are written.
+void msiFindLine() {
+    uint32_t before[31] = {}, after[31] = {}, enabled = 0, parf[2] = {};
+    if (wuji_wifi_board_msi_lines(before, &enabled, parf)) return;
+    gDbi[kMsiMask0 / 4] = 0xffffffffu;
+    __asm__ volatile("dsb sy" ::: "memory");
+    IODelay(100);
+    if (wuji_wifi_board_msi_lines(after, &enabled, parf)) return;
+    gDbi[kMsiMask0 / 4] = 0;
+    native_wifi_logf(3, K("wifi: MSI probe: PARF status %08x mask %08x, SPI 128-159 pending %08x enabled %08x"), parf[0], parf[1], before[5], enabled);
+    unsigned found = 0;
+    for (unsigned i = 1; i < 31; i++)
+        for (uint32_t drop = before[i] & ~after[i]; drop; drop &= drop - 1, found++)
+            native_wifi_logf(3, K("wifi: MSI probe: SPI %u follows the receiver"), 32 * i + __builtin_ctz(drop) - 32);
+    if (!found) native_wifi_logf(3, K("wifi: MSI probe: no SPI follows the receiver"));
+}
 void msiConfirm() {
     if (gMsiChecked || !gMsiAttached) return;
     if (gMsiBits) {gMsiChecked = true; native_wifi_logf(6, K("wifi: MSI delivery confirmed: %u interrupts, vectors %08x"), gMsiCount, gMsiBits); return;}
@@ -609,6 +628,7 @@ void msiConfirm() {
     gMsiChecked = true;
     const uint32_t status = gDbi[kMsiStatus0 / 4];
     uint32_t page[2]; memcpy(page, gArena.va, sizeof page);
+    msiFindLine();
     gDbi[kMsiEnable0 / 4] = 0;
     gMsiAttached = false;
     native_wifi_logf(3, K("wifi: no MSI on SPI %u in 10 s (iMSI status %08x, MSI page %08x %08x): polling"), kMsiSpi, status, page[0], page[1]);
@@ -814,7 +834,7 @@ void wifiStack(const wuji_wifi_ep &ep, const wuji_wifi_arena &arena) {
                 msiWait(wait);
                 backoff.waits++; backoff.sleptMs += pNow() - from;
             } else {
-                IOSleep(1);
+                msiWait(1);   // as IOSleep(1), but a queued frame (sheng_wifi_wake) ends it at once
             }
             sliceStarted = pNowNs();
         } else {

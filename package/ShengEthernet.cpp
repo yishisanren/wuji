@@ -100,6 +100,7 @@ static_assert(kShengIfefNoAckPri == static_cast<uint32_t>(IFEF_NOACKPRI), "IFEF_
 static_assert(sizeof(sheng_awdl_iouc_event_meta) == 0x30u, "IO80211 event pipe metadata header size");
 static_assert(sizeof(sheng_awdl_iouc_ring_state) == 8u, "IO80211 event pipe ring state size");
 
+extern "C" void sheng_wifi_net_client_opened(void);   // WifiNet.cpp
 class ShengWifiUserClient;
 static IOLock *gAwdlEventPipeLock = nullptr;
 static ShengWifiUserClient *gAwdlEventPipeClients = nullptr;
@@ -488,6 +489,7 @@ public:
         client->setIsAwdl(isAwdl);
         if (!client->attach(this)) { client->release(); return kIOReturnError; }
         if (!client->start(this)) { client->detach(this); client->release(); return kIOReturnError; }
+        if (!isAwdl) sheng_wifi_net_client_opened();
         *handler = client;
         return kIOReturnSuccess;
     }

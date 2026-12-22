@@ -9,3 +9,5 @@
 0004-ath12k-awdl-rx-filter-qcc2072-layout.patch
 0005-ath12k-reg-single-pdev-freq-range.patch
 0006-ath12k-dp-rx-purge-incomplete-msdu.patch
+0007-ath12k-reg-complete-on-dropped-event.patch
+0008-ath12k-wcn7860-no-11d-offload-scan.patch

@@ -92,7 +92,7 @@ enum {
 // for the scan-done event.
 enum { kScanTypeCached = 3 };
 // events
-enum { kEvPowerChanged = 1, kEvSsidChanged = 2, kEvBssidChanged = 3, kEvLinkChanged = 4, kEvAssocDone = 9, kEvScanDone = 10 };
+enum { kEvPowerChanged = 1, kEvSsidChanged = 2, kEvBssidChanged = 3, kEvLinkChanged = 4, kEvAssocDone = 9, kEvScanDone = 10, kEvDriverAvailable = 55 };
 // results of an association, as the framework numbers them
 enum { kAssocPending = 0, kAssocOk = 1, kAssocFailed = 2, kAssocTimeout = 9, kAssocBadKey = 21 };
 
@@ -106,6 +106,10 @@ struct assoc_event27 {
 static_assert(sizeof(assoc_event27) == 548 && __builtin_offsetof(assoc_event27, result) == 0x214 &&
               __builtin_offsetof(assoc_event27, has_result) == 0x218 &&
               __builtin_offsetof(assoc_event27, join_addr) == 0x21c, "26C5035r association event");
+
+// macOS 27 DRIVER_AVAILABLE (248 bytes; layout as opd2515 Opd2515WifiScan.h DriverAvailableEvent): offset 0 stays 0.
+struct driver_available_event { uint32_t version, flags, available, unused0, reason, subreason; uint8_t unused1[0xf8 - 24]; };
+static_assert(sizeof(driver_available_event) == 0xf8 && __builtin_offsetof(driver_available_event, available) == 8, "driver available event");
 
 using channel = sheng_wifi_channel;
 struct channels_list { uint32_t version, count; channel list[401]; uint32_t unused; };           // 4824 bytes
@@ -189,6 +193,14 @@ void post_event(uint32_t code, const void *payload, size_t length) {
   const int error = sheng_kev_post(&msg);
   if (code != kEvScanDone || error) log(6, "wifi-net: event %u bytes %u -> %d", code, static_cast<unsigned>(length), error);
 }
+#if SHENG_WIFI_ETHERNET
+volatile bool gAnnounceDriver;   // a daemon opened its connection and has not been told yet that the radio is there
+void post_driver_available() {
+  driver_available_event event{}; event.available = 1;
+  post_event(kEvDriverAvailable, &event, sizeof event);
+  post_event(kEvPowerChanged, nullptr, 0);   // the daemon reads the power state again
+}
+#endif
 // link state for the network configuration: the interface's flags and the stack's own link events
 void post_link(bool up) {
   gLinkUpMs = up ? continuous_ms() : 0;
@@ -306,6 +318,7 @@ void on_connect_done(int result) {
   gAssocResult = result == NW_RES_OK ? kAssocOk : result == NW_RES_BAD_KEY ? kAssocBadKey : result == NW_RES_TIMEOUT ? kAssocTimeout : kAssocFailed;
   const bool pending = __atomic_exchange_n(&gJoinPending, false, __ATOMIC_ACQ_REL);
   log(6, "wifi-net: join finished: module result %d", result);
+  { char tx[160]; nw_wifi_tx_reasons(tx, sizeof tx); log(6, "wifi-net: join %s", tx); }   // tqm[1] grows: frames sat in the queue until the peer went
   if (result == NW_RES_OK && ++gConnectionId == 0) gConnectionId = 1;
   post_link(result == NW_RES_OK);
   if (pending) post_association_result();
@@ -708,6 +721,9 @@ uint32_t effective_power_save() {
 int map_state(unsigned s) { switch (s) { case NW_STA_SCANNING: return 1; case NW_STA_AUTH: return 2; case NW_STA_ASSOC: case NW_STA_KEYS: return 3; case NW_STA_UP: return 4; default: return 0; } }
 
 int apple80211(bool set, apple80211req &rq) {
+#if SHENG_WIFI_ETHERNET
+  if (__atomic_exchange_n(&gAnnounceDriver, false, __ATOMIC_ACQ_REL)) post_driver_available();
+#endif
   nw_wifi_status st; visible_status(st);
   const int type = rq.req_type;
   // (not on the stack: the largest answer is 4824 bytes)
@@ -1226,6 +1242,11 @@ extern "C" unsigned sheng_wifi_rx_rows(char rows[][120], unsigned max) {
   return n;
 }
 
+#if SHENG_WIFI_ETHERNET
+// ShengEthernet.cpp: the wireless framework opened a connection to en0. Its first request brings the announcement, so that the
+// daemon is listening by then.
+extern "C" void sheng_wifi_net_client_opened(void) { __atomic_store_n(&gAnnounceDriver, true, __ATOMIC_RELEASE); }
+#endif
 // Called once the module has a station interface and a hardware address.
 extern "C" void sheng_wifi_net_start(const uint8_t mac[6]) {
   if (gIf) return;
@@ -1260,6 +1281,7 @@ extern "C" void sheng_wifi_net_start(const uint8_t mac[6]) {
   { uint32_t aj = 0; PE_parse_boot_argn("wifi-aj", &aj, sizeof aj);
     thread_t t = nullptr; if (aj && kernel_thread_start(autoJoin, nullptr, &t) == KERN_SUCCESS) thread_deallocate(t);
     t = nullptr; if (kernel_thread_start(trafficLog, nullptr, &t) == KERN_SUCCESS) thread_deallocate(t); }
+  post_driver_available();   // for a daemon that was up before the radio
   log(6, "wifi-net: carried by en0 (ShengEthernet), hardware address %02x:%02x:%02x:%02x:%02x:%02x, ifnet %s", mac[0], mac[1], mac[2], mac[3],
       mac[4], mac[5], gIf ? "attached" : "not yet named");
 #else
