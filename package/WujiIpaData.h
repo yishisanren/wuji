@@ -94,6 +94,21 @@ ipa_frame_next(const uint8_t *buffer, uint32_t length, uint32_t *at, struct ipa_
 	*at += IPA_QMAP + whole;
 	return 1;
 }
+/* What follows a frame made no sense, from `at` on: where an IPv4 packet for our mux begins again, one whose own length is its frame's;
+ * 0: nowhere. 2026-12-23, the first session: such a rest behind the packet in every buffer, and the DNS server's answer missing. */
+static inline uint32_t
+ipa_frame_again(const uint8_t *buffer, uint32_t length, uint32_t at)
+{
+	while (++at < length) {
+		uint32_t next = at;
+		struct ipa_frame f;
+		if (ipa_frame_next(buffer, length, &next, &f) > 0 && !f.command && f.mux == IPA_MUX && f.length >= 20 && f.packet[0] == 0x45 &&
+		    ((uint32_t)f.packet[2] << 8 | f.packet[3]) == f.length) {
+			return at;
+		}
+	}
+	return 0;
+}
 static inline bool
 ipa_command_ack(const struct ipa_frame *f, uint8_t out[IPA_COMMAND_MAX])
 {

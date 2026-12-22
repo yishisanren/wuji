@@ -179,12 +179,12 @@ _Static_assert(4 * MP_MAX_VMS <= MP_ARG_MEM && MP_ARG_MEM + 16 <= MP_ARG_TO && M
     MP_ARG_MORE + 32 <= MP_ARG_END && MP_LOW_ARGS + MP_ARG_END <= MP_LOW_SIZE, "the assignment's lists overlap");
 
 /* From auth_and_reset: watched up to 8 s, the stop acknowledged by 12 s, TrustZone's shutdown retried up to 15 s; =3 12, 14 and
- * 16 s: without our SMP2P "ipa" entry the modem's IPA driver waits, and asserts at about 19 s (ios-hyper, same SoC). =4 and up the
- * same 2 s and 2 s, but from the moment they stop it. */
+ * 16 s: without our SMP2P "ipa" entry the modem's IPA driver waits, and asserts at about 19 s (ios-hyper, same SoC). =4 and up from the
+ * moment they stop it, 5 s as Linux's qcom_q6v5_request_stop and 2 s: 2 s were too few after a session (2026-12-23). */
 #define MP_RUN_MS        (mp_run_ms ? mp_run_ms : mp_serving ? 12000u : 8000u)
 #define MP_LAST_MS       (mp_began ? mp_began : MP_RUN_MS)
-#define MP_STOP_MS       (mp_serving ? MP_LAST_MS + 2000u : 12000u)
-#define MP_OFF_MS        (mp_serving ? MP_LAST_MS + 4000u : 15000u)
+#define MP_STOP_MS       (mp_serving ? MP_LAST_MS + (mp_run_ms ? 5000u : 2000u) : 12000u)
+#define MP_OFF_MS        (mp_serving ? MP_STOP_MS + 2000u : 15000u)
 #define MP_SCM_MS        10000u          /* one SCM call with its waits; on the way back from a start no longer than MP_OFF_MS leaves */
 #define MP_AFTER_OPEN_MS 1000u           /* once rmtfs has been asked and answered */
 /* =4 and up; all but the last four from the modem's start */
@@ -196,9 +196,10 @@ _Static_assert(4 * MP_MAX_VMS <= MP_ARG_MEM && MP_ARG_MEM + 16 <= MP_ARG_TO && M
 #define MP_SERVICE_MS    15000u          /* from the IPA set up, our answer, or when the modem's IPA service went: it is there */
 #define MP_INIT_MS       10000u          /* from INIT_DRIVER to its answer; from the modem's "driver up" to its microcontroller's */
 #define MP_CHANNELS_MS   1000u           /* the modem's GSI channels stopped, once it is off */
-/* =7: together 150 s, with 6 s for cell_down() and 5 s for the modem's stop; the requests' own times are in WujiCellQmi.h */
-#define MP_CELL_MS       138000u
+/* =7: together 150 s, with 8 s for cell_down() and 8 s for the modem's stop; the requests' own times are in WujiCellQmi.h */
+#define MP_CELL_MS       134000u
 #define MP_CELL_DOWN_MS  3000u           /* the session stopped; low power */
+#define MP_CELL_OFF_MS   2000u           /* low power is answered at once, the modem still leaves the network */
 #define MP_CELL_CARD_MS  20000u          /* from the handshake: the card is ready */
 #define MP_CELL_NETWORK_MS 60000u        /* from online: registered and attached */
 #define MP_CELL_REGISTER_MS 10000u       /* from online: it is told once to register */
@@ -207,7 +208,7 @@ _Static_assert(4 * MP_MAX_VMS <= MP_ARG_MEM && MP_ARG_MEM + 16 <= MP_ARG_TO && M
 #define MP_CELL_AGAIN_MS 6000u           /* the packet domain was not there yet: dialled again */
 #define MP_CELL_PING_MS  1000u
 #define MP_CELL_LATE_MS  3000u           /* after the last ping */
-_Static_assert(MP_CELL_MS + 2 * MP_CELL_DOWN_MS + 4000 + MP_CHANNELS_MS <= 150000, "=7 is over in 150 s");
+_Static_assert(MP_CELL_MS + 2 * MP_CELL_DOWN_MS + MP_CELL_OFF_MS + 7000 + MP_CHANNELS_MS <= 150000, "=7 is over in 150 s");
 /* =3 */
 #define MP_FILE_MAX      0x1000000u
 #define MP_HANDLES       10u             /* as the rmtfs daemon */
@@ -2203,14 +2204,14 @@ watch(struct mp_run *m)
 static void
 cell_down(struct mp_run *m)
 {
-	mp_run_ms = ms_since(m->started) + 2 * MP_CELL_DOWN_MS;         /* its files are still served */
+	mp_run_ms = ms_since(m->started) + 2 * MP_CELL_DOWN_MS + MP_CELL_OFF_MS;        /* its files are still served */
 	m->cell.leaving = true;
 	if (m->cell.open) {
 		wuji_ipa_data(false);
 	}
 	for (unsigned i = 0; i < 2; i++) {
 		const unsigned ask = i ? CellLow : CellStop;
-		const uint64_t t = mach_absolute_time();
+		uint64_t t = mach_absolute_time();
 		if (!(i ? m->cell.touched : m->cell.handle != 0) || !m->cell.at[cell_asks[ask].service].port ||
 		    (m->slave & (MP_READY | MP_FATAL)) != MP_READY || cell_ask(m, ask)) {
 			continue;
@@ -2221,6 +2222,10 @@ cell_down(struct mp_run *m)
 		}
 		if (m->cell.waiting) {
 			TELL("cell: %s: %s", cell_asks[ask].name, kTftpNoAnswer);
+		}
+		for (t = mach_absolute_time(); i && (m->slave & (MP_READY | MP_FATAL)) == MP_READY && ms_since(t) < MP_CELL_OFF_MS;) {
+			service(m);
+			IOSleep(1);
 		}
 	}
 }
