@@ -228,7 +228,7 @@ static void dspTake(const uint8_t *p, uint32_t n) {
         if (c.a == 0x4007 && op == 0x01001002) assert(clocksOn() && *(uint32_t *)(gRegs[0]) & 1);
     }
     if (!refuse && op == 0x01001003 && c.a == 0x4003 && dsp.returnReadsLate) {   // what it still had comes back when the next recording runs
-        for (const Packet &r : dsp.reads) reply(0x05001005, dsp.noToken ? 0 : le(r.bytes.data() + 16), {0, le(r.bytes.data() + 24), 1, 77, 960, 0}, gNow + 400);
+        for (const Packet &r : dsp.reads) reply(0x05001005, dsp.noToken ? 0 : le(r.bytes.data() + 16), {0, le(r.bytes.data() + 24), 1, 77, 960, (uint32_t)gNow * 1000, 0}, gNow + 400);
         dsp.reads.clear();
     }
     reply(0x02001005, token, {op, refuse ? 9u : 0u}, at);
@@ -254,12 +254,12 @@ static void dspMs() {
         if (!dsp.reads.empty() && !dsp.silentMic) {
             const Packet r = dsp.reads.front();
             dsp.reads.pop_front();
-            const uint32_t address = le(r.bytes.data() + 24), offset = dsp.shortOnce ? 64 : 0, bytes = dsp.shortOnce ? 480 : dsp.readBytes;
+            const uint32_t address = le(r.bytes.data() + 24), bytes = dsp.shortOnce ? 480 : dsp.readBytes;
             dsp.shortOnce = false;
             memset(gBuffer + (address - 0xaf000000), 0x77, dsp.readBytes);
-            for (unsigned i = 0; i < bytes / 2; ++i) ((int16_t *)(gBuffer + (address - 0xaf000000) + offset))[i] = micSample(dsp.blocks, i);
+            for (unsigned i = 0; i < bytes / 2; ++i) ((int16_t *)(gBuffer + (address - 0xaf000000)))[i] = micSample(dsp.blocks, i);
             ++dsp.blocks;
-            reply(0x05001005, dsp.noToken ? 0 : le(r.bytes.data() + 16), {0, address, 1, 77, bytes, offset}, gNow);
+            reply(0x05001005, dsp.noToken ? 0 : le(r.bytes.data() + 16), {0, address, 1, 77, bytes, (uint32_t)gNow * 1000, 0}, gNow);   // the time in us, as on the tablet
         }
     }
     if (!dsp.graph[1].open) dsp.reads.clear();
@@ -749,7 +749,7 @@ static void scenarios() {
     CHECK(!recording() && upAgain() && regsBack() && count("result 61,") == 1 && count("no answer") == 0 && count("no data; pins high of 64: clock 64, data 64; buffers out 0xff") == 1);
     dsp.silentMic = false;
 
-    begin("a buffer half full, at an offset; buffers refused");
+    begin("a buffer half full; buffers refused");
     ask(ShengAudioStartInput);
     serveFor(300);
     const uint64_t frames = g->ctl->in_frames;
@@ -761,13 +761,13 @@ static void scenarios() {
     serveFor(500);
     CHECK(!recording() && upAgain() && regsBack() && count("short 1 bad 0") == 1 && count("result 5,") == 1);
 
-    begin("answers that lie about address, offset or length write nowhere");
+    begin("answers that lie about address or length write nowhere");
     ask(ShengAudioStartInput);
     serveFor(300);
-    for (const auto &bad : std::vector<std::vector<uint32_t>>{{0, 0xaf000000, 1, 77, 960, 0}, {0, 0xaf00fff0, 1, 77, 960, 0}, {0, 0xaf008001, 1, 77, 960, 0},
-                                                              {0, 0xffffffff, 1, 77, 0xffffffff, 0xffffffff}}) {
+    for (const auto &bad : std::vector<std::vector<uint32_t>>{{0, 0xaf000000, 1, 77, 960}, {0, 0xaf00fff0, 1, 77, 960}, {0, 0xaf008001, 1, 77, 960},
+                                                              {0, 0xffffffff, 1, 77, 0xffffffff}}) {
         WarAnswer a = {};
-        a.opcode = 0x05001005; a.status = bad[0]; a.address = bad[1] | (uint64_t)bad[2] << 32; a.data_bytes = bad[4]; a.offset = bad[5];
+        a.opcode = 0x05001005; a.status = bad[0]; a.address = bad[1] | (uint64_t)bad[2] << 32; a.data_bytes = bad[4];
         CHECK(wuji_mic_answer(&a) == 1);
     }
     serveFor(300);

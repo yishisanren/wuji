@@ -369,8 +369,8 @@ captured(struct mic *m, const WarAnswer *a)
 	if (!m->running) {
 		return;
 	}
-	if (!a->status && !(a->offset & 1) && a->offset < m->bytes) {
-		count = MIN(a->data_bytes, m->bytes - a->offset) / 2;
+	if (!a->status) {
+		count = MIN(a->data_bytes, m->bytes) / 2;
 	}
 	if (count < m->bytes / 2) {
 		m->shorts++;
@@ -378,7 +378,7 @@ captured(struct mic *m, const WarAnswer *a)
 	}
 	if (!count) {
 		if (++m->bad <= 3) {
-			WUJI_LOG("audio: mic: an empty buffer: status %#x, %u bytes from %u of %u\n", a->status, a->data_bytes, a->offset, m->bytes);
+			WUJI_LOG("audio: mic: an empty buffer: status %#x, %u bytes of %u\n", a->status, a->data_bytes, m->bytes);
 		}
 		m->link.ctl->in_late = m->link.ctl->in_late + 1;
 		return;
@@ -388,7 +388,7 @@ captured(struct mic *m, const WarAnswer *a)
 		sync_capture(m, count);
 	}
 	__atomic_thread_fence(__ATOMIC_ACQUIRE);        /* the samples after the message that says they are there */
-	const volatile int16_t *from = (const volatile int16_t *)(m->link.buffer + MIC_OFFSET + slot * m->bytes + a->offset);
+	const volatile int16_t *from = (const volatile int16_t *)(m->link.buffer + MIC_OFFSET + slot * m->bytes);
 	const bool counts = !m->test || (m->settled && now - m->hpf_at >= MIC_SETTLE_MS);
 	for (uint32_t i = 0; i < count; i++) {
 		const int16_t v = from[i];

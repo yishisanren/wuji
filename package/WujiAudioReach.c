@@ -385,10 +385,9 @@ int wuji_ar_parse(const uint8_t *in, uint32_t length, WarAnswer *a)
         if (n < 16) return WarBad;
         a->address = le32(d) | (uint64_t)le32(d + 4) << 32; a->handle = le32(d + 8); a->status = le32(d + 12);
         return WarWriteDone;
-    case WAR_OP_READ_DONE:                                          /* V2: status, address, handle, size, offset */
+    case WAR_OP_READ_DONE:                                          /* V2: status, address, handle, size, then the time in us (no offset: wuji, 22 December) */
         if (n < 20) return WarBad;
         a->status = le32(d); a->address = le32(d + 4) | (uint64_t)le32(d + 8) << 32; a->handle = le32(d + 12); a->data_bytes = le32(d + 16);
-        a->offset = n >= 24 ? le32(d + 20) : 0;
         return WarReadDone;
     default:
         return WarUnknown;

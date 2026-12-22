@@ -103,7 +103,7 @@ typedef struct {
     uint32_t result_opcode, status;  /* basic result: the command and its status (0 success); framework state: 1 ready; PRM: status */
     uint32_t handle;                 /* WAR_OP_MEM_MAP_DONE */
     uint64_t address;                /* write / read done: the buffer */
-    uint32_t data_bytes, offset;     /* read done: bytes filled, starting offset bytes into the buffer */
+    uint32_t data_bytes;             /* read done: bytes filled, from the start of the buffer */
 } WarAnswer;
 enum {WarUnknown = 0, WarBasicResult = 1, WarMapped = 2, WarWriteDone = 3, WarReadDone = 4, WarFrameworkState = 5, WarPrmDone = 6, WarBad = -1};
 int wuji_ar_parse(const uint8_t *in, uint32_t length, WarAnswer *a);
