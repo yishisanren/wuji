@@ -41,6 +41,7 @@
 #include "QcomQrtr.h"
 #include "QcomTftp.h"
 #include "WujiMpssCore.h"
+#include "WujiIpa.h"
 
 extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
 extern vm_offset_t ml_io_map_unmappable(vm_offset_t, vm_size_t, unsigned int);
@@ -148,6 +149,7 @@ static const char *const kPaths[] __attribute__((section("__DATA_CONST,__const")
 #define MP_LOW_DTB       0x4000u
 #define MP_LOW_ARGS      0x8000u         /* the memory assignment's lists */
 #define MP_LOW_SLOT      0x4000u
+#define MP_LOW_IPA       0xc000u         /* the header of the IPA's firmware */
 /* In MP_LOW_ARGS: the owners now, the memory, the owners to be, the arguments past the third register. */
 #define MP_MAX_VMS       3u
 #define MP_ARG_MEM       64u             /* {address, size} */
@@ -1700,6 +1702,38 @@ mpss_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int 
 	}
 	const int err = SYSCTL_IN(req, &value, sizeof(value));
 	return err ? err : run(value);
+}
+
+/* ---- for WujiIpa.c ---- */
+
+int
+wuji_mpss_keep_off(void)
+{
+	lck_mtx_lock(&mp_lock);
+	const int err = mpss_gate_keep_off(&mp_gate);
+	lck_mtx_unlock(&mp_lock);
+	return err;
+}
+
+int
+wuji_mpss_image(const char *base, uint32_t pas, uint64_t pa, uint64_t size, bool load)
+{
+	struct mpss_image *m = (struct mpss_image *)IOMallocZero(sizeof(*m));
+	uint8_t *mdt = NULL;
+	size_t bytes = 0;
+	int err = m ? image_open(base, pa, size, m, &mdt, &bytes) : ENOMEM;
+	if (!err && load) {
+		if (!unused_by_xnu(pa, size) || !unused_by_xnu(MP_LOW_PA, MP_LOW_SIZE)) {
+			err = EPERM;
+		} else {
+			err = mp_window(&mp_low, MP_LOW_PA, MP_LOW_SIZE) ? image_load(base, pas, pa, m, mdt, bytes, MP_LOW_IPA) : ENOMEM;
+		}
+	}
+	wuji_audio_file_free(mdt, bytes);
+	if (m) {
+		IOFree(m, sizeof(*m));
+	}
+	return err;
 }
 
 SYSCTL_DECL(_kern);
