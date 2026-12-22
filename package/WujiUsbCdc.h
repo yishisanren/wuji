@@ -102,7 +102,8 @@ struct wuji_usb_cdc_link {
 #ifdef __cplusplus
 extern "C" {
 #endif
-/* Once, from a thread with interrupts enabled. The windows must stay mapped and the arena wired for good (the DMA arena is never
+/* Once, and once more after each wuji_usb_cdc_rearm that returned 1 (with the same platform), always from the one thread, with
+ * interrupts enabled. The windows must stay mapped and the arena wired for good (the DMA arena is never
  * released: a failed stop may leave the core able to write it). Returns 1 when the core runs in device mode with the run bit set;
  * enumeration completes in wuji_usb_cdc_service. */
 int wuji_usb_cdc_init(const struct wuji_usb_cdc_platform *platform);
@@ -121,8 +122,17 @@ size_t wuji_usb_cdc_read(void *bytes, size_t count);
  * event handling (so a close and reopen within one pass still counts). A bus reset, a disconnect or SET_CONFIGURATION clears
  * DTR without a request; the next DTR request then counts again. *dtr (if not null): DTR as the host last set it. Lock free. */
 uint32_t wuji_usb_cdc_opens(uint32_t *dtr);
-/* Halt the core and give back what was changed (QSCRATCH VBUS bits, GUSB2PHYCFG suspend bits, the SMMU lease if any). */
+/* How many times the host has configured the device (SET_CONFIGURATION 1), counted as the opens are. Neither count starts again with
+ * wuji_usb_cdc_rearm. Lock free. */
+uint32_t wuji_usb_cdc_configs(void);
+/* Halt the core and give back what was changed (QSCRATCH VBUS bits, GUSB2PHYCFG suspend bits, the SMMU lease if any). 1: all of it
+ * done. 0: it was not running, or something was left half way; then nothing may be reset, released or started again. */
 int wuji_usb_cdc_stop(void);
+/* After a stop that returned 1: no event ring of the core points at memory any more (dwc3_park). 1: the DMA mapping may be changed. */
+int wuji_usb_cdc_park(void);
+/* After a stop that returned 1, checked again on the controller itself: forget the run that ended, so that wuji_usb_cdc_init does the
+ * whole start again. 0: not cleanly stopped, nothing was touched. */
+int wuji_usb_cdc_rearm(void);
 void wuji_usb_cdc_get_status(struct qcom_usb_debug_status *status);
 void wuji_usb_cdc_get_link(struct wuji_usb_cdc_link *link);
 #ifdef __cplusplus

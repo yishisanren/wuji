@@ -42,6 +42,7 @@ static struct {
     uint64_t deadline;
     unsigned int deadline_active, deadline_expired, core_initialized;
     uint32_t opens, dtr;    /* wuji: port opens (DTR rising edges) and DTR as last set, from core_trace */
+    uint32_t configs;       /* wuji: SET_CONFIGURATION 1 requests, from core_trace */
 } native;
 
 /* verbatim */
@@ -252,6 +253,7 @@ static void core_trace(void *cookie, enum dwc3_trace event, uint32_t a, uint32_t
     } else if ((event == DWC3_TRACE_DEVICE_EVENT && a <= 1u) ||
                (event == DWC3_TRACE_SETUP && (a >> 16) == 0x0009u && (a & 0xffffu) <= 1u && b == 0u)) {
         /* SET_CONFIGURATION exactly as setup_request accepts it (wValue <= 1, wIndex 0, wLength 0); a stalled one keeps DTR */
+        if (event == DWC3_TRACE_SETUP && (a & 0xffffu)) __atomic_store_n(&native.configs, native.configs + 1u, __ATOMIC_RELEASE);
         __atomic_store_n(&native.dtr, 0u, __ATOMIC_RELAXED);
     }
 }
@@ -598,6 +600,37 @@ uint32_t wuji_usb_cdc_opens(uint32_t *dtr)
 {
     if (dtr) *dtr = __atomic_load_n(&native.dtr, __ATOMIC_RELAXED);
     return __atomic_load_n(&native.opens, __ATOMIC_ACQUIRE);
+}
+uint32_t wuji_usb_cdc_configs(void) { return __atomic_load_n(&native.configs, __ATOMIC_ACQUIRE); }
+/* wuji: stopped for good, as opposed to given up half way: nothing leased any more and the controller itself says that it is halted. */
+static int stopped_clean(void)
+{
+    return native.status.phase == QCOM_USB_DEBUG_STOPPED && !native.status.stop_failed && !native.status.vbus_owned &&
+           !native.status.phy_owned && !native.bypass_lease.active && phy_core_halted();
+}
+int wuji_usb_cdc_park(void)
+{
+    uint64_t flags;
+    int ret;
+    if (!acquire(&flags)) return 0;
+    ret = stopped_clean() && !dwc3_park(native.core) && !native.status.io_failed;
+    release(flags);
+    return ret;
+}
+int wuji_usb_cdc_rearm(void)
+{
+    uint64_t flags;
+    uint32_t opens, configs;
+    int ret;
+    if (!acquire(&flags)) return 0;
+    ret = stopped_clean();
+    if (ret) {
+        opens = native.opens; configs = native.configs;
+        bytes_zero(&native, sizeof(native));
+        native.opens = opens; native.configs = configs;    /* what counts for the callers goes on counting */
+    }
+    release(flags);
+    return ret;
 }
 /* from qcom_usb_debug_stop: the bypass lease only */
 int wuji_usb_cdc_stop(void)

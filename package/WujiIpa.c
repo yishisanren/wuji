@@ -3,7 +3,7 @@
  * wuji cellular, experiment 4: the IPA (the packet engine between the modem and us) set up without a modem; and the packets over it,
  * once there is a modem with a data session (WujiMpss.c).
  *
- * Boot-arg wuji-mpss=1 registers the write-only, root-only sysctl kern.wuji_ipa; without it nothing here runs. From the computer:
+ * Boot-arg wuji-mpss (macOS: 1 unless =0; iPadOS: 0) registers the write-only, root-only sysctl kern.wuji_ipa; at 0 nothing here runs. From the computer:
  *   =1  the votes for its clock and its way to memory; its registers and the GSI's status read for 10 s, nothing written
  *   =2  its streams in the SMMU, watched for 5 s; the GSI's firmware (TrustZone's PAS service, id 15), watched for 30 s
  *   =3  its memory, registers, channels, endpoints and empty tables, watched for 60 s
@@ -1088,12 +1088,17 @@ static struct sysctl_oid ipa_oid = {
 	.oid_version = SYSCTL_OID_VERSION,
 };
 
-/* LegacyDisplayProbe.cpp, once: without the boot-arg nothing is registered, mapped or started. */
+/* LegacyDisplayProbe.cpp, once: switched off, nothing is registered, mapped or started. */
 void
 wuji_ipa_init(void)
 {
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+	uint32_t on = 1;
+#else
 	uint32_t on = 0;
-	if (PE_parse_boot_argn(kBootArg, &on, sizeof(on)) && on == 1) {
+#endif
+	(void)PE_parse_boot_argn(kBootArg, &on, sizeof(on));
+	if (on) {
 		sysctl_register_oid(&ipa_oid);
 		ILOG("kern.wuji_ipa is there: 1 reads, 2 loads the GSI's firmware, 3 sets all up");
 	}

@@ -2,6 +2,7 @@
 // wuji USB (WujiUsb.cpp): bits of the shared boot argument wuji-f that belong to it, and its entry point.
 #ifndef WUJI_USB_H
 #define WUJI_USB_H
+#include <stddef.h>
 #include <stdint.h>
 
 // wuji-f bit 0x1: USB on. Without it nothing below runs and no register is touched.
@@ -23,6 +24,13 @@ void wuji_usb_start(void);
 // bits 2 and up: how many times the host opened the port), [6] passes, [7] bytes skipped because the console ring lapped the
 // reader while the port was open.
 extern volatile uint32_t wuji_usb_stats[8];
+// kern.wuji_usbhost: "stop N" takes the serial port off the bus for N (1 to 30) seconds and starts it again; "bank N" does that N (1 to
+// 20) times with the controller's SMMU bank switched to the identity map for a second meanwhile; "lane" switches the USB lines to the
+// other port for 3 s; "load" loads AppleUSBXHCI and registers our subclass; "0" ends the running one early, by the normal way back.
+// Each turn arms a reset (BR_GUARD_USB) that only the host's "usbh-ack NUMBER" line, with the number the log asks for, takes away.
+// 0, or EINVAL, EBUSY (one is running, or was given up), ENXIO (no serial port, no watchdog). text: the last round, for reading.
+int wuji_usbhost_command(const char *text);
+void wuji_usbhost_text(char *out, size_t size);
 #ifdef __cplusplus
 }
 #endif

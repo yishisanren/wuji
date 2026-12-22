@@ -87,6 +87,9 @@ struct dwc3_snapshot {
 void dwc3_snapshot(struct dwc3 *dev, struct dwc3_snapshot *snapshot);
 /* Stops DMA. Do not release mapping until this succeeds. */
 int dwc3_stop(struct dwc3 *dev);
+/* wuji: after dwc3_stop: every event ring masked, its leftover count acknowledged and its address taken away, read back. 0: nothing of
+ * the core points at memory any more, so its DMA mapping may be changed. dwc3_init sets all of it up again. */
+int dwc3_park(struct dwc3 *dev);
 
 /* Descriptor view for host conformance tests and the firmware USB backend.
  * type uses USB descriptor IDs; full_speed selects bulk wMaxPacketSize=64. */

@@ -6,7 +6,7 @@
 //
 // The interface is made at the first session, not before, and then stays: without a session its link is down.
 //
-// kern.wuji_cell_loop=1 (root; boot-arg wuji-mpss=1, as kern.wuji_mpss) makes a session without a modem, whose far end answers pings and
+// kern.wuji_cell_loop=1 (root; unless boot-arg wuji-mpss=0, as kern.wuji_mpss) makes a session without a modem, whose far end answers pings and
 // nothing else; =0 ends it. EBUSY while the modem has a session; a session of the modem's ends the test.
 //
 // Two locks. gGate: one change of session at a time; held while the interface is made and its link set, taken by nobody the stack calls.
@@ -380,12 +380,13 @@ extern "C" void wuji_cell_room(void)
     drain();
 }
 
-// LegacyDisplayProbe.cpp, once: without the boot-arg nothing is registered; the interface is made at the first session.
+// LegacyDisplayProbe.cpp, once: with wuji-mpss=0 nothing is registered; the interface is made at the first session.
 extern "C" void wuji_cell_init(void)
 {
     static const char kFmt[] = "I";
-    uint32_t on = 0;
-    if (!PE_parse_boot_argn("wuji-mpss", &on, sizeof(on)) || on != 1) return;
+    uint32_t on = 1;
+    (void)PE_parse_boot_argn("wuji-mpss", &on, sizeof(on));
+    if (!on) return;
     gLock = IOLockAlloc();
     gGate = gLock ? IOLockAlloc() : nullptr;
     if (!gGate) return;
