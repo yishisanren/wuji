@@ -1,0 +1,4 @@
+Placeholder, on purpose without a patch.
+
+The real file holds the physical places of the pinned files in ONE tablet's userdata partition, and it lifts the write protection of the
+storage driver. On any other tablet it would overwrite somebody's data. Make your own: README.md, "块表" and scripts/gen-extent-patch.py.

@@ -582,6 +582,9 @@ static void wujiFeatureThread(void *, wait_result_t) {
 extern "C" void pudding_gpu_init(void) __attribute__((weak_import));   // WujiGpu.c (boot-arg pudding_gpu=N; absent without firmware)
 extern "C" void wuji_adreno_publish(void);   // WujiAdrenoPublish.cpp (boot-arg wuji-gpu-metal=1; absent without the accelerator)
 extern "C" void native_hid_input_probe(void);     // HidInputProbe.cpp
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+extern "C" void sheng_ethernet_probe(void);        // ShengEthernet.cpp (ethernet=1): en0, before launchd; no hardware
+#endif
 // IOKit's busy services while the registry is not quiet: the network configuration names interfaces only once IOKit is quiet (or after its
 // 240 s limit), and the TimeSync clock manager waits for quiet too, so a service whose matching never ends holds up the network, TimeSync
 // and everything waiting on them (macOS run28: en0 named after 240 s, WindowServer waiting on clocksyncd). Every 10 s for 10 minutes, while
@@ -670,6 +673,10 @@ void native_legacy_display_late_probe(void) {
     wuji_usb_xdci_start();
     // Before launchd and MobileGestaltHelper's cache rebuild (~61 s), as sheng publishes it at the late probe: Settings' Wi-Fi row.
     wuji_wifi_publish_mac();
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+    // WindowServer waits for the TimeSync clock, whose identifier is the address of an Ethernet interface.
+    sheng_ethernet_probe();
+#endif
     // Bluetooth the same way (sheng publishes and registers the UART.SK transport before launchd): bluetoothd matches the service
     // and BlueTool's kern.qbt_power_on queues its request (not EBUSY); the controller itself waits for the bluetooth step.
     wuji_bt_early();

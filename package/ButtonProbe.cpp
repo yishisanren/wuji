@@ -44,7 +44,11 @@ constexpr unsigned kPollMs = 20, kIdlePollMs = 50, kIdleAfterMs = 10000;
 constexpr unsigned kBeatMs = 30000, kBeats = 20;
 // Report 2 bits (NativeHidInput): 1 Power, 2 Volume Increment, 3 Volume Decrement.
 constexpr uint32_t kReportPower = 1u << 1, kReportVolumeUp = 1u << 2, kReportVolumeDown = 1u << 3;
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+constexpr unsigned kPowerMinMs = 420;   // loginwindow ignores a press under its 350 ms debounce (UniXNU-sheng)
+#else
 constexpr unsigned kPowerMinMs = 300;
+#endif
 
 struct Window {IOMemoryMap *map; volatile uint32_t *va;};
 Window gCore, gMap, gOwner, gObs, gTlmm;

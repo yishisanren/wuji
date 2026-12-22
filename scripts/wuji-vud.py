@@ -15,9 +15,9 @@ pinned files (pinfile create; F2FS never moves them) and the kernel joins them b
     (unmapped export region)
     VUD last 8192 blocks          log file               BootLog's log window
 
-    scripts/wuji-vud.py ROOT.json VROOT.json LOG.json OS.vroot SystemOS.vroot OUTDIR [DATA.json]
+    scripts/wuji-vud.py ROOT.json VROOT.json LOG.json OS.vroot SystemOS.vroot[,App.vroot] OUTDIR [DATA.json[,DATA2.json...] [EXPORT.json]]
 
-Only the log, data and export segments are writable. The optional 8th argument, the export file (256 MiB), backs BootLog's export region below the log window (diag=1 screenshots, crash reports, the unified log).
+Only the log, data and export segments are writable. Several data files are joined in the order given. The optional 8th argument, the export file (256 MiB), backs BootLog's export region below the log window (diag=1 screenshots, crash reports, the unified log).
 
 The JSON files are `pinfile extents FILE --json` (byte offsets, userdata-relative). Writes OUTDIR/wuji_vud.h for
 bsd/dev/wuji_ufs.c, OUTDIR/vroot.img (the vroot file's contents: manifest block and tables) and OUTDIR/vud.json.
@@ -53,6 +53,16 @@ def extents(path):
     return rows, data['size'] // BLOCK
 
 
+def joined(paths):
+    """The extents of several files as one file, in the order given (pinfile creates at most 64 GiB)."""
+    rows, at = [], 0
+    for path in paths:
+        part, blocks = extents(path)
+        rows += [(at + logical, physical, length) for logical, physical, length in part]
+        at += blocks
+    return rows, at
+
+
 def slice_extents(rows, first, count):
     """Physical runs of file blocks [first, first + count)."""
     out = []
@@ -67,7 +77,7 @@ def slice_extents(rows, first, count):
 
 def main():
     root_json, vroot_json, log_json, os_table, sys_table, outdir = sys.argv[1:7]
-    store = extents(sys.argv[7]) if len(sys.argv) > 7 else None
+    store = joined(sys.argv[7].split(',')) if len(sys.argv) > 7 else None
     export = extents(sys.argv[8]) if len(sys.argv) > 8 else None
     if export and export[1] != EXPORT_BLOCKS:
         raise SystemExit(f'the export file must be {EXPORT_BLOCKS} blocks')
@@ -78,7 +88,7 @@ def main():
     log, log_blocks = extents(log_json)
     if log_blocks != LOG_BLOCKS:
         raise SystemExit(f'the log file must be {LOG_BLOCKS} blocks')
-    tables = [('OS.vroot', Path(os_table).read_bytes()), ('SystemOS.vroot', Path(sys_table).read_bytes())]
+    tables = [(Path(p).name, Path(p).read_bytes()) for p in [os_table, *sys_table.split(',')]]
     # vroot file: block 0 manifest, then each table 1 MiB aligned in the VUD
     vroot_img = bytearray(BLOCK)
     objects = []
@@ -104,6 +114,9 @@ def main():
     if version != 1:
         raise SystemExit('expected the root file to carry a version 1 manifest')
     windows = [old[24 + 128 * i:24 + 128 * (i + 1)] for i in range(count)]
+    names = [w[:32].rstrip(b'\0').decode() + '.vroot' for w in windows]
+    if names != [name for name, _ in tables]:
+        raise SystemExit(f'the root file has windows for {names}, the tables given are {[name for name, _ in tables]}')
     header = bytearray(BLOCK)
     header[:8] = b'SHNGROOT'
     struct.pack_into('<IIQ', header, 8, 2, count + len(objects), image_blocks * BLOCK)
