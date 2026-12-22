@@ -30,6 +30,7 @@
 #include <pexpert/pexpert.h>
 #include "WujiLog.h"
 #include <sys/errno.h>
+#include <sys/sysctl.h>
 #include "Sm8850Platform/Sm8850Rpmh.h"
 #include "AppsSmmuLock.h"
 extern "C" {
@@ -853,12 +854,46 @@ void touchThread(void *, wait_result_t) {
 }
 }
 
+// kern.wuji_tap, only with wuji-f 0x10000000, write-only, root only: one finger for tests with nobody at
+// the tablet. Bits 0-14 x (0..30479, the short side), 15-29 y (0..20319, the long side), 30 down; 0 lifts it. A real finger wins: EBUSY.
+SYSCTL_DECL(_kern);
+namespace {
+int tapSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
+    int value = 0;
+    if (!req->newptr) return EPERM;
+    if (const int err = SYSCTL_IN(req, &value, sizeof(value))) return err;
+    const int x = value & 0x7fff, y = value >> 15 & 0x7fff;
+    if (value < 0 || x >= (int)kXUnits || y >= (int)kYUnits || (value && !(value >> 30))) return EINVAL;
+    if (gActive) return EBUSY;
+    publish(value >> 30, &x, &y);
+    return 0;
+}
+struct sysctl_oid gTapOid;
+void tapInit() {
+    static const char kF[] __attribute__((section("__DATA_CONST,__const"))) = "wuji-f";
+    static const char kName[] __attribute__((section("__DATA_CONST,__const"))) = "wuji_tap";
+    static const char kFmt[] __attribute__((section("__DATA_CONST,__const"))) = "I";
+    uint32_t f = 0;
+    if (!PE_parse_boot_argn(kF, &f, sizeof(f)) || !(f & 0x10000000u)) return;
+    gTapOid.oid_parent = &sysctl__kern_children;
+    gTapOid.oid_number = OID_AUTO;
+    gTapOid.oid_kind = CTLTYPE_INT | CTLFLAG_WR | CTLFLAG_LOCKED | CTLFLAG_OID2;
+    gTapOid.oid_name = kName;
+    gTapOid.oid_handler = tapSysctl;
+    gTapOid.oid_fmt = kFmt;
+    gTapOid.oid_descr = kFmt + 1;
+    gTapOid.oid_version = SYSCTL_OID_VERSION;
+    sysctl_register_oid(&gTapOid);
+}
+}
+
 extern "C" void native_touch_set_sink(void (*sink)(void *), void *context) {
     gSinkContext = context; __atomic_store_n(&gSink, sink, __ATOMIC_RELEASE);
 }
 extern "C" void wuji_touch_probe(void) {
     unsigned enable = 0;
     if (!PE_parse_boot_argn("wuji-touch", &enable, sizeof(enable)) || enable < 1 || enable > 2) return;
+    tapInit();
     thread_t thread = nullptr;
     if (kernel_thread_start(touchThread, nullptr, &thread) == KERN_SUCCESS) thread_deallocate(thread);
 }
