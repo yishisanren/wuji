@@ -410,11 +410,14 @@ static int device_event(struct dwc3 *d, unsigned event)
          * transfer needs ENDTRANSFER before resetting the control state. */
         if (d->control_state == CTRL_IN_ACTIVE && end_transfer(d, 1)) return -4;
         if (d->control_state == CTRL_OUT_ACTIVE && end_transfer(d, 0)) return -4;
-        for (i = 0; i < EP_COUNT; i++) d->active[i] = 0;
+        /* wuji: a SETUP transfer waiting on EP0 survives the bus reset. A Linux host resets the port again after its first
+         * GET_DESCRIPTOR; starting a second one at the next CONNECTDONE then fails (command status 1) and stopped the port. */
+        if (d->control_state != CTRL_SETUP) d->active[0] = 0;
+        for (i = 1; i < EP_COUNT; i++) d->active[i] = 0;
         wr(d, DWC3_DALEPENA, 3);
         wr(d, DWC3_DCFG, rd(d, DWC3_DCFG) & ~DWC3_DCFG_DEVADDR_MASK);
         d->control_state = CTRL_SETUP;
-        /* The next CONNECTDONE arms a new SETUP transfer. */
+        /* The next CONNECTDONE arms a new SETUP transfer, unless one is still waiting. */
         return 0;
     }
     if (event == DWC3_DEVT_CONNECTDONE) {
@@ -427,7 +430,7 @@ static int device_event(struct dwc3 *d, unsigned event)
             configure_ep(d, 1, DWC3_DEPCMD_TYPE_CONTROL, 64, 1) ||
             configure_ep(d, EP_IN, DWC3_DEPCMD_TYPE_BULK, d->packet_size, 1) ||
             configure_ep(d, EP_OUT, DWC3_DEPCMD_TYPE_BULK, d->packet_size, 1)) return -4;
-        return setup_phase(d);
+        return d->active[0] ? 0 : setup_phase(d);
     }
     if (event == DWC3_DEVT_EVNTOVERFLOW || event == DWC3_DEVT_ERRTICERR) return -7;
     return 0;
