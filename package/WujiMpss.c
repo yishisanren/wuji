@@ -103,9 +103,11 @@ MP_STR(kShared, "shared with the modem");
 #define MP_FATAL         (1u << 0)
 #define MP_READY         (1u << 1)
 #define MP_STOP_ACK      (1u << 3)
-/* VMIDs: 3 HLOS, 15 MSS_MSA */
+/* VMIDs: HLOS, MSS_MSA, NAV. Our DT's rmtfs node has no qcom,vm-nav-path: NAV is never given the buffer, only taken as an owner that an
+ * earlier boot may have left (IH mpss.c rmtfs_share, 2026-11-14). */
 #define MP_HLOS          3u
 #define MP_MSA           15u
+#define MP_NAV           0x2bu
 /*
  * TrustZone takes no modem header above 4 GB (ios-hyper, same SoC), and XNU owns only 0x8c0000000 up: a corner of UEFI's DBI_Dump
  * range (0xaa980000 + 0x5770000, NoHob), 1 MB behind WujiAudio.cpp's buffer, whose reasoning at kBufferPa holds here too.
@@ -116,11 +118,20 @@ MP_STR(kShared, "shared with the modem");
 #define MP_LOW_DTB       0x4000u
 #define MP_LOW_ARGS      0x8000u         /* the memory assignment's lists */
 #define MP_LOW_SLOT      0x4000u
+/* In MP_LOW_ARGS: the owners now, the memory, the owners to be, the arguments past the third register. */
+#define MP_MAX_VMS       3u
+#define MP_ARG_MEM       64u             /* {address, size} */
+#define MP_ARG_TO        128u            /* {vmid, permission, context, context size, 0} each */
+#define MP_ARG_MORE      208u            /* four 64-bit words */
+#define MP_ARG_END       240u
+_Static_assert(4 * MP_MAX_VMS <= MP_ARG_MEM && MP_ARG_MEM + 16 <= MP_ARG_TO && MP_ARG_TO + 24 * MP_MAX_VMS <= MP_ARG_MORE &&
+    MP_ARG_MORE + 32 <= MP_ARG_END && MP_LOW_ARGS + MP_ARG_END <= MP_LOW_SIZE, "the assignment's lists overlap");
 
 /* From auth_and_reset: watched up to 8 s, the stop acknowledged by 12 s, TrustZone's shutdown retried up to 15 s. */
 #define MP_RUN_MS        8000u
 #define MP_STOP_MS       12000u
 #define MP_OFF_MS        15000u
+#define MP_SCM_MS        10000u          /* one SCM call with its waits; on the way back from a start no longer than MP_OFF_MS leaves */
 #define MP_AFTER_OPEN_MS 1000u           /* once rmtfs has been asked and answered */
 
 #define NEXT(format, ...) do { WUJI_LOG("mpss: next: " format "\n", ##__VA_ARGS__); IOSleep(50); } while (0)
@@ -138,6 +149,7 @@ struct mp_run {
 	int value;                      /* 1 or 2 */
 	uint32_t held;                  /* 1 << step: something of that step has to be taken back */
 	bool auth_ok, ready, asked, sent;
+	bool may_run, dtb_may_run;      /* TrustZone did not say no to the start: it said yes, or never finished answering */
 	bool stuck;                     /* it could not be shut down: nothing is taken from under it any more */
 	uint32_t slave;                 /* the modem's slave-kernel, last seen */
 	uint64_t started, asked_at;     /* mach time */
@@ -161,6 +173,7 @@ static QcomSmem mp_sm;
 static QcomSmemPartition mp_part;
 static QcomQmp mp_q;
 static bool mp_qmp_open;
+static uint64_t mp_stopping;             /* mach time of the modem's start, once it is being stopped; else 0 */
 static struct mpss_gate mp_gate;
 LCK_GRP_DECLARE(mp_grp, "wuji_mpss");
 LCK_MTX_DECLARE(mp_lock, &mp_grp);       /* mp_gate only */
@@ -247,92 +260,124 @@ scm_smc_raw(uint64_t fn, uint64_t arginfo, uint64_t x2, uint64_t x3, uint64_t x4
 #define SCM_MP_ASSIGN     0x16u
 #define SCM_ASSIGN_ARGS   0x1117u        /* seven arguments; 0, 2 and 4 are read-only buffers */
 
-/* One SCM call at a time in the whole kernel: the lock order of WujiAudioPas.c. TrustZone's "busy" is asked again, as Linux does. */
+static uint32_t
+scm_limit(void)
+{
+	const uint32_t gone = mp_stopping ? ms_since(mp_stopping) : 0;
+	return gone >= MP_OFF_MS ? 0 : MIN(MP_SCM_MS, MP_OFF_MS - gone);
+}
+
+/*
+ * One SCM call at a time in the whole kernel: the lock order of WujiAudioPas.c. TrustZone's "busy" is asked again without the lock, as
+ * Linux does. A call it has put to sleep (WAITQ) keeps the lock, as there: another caller's call in between left every later one asleep.
+ * All of it ends after scm_limit(); the call itself and one look at the wait queue are always made. A call still asleep then is given
+ * up: a0 stays SCM_WAITQ_SLEEP, which is no success, and what it asked for may or may not have happened.
+ */
 static void
 scm_smc(uint64_t fn, uint64_t arginfo, uint64_t x2, uint64_t x3, uint64_t x4, uint64_t x5, struct scm_res *res)
 {
 	lck_mtx_t *lock = &pg_scm_lock ? &pg_scm_lock : (&so_scm_lock ? &so_scm_lock : &mp_scm_lock);
+	const uint64_t t = mach_absolute_time();
+	const uint32_t limit = scm_limit();
 	for (unsigned busy = 0; busy < 20; busy++) {
 		lck_mtx_lock(lock);
 		scm_smc_raw(fn, arginfo, x2, x3, x4, x5, res);
 		for (unsigned n = 0; res->a0 == SCM_WAITQ_SLEEP && n < 16; n++) {
 			uint64_t call = res->a2;
 			struct scm_res w = {0, 0, 0, 0};
-			for (unsigned ms = 0; ms < 5000; ms++) {
+			for (;;) {
 				scm_smc_raw(SCM_FN(SCM_SVC_WAITQ, SCM_WAITQ_GET_CTX), 0, 0, 0, 0, 0, &w);
-				if (w.a0 == 0 && w.a2 == SCM_WAKE_ONE) {
+				if ((w.a0 == 0 && w.a2 == SCM_WAKE_ONE) || ms_since(t) >= limit) {
 					break;
 				}
 				IOSleep(1);
 			}
+			if (w.a0 != 0 || w.a2 != SCM_WAKE_ONE) {
+				break;                  /* never woken: not ours to resume */
+			}
 			scm_smc_raw(SCM_FN(SCM_SVC_WAITQ, SCM_WAITQ_RESUME), 1, call, 0, 0, 0, res);
 		}
 		lck_mtx_unlock(lock);
-		if ((int32_t)res->a0 != QCOM_SCM_V2_EBUSY) {
+		if (res->a0 == SCM_WAITQ_SLEEP) {
+			WUJI_LOG("mpss: SCM %#llx NOT FINISHED after %u ms (limit %u): given up\n", fn, ms_since(t), limit);
+			return;
+		}
+		if ((int32_t)res->a0 != QCOM_SCM_V2_EBUSY || ms_since(t) >= limit) {
 			return;
 		}
 		IOSleep(30);
 	}
 }
 
+/* 0, EIO: TrustZone said no, ETIMEDOUT: it never finished. */
 static int
+scm_error(const struct scm_res *r)
+{
+	return r->a0 == SCM_WAITQ_SLEEP ? ETIMEDOUT : (r->a0 || r->a1) ? EIO : 0;
+}
+
+static void
 pas_call(uint32_t cmd, uint32_t pas, struct scm_res *r)
 {
 	scm_smc(SCM_FN(QCOM_SCM_SVC_PIL, cmd), qcom_scm_args(1, 0, 0, 0), pas, 0, 0, 0, r);
-	return r->a0 ? EIO : 0;
 }
 
 /* ---- memory between HLOS and the modem (Linux qcom_scm_assign_mem) ---- */
 
+struct owners {
+	uint32_t n, vm[MP_MAX_VMS];
+};
+
 static int
-assign_once(uint64_t pa, uint64_t size, const uint32_t *from, unsigned nfrom, const uint32_t *to, unsigned nto, struct scm_res *r)
+assign_once(uint64_t pa, uint64_t size, const struct owners *from, const struct owners *to, struct scm_res *r)
 {
 	const uint32_t at = MP_LOW_ARGS;
 	const uint64_t base = MP_LOW_PA + at;
-	for (uint32_t o = 0; o < 224; o += 4) {
+	for (uint32_t o = 0; o < MP_ARG_END; o += 4) {
 		wr32(mp_low, at + o, 0);
 	}
-	for (unsigned i = 0; i < nfrom; i++) {
-		wr32(mp_low, at + 4 * i, from[i]);
+	for (unsigned i = 0; i < from->n; i++) {
+		wr32(mp_low, at + 4 * i, from->vm[i]);
 	}
-	wr32(mp_low, at + 64, (uint32_t)pa);            /* {address, size} */
-	wr32(mp_low, at + 72, (uint32_t)size);
-	for (unsigned i = 0; i < nto; i++) {            /* {vmid, permission, context, context size, 0} */
-		wr32(mp_low, at + 128 + 24 * i, to[i]);
-		wr32(mp_low, at + 132 + 24 * i, 6);         /* read, write */
+	wr32(mp_low, at + MP_ARG_MEM, (uint32_t)pa);
+	wr32(mp_low, at + MP_ARG_MEM + 8, (uint32_t)size);
+	for (unsigned i = 0; i < to->n; i++) {
+		wr32(mp_low, at + MP_ARG_TO + 24 * i, to->vm[i]);
+		wr32(mp_low, at + MP_ARG_TO + 4 + 24 * i, 6);   /* read, write */
 	}
-	wr32(mp_low, at + 192, 4 * nfrom);              /* the arguments past the third register */
-	wr32(mp_low, at + 200, (uint32_t)(base + 128));
-	wr32(mp_low, at + 208, 24 * nto);
-	scm_smc(SCM_FN(SCM_SVC_MP, SCM_MP_ASSIGN), SCM_ASSIGN_ARGS, base + 64, 16, base, base + 192, r);
-	return (r->a0 || r->a1) ? EIO : 0;
+	wr32(mp_low, at + MP_ARG_MORE, 4 * from->n);
+	wr32(mp_low, at + MP_ARG_MORE + 8, (uint32_t)(base + MP_ARG_TO));
+	wr32(mp_low, at + MP_ARG_MORE + 16, 24 * to->n);
+	scm_smc(SCM_FN(SCM_SVC_MP, SCM_MP_ASSIGN), SCM_ASSIGN_ARGS, base + MP_ARG_MEM, 16, base, base + MP_ARG_MORE, r);
+	return scm_error(r);
 }
 
-/* TrustZone wants the current owners named exactly; a warm boot may have left others, so the known sets are tried in turn. */
+/* TrustZone wants the current owners named exactly; a warm boot may have left others, so the known sets are tried in turn. ETIMEDOUT: a
+ * call was never finished and the owner is unknown; no other set is tried on top of it. */
 static int
 assign(uint64_t pa, uint64_t size, bool share, bool give)
 {
-	static const uint32_t hlos[] = {MP_HLOS}, both[] = {MP_HLOS, MP_MSA}, msa[] = {MP_MSA};
-	const uint32_t *from[3] = {hlos, share ? both : msa, msa};
-	unsigned nfrom[3] = {1, share ? 2 : 1, 1}, sets = share ? 3 : 2;
-	const uint32_t *to = !give ? hlos : share ? both : msa;
+	static const struct owners hlos = {1, {MP_HLOS}}, msa = {1, {MP_MSA}}, both = {2, {MP_HLOS, MP_MSA}},
+	    all = {3, {MP_HLOS, MP_MSA, MP_NAV}}, away = {2, {MP_MSA, MP_NAV}};
+	static const struct owners *const buffer[] = {&hlos, &all, &both, &away, &msa}, *const dsm[] = {&hlos, &msa, &both};
+	const struct owners *const *sets = share ? buffer : dsm, *const given = share ? &both : &msa;
+	const unsigned count = share ? sizeof(buffer) / sizeof(buffer[0]) : sizeof(dsm) / sizeof(dsm[0]);
 	struct scm_res r = {0, 0, 0, 0};
 	int err = EIO;
 
 	if (!mpss_may_assign(pa, size)) {
 		return EINVAL;
 	}
-	if (!give) {                    /* on the way back the first guess is what we gave */
-		from[0] = from[1];
-		nfrom[0] = nfrom[1];
-		from[1] = hlos;
-		nfrom[1] = 1;
-	}
 	NEXT("memory assignment (SCM 0xc/0x16) %#llx + %#llx %s", pa, size, !give ? kBack : share ? kShared : kToModem);
-	for (unsigned i = 0; i < sets && err; i++) {
-		err = assign_once(pa, size, from[i], nfrom[i], to, give && share ? 2 : 1, &r);
-		WUJI_LOG("mpss: assign %#llx %s, owner set %u -> a0 %#llx a1 %#llx\n", pa, !give ? kBack : share ? kShared : kToModem, i,
-		    r.a0, r.a1);
+	/* on the way back what we gave comes first, then the others */
+	for (unsigned i = give ? 1 : 0; i <= count && err == EIO; i++) {
+		const struct owners *from = i ? sets[i - 1] : given;
+		if (!give && i && from == given) {
+			continue;
+		}
+		err = assign_once(pa, size, from, give ? given : &hlos, &r);
+		WUJI_LOG("mpss: assign %#llx %s, from VMs %#x %#x %#x -> a0 %#llx a1 %#llx\n", pa, !give ? kBack : share ? kShared : kToModem,
+		    from->vm[0], from->vm[1], from->vm[2], r.a0, r.a1);
 	}
 	return err;
 }
@@ -348,16 +393,17 @@ arc_vote(const char *name, uint32_t level)
 	return err;
 }
 
+/* Commit, valid, no average, the peak: WujiAudioPas.c bcm_vote. */
 static int
-bcm_vote(const char *name, uint32_t x, uint32_t y)
+bcm_vote(const char *name, uint32_t peak)
 {
 	QcomRpmhResource r = {0};
 	int err = wuji_rpmh_find(name, &r);
 	if (!err) {
-		const uint32_t value = (1u << 30) | (1u << 29) | (x & 0x3fff) << 14 | (y & 0x3fff);   /* commit, valid */
+		const uint32_t value = (1u << 30) | (1u << 29) | (peak & 0x3fff);
 		err = wuji_rpmh_write(&r.address, &value, 1, NULL);
 	}
-	WUJI_LOG("mpss: BCM %s %#x/%#x -> %d\n", name, x, y, err);
+	WUJI_LOG("mpss: BCM %s peak %#x -> %d\n", name, peak, err);
 	return err;
 }
 
@@ -555,18 +601,18 @@ pas_auth(uint32_t pas)
 	struct scm_res r = {0, 0, 0, 0};
 	NEXT("pas %#x auth_and_reset (SCM 2/5)", pas);
 	const uint64_t t = mach_absolute_time();
-	const int err = pas_call(QCOM_SCM_PAS_AUTH_AND_RESET, pas, &r);
+	pas_call(QCOM_SCM_PAS_AUTH_AND_RESET, pas, &r);
 	WUJI_LOG("mpss: pas %#x auth_and_reset -> a0 %#llx a1 %#llx (%u ms)\n", pas, r.a0, r.a1, ms_since(t));
-	return (err || r.a1) ? EIO : 0;
+	return scm_error(&r);
 }
 
 static int
 pas_off(uint32_t pas)
 {
 	struct scm_res r = {0, 0, 0, 0};
-	const int err = pas_call(QCOM_SCM_PAS_SHUTDOWN, pas, &r);
+	pas_call(QCOM_SCM_PAS_SHUTDOWN, pas, &r);
 	WUJI_LOG("mpss: pas %#x shutdown -> a0 %#llx a1 %#llx\n", pas, r.a0, r.a1);
-	return (err || r.a1) ? EIO : 0;
+	return scm_error(&r);
 }
 
 /* ---- SMEM ---- */
@@ -717,7 +763,7 @@ service(struct mp_run *m)
 	uint32_t size = 0, changed = 0;
 	if (!m->p2p.in) {
 		volatile uint32_t *in = (volatile uint32_t *)(volatile void *)item(MP_ITEM_IN, &size);
-		if (in && !qcom_smp2p_check_in(in, 0, MP_PID)) {
+		if (in && size >= QCOM_SMP2P_ITEM_BYTES && !qcom_smp2p_check_in(in, 0, MP_PID)) {
 			m->p2p.in = in;
 			WUJI_LOG("mpss: the modem's SMP2P item is there after %u ms\n", ms_since(m->started));
 		}
@@ -806,7 +852,7 @@ static int
 modem_stop(struct mp_run *m)
 {
 	int err = 0;
-	if (m->auth_ok) {
+	if (m->may_run) {
 		NEXT("stop bit to the modem, up to %u ms from its start", MP_STOP_MS);
 		(void)qcom_smp2p_update(&m->p2p, m->stop_entry, 1, 1);
 		ring(QCOM_IPCC_SIGNAL_SMP2P);
@@ -820,10 +866,10 @@ modem_stop(struct mp_run *m)
 		ring(QCOM_IPCC_SIGNAL_SMP2P);
 	}
 	NEXT("pas %#x shutdown (SCM 2/6)", MP_PAS_MAIN);
-	while ((err = pas_off(MP_PAS_MAIN)) && m->auth_ok && ms_since(m->started) < MP_OFF_MS) {
+	while ((err = pas_off(MP_PAS_MAIN)) && m->may_run && ms_since(m->started) < MP_OFF_MS) {
 		IOSleep(100);
 	}
-	if (err && !m->auth_ok) {
+	if (err == EIO && !m->may_run) {
 		uint32_t size = 0;
 		if (!item(MP_ITEM_IN, &size)) {
 			WUJI_LOG("mpss: the modem was never let run: nothing to shut down\n");
@@ -857,9 +903,9 @@ pas_supported(uint32_t pas)
 {
 	struct scm_res r = {0, 0, 0, 0};
 	NEXT("pas_is_supported(%#x) (SCM 2/7)", pas);
-	const int err = pas_call(QCOM_SCM_PAS_IS_SUPPORTED, pas, &r);
+	pas_call(QCOM_SCM_PAS_IS_SUPPORTED, pas, &r);
 	WUJI_LOG("mpss: pas_is_supported(%#x) -> a0 %#llx a1 %#llx\n", pas, r.a0, r.a1);
-	return err ? err : r.a1 == 1 ? 0 : ENOTSUP;
+	return r.a0 ? EIO : r.a1 == 1 ? 0 : ENOTSUP;
 }
 
 static int
@@ -941,11 +987,11 @@ step_up(void *ctx, unsigned step)
 		return smem_open();
 	case StBus:
 		/* The modem's way to memory. Shared with everything, and what the boot stages voted is unknown: the largest vote never lowers
-		 * it, and it stays until the restart. SH1 is one enable bit. */
+		 * it, and it stays until the restart. SH1 is one enable bit (0x60000001 in NX patch 0342 too). */
 		NEXT("RPMh votes SH0, MC0, SH1");
-		err = bcm_vote(kSh0, 0x3fff, 0x3fff);
-		err = err ? err : bcm_vote(kMc0, 0x3fff, 0x3fff);
-		return err ? err : bcm_vote(kSh1, 1, 1);
+		err = bcm_vote(kSh0, 0x3fff);
+		err = err ? err : bcm_vote(kMc0, 0x3fff);
+		return err ? err : bcm_vote(kSh1, 1);
 	case StRails:
 		NEXT("RPMh votes cx.lvl, mss.lvl");
 		m->held |= 1u << step;
@@ -971,8 +1017,13 @@ step_up(void *ctx, unsigned step)
 		return smp2p_start(m);
 	case StDtb:
 		err = image_load(kDtb, MP_PAS_DTB, MP_DTB_PA, &m->dtb, m->dtb_mdt, m->dtb_bytes, MP_LOW_DTB);
-		err = err ? err : pas_auth(MP_PAS_DTB);
-		break;
+		if (err) {
+			return err;
+		}
+		m->held |= 1u << step;          /* before the call, as StStart */
+		err = pas_auth(MP_PAS_DTB);
+		m->dtb_may_run = err != EIO;
+		return err;
 	case StLoad:
 		return image_load(kMain, MP_PAS_MAIN, MP_MAIN_PA, &m->main, m->main_mdt, m->main_bytes, MP_LOW_MAIN);
 	case StStart:
@@ -980,11 +1031,12 @@ step_up(void *ctx, unsigned step)
 		m->started = mach_absolute_time();
 		err = pas_auth(MP_PAS_MAIN);
 		m->auth_ok = !err;
+		m->may_run = err != EIO;
 		return err;
 	case StWatch:
 		return watch(m);
 	}
-	if (!err) {
+	if (!err || err == ETIMEDOUT) {         /* an assignment never finished may have been done all the same */
 		m->held |= 1u << step;
 	}
 	return err;
@@ -1003,6 +1055,7 @@ step_down(void *ctx, unsigned step)
 		WUJI_LOG("mpss: step %u stays as it is under the modem\n", step);
 		return EBUSY;
 	}
+	mp_stopping = m->started;               /* from here on the SCM calls keep to the time left */
 	switch (step) {
 	case StRails:                       /* cx.lvl is everybody's and stays, as in WujiSoccpStart.c; mss.lvl is the modem's own */
 		NEXT("RPMh vote mss.lvl off");
@@ -1029,6 +1082,10 @@ step_down(void *ctx, unsigned step)
 	case StDtb:
 		NEXT("pas %#x shutdown (SCM 2/6)", MP_PAS_DTB);
 		err = pas_off(MP_PAS_DTB);
+		if (err == EIO && !m->dtb_may_run) {
+			WUJI_LOG("mpss: the DTB image was never let run: nothing to shut down\n");
+			err = 0;
+		}
 		break;
 	case StStart:
 		err = modem_stop(m);
@@ -1058,6 +1115,7 @@ run(int value)
 		return err;
 	}
 	m->value = value;
+	mp_stopping = 0;
 	WUJI_LOG("mpss: BEGIN %d\n", value);
 	err = value == 1 ? mpss_run(kChecks, sizeof(kChecks), step_up, step_down, m, &undo) :
 	    mpss_run(kStart, sizeof(kStart), step_up, step_down, m, &undo);

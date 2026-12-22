@@ -16,8 +16,9 @@
  * WujiWifi.c (UniXNU-pudding's pudding_wifi.c). wuji's DT: qcom,fastrpc compute-cb@3 (pd-type 3), iommus <0x1005 0x80>,
  * <0x1045 0x20>, reg 5, qcom,dsp-iova-format 1.
  *
- * Every step logs one "sns:" line; a failed one stops there and kern.wuji_sns=1 goes on from it. A dead DSP or an SMMU fault ends the
- * sensors for this boot (the orientation goes back to unknown). The buffer and its tables stay mapped until the reboot: a late write of
+ * Every step logs one "sns:" line; a failed one stops there and kern.wuji_sns=1 goes on from it. A dead DSP, an SMMU fault, SMMU
+ * registers that cannot be taken back and a lost FastRPC message under the running listener end the sensors for this boot (the
+ * orientation goes back to unknown). The buffer and its tables stay mapped until the reboot: a late write of
  * the DSP must not land in somebody else's memory. Nothing is written to the tablet's storage. */
 #include <sys/param.h>
 #include <sys/systm.h>
@@ -59,6 +60,10 @@ SNS_STR(kDomainRoot, "msm/adsp/root_pd");
 SNS_STR(kDomainSensors, "msm/adsp/sensor_pd");
 SNS_STR(kDomainAudio, "msm/adsp/audio_pd");
 SNS_STR(kDomainOis, "msm/adsp/ois_pd");
+SNS_STR(kWhySmmu, "the SMMU could not be taken back");
+SNS_STR(kWhyFault, "smmu fault");
+SNS_STR(kWhyLost, "a FastRPC message was lost, the listener's state is unknown");
+SNS_STR(kWhyGone, "the DSP or its link is gone, or the sound did not start");
 static const char *const kAudioServices[] SNS_CONST = {kFromAudio, 0};
 /* the tablet's /vendor/firmware/adsp*.jsn */
 static const QcomPdDomain kDomains[] SNS_CONST = {
@@ -78,6 +83,8 @@ enum {
     InBytes = 16384, ReplyMax = 40960, RequestMax = 65536, ChunkMax = 3840,
     CallMs = 5000, QuietMs = 800, StaleMs = 5000, LookupMs = 2000, Lookups = 60, OpenMs = 60000, FastMs = 60000,
     Unanswered = -1000,
+    LastStaticHandle = 20,                                       /* Linux FASTRPC_MAX_STATIC_HANDLE: 0, 1, 3, 7 and 8 are used here */
+    LostFull = 1, LostDown = 2, LostUnsent = 4,                  /* rpc_lost */
 };
 #define DMA_IOVA 0x10000000u
 #define SMMU_PA 0x15000000ull
@@ -94,9 +101,10 @@ struct sns {
     uint32_t callback_us, send_us, sent, send_failed;            /* the longest of each, for the state line */
     /* shared */
     WsnRing rx, tx[Channels];
-    volatile uint32_t wake, serving, gone, dead, fast, command;
+    volatile uint32_t wake, serving, gone, dead, fast, command, rpc_lost;
     volatile int32_t step;
     /* the sensor thread's */
+    const char *why;                                             /* set: the sensors are over for this boot */
     uint8_t up[Channels], hello, service, attached, skip, listener1, listening, in_domain, next_busy, next_done;
     uint32_t node, port, locator;
     QcomQrtr router;
@@ -115,7 +123,7 @@ struct sns {
     /* SMMU */
     vm_offset_t dma, tables, smmu;
     uint64_t dma_pa, tables_pa;
-    uint32_t smr[128], s2cr[128], context;                       /* context: the bank's offset, 0 none */
+    uint32_t smr[128], s2cr[128], context, gfsr;                 /* context: the bank's offset, 0 none; gfsr: as last seen */
 };
 static struct sns *gL;
 
@@ -139,6 +147,7 @@ static void onState(void *context, QcomGlinkChannel *c, int up)
     const uint32_t channel = (uint32_t)(uintptr_t)context;
     if (gL->dead) return;
     WUJI_LOG("sns: channel %s up %d\n", c->name, up);
+    if (channel == Rpc && !up) (void)__atomic_fetch_or(&gL->rpc_lost, LostDown, __ATOMIC_ACQ_REL);
     (void)wsn_ring_push(&gL->rx, (up ? RecordUp : RecordDown) * 2 + channel, 0, 0);
     wakeThread();
 }
@@ -147,7 +156,8 @@ static void onReceive(void *context, QcomGlinkChannel *c, const uint8_t *data, u
     (void)c;
     if (gL->dead) return;
     const uint64_t t0 = mach_absolute_time();
-    (void)wsn_ring_push(&gL->rx, RecordData * 2 + (uint32_t)(uintptr_t)context, data, length);
+    if (wsn_ring_push(&gL->rx, RecordData * 2 + (uint32_t)(uintptr_t)context, data, length) && (uintptr_t)context == Rpc)
+        (void)__atomic_fetch_or(&gL->rpc_lost, LostFull, __ATOMIC_ACQ_REL);
     wakeThread();
     const uint32_t us = usSince(t0);
     if (us > gL->callback_us) gL->callback_us = us;
@@ -225,8 +235,9 @@ void wuji_sns_service(QcomGlink *glink, int gone)
             if (us > l->send_us) l->send_us = us;
             if (rc == QcomGlinkAgain) break;
             wsn_ring_pop(&l->tx[i]);
-            if (rc == QcomGlinkOk) l->sent++;
-            else if (++l->send_failed <= 4) WUJI_LOG("sns: %s: %d bytes not sent (%d)\n", c->name, length, rc);
+            if (rc == QcomGlinkOk) {l->sent++; continue;}
+            if (i == Rpc) (void)__atomic_fetch_or(&l->rpc_lost, LostUnsent, __ATOMIC_ACQ_REL);
+            if (++l->send_failed <= 4) WUJI_LOG("sns: %s: %d bytes not sent (%d)\n", c->name, length, rc);
         }
     }
 }
@@ -234,7 +245,7 @@ void wuji_sns_service(QcomGlink *glink, int gone)
 uint32_t wuji_sns_idle_ms(void)
 {
     struct sns *l = gL;
-    if (l->dead) return 250;
+    if (l->dead || l->step == -StepRegistry) return 250;         /* no registry: nothing to hurry for until kern.wuji_sns=1 finds one */
     if (!__atomic_load_n(&l->fast, __ATOMIC_ACQUIRE)) {l->fast_at = 0; return 20;}
     if (!l->fast_at) l->fast_at = nowMs();
     return nowMs() - l->fast_at < FastMs ? 2 : 20;
@@ -243,7 +254,7 @@ uint32_t wuji_sns_idle_ms(void)
 /* ==== the sensor thread ==== */
 static void reached(int step) {if (gL->step < 0 ? -gL->step <= step : gL->step < step) gL->step = step;}
 static void failed(int step) {gL->step = -step;}
-static int stopped(void) {return gL->dead || __atomic_load_n(&gL->gone, __ATOMIC_ACQUIRE);}
+static int stopped(void) {return gL->dead || gL->why || __atomic_load_n(&gL->gone, __ATOMIC_ACQUIRE);}
 
 static void forgetService(void)
 {
@@ -357,7 +368,13 @@ static void pump(uint32_t ms)
 
 /* ---- the SMMU: our own context for the DSP's sensors streams (WujiWifi.c wifi_dma_setup_locked) ---- */
 static uint32_t smmuRead(uint32_t at) {const uint32_t v = *(volatile uint32_t *)(gL->smmu + at); __asm__ volatile("dsb ld" ::: "memory"); return v;}
-static void smmuWrite(uint32_t at, uint32_t v) {barrier(); *(volatile uint32_t *)(gL->smmu + at) = v; barrier();}
+/* Gunyah emulates the global registers and cannot decode a store of the zero register, which the compiler picks for a constant 0:
+ * "r" is always a general register. */
+#ifndef WUJI_SNS_HOST_TEST
+static void store32(vm_offset_t at, uint32_t v) {__asm__ volatile("str %w0, [%1]" : : "r"(v), "r"(at) : "memory");}
+static void store64(vm_offset_t at, uint64_t v) {__asm__ volatile("str %0, [%1]" : : "r"(v), "r"(at) : "memory");}
+#endif
+static void smmuWrite(uint32_t at, uint32_t v) {barrier(); store32(gL->smmu + at, v); barrier();}
 static int ioRead32(void *c, size_t at, uint32_t *v) {(void)c; if (at > SMMU_BYTES - 4) return EIO; *v = smmuRead((uint32_t)at); return 0;}
 static int ioWrite32(void *c, size_t at, uint32_t v) {(void)c; if (at > SMMU_BYTES - 4) return EIO; smmuWrite((uint32_t)at, v); return 0;}
 static int ioRead64(void *c, size_t at, uint64_t *v) {(void)c; if (at > SMMU_BYTES - 8) return EIO; *v = *(volatile uint64_t *)(gL->smmu + at); return 0;}
@@ -365,7 +382,7 @@ static int ioWrite64(void *c, size_t at, uint64_t v)
 {
     (void)c;
     if (at > SMMU_BYTES - 8) return EIO;
-    barrier(); *(volatile uint64_t *)(gL->smmu + at) = v; barrier();
+    barrier(); store64(gL->smmu + at, v); barrier();
     return 0;
 }
 static int ioBarrier(void *c) {(void)c; barrier(); return 0;}
@@ -379,15 +396,41 @@ static vm_offset_t contiguous(uint32_t bytes, uint64_t *pa)
     return va;
 }
 
+/* Our streams and bank taken back, each step only after the one before it has read back right (ArmSmmu4KStreams.c quarantine,
+ * ArmSmmu4KProgram.c disable_sync). 0, or the steps that did not: that slot stays at FAULT, its old S2CR is not written. cb 0: the bank
+ * was never touched. */
+static uint32_t smmuTakeBack(const ArmSmmu4KIo *io, const unsigned slot[2], const uint32_t old[2], uint32_t cb, unsigned asid)
+{
+    ArmSmmu4KProgramResult result = {0};
+    uint32_t left = 0;
+    for (unsigned s = 0; s < 2; ++s) {
+        const uint32_t s2cr = 0xc00 + 4 * slot[s], smr = 0x800 + 4 * slot[s];
+        smmuWrite(s2cr, 2u << 16);
+        if ((smmuRead(s2cr) >> 16 & 3) != 2) {left |= 1u << 2 * s; continue;}
+        smmuWrite(smr, 0);
+        if (smmuRead(smr)) {left |= 2u << 2 * s; continue;}
+        smmuWrite(s2cr, old[s]);
+    }
+    if (!cb) return left;
+    /* A stream that may still reach the bank keeps its translation: with SCTLR.M clear the DSP's addresses would be physical ones. */
+    if (left & 5) return left | 64;
+    smmuWrite(cb, 0);
+    if (smmuRead(cb)) return left | 16;
+    return ArmSmmu4KSyncContextTlb(io, cb, asid, 0, 1000, &result) == ArmSmmu4KSuccess ? left : left | 32;
+}
+
 #define SMMU_STOP(reason, a, b) do {WUJI_LOG("sns: smmu: " reason "\n", a, b); return -1;} while (0)
 static int smmuLocked(void)
 {
     struct sns *l = gL;
-    const uint32_t id0 = smmuRead(0x20), id1 = smmuRead(0x24), id2 = smmuRead(0x28), global = smmuRead(0x48);
+    const uint32_t scr0 = smmuRead(0), id0 = smmuRead(0x20), id1 = smmuRead(0x24), id2 = smmuRead(0x28);
+    l->gfsr = smmuRead(0x48);                                    /* old faults may be anybody's: only news count (smmuFault) */
     const uint32_t slots = id0 & 255, banks = id1 & 255, s2banks = id1 >> 16 & 255, page = id1 >> 31 ? 0x10000 : 0x1000;
     const uint32_t first = page << ((id1 >> 28 & 7) + 1);
     if (!(id0 >> 27 & 1) || id0 >> 8 & 1 || !slots || slots > 128 || banks > 128 || (uint64_t)first + (uint64_t)banks * page > SMMU_BYTES)
         SMMU_STOP("idr0 %#x idr1 %#x are not what this code knows", id0, id1);
+    /* on, global faults reported, unmatched streams fault (ArmSmmu4KStreams.c global) */
+    if ((scr0 & 0x407) != 0x406) SMMU_STOP("scr0 %#x (gfsr %#x): not on, or strangers bypass it: nothing written", scr0, l->gfsr);
     for (uint32_t i = 0; i < slots; ++i) {l->smr[i] = smmuRead(0x800 + 4 * i); l->s2cr[i] = smmuRead(0xc00 + 4 * i);}
     unsigned slot[2] = {0, 0};
     uint64_t used[4], asids[4] = {1, 0, 0, 0};                   /* ASID 0 is never ours */
@@ -422,7 +465,7 @@ static int smmuLocked(void)
         SMMU_STOP("page tables: status %d, %lu pages: not what was asked for", status, built.table_pages);
     clean_dcache64(l->tables_pa, TablePages * 4096, TRUE);
 
-    /* From here on hardware is written. Whatever is wrong afterwards: the streams fault, the slots are free again, the bank is off. */
+    /* From here on hardware is written. Whatever is wrong afterwards: smmuTakeBack, and no sensors this boot if that fails too. */
     const uint32_t cb = first + bank * page;
     const uint32_t old[2] = {l->s2cr[slot[0]], l->s2cr[slot[1]]};
     const ArmSmmu4KIo io = {0, SMMU_BYTES, ioRead32, ioRead64, ioWrite32, ioWrite64, ioBarrier};
@@ -453,17 +496,16 @@ static int smmuLocked(void)
     }
     WUJI_LOG("sns: smmu bank %u slots %u %u asid %u: smr %#x %#x s2cr %#x %#x sctlr %#x fsr %#x gfsr %#x checks %#x (%d)\n", bank, slot[0],
              slot[1], asid, smmuRead(0x800 + 4 * slot[0]), smmuRead(0x800 + 4 * slot[1]), smmuRead(0xc00 + 4 * slot[0]),
-             smmuRead(0xc00 + 4 * slot[1]), smmuRead(cb), smmuRead(cb + 0x58), global, bad, programmed);
+             smmuRead(0xc00 + 4 * slot[1]), smmuRead(cb), smmuRead(cb + 0x58), l->gfsr, bad, programmed);
     if (!bad) {l->context = cb; return 0;}
-    for (unsigned s = 0; s < 2; ++s) {
-        smmuWrite(0xc00 + 4 * slot[s], 2u << 16);
-        smmuWrite(0x800 + 4 * slot[s], 0);
-        smmuWrite(0xc00 + 4 * slot[s], old[s]);
-    }
-    if (bad >= 4) {
-        smmuWrite(cb, 0);
-        const ArmSmmu4KStatus synced = ArmSmmu4KSyncContextTlb(&io, cb, asid, 0, 1000, &result);
-        WUJI_LOG("sns: smmu taken back: sctlr %#x sync %d\n", smmuRead(cb), synced);
+    const uint32_t left = smmuTakeBack(&io, slot, old, bad >= 4 ? cb : 0, asid);
+    if (left) {
+        WUJI_LOG("sns: smmu NOT taken back, stopped at %#x (slot %u: 1 fault, 2 match; slot %u: 4 fault, 8 match; bank: 16 off, 32 TLB, 64 "
+                 "left on): s2cr %#x %#x smr %#x %#x sctlr %#x\n", left, slot[0], slot[1], smmuRead(0xc00 + 4 * slot[0]),
+                 smmuRead(0xc00 + 4 * slot[1]), smmuRead(0x800 + 4 * slot[0]), smmuRead(0x800 + 4 * slot[1]), smmuRead(cb));
+        l->why = kWhySmmu;                                       /* tables and buffer stay the hardware's */
+    } else {
+        WUJI_LOG("sns: smmu taken back: sctlr %#x\n", smmuRead(cb));
     }
     return -1;
 }
@@ -489,9 +531,12 @@ static int smmuUp(void)
     sm8850_apps_smmu_unlock();
     return result;
 }
-/* The context's fault status, logged when there is a fault. */
+/* The context's fault status, logged when there is a fault. A change of the global one is only logged: it may be another master's. */
 static uint32_t smmuFault(void)
 {
+    const uint32_t global = smmuRead(0x48);
+    if (global != gL->gfsr) WUJI_LOG("sns: smmu global fault status: gfsr %#x, was %#x\n", global, gL->gfsr);
+    gL->gfsr = global;
     const uint32_t fsr = smmuRead(gL->context + 0x58) & FSR_FAULT;
     if (!fsr) return 0;
     uint64_t far = 0;
@@ -616,6 +661,10 @@ static int openRemote(uint32_t handle, uint32_t method, const char *name, uint32
         WUJI_LOG("sns: %s not opened: rv %d, dlerror %#x %s\n", name, rv, out[1], why);
         return -1;
     }
+    if (out[0] <= LastStaticHandle) {
+        WUJI_LOG("sns: %s: handle %u is none a DSP hands out\n", name, out[0]);
+        return -1;
+    }
     *opened = out[0];
     return 0;
 }
@@ -635,6 +684,7 @@ static int listenerUp(int one)
     SNS_STR(kRegister, "register");
     uint32_t opened = 0;
     gL->listener1 = (uint8_t)one;
+    __atomic_store_n(&gL->rpc_lost, 0u, __ATOMIC_RELEASE);        /* what was lost before is not next2's */
     if (one) {
         if (plain(kInit, 7, 5) || openRemote(8, 2, kListener1, sizeof kListener1, &opened) || plain(kRegister, opened, 2)) return -1;
     } else {
@@ -799,19 +849,25 @@ static void snsThread(void *unused, wait_result_t result)
         const uint64_t now = nowMs();
         __atomic_store_n(&l->fast, (uint32_t)(l->listening && l->next_calls && now - l->file_at < 1000), __ATOMIC_RELEASE);
         pump(100);
+        const uint32_t lost = l->listening ? __atomic_load_n(&l->rpc_lost, __ATOMIC_ACQUIRE) : 0;
+        if (lost) {                                              /* it may have been next2's answer: its pages stay as they are */
+            WUJI_LOG("sns: FastRPC message lost: %#x (1 receive ring full, 2 channel down, 4 not sent), next2 pending %u\n", lost, l->next_busy);
+            l->why = kWhyLost;
+            break;
+        }
         serveRequest();
         const uint32_t c = __atomic_exchange_n(&l->command, 0u, __ATOMIC_ACQ_REL);
         if (c) command(c);
         sensors(nowMs());
         if (l->context && now - l->fault_at >= 2000) {
             l->fault_at = now;
-            if (smmuFault()) break;
+            if (smmuFault()) l->why = kWhyFault;
         }
     }
     __atomic_store_n(&l->dead, 1u, __ATOMIC_RELEASE);
     forgetService();
     if (l->step > 0) l->step = -l->step;
-    WUJI_LOG("sns: stopped for this boot (%s): orientation unknown\n", l->gone ? "the DSP or its link is gone" : "smmu fault");
+    WUJI_LOG("sns: stopped for this boot (%s): orientation unknown\n", l->why ? l->why : kWhyGone);
     report();
 }
 

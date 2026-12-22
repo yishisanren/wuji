@@ -684,10 +684,6 @@ input_objects.append(OUT / 'WujiAudio.o')
 # Read-only census for the home indicator / Dock folder crash (kits/wuji/WujiUiProbe.c, wuji-f 0x8000).
 compile_c(ROOT / 'kits/wuji/WujiUiProbe.c', OUT / 'WujiUiProbe.o', 'bsd/DEVELOPMENT/wuji_ufs.o.json')
 input_objects.append(OUT / 'WujiUiProbe.o')
-# Cellular, experiment 1 (kits/wuji/WujiMpss.c, boot-arg wuji-mpss=1): kern.wuji_mpss starts and stops the modem. QcomQrtr.c is
-# UniXNU-sheng's, unchanged.
-compile_c(ROOT / 'kits/wuji/WujiMpss.c', OUT / 'WujiMpss.o', 'bsd/DEVELOPMENT/wuji_ufs.o.json')
-input_objects.append(OUT / 'WujiMpss.o')
 # Bluetooth (wuji-f 0x80): UniXNU/QcaBluetooth's qbt core and UART.SK transport (+ patches/QcaBluetooth) over WujiBt.cpp's polled UART,
 # the SE5 clock from kits/wuji/Sm8850Platform (UniXNU's Sm8550GeniUart.c for wrapper 3 SE5), Peach firmware via QcaBtFirmware.c.
 # The QcaBluetooth checkout, in sheng's lookup order: QCA_BLUETOOTH_DIR (e.g. QCA_BLUETOOTH_DIR=~/code/unixnu/refs/QcaBluetooth on the
@@ -725,10 +721,12 @@ def data_const_strings(obj):
 
 
 # wuji sensors (kits/wuji/WujiSensors*.c, WujiSns*.c, QcomQrtr.c, wuji-f 0x40): the ADSP's IPC router and FastRPC file service on
-# WujiAudio.cpp's GLINK, and the SEE client on them. No jump tables, and every literal in __DATA_CONST: __TEXT is full.
+# WujiAudio.cpp's GLINK, and the SEE client on them. Cellular, experiment 1 (kits/wuji/WujiMpss.c, boot-arg wuji-mpss=1):
+# kern.wuji_mpss starts and stops the modem. QcomQrtr.c is UniXNU-sheng's, unchanged. No jump tables, and every literal in
+# __DATA_CONST: __TEXT is full.
 for stem, recipe in (('WujiSensorsCore', 'osfmk/DEVELOPMENT/startup.o.json'), ('WujiSensors', 'osfmk/DEVELOPMENT/startup.o.json'),
                      ('WujiSnsCore', 'osfmk/DEVELOPMENT/startup.o.json'), ('QcomQrtr', 'osfmk/DEVELOPMENT/startup.o.json'),
-                     ('WujiSns', 'bsd/DEVELOPMENT/wuji_ufs.o.json')):
+                     ('WujiSns', 'bsd/DEVELOPMENT/wuji_ufs.o.json'), ('WujiMpss', 'bsd/DEVELOPMENT/wuji_ufs.o.json')):
     compile_c(ROOT / f'kits/wuji/{stem}.c', OUT / f'{stem}.o', recipe, ['-fno-jump-tables'])
     data_const_strings(OUT / f'{stem}.o')
     input_objects.append(OUT / f'{stem}.o')

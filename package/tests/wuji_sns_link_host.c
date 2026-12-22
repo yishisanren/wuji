@@ -97,24 +97,35 @@ static kern_return_t kmem_alloc_contig(void *map, vm_offset_t *va, vm_size_t byt
 static void clean_dcache64(addr64_t a, unsigned n, int p) {(void)a; (void)n; (void)p;}
 static void flush_dcache64(addr64_t a, unsigned n, int p) {(void)a; (void)n; (void)p;}
 
-/* ---- the SMMU: memory, except that writing the FSR clears it ---- */
+/* ---- the SMMU: memory, except that writing the FSR clears it, and what a scenario breaks ---- */
 #define REG(at) (*(volatile uint32_t *)(gRegs + (at)))
-static ArmSmmu4KIo gInner;
-static int emulatedWrite(void *c, size_t at, uint32_t v) {const int r = gInner.write32(c, at, v); if (at >= 0x80000 && (at & 0xfff) == 0x58) REG(at) = 0; return r;}
-static ArmSmmu4KStatus emulatedProgram(const ArmSmmu4KIo *io, unsigned bank, const ArmSmmu4KContextConfig *c, unsigned budget, ArmSmmu4KProgramResult *r)
+enum {CB = 0x80000 + 78 * 0x1000};
+static unsigned gStores;
+static bool gAttachBroken, gArmed;                               /* the second SMR does not take: from then on gDeaf ignores what it names */
+static struct {uint32_t at, value;} gDeaf;                       /* this value written there has no effect */
+static bool gSyncHangs;
+static void store32(vm_offset_t va, uint32_t v)
 {
-    ArmSmmu4KIo outer = *io;
-    gInner = *io;
-    outer.write32 = emulatedWrite;
-    return ArmSmmu4KProgramDisabledContext(&outer, bank, c, budget, r);
+    const uint32_t at = (uint32_t)(va - (vm_offset_t)gRegs);
+    assert(at < sizeof gRegs);
+    ++gStores;
+    if (gAttachBroken && v == 0x80201045) {gArmed = true; return;}
+    if (gArmed && gDeaf.at == at && gDeaf.value == v) return;
+    if (at >= 0x80000 && (at & 0xfff) == 0x58) v = 0;
+    if (gArmed && gSyncHangs && at == CB + 0x7f0) REG(CB + 0x7f4) = 1;
+    REG(at) = v;
 }
-static uint32_t gIdr1 = 0x60000051;                              /* the tablet's */
+static void store64(vm_offset_t va, uint64_t v) {++gStores; *(uint64_t *)va = v;}
+#define WUJI_SNS_HOST_TEST
+static uint32_t gIdr1 = 0x60000051, gScr0 = 0x2b0406, gGfsr;      /* the tablet's */
 static void resetSmmu(void)
 {
     static const uint32_t smr[] = {0x80000060, 0x80000540, 0x80000800, 0x800000b6, 0x800000a3, 0x80000040, 0x800000c0, 0x80000536, 0x80000523, 0x80001401, 0x80801001, 0x80201041};
     static const uint32_t s2cr[] = {0, 1, 2, 3, 3, 4, 5, 3, 3, 79, 3, 3};
+    REG(0) = gScr0; REG(0x48) = gGfsr;
     REG(0x20) = 0x4c017e7a; REG(0x24) = gIdr1; REG(0x28) = 0x5211;
     for (unsigned i = 0; i < 12; ++i) {REG(0x800 + 4 * i) = smr[i]; REG(0xc00 + 4 * i) = s2cr[i];}
+    REG(0xc00 + 4 * 12) = REG(0xc00 + 4 * 13) = 0x10007;         /* what a free slot's S2CR held */
     REG(0x80000 + 79 * 0x1000) = 1; *(uint64_t *)(gRegs + 0x80000 + 79 * 0x1000 + 0x20) = 1ull << 48;   /* Wi-Fi's bank, ASID 1 */
 }
 static vm_offset_t ml_io_map_unmappable(vm_offset_t pa, vm_size_t n, unsigned a) {(void)a; assert(pa == 0x15000000 && n == sizeof gRegs); return (vm_offset_t)gRegs;}
@@ -126,7 +137,6 @@ static ppnum_t pmap_find_phys(pmap_t p, addr64_t va)
 }
 static bool sm8850_apps_smmu_lock(void) {return true;}
 static void sm8850_apps_smmu_unlock(void) {}
-#define ArmSmmu4KProgramDisabledContext emulatedProgram
 
 /* ---- WujiAudioPas.c, QcomGlink.c ---- */
 static uint8_t gRegistry[4096];
@@ -164,6 +174,8 @@ static struct {
     /* the script */
     bool deaf, noListener, longRequest, silent, late, never;     /* late: knows the sensor without a registry; never: not at all */
     uint32_t wantAttach;                                         /* attach's result */
+    uint32_t handle[2];                                          /* what opening the old listener and listener1 gives, 0x55 when 0 */
+    bool zeroHandle, unsentNext;
     /* what happened */
     uint32_t attaches, early, answersLeft, requests, lookups, streams, listener1, bytes;
     bool registered, initialized, waiting;
@@ -178,6 +190,7 @@ static uint64_t gGoneAt, gFaultAt, gSampleAt, gAudioAt, gEnd;
 static struct {uint64_t at; int command;} gCommands[4];
 static void (*gHook)(void);
 static uint32_t gMinIdle = 1000, gMaxIdle;
+static bool gNoSound;                                            /* the audio thread ends before it serves */
 
 static void deliver(uint32_t channel, const void *data, uint32_t length, uint32_t delay)
 {
@@ -311,7 +324,8 @@ static void rpcMessage(const uint8_t *m, uint32_t length)
         assert(sc == (handle ? 0x02020200u : 0x00020200u) && rd32(IN(0)) == len[1] && rd32(IN(0) + 4) == len[3] && !name[len[1] - 1]);
         assert(!strcmp(name, handle ? kListener1 : kListener));
         const bool ok = handle == 8 || !gDsp.noListener;
-        wr32(IN(2), ok ? 0x55 : 0); wr32(IN(2) + 4, ok ? 0 : 0x80000001);
+        const uint32_t h = gDsp.zeroHandle ? 0 : gDsp.handle[handle == 8] ? gDsp.handle[handle == 8] : 0x55;
+        wr32(IN(2), ok ? h : 0); wr32(IN(2) + 4, ok ? 0 : 0x80000001);
         answer(context, 0, 2);
         return;
     }
@@ -384,6 +398,7 @@ int qcom_glink_send(QcomGlink *g, QcomGlinkChannel *c, const void *data, uint32_
     (void)g;
     if (++n % 3 == 0) return QcomGlinkAgain;                     /* no intent just now */
     const bool router = c == &gChannels[0];
+    if (!router && gDsp.unsentNext && rd32((const uint8_t *)data + 16) == 3 && rd32((const uint8_t *)data + 20) >> 24 == 4) return QcomGlinkNotOpen;
     uint8_t exact[512];
     memcpy(exact, data, length);
     if (router) routerMessage(exact, length); else rpcMessage(exact, length);
@@ -443,7 +458,7 @@ static void play(uint32_t ms)
     gEnd = gNow + ms;
     assert(!wuji_sns_channels(&gGlink) && gThread);
     for (unsigned i = 0; i < 2; ++i) {gChannels[i].up = 1; gClients[i].state(gContexts[i], &gChannels[i], 1);}
-    wuji_sns_serving();
+    if (!gNoSound) wuji_sns_serving();
     if (!setjmp(gDone)) gThread(0, 0);
 }
 static int smrFree(void) {for (unsigned i = 12; i < 122; ++i) if (REG(0x800 + 4 * i) >> 31) return 0; return !(REG(0x80000 + 78 * 0x1000) & 1);}
@@ -493,12 +508,13 @@ static void noRegistry(void)
     gCommands[0].at = gNow + 3000; gCommands[0].command = 1;     /* still not there */
     gCommands[1].at = gNow + 5000; gCommands[1].command = 1;
     play(15000);
-    assert(said("not read: error 2") == 2 && step() == 12);
+    assert(said("not read: error 2") == 2 && step() == 12 && gMaxIdle == 20 && gMinIdle == 2);
 }
 static void noRegistryLeft(void)
 {
     play(5000);
-    assert(step() == -5 && smrFree() && !gPages && !gDsp.attaches);   /* neither hardware nor memory touched */
+    assert(step() == -5 && smrFree() && !gPages && !gDsp.attaches && !gStores);   /* neither hardware nor memory touched */
+    assert(gMaxIdle == 250);                                     /* the link is not polled 50 times a second for nothing */
 }
 static void skipRegistry(void)
 {
@@ -513,13 +529,13 @@ static void smmuRefused(void)
 {
     gIdr1 = 0x60000002; pack();
     play(3000);
-    assert(step() == -6 && smrFree() && !gDsp.attaches);
+    assert(step() == -6 && smrFree() && !gDsp.attaches && !gStores);
 }
 static void streamTaken(void)
 {
     pack(); REG(0x800 + 4 * 30) = 0x80001045; REG(0xc00 + 4 * 30) = 3;
     play(3000);
-    assert(step() == -6 && REG(0x800 + 4 * 30) == 0x80001045 && REG(0xc00 + 4 * 30) == 3 && !gDsp.attaches && said("plan -1") == 1);
+    assert(step() == -6 && REG(0x800 + 4 * 30) == 0x80001045 && REG(0xc00 + 4 * 30) == 3 && !gDsp.attaches && said("plan -1") == 1 && !gStores);
 }
 static void dspDies(void)
 {
@@ -536,6 +552,104 @@ static void smmuFaults(void)
 {
     pack(); gFaultAt = gNow + 7000; play(12000);
     assert(gL->dead && wuji_sensors_degrees() == -1 && said("sns: smmu fault: fsr 0x2 far 0xdead000") == 1 && wuji_sns_idle_ms() == 250);
+}
+static void scr0Off(void) {gScr0 = 0x2b0407; pack(); play(3000); assert(step() == -6 && !gStores && !gDsp.attaches && said("scr0 0x2b0407") == 1);}
+static void scr0Bypass(void) {gScr0 = 0x2b0006; pack(); play(3000); assert(step() == -6 && !gStores && !gDsp.attaches);}
+static void newsHook(void) {if (gNow == 45000 + 7000) REG(0x48) = 0x80000002;}
+static void globalFault(void)
+{
+    gGfsr = 2; gHook = newsHook; pack(); play(14000);
+    assert(step() == 12 && wuji_sensors_degrees() == 90 && said("gfsr 0x80000002, was 0x2") == 1 && said("global fault status") == 1);
+}
+/* The second stream cannot be attached; then the way back, whole or with one step that does not take. */
+static void takeBack(uint32_t at, uint32_t value)
+{
+    gAttachBroken = true; gDeaf.at = at; gDeaf.value = value;
+    pack();
+}
+static void curedHook(void) {if (gNow == 45000 + 4000) gAttachBroken = gArmed = false;}
+static void takenBack(void)
+{
+    takeBack(0, 0);
+    gHook = curedHook;
+    gCommands[0].at = gNow + 5000; gCommands[0].command = 1;
+    play(12000);
+    assert(said("checks 0x20") == 1 && said("sns: smmu taken back: sctlr 0") == 1 && said("sns: command 1 at step -6") == 1 && step() == 12);
+}
+static void takenBackLeft(void)
+{
+    takeBack(0, 0); play(4000);
+    assert(step() == -6 && smrFree() && REG(0xc00 + 48) == 0x10007 && REG(0xc00 + 52) == 0x10007 && !gL->dead && !gDsp.attaches);
+}
+static void notTakenBack(const char *stage)
+{
+    play(4000);
+    assert(gL->dead && step() == -6 && !gDsp.attaches && wuji_sns_command(1) == ENXIO && wuji_sns_idle_ms() == 250 && said(stage) == 1);
+    assert(said("sns: stopped for this boot (the SMMU could not be taken back)") == 1);
+}
+static void faultNotTaken(void)
+{
+    takeBack(0xc00 + 48, 2u << 16);
+    notTakenBack("stopped at 0x41 ");
+    /* its match stays, its old S2CR is not written, and the bank goes on translating: the DSP reaches the buffer and nothing else */
+    assert(REG(0xc00 + 48) == 78 && REG(0x800 + 48) == 0x80801005 && REG(CB) & 1 && REG(0xc00 + 52) == 0x10007 && !REG(0x800 + 52));
+}
+static void matchNotTaken(void)
+{
+    takeBack(0x800 + 48, 0);
+    notTakenBack("stopped at 0x2 ");
+    assert(REG(0xc00 + 48) == 2u << 16 && !REG(CB) && REG(0xc00 + 52) == 0x10007);
+}
+static void bankNotOff(void) {takeBack(CB, 0); notTakenBack("stopped at 0x10 "); assert(REG(CB) & 1 && REG(0xc00 + 48) == 0x10007);}
+static void syncHangs(void) {takeBack(0, 0); gSyncHangs = true; notTakenBack("stopped at 0x20 "); assert(!REG(CB));}
+
+/* next2 is out when a FastRPC message is lost: its pages stay, nothing is set up again. */
+static void lost(const char *how)
+{
+    pack(); play(12000);
+    assert(gL->dead && step() < 0 && wuji_sensors_degrees() == -1 && said(how) == 1 && said("sns: listener ready") == 1 && gDsp.attaches == 1);
+    assert(wuji_sns_command(1) == ENXIO && gL->next_busy && said("stopped for this boot (a FastRPC message was lost") == 1);
+}
+static void fullHook(void)
+{
+    const uint8_t junk[512] = {0};
+    if (gNow == 45000 + 7000) for (unsigned i = 0; i < 130; ++i) gClients[1].receive(gContexts[1], &gChannels[1], junk, sizeof junk);
+}
+static void ringFull(void) {gHook = fullHook; lost("message lost: 0x1 ");}
+static void bounceHook(void)
+{
+    if (gNow == 45000 + 7000 || gNow == 45000 + 7001) gClients[1].state(gContexts[1], &gChannels[1], gNow == 45000 + 7001);
+}
+static void channelBounces(void) {gHook = bounceHook; lost("message lost: 0x2 ");}
+static void nextUnsent(void) {gDsp.unsentNext = true; lost("message lost: 0x4 ");}
+
+static void staticHandle(void)
+{
+    gDsp.handle[0] = 20; pack(); play(8000);
+    assert(step() == 12 && gDsp.listener1 && said("handle 20 is none a DSP hands out") == 1);
+}
+static void zeroHandle(void)
+{
+    gDsp.zeroHandle = true; pack(); play(8000);
+    assert(step() == -8 && !gDsp.registered && said("handle 0 is none") == 2);
+}
+static void soundFails(void)
+{
+    gNoSound = true; pack(); gGoneAt = gNow + 2000; play(9000);
+    assert(gL->dead && gNow < 45000 + 2300 && !gStores && said("sns: stopped for this boot (the DSP or its link is gone, or the sound did not start)") == 1);
+    /* WujiAudio.cpp cannot be built here: only that its thread says so on its way out */
+    static char source[1 << 18];
+    char path[1024];
+    snprintf(path, sizeof path, "%.*s../WujiAudio.cpp", (int)(strrchr(__FILE__, '/') + 1 - __FILE__), __FILE__);
+    FILE *f = fopen(path, "r");
+    assert(f);
+    source[fread(source, 1, sizeof source - 1, f)] = 0;
+    fclose(f);
+    char *body = strstr(source, "\nvoid audioThread("), *end = body ? strstr(body, "\n}\n") : 0;
+    assert(end);
+    *end = 0;
+    const char *up = strstr(body, "\n    bringUp();");
+    assert(up && strstr(up, "\n    if (g->sns) wuji_sns_service(&g->glink, 1);"));
 }
 static void silenceHook(void) {gDsp.silent = gNow > 45000 + 7000 && gNow < 45000 + 15000; if (gNow == 45000 + 13500) assert(wuji_sensors_degrees() == -1);}
 static void samplesStop(void)
@@ -575,6 +689,14 @@ int main(void)
         {"DSP dies: orientation -1, off for this boot", dspDies}, {"DSP dies during a call: no 5 s wait", dspDiesInCall},
         {"SMMU fault: off for this boot", smmuFaults}, {"samples stop for 5 s: -1, then recovery", samplesStop},
         {"no accelerometer: 60 lookups, then step -10", neverFound}, {"axes and state commands", axes}, {"wuji-f 0x40 clear: nothing", off},
+        {"sCR0 off: nothing written", scr0Off}, {"sCR0 lets strangers bypass: nothing written", scr0Bypass},
+        {"old global fault ignored, a new one logged once", globalFault},
+        {"attach fails: taken back, kern.wuji_sns=1 goes on to the end", takenBack}, {"attach fails: slots as before, bank off", takenBackLeft},
+        {"way back: S2CR stays", faultNotTaken}, {"way back: SMR stays", matchNotTaken}, {"way back: bank stays on", bankNotOff},
+        {"way back: TLB sync hangs", syncHangs}, {"next2 pending, ring full: off for this boot", ringFull},
+        {"next2 pending, channel down and up: off for this boot", channelBounces}, {"next2 not sent: off for this boot", nextUnsent},
+        {"a static handle for the listener: refused", staticHandle}, {"handle 0 twice: step -8", zeroHandle},
+        {"the sound does not start: the thread ends", soundFails},
     };
     int bad = 0;
     for (unsigned i = 0; i < sizeof all / sizeof all[0]; ++i) {

@@ -1390,6 +1390,7 @@ void bringUp() {
 void audioThread(void *, wait_result_t) {
     thread_set_thread_name(current_thread(), kThreadName);
     bringUp();
+    if (g->sns) wuji_sns_service(&g->glink, 1);   // nobody runs the link any more: the sensor thread must not wait for it
     if (!__atomic_load_n(&g->dead, __ATOMIC_ACQUIRE)) {
         __atomic_store_n(&g->dead, 1u, __ATOMIC_RELEASE);
         WUJI_LOG("audio: bring-up ended (stage %d, adsp %d): starts refused\n", native_audio_stats[0], native_adsp_stats[0]);

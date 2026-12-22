@@ -173,7 +173,7 @@ mpss_gate_leave(struct mpss_gate *g, int value, int err, int undo)
 static inline const char *
 mpss_known_path(const uint8_t *path, uint32_t size, const char *const *known, unsigned count)
 {
-	while (size && !path[size - 1]) {
+	while (path && size && !path[size - 1]) {
 		size--;
 	}
 	for (unsigned i = 0; path && i < count; i++) {
