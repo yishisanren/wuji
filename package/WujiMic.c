@@ -57,7 +57,7 @@ MIC_STR(kRecording, "recording");
 #define MIC_ANSWER_MS   2000u            /* an unanswered command; MIC_LOST of them in a boot end it for that boot */
 #define MIC_LOST        3u
 #define MIC_DRAIN_MS    100u
-#define MIC_UNMUTE_MS   40u              /* Linux TX_MACRO_DMIC_UNMUTE_DELAY_MS */
+#define MIC_UNMUTE_MS   40u              /* Linux TX_MACRO_DMIC_UNMUTE_DELAY_MS, here from the last high-pass on: the filter's start is a loud pop */
 #define MIC_HPF_MS      300u             /* Linux TX_MACRO_DMIC_HPF_DELAY_MS */
 #define MIC_SETTLE_MS   100u             /* after that, before a test counts samples */
 #define MIC_TEST_BLOCKS 200u
@@ -424,10 +424,6 @@ run(struct mic *m, uint64_t now)
 	if (!m->running) {
 		run_begin(m, now);
 	}
-	if (!m->unmuted && now - m->regs_at >= MIC_UNMUTE_MS) {
-		set(m, m->tx, 0x400, 1u << 4, 0);
-		m->unmuted = true;
-	}
 	/* The high-pass from 150 Hz to 75 Hz, Linux tx_macro_tx_hpf_corner_freq_callback: 0x418 bit 1 up for 1 ms or more takes the change
 	 * over (its bit 0, as it was: no zero gate). Android goes down to 4 Hz and filters later; here the room's rumble would drown speech. */
 	if (!m->hpf_at && now - m->regs_at >= MIC_HPF_MS) {
@@ -437,6 +433,10 @@ run(struct mic *m, uint64_t now)
 	} else if (m->hpf_at && !m->settled && now - m->hpf_at >= 2) {
 		set(m, m->tx, 0x418, 2, 0);
 		m->settled = true;
+	}
+	if (!m->unmuted && m->settled && now - m->hpf_at >= MIC_UNMUTE_MS) {
+		set(m, m->tx, 0x400, 1u << 4, 0);
+		m->unmuted = true;
 	}
 	if (!m->read_refused && now - m->data_at >= MIC_ANSWER_MS) {
 		no_data(m);

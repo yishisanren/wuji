@@ -106,10 +106,11 @@ extern "C" uint32_t rd32(vm_offset_t window, uint32_t offset) {unsigned w; retur
 extern "C" void wr32(vm_offset_t window, uint32_t offset, uint32_t value) {
     unsigned w;
     uint32_t *r = reg(window, offset, &w);
-    static uint64_t raised;                                      // the high-pass change request: up for a whole ms, unless a stop takes it
+    static uint64_t raised, muted;                               // the high-pass change request: up for a whole ms, unless a stop (it mutes first) takes it
+    if (offset == 0x400 && w < 2 && (value & 0x10)) muted = gNow;
     if (offset == 0x418 && w < 2) {
         if (value & 2) raised = gNow;
-        else if (*r & 2) assert((*(uint32_t *)(gRegs[w] + 0x400) & 0x10) || gNow - raised >= 2);
+        else if (*r & 2) assert(muted >= raised || gNow - raised >= 2);
     }
     if (gStuck != (w << 16 | offset)) *r = value;
     gStores.push_back({w, offset, value, gNow});
@@ -491,12 +492,12 @@ static void scenarios() {
         {1, 0x818, 0x5a00007c, 0}, {1, 0x81c, 0x5a00003c, 0}, {1, 0x820, 0x5a000067, 0}, {1, 0x824, 0x5a000016, 0}, {1, 0x828, 0x5a000003, 0},
         {1, 0x834, 0x5a000059, 0}, {1, 0x838, 0x5a000006, 0},
         {1, 0x404, 0x5a000040, 0},
-        {1, 0x400, 0x5a000014, 0}, {1, 0x400, 0x5a000034, 0}, {1, 0x40c, 0x5a000018, 0}, {1, 0x400, 0x5a000024, 0},
-        {1, 0x404, 0x5a000020, 0}, {1, 0x418, 0x5a000002, 0}, {1, 0x418, 0x5a000000, 0}};   // 24 dB; 24: as Android
+        {1, 0x400, 0x5a000014, 0}, {1, 0x400, 0x5a000034, 0}, {1, 0x40c, 0x5a000018, 0},
+        {1, 0x404, 0x5a000020, 0}, {1, 0x418, 0x5a000002, 0}, {1, 0x418, 0x5a000000, 0}, {1, 0x400, 0x5a000024, 0}};   // 24 dB; 24: as Android
     CHECK(gStores.size() == sizeof want / sizeof *want);
     for (size_t i = 0; i < gStores.size(); ++i)
         CHECK(gStores[i].window == want[i].window && gStores[i].offset == want[i].offset && gStores[i].value == want[i].value);
-    CHECK(gStores[30].at - gStores[29].at >= 40 && gStores[31].at - gStores[29].at >= 300 && gStores[33].at - gStores[32].at >= 2);
+    CHECK(gStores[30].at - gStores[29].at >= 300 && gStores[32].at - gStores[31].at >= 2 && gStores[33].at - gStores[31].at >= 40);
     const size_t before = gStores.size();
     ask(ShengAudioStopInput);
     serveFor(500);

@@ -45,7 +45,7 @@ mutant $M 'if (m->returned == 0 && gap > count) {' 'if (0) {'
 # the registers (6)
 mutant $M 'set(m, m->va, 0x80, 2, 2);' 'set(m, m->va, 0x80, 1, 1);'
 mutant $M 'set(m, m->tx, 0x100, 0xf0, (m->which + 1) << 4);' 'set(m, m->tx, 0x100, 0xf, m->which + 1);'
-mutant $M 'now - m->regs_at >= MIC_UNMUTE_MS) {' '1) {'
+mutant $M 'm->settled && now - m->hpf_at >= MIC_UNMUTE_MS) {' '1) {'
 mutant $M 'set(m, m->tx, 0x404, 0xff, 1u << 5);' ''
 mutant $M 'set(m, m->tx, 0x40c, 0xff, MIC_GAIN);' ''
 mutant $M 'now - m->hpf_at >= 2) {' '1) {'
