@@ -2967,6 +2967,16 @@ static int prev_read(uint64_t rel, uint32_t n, void *dst) {return native_ufs_par
 static void *prev_alloc(size_t n) {return IOMallocAligned(n, LogBlock);}
 static void prev_release(void *p, size_t n) {IOFreeAligned(p, n);}
 
+// For whoever is about to do what may stop the machine (WujiMpss.c, WujiIpa.c): the messages up to now go to the medium at once instead
+// of up to LogPeriodMs later. Never waits. The ticket it returns has landed once a round that began after the call is on the medium.
+static volatile uint32_t log_asked, log_landed;
+uint32_t boot_log_ask(void) {
+  const uint32_t ticket = __atomic_add_fetch(&log_asked, 1, __ATOMIC_SEQ_CST);
+  thread_wakeup((event_t)&log_asked);
+  return ticket;
+}
+int boot_log_landed(uint32_t ticket) {return (int32_t)(log_landed - ticket) >= 0;}
+
 static void writer(void *arg, wait_result_t result) {
   (void)arg; (void)result;
   thread_set_thread_name(current_thread(), "boot_log");
@@ -3049,6 +3059,7 @@ static void writer(void *arg, wait_result_t result) {
   boot_log_hci_on = hci_reserve != 0;
   for (;;) {
     const uint64_t began = log_ticks();
+    const uint32_t asked = __atomic_load_n(&log_asked, __ATOMIC_SEQ_CST);
     const unsigned now = (unsigned)((began - start) / f);
     log_step_max = 0; log_step_max_where = "";
     log_where_began = began; log_where = "cache loader capture";
@@ -3145,7 +3156,7 @@ static void writer(void *arg, wait_result_t result) {
     ok &= native_ufs_log_write(0, 1, boot_log_buffer);
     LOG_AT("ufs sync");
     ok &= native_ufs_log_sync();
-    if (ok) hci_committed = hci_next;
+    if (ok) {hci_committed = hci_next; log_landed = asked;}
     LOG_AT("autoreset");
     if (!ok) {boot_log_errors = ++errors;} else errors = 0;
     if (errors >= LogMaxErrors) {boot_log_state = 3; return;}
@@ -3182,7 +3193,9 @@ static void writer(void *arg, wait_result_t result) {
       if (took > 4 * f) ++rounds_slow;
     }
     log_round_began = 0;
-    IOSleep(LogPeriodMs);
+    assert_wait_timeout((event_t)&log_asked, THREAD_UNINT, LogPeriodMs, NSEC_PER_MSEC);
+    if (log_asked != asked) clear_wait(current_thread(), THREAD_AWAKENED);   // asked for since the round began
+    thread_block(THREAD_CONTINUE_NULL);
   }
 }
 

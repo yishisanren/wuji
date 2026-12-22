@@ -7,8 +7,8 @@
  *   =2  its streams in the SMMU, watched for 5 s; the GSI's firmware (TrustZone's PAS service, id 15), watched for 30 s
  *   =3  its memory, registers, channels, endpoints and empty tables, watched for 60 s
  * One after the other, each once a boot (=1 until =2 has run); after a failure no more until the restart. All run in the caller's thread
- * and return its errno. Never on a boot that started the modem, and the other way round. Steps, logs and what to do about a failure:
- * docs/2026-12-23-cellular-exp4.md of the port's workspace.
+ * and return its errno. Never on a boot that started the modem, and the other way round: there WujiMpss.c drives the same steps. Steps,
+ * logs and what to do about a failure: docs/2026-12-23-cellular-exp4.md of the port's workspace.
  *
  * Nothing is taken back, whatever happens: votes, SMMU context, firmware and memory stay until the restart. A register read without its
  * clock, or memory taken from under a running engine, stops the whole machine. The one exception: a context the SMMU did not take.
@@ -49,6 +49,7 @@ IPA_STR(kBootArg, "wuji-mpss");
 IPA_STR(kOidName, "wuji_ipa");
 IPA_STR(kOidFmt, "I");
 IPA_STR(kEmpty, "");
+IPA_STR(kFailed, "FAILED: ");
 
 #define IP_SMMU_PA       0x15000000ull
 #define IP_SMMU_BYTES    0x100000u
@@ -114,6 +115,8 @@ static struct {
 	bool voted;                             /* without that no register of the IPA or the GSI is touched */
 	bool look;                              /* the GSI's status may be read, and its bit 0 has to be `running` */
 	bool running, marked, ready;
+	bool with_modem;                        /* wuji_ipa_with_modem() */
+	uint32_t ticket;                        /* the log's, for the "next:" line */
 	uint32_t shared, off;
 	vm_offset_t va[Windows], smmu, tables, pool;    /* mapped or allocated once, for good */
 	uint64_t tables_pa, pool_pa;
@@ -723,6 +726,35 @@ act(unsigned what, unsigned arg)
 	return EINVAL;
 }
 
+uint32_t wuji_ipa_offset(void) {return ip.off;}
+uint32_t wuji_ipa_loaded(void) {return mem_rd(IPA_MEM_LOADED) & 0xff;}
+void wuji_ipa_with_modem(void) {ip.with_modem = true;}
+
+int
+wuji_ipa_stop_modem(uint32_t limit_ms)
+{
+	const uint64_t t = mach_absolute_time();
+	for (unsigned c = 0, tries = 0; c < GSI_MODEM_CHANNELS;) {
+		uint32_t code = 0;
+		wr(WinGsi, GSI_SCRATCH, rd(WinGsi, GSI_SCRATCH) & ~(7u << 5));
+		wr(WinGsi, GSI_GENERIC_CMD, GSI_MODEM_STOP(c));
+		for (unsigned us = 0; !(code = rd(WinGsi, GSI_SCRATCH) >> 5 & 7) && us < IP_GSI_US; us += 100) {
+			delay(100);
+		}
+		if (code == GsiRetry && ++tries < 10 && ms_since(t) < limit_ms) {
+			continue;
+		}
+		ILOG("the modem's channel %u: code %u", c, code);
+		if ((code != GsiDone && code != GsiNotRunning) || ms_since(t) >= limit_ms) {
+			gsi_trouble();
+			return code ? EIO : ETIMEDOUT;
+		}
+		c++;
+		tries = 0;
+	}
+	return 0;
+}
+
 int
 wuji_ipa_watch(void)
 {
@@ -735,8 +767,11 @@ wuji_ipa_watch(void)
 		}
 	}
 	if (ip.marked && mem_rd(0) != IPA_MARKER) {
-		ILOG("FAILED: marker %#x", mem_rd(0));
-		err = EIO;
+		/* The marker is there for the microcontroller's start. Then the word is its own: told of once, no failure. */
+		const bool taken = ip.with_modem && wuji_ipa_loaded() == 1;
+		ILOG("%smarker %#x", taken ? kEmpty : kFailed, mem_rd(0));
+		ip.marked = !taken;
+		err = taken ? err : EIO;
 	}
 	if (ip.ready) {
 		for (unsigned i = 0; i < Channels; i++) {
@@ -763,9 +798,11 @@ wuji_ipa_advance(enum ipa_stage to, uint32_t pause_ms)
 		ILOG("next: %s", kSteps[ip.step].name);
 		ip.said = true;
 		ip.said_at = mach_absolute_time();
+		ip.ticket = ip.with_modem ? wuji_log_ask() : 0;
 		return EINPROGRESS;
 	}
 	int err = wuji_ipa_watch();
+	pause_ms = ip.with_modem && wuji_log_landed(ip.ticket) ? 0 : pause_ms;
 	if (!err && ms_since(ip.said_at) < MAX(pause_ms, kSteps[ip.step].wait_ms)) {
 		return EINPROGRESS;
 	}

@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 /* Between WujiIpa.c and WujiMpss.c. The IPA is set up by a machine that never waits: whoever drives it calls wuji_ipa_advance() again
- * while it says EINPROGRESS. Today that is kern.wuji_ipa, without a modem; the modem's watch() is to be next. */
+ * while it says EINPROGRESS: kern.wuji_ipa, without a modem, or the modem's watch() (kern.wuji_mpss=4 and up). */
 #ifndef WUJI_IPA_H
 #define WUJI_IPA_H
 #include <stdint.h>
@@ -18,8 +18,23 @@ enum ipa_stage {
  * group's "next:" line has to get to the disk before the group. 0 the stage is reached, EINPROGRESS, or the error it stopped at for
  * good. One caller at a time. */
 int wuji_ipa_advance(enum ipa_stage to, uint32_t pause_ms);
+/* From here on the caller has a modem running: a group waits only until its "next:" line is on the disk, pause_ms at most, and the
+ * microcontroller, once the modem has started it, may do with the marker what it likes. */
+void wuji_ipa_with_modem(void);
 /* 0, or EIO: a refused access of the IPA's, or something that was right is no more. Reads only; for every 100 ms or so. */
 int wuji_ipa_watch(void);
+/* Where the IPA's own memory begins, as its registers count (once IpaRead is reached). */
+uint32_t wuji_ipa_offset(void);
+/* What the microcontroller says of itself: 1 once it runs. Only after IpaReady. */
+uint32_t wuji_ipa_loaded(void);
+/* The modem is off: its channels of the GSI, 0 to 8, stopped, all within limit_ms. 0, or the error of the first that did not. */
+int wuji_ipa_stop_modem(uint32_t limit_ms);
+
+/* BootLog.c. The log up to here to the disk at once (a round takes under 10 ms), and has it got there? Not linked: plain pauses. */
+extern uint32_t boot_log_ask(void) __attribute__((weak_import));
+extern int boot_log_landed(uint32_t ticket) __attribute__((weak_import));
+static inline uint32_t wuji_log_ask(void) {return &boot_log_ask ? boot_log_ask() : 0;}
+static inline bool wuji_log_landed(uint32_t ticket) {return &boot_log_landed && boot_log_landed(ticket);}
 
 /* WujiMpss.c. No modem on this boot, for the IPA's own experiments: 0, EBUSY its checks are running, EPERM it has been started. */
 int wuji_mpss_keep_off(void);
