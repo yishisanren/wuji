@@ -152,6 +152,7 @@ static const char *const kPaths[] __attribute__((section("__DATA_CONST,__const")
 /* slave-kernel bits, DT interrupts-extended of remoteproc-mss */
 #define MP_FATAL         (1u << 0)
 #define MP_READY         (1u << 1)
+#define MP_HANDOVER      (1u << 2)
 #define MP_STOP_ACK      (1u << 3)
 /* VMIDs: HLOS, MSS_MSA, NAV. Our DT's rmtfs node has no qcom,vm-nav-path: NAV is never given the buffer, only taken as an owner that an
  * earlier boot may have left (IH mpss.c rmtfs_share, 2026-11-14). */
@@ -573,6 +574,19 @@ bcm_vote(const char *name, uint32_t peak)
 	}
 	WUJI_LOG("mpss: BCM %s peak %#x -> %d\n", name, peak, err);
 	return err;
+}
+
+/* The modem's way to memory while it has no votes of its own: the top, which never lowers anybody's. Given up at its handover, as Linux
+ * qcom_q6v5.c does (icc_set_bw to 0 in q6v5_handover_interrupt): kept until the restart it held the memory at 5333 MHz, 0.4 W more with
+ * the display off. A vote that cannot be taken back costs that and nothing else: said (Sm8850Rpmh.c), not a failure. */
+static int
+bus_vote(struct mp_run *m, bool on)
+{
+	const uint32_t level = on ? UINT32_MAX : 0;
+	m->held = on ? m->held | 1u << StBus : m->held & ~(1u << StBus);
+	const int err = wuji_rpmh_vote(RpmhModem, kSh0, level);
+	const int other = on && err ? 0 : wuji_rpmh_vote(RpmhModem, kMc0, level);
+	return !on ? 0 : err ? err : other;
 }
 
 static void
@@ -2148,6 +2162,9 @@ watch(struct mp_run *m)
 	while (ms_since(m->started) < MP_RUN_MS) {
 		service(m);
 		told = m->question[MP_DMS].answered && m->question[MP_UIM].answered;
+		if ((m->slave & MP_HANDOVER) && (m->held & 1u << StBus)) {
+			(void)bus_vote(m, false);
+		}
 		if (m->slave & MP_FATAL) {
 			WUJI_LOG("mpss: THE MODEM FAILED after %u ms\n", ms_since(m->started));
 			crash_reason();
@@ -2411,11 +2428,9 @@ step_up(void *ctx, unsigned step)
 		}
 		return err;
 	case StBus:
-		/* The modem's way to memory. Shared with everything, and what the boot stages voted is unknown: the largest vote never lowers
-		 * it, and it stays until the restart. SH1 is one enable bit (0x60000001 in NX patch 0342 too). */
+		/* SH1 is one enable bit (0x60000001 in NX patch 0342 too) and stays until the restart: what the boot stages voted is unknown. */
 		NEXT("RPMh votes SH0, MC0, SH1");
-		err = bcm_vote(kSh0, 0x3fff);
-		err = err ? err : bcm_vote(kMc0, 0x3fff);
+		err = bus_vote(m, true);
 		err = err ? err : bcm_vote(kSh1, 1);
 		if (!err && m->value >= 3) {
 			/* Its IPA with a clock and a way to memory, though nobody uses it: so ran the modem that only waited for our "ipa" entry
@@ -2499,6 +2514,9 @@ step_down(void *ctx, unsigned step)
 	}
 	mp_stopping = m->started;               /* from here on the SCM calls keep to the time left */
 	switch (step) {
+	case StBus:
+		err = bus_vote(m, false);
+		break;
 	case StRails:                       /* cx.lvl is everybody's and stays, as in WujiSoccpStart.c; mss.lvl is the modem's own */
 		NEXT("RPMh vote mss.lvl off");
 		err = arc_vote(kMss, 0);
