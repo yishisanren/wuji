@@ -478,6 +478,19 @@ static int handle_event(struct dwc3 *d, uint32_t event)
 }
 
 size_t dwc3_context_bytes(void) { return sizeof(struct dwc3); }
+/* wuji: dwc3_init's loop, also dwc3_park's. A previous USB owner may have left other interrupters and unacknowledged
+ * event counts. Halt precedes replacing any event-DMA mapping. */
+static void park_events(struct dwc3 *d, unsigned interrupts)
+{
+    unsigned ep;
+    uint32_t params;
+    for (ep = 0; ep < interrupts; ep++) {
+        wr(d, DWC3_GEVNTSIZ(ep), 1u << 31);
+        params = rd(d, DWC3_GEVNTCOUNT(ep)) & DWC3_GEVNTCOUNT_MASK;
+        wr(d, DWC3_GEVNTCOUNT(ep), params);
+        wr(d, DWC3_GEVNTADRLO(ep), 0); wr(d, DWC3_GEVNTADRHI(ep), 0);
+    }
+}
 int dwc3_init(void *context, size_t context_bytes,
                   const struct dwc3_platform *platform,
                   const struct dwc3_identity *identity,
@@ -527,14 +540,7 @@ int dwc3_init(void *context, size_t context_bytes,
     wr(d, DWC3_DCTL, rd(d, DWC3_DCTL) | DWC3_DCTL_CSFTRST);
     if (wait_mask(d, DWC3_DCTL, DWC3_DCTL_CSFTRST, 0)) return -3;
     wr(d, DWC3_DEVTEN, 0); wr(d, DWC3_DALEPENA, 0);
-    /* A previous USB owner may have left other interrupters and unacknowledged
-     * event counts. Halt precedes replacing any event-DMA mapping. */
-    for (ep = 0; ep < interrupts; ep++) {
-        wr(d, DWC3_GEVNTSIZ(ep), 1u << 31);
-        params = rd(d, DWC3_GEVNTCOUNT(ep)) & DWC3_GEVNTCOUNT_MASK;
-        wr(d, DWC3_GEVNTCOUNT(ep), params);
-        wr(d, DWC3_GEVNTADRLO(ep), 0); wr(d, DWC3_GEVNTADRHI(ep), 0);
-    }
+    park_events(d, interrupts);
     zero(dma_cpu, DWC3_DMA_BYTES);
     sync(d, dma_cpu, DWC3_DMA_BYTES, DWC3_TO_DEVICE);
     wr(d, DWC3_GCTL, (rd(d, DWC3_GCTL) & ~(DWC3_GCTL_PRTCAPDIR(3) |
@@ -651,6 +657,25 @@ int dwc3_stop(struct dwc3 *d)
     }
     wr(d, DWC3_DEVTEN, 0); wr(d, DWC3_DALEPENA, 0);
     wr(d, DWC3_DCTL, rd(d, DWC3_DCTL) & ~DWC3_DCTL_RUN_STOP);
-    if (wait_mask(d, DWC3_DSTS, DWC3_DSTS_DEVCTRLHLT, DWC3_DSTS_DEVCTRLHLT)) return -3;
-    d->running = 0; return 0;
+    /* wuji: DEVCTRLHLT stays clear while events wait for their acknowledgement (Linux dwc3_gadget_soft_disconnect). */
+    for (ep = 0; ep < COMMAND_POLLS; ep++) {
+        uint32_t events = rd(d, DWC3_GEVNTCOUNT(0)) & DWC3_GEVNTCOUNT_MASK;
+        if (events) wr(d, DWC3_GEVNTCOUNT(0), events);
+        if (rd(d, DWC3_DSTS) & DWC3_DSTS_DEVCTRLHLT) { d->running = 0; return 0; }
+        d->io.delay_us(d->io.cookie, 1);
+    }
+    trace(d, DWC3_TRACE_TIMEOUT, DWC3_DSTS, rd(d, DWC3_DSTS));
+    return -3;
+}
+int dwc3_park(struct dwc3 *d)
+{
+    unsigned ep, interrupts;
+    if (!d || !d->initialized || d->running) return -1;
+    interrupts = (rd(d, DWC3_GHWPARAMS1) >> 15) & 63u;
+    if (!interrupts || interrupts > 32) return -2;
+    park_events(d, interrupts);
+    for (ep = 0; ep < interrupts; ep++)
+        if (!(rd(d, DWC3_GEVNTSIZ(ep)) & (1u << 31)) || (rd(d, DWC3_GEVNTCOUNT(ep)) & DWC3_GEVNTCOUNT_MASK) ||
+            rd(d, DWC3_GEVNTADRLO(ep)) || rd(d, DWC3_GEVNTADRHI(ep))) return -3;
+    return 0;
 }

@@ -20,12 +20,12 @@
 //  - IOLog -> WUJI_LOG and every string in __DATA_CONST (wuji's __TEXT is full); every register region named before its first access.
 #include "OriginalUsbXdciABI.h"
 #include "WujiLog.h"
+#include "WujiUsbBank.h"
 #include "WujiUsbXdci.h"
 #include <IOKit/IOLib.h>
 #include <kern/thread.h>
 #include <pexpert/pexpert.h>
 #include <IOKit/IODeviceMemory.h>
-#include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IOPlatformExpert.h>
 extern "C" {
 int armcpu_spi_attach(uint32_t, bool, void (*)(void *), void *, uint32_t *, uint64_t *) __attribute__((weak_import));
@@ -51,6 +51,7 @@ XDCI_TEXT(kUsbHost, "USBHost");
 XDCI_TEXT(kDone, "done");
 XDCI_TEXT(kTimedOut, "TIMED OUT");
 XDCI_TEXT(kIdentityOn, "identity on");
+XDCI_TEXT(kPlanned, "planned");
 XDCI_TEXT(kRefused, "REFUSED");
 XDCI_TEXT(kAttached, "attached");
 XDCI_TEXT(kNotAttached, "NOT attached");
@@ -100,97 +101,20 @@ void vbusOverride(bool on) {   // QcomDwc3.cpp:222-228, verbatim (WujiUsbSoc.h: 
     native_usb_stats[10] = *hs;
 }
 Region gSmmu;
-// QcomDwc3.cpp:345-417. Apple's controller driver does no cache maintenance: Apple's fabric is coherent. Here coherence comes from the
-// SMMU's output attributes, as in Linux (dma-coherent, IOMMU_CACHE page tables): a stage 1 context with an identity map of DRAM in
-// 1 GiB blocks, Normal write-back inner shareable. No IOMapper: IODMACommand hands the physical address to the core, which the identity
-// map turns back into the same address. wuji: the bank the bootloader's S2CR for stream 0x40 already selects, programmed in place.
-IOBufferMemoryDescriptor *gSmmuTable;
 unsigned gSmmuBank, gSmmuPages;
-constexpr uint32_t kCbSctlr = 0x0, kCbTcr2 = 0x10, kCbTtbr0 = 0x20, kCbTtbr1 = 0x28, kCbTcr = 0x30, kCbMair0 = 0x38, kCbMair1 = 0x3c, kCbFsr = 0x58,
-    kCbTlbiAsid = 0x610, kCbTlbSync = 0x7f0, kCbTlbStatus = 0x7f4;
+bool coreHalted() {return !(gWindow.va[0x704 / 4] & 0x80000000u) && (gWindow.va[0x70c / 4] & 1u << 22);}
+// QcomDwc3.cpp:345-417, in place: WujiUsbBank.cpp.
 bool smmuIdentity(bool dry) {
     if (!mapRegion(gSmmu, kSmmu, kSmmuBytes)) return false;
-    const uint32_t idr0 = gSmmu.va[0x20 / 4], idr1 = gSmmu.va[0x24 / 4];
-    unsigned groups = idr0 & 255;
-    if (groups > 128) groups = 128;
-    const unsigned banks = idr1 & 255, pages = 1u << (((idr1 >> 28) & 7) + 1);
-    WUJI_LOG("wuji xdci: smmu sCR0 %#x IDR0 %#x IDR1 %#x (%u groups, %u banks, %u global pages) sGFSR %#x\n", gSmmu.va[0], idr0, idr1,
-             groups, banks, pages, gSmmu.va[0x48 / 4]);
-    if ((idr1 >> 31) || !groups || banks < 2 || banks > 128 || pages > 128 || (pages + banks) * 4096u > kSmmuBytes) return false;
-    // wuji: the one stream match of 0x40 and the bank its S2CR translates with (sheng: a free slot, QcomDwc3.cpp:362-371).
-    unsigned slot = 0xffffffffu, matches = 0;
-    uint32_t s2cr = 0;
-    for (unsigned i = 0; i < groups; ++i) {
-        const uint32_t smr = gSmmu.va[(0x800 + 4 * i) / 4];
-        if (!(smr & 0x80000000u) || ((smr ^ kSid) & 0xffff & ~((smr >> 16) & 0x7fff))) continue;
-        ++matches;
-        slot = i;
-        s2cr = gSmmu.va[(0xc00 + 4 * i) / 4];
-    }
-    if (matches != 1 || ((s2cr >> 16) & 3) != 0 || (s2cr & 255) >= banks) {
-        WUJI_LOG("wuji xdci: smmu sid %#x: %u stream matches, last SMR %u S2CR %#x: not one translating match, left alone\n", kSid,
-                 matches, slot, s2cr);
-        return false;
-    }
-    const unsigned bank = s2cr & 255;
-    for (unsigned i = 0; i < groups; ++i) {   // nobody else may translate with that bank
-        const uint32_t smr = gSmmu.va[(0x800 + 4 * i) / 4], other = gSmmu.va[(0xc00 + 4 * i) / 4];
-        if (i == slot || !(smr & 0x80000000u) || ((other >> 16) & 3) != 0 || (other & 255) != bank) continue;
-        WUJI_LOG("wuji xdci: smmu bank %u is shared with SMR %u = %#x: left alone\n", bank, i, smr);
-        return false;
-    }
-    volatile uint32_t *cb = gSmmu.va + (pages + bank) * 1024;
-    const uint32_t cbar = gSmmu.va[(0x1000 + 4 * bank) / 4], cba2r = gSmmu.va[(0x1800 + 4 * bank) / 4], sctlr = cb[kCbSctlr / 4];
-    WUJI_LOG("wuji xdci: smmu sid %#x: SMR %u = %#x S2CR %#x -> bank %u cbar %#x cba2r %#x sctlr %#x tcr %#x fsr %#x\n", kSid, slot,
-             gSmmu.va[(0x800 + 4 * slot) / 4], s2cr, bank, cbar, cba2r, sctlr, cb[kCbTcr / 4], cb[kCbFsr / 4]);
-    native_usb_stats[7] = slot | bank << 16;
-    // The bank must be what the bootloader leaves on wuji: stage 1 with stage 2 bypassed, translation off (nobody's tables in use).
-    if ((sctlr & 1u) || ((cbar >> 16) & 3) != 1) {
-        WUJI_LOG("wuji xdci: smmu bank %u is not an unused stage 1 context (sctlr %#x cbar %#x): left alone\n", bank, sctlr, cbar);
-        return false;
-    }
-    gSmmuBank = bank; gSmmuPages = pages;
-    if (dry) return true;
-    gSmmuTable = IOBufferMemoryDescriptor::withOptions((IOOptionBits)kIODirectionInOut | (IOOptionBits)kIOMemoryPhysicallyContiguous, 4096, 4096);
-    if (!gSmmuTable || gSmmuTable->prepare() != kIOReturnSuccess) return false;
-    uint64_t *table = static_cast<uint64_t *>(gSmmuTable->getBytesNoCopy());
-    bzero(table, 4096);
-    // T0SZ 28: 64 GiB, the walk starts at level 1. Blocks: AF, inner shareable, AP unprivileged read/write, attribute 0. Below 2 GiB
-    // there is no DRAM, and a stray access should fault.
-    // wuji: not unrolled, or clang keeps the 62 descriptors as __TEXT,__literal16 constants (496 bytes of the full __TEXT).
-#pragma clang loop unroll(disable) vectorize(disable)
-    for (uint64_t i = 2; i < 64; ++i) table[i] = i << 30 | 1ull << 10 | 3ull << 8 | 1ull << 6 | 1ull;
-    for (uintptr_t at = reinterpret_cast<uintptr_t>(table); at < reinterpret_cast<uintptr_t>(table) + 4096; at += 64) __asm__ volatile("dc cvac, %0" :: "r"(at) : "memory");
-    barrier();
-    const uint64_t tablePa = gSmmuTable->getPhysicalSegment(0, nullptr, 0);
-    next(kWhatBank, kSmmu + (uint64_t)(pages + bank) * 4096, 200);
-    gSmmu.va[(0x1800 + 4 * bank) / 4] = 1;                                      // CBA2R: AArch64
-    gSmmu.va[(0x1000 + 4 * bank) / 4] = 1u << 16 | 0xfu << 12 | 3u << 8;        // CBAR: stage 1 with stage 2 bypass
-    cb[kCbTcr2 / 4] = 2u | 7u << 15;                                            // 40-bit output, upstream sign extension
-    cb[kCbTcr / 4] = 28u | 1u << 8 | 1u << 10 | 3u << 12 | 1u << 23;            // walks cacheable inner shareable, 4 KiB, no TTBR1
-    cb[kCbTtbr0 / 4] = (uint32_t)tablePa; cb[kCbTtbr0 / 4 + 1] = (uint32_t)(tablePa >> 32);
-    cb[kCbTtbr1 / 4] = 0; cb[kCbTtbr1 / 4 + 1] = 0;
-    cb[kCbMair0 / 4] = 0xff; cb[kCbMair1 / 4] = 0;                              // attribute 0: Normal write-back
-    barrier();
-    cb[kCbTlbiAsid / 4] = 0;
-    cb[kCbTlbSync / 4] = 0;
-    barrier();
-    for (unsigned i = 0; i < 1000 && (cb[kCbTlbStatus / 4] & 1u); ++i) IODelay(10);
-    cb[kCbFsr / 4] = cb[kCbFsr / 4];
-    cb[kCbSctlr / 4] = 1u | 1u << 1 | 1u << 2 | 1u << 5 | 1u << 12;             // M, TRE, AFE, CFRE, ASIDPNE
-    barrier();
-    const uint64_t ttbr = cb[kCbTtbr0 / 4] | (uint64_t)cb[kCbTtbr0 / 4 + 1] << 32;
-    const bool ok = (cb[kCbSctlr / 4] & 1u) && ttbr == tablePa && (gSmmu.va[(0xc00 + 4 * slot) / 4] & 255) == bank &&
-                    gSmmu.va[(0x800 + 4 * slot) / 4] & 0x80000000u;
-    WUJI_LOG("wuji xdci: smmu bank %u: table %#llx, readback sctlr %#x ttbr0 %#llx cbar %#x tcr %#x fsr %#x: %s\n", bank, tablePa,
-             cb[kCbSctlr / 4], ttbr, gSmmu.va[(0x1000 + 4 * bank) / 4], cb[kCbTcr / 4], cb[kCbFsr / 4], ok ? kIdentityOn : kRefused);
-    if (!ok) {   // the bootloader's pass-through back, as it was
-        cb[kCbSctlr / 4] = sctlr;
-        gSmmu.va[(0x1000 + 4 * bank) / 4] = cbar;
-        gSmmu.va[(0x1800 + 4 * bank) / 4] = cba2r;
-        barrier();
-    }
-    return ok;
+    if (!dry) next(kWhatBank, kSmmu, 200);
+    const UsbBankResult r = wuji_usb_bank_on(gSmmu.va, nullptr, coreHalted, dry);
+    const UsbBank &b = wuji_usb_bank();
+    WUJI_LOG("wuji xdci: smmu sid %#x: SMR %u = %#x S2CR %#x -> bank %u ASID %u, cba2r %#x cbar %#x tcr %#x sctlr %#x fsr %#x as found; %#x read %#x "
+             "for %#x: %s\n", kSid, b.route.slot, b.route.smr, b.route.s2cr, b.route.bank, b.asid, b.saved[0], b.saved[1], b.saved[3], b.saved[10],
+             b.oldFsr, b.at, b.seen, b.wanted, r != UsbBankOk ? kRefused : dry ? kPlanned : kIdentityOn);
+    native_usb_stats[7] = b.route.slot | b.route.bank << 16;
+    gSmmuBank = b.route.bank; gSmmuPages = b.pages;
+    return r == UsbBankOk;
 }
 }  // namespace
 

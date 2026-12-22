@@ -223,6 +223,23 @@ static int wuji_guard SYSCTL_HANDLER_ARGS {
 }
 SNS_TEXT(d_guard, "Seconds until the tablet resets itself, 0: not armed");
 SYSCTL_PROC(_kern, OID_AUTO, wuji_guard, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, wuji_guard, "I", d_guard);
+// kern.wuji_usbhost: the steps towards USB host mode (WujiUsb.h). Root writes a word, anybody reads how far the last one is.
+extern int wuji_usbhost_command(const char *) __attribute__((weak_import));
+extern void wuji_usbhost_text(char *, size_t) __attribute__((weak_import));
+static int wuji_usbhost SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+  char text[160] = {0};
+  if (!&wuji_usbhost_command) return ENOTSUP;
+  if (!req->newptr) {
+    wuji_usbhost_text(text, sizeof text);
+    return SYSCTL_OUT(req, text, strlen(text) + 1);
+  }
+  if (req->newlen >= 16) return EINVAL;
+  const int result = SYSCTL_IN(req, text, req->newlen);
+  return result ? result : wuji_usbhost_command(text);
+}
+SNS_TEXT(d_usbhost, "USB host mode steps: stop N, bank N, lane, load, 0 ends one; read the last round");
+SYSCTL_PROC(_kern, OID_AUTO, wuji_usbhost, CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, wuji_usbhost, "A", d_usbhost);
 
 extern void native_wifi_logf(int, const char *, ...) __attribute__((weak_import));
 /* Opt-in capture of the cache loader's own error log. Runs on the log writer,

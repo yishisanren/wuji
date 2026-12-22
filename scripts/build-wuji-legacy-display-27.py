@@ -869,8 +869,13 @@ input_objects.append(GPU_OUT / 'WujiBootLogo.o')
 for stem in ('WujiUsbDwc3', 'WujiUsbQualify', 'WujiUsbBypass', 'WujiUsbCdc'):
     compile_c(ROOT / 'kits/wuji' / (stem + '.c'), OUT / (stem + '.o'))
     input_objects.append(OUT / (stem + '.o'))
-compile_cpp(ROOT / 'kits/wuji/WujiUsb.cpp', OUT / 'WujiUsb.o')
-input_objects.append(OUT / 'WujiUsb.o')
+# kern.wuji_usbhost (WujiUsb.cpp): the serial port stopped and started again, the SMMU bank (WujiUsbBank.cpp), the port switch, and on
+# macOS AppleUSBXHCI with our subclass loaded (WujiXhciHost.cpp, below).
+compile_cpp(ROOT / 'kits/wuji/WujiUsb.cpp', OUT / 'WujiUsb.o', ('-fno-jump-tables',))
+compile_cpp(ROOT / 'kits/wuji/WujiUsbBank.cpp', OUT / 'WujiUsbBank.o', ('-fno-jump-tables', '-I', str(ROOT / 'kits/ArmSmmu4K')))
+for stem in ('WujiUsb', 'WujiUsbBank'):
+    data_const_strings(OUT / f'{stem}.o')
+    input_objects.append(OUT / f'{stem}.o')
 # wuji USB device mode, milestone 2 (kits/wuji/WujiUsbXdci.cpp, WujiQcomDwc3.cpp; wuji-f bit 0x100): UniXNU-sheng's QcomDwc3Xdci, the
 # native subclass of the original AppleUSBXDCI of this fileset, linked as sheng's build-gop-legacy-display-27.py l.574-623, 640-664,
 # 696-712 link it, device half only (no AppleUSBXHCI). usb-xdci-24A446.json is sheng's, verbatim (same kernelcache).
@@ -953,6 +958,63 @@ run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func', '--global
      USB_OUT / 'WujiQcomDwc3.o', usb_late])
 input_objects += [usb_late, USB_OUT / 'usb-bindings.o', USB_OUT / 'usb-addresses.o', USB_OUT / 'WujiUsbXdci.o']
 print(f'USB device: {len(usb_bindings)} original AppleUSBXDCI bindings, {usb_vt} matches the original diversities')
+# macOS: USB host mode's class (kits/wuji/WujiXhciHost.cpp), a subclass of the collection's AppleUSBXHCI that kern.wuji_usbhost "load"
+# registers. The step of the OPPO Pad Mini port (0.5.1, build-opd2515-drivers.py 4e) with its fixture and header, verbatim: every slot
+# signed with the original diversity, every inherited one bound to the original target.
+if MACOS:
+    XHCI_OUT = OUT / 'wuji-xhci'
+    XHCI_OUT.mkdir(parents=True, exist_ok=True)
+    xhci_abi = json.loads(Path(__file__).resolve().with_name(f'usb-xhci-{BUILD}.json').read_text())
+    require(xhci_abi['kernelcache_sha256'] == abi['kernelcache_sha256'], 'XHCI fixture of the same collection')
+    require(xhci_abi['base_slots'] == BASE and len(xhci_abi['slots']) == 427, 'XHCI fixture slot counts')
+    compile_cpp(ROOT / 'kits/wuji/WujiXhciHost.cpp', XHCI_OUT / 'WujiXhciHost.o', ('-fno-jump-tables',))
+    xhci_raw = (XHCI_OUT / 'WujiXhciHost.o').read_bytes()
+    xhci_found = object_symbols(xhci_raw)
+    xhci_slots = [(int(t, 16), int(d, 16)) for t, d in xhci_abi['slots']]
+    xhci_pure = int(xhci_abi['pure_target'], 16)
+    xhci_bindings = {n: int(v, 16) + slide for n, v in xhci_abi['bindings'].items()}
+    xhci_used = {n for n, _, k in xhci_found if k == 1 and '12AppleUSBXHCI' in n}
+    xhci_vt, xhci_own = '__ZTV12WujiXhciHost', ('__ZN12WujiXhciHost', '__ZNK12WujiXhciHost')
+    xhci_entries = object_vtable(xhci_raw, xhci_found, xhci_vt, len(xhci_slots) + 1)
+    require(all(xhci_entries[:len(xhci_slots)]) and xhci_entries[len(xhci_slots)] is None,
+            f'{xhci_vt}: exactly the {len(xhci_slots)} AppleUSBXHCI entries')
+    xhci_by_diversity, xhci_override_slot = {}, {}
+    for i, (_, diversity) in enumerate(xhci_slots):
+        xhci_by_diversity.setdefault(diversity, []).append(i)
+    for i, (name, word) in enumerate(xhci_entries[:len(xhci_slots)]):
+        require(word >> 63 and word >> 48 & 1 and word >> 49 & 3 == 0 and (word >> 32) & 0xffff == xhci_slots[i][1],
+                f'{xhci_vt} slot {i} ({name}) signed with the original diversity {xhci_slots[i][1]:#x}')
+        if name.startswith(xhci_own):
+            xhci_override_slot[name[len(xhci_own[0]) if name.startswith(xhci_own[0]) else len(xhci_own[1]):]] = i
+        elif '12AppleUSBXHCI' in name:
+            require(xhci_slots[i][0] != xhci_pure, f'{xhci_vt} slot {i}: the abstract original slot is implemented')
+            require(xhci_bindings.setdefault(name, xhci_slots[i][0] + slide) == xhci_slots[i][0] + slide,
+                    f'{xhci_vt} slot {i} ({name}) is the original entry')
+            xhci_used.add(name)
+        else:
+            require(i < BASE, f'{xhci_vt} slot {i} ({name}) is a kernel method within the IOService slots')
+    for name in sorted(xhci_used - set(xhci_bindings)):
+        tail = next((name[len(q):] for q in ('__ZN12AppleUSBXHCI', '__ZNK12AppleUSBXHCI') if name.startswith(q)), None)
+        matches = [xhci_override_slot[tail]] if tail in xhci_override_slot else xhci_by_diversity.get(discriminator(name[1:]), [])
+        require(len(matches) == 1 and xhci_slots[matches[0]][0] != xhci_pure, f'{name}: bound to one original AppleUSBXHCI slot')
+        xhci_bindings[name] = xhci_slots[matches[0]][0] + slide
+    xhci_text, xhci_addresses = '.text\n.p2align 2\n', ''
+    for name in sorted(xhci_used):
+        va = xhci_bindings[name]
+        if name.endswith('10gMetaClassE') or name.startswith('__ZTV'):
+            xhci_addresses += f'.globl {name}\n.set {name}, {va:#x}\n'
+        else:
+            xhci_addresses += f'.globl {name}.original\n.set {name}.original, {va:#x}\n'
+            xhci_text += f'.globl {name}\n{name}:\n bti c\n b {name}.original\n'
+    (XHCI_OUT / 'xhci-bindings.S').write_text(xhci_text)
+    (XHCI_OUT / 'xhci-addresses.S').write_text(xhci_addresses)
+    for stem in ('xhci-bindings', 'xhci-addresses'):
+        run(['xcrun', 'clang', '-target', TRIPLE, '-isysroot', sdk, '-c', XHCI_OUT / f'{stem}.S', '-o', XHCI_OUT / f'{stem}.o'])
+    run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func', '--globalize-symbol=__GLOBAL__sub_I_WujiXhciHost.cpp',
+         XHCI_OUT / 'WujiXhciHost.o', XHCI_OUT / 'WujiXhciHost.late.o'])
+    data_const_strings(XHCI_OUT / 'WujiXhciHost.late.o')
+    input_objects += [XHCI_OUT / 'WujiXhciHost.late.o', XHCI_OUT / 'xhci-bindings.o', XHCI_OUT / 'xhci-addresses.o']
+    print(f'USB host: {len(xhci_used)} original AppleUSBXHCI bindings, {xhci_vt} matches the original {len(xhci_slots)} diversities')
 # macOS: the board's Ethernet controller en0 (ShengEthernet.cpp), an IOEthernetController of the original IONetworkingFamily compiled with
 # the macOS SDK's public family headers (after the kernel's own, so only IOKit/network comes from there). Its vtable must be the
 # collection's slot for slot (net-ether-<build>.json): every entry signed with the original diversity, every inherited entry bound to
@@ -1092,6 +1154,8 @@ sources = [
 if MACOS:
     sources += [ROOT / 'kits/wuji/ShengEthernet.cpp', ROOT / 'kits/wuji/WifiAwdlIoucRing.h',
                 ROOT / 'kits/wuji/WujiCell.cpp', ROOT / 'kits/wuji/WujiCellNet.h',
+                ROOT / 'kits/wuji/WujiXhciHost.cpp', ROOT / 'kits/wuji/WujiXhciHost.h', ROOT / 'kits/wuji/OriginalUsbXhciABI.h',
+                Path(__file__).resolve().with_name(f'usb-xhci-{BUILD}.json'),
                 Path(__file__).resolve().with_name(f'net-ether-{BUILD}.json')]
 (OUT / 'build-report.json').write_text(json.dumps(dict(
     source_sha256={source_name(p): sha(p) for p in sources},
