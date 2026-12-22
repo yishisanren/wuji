@@ -890,7 +890,7 @@ extern "C" void *
 pandora_gpu_sys_alloc(uint64_t bytes, uint64_t *pages)
 {
 	IOBufferMemoryDescriptor *md = IOBufferMemoryDescriptor::inTaskWithOptions(TASK_NULL,
-	    kIODirectionInOut | kIOMemoryPageable | kIOMapWriteCombineCache, (vm_size_t)bytes, PAGE_SIZE);
+	    (IOOptionBits)kIODirectionInOut | (IOOptionBits)kIOMemoryPageable | (IOOptionBits)kIOMapWriteCombineCache, (vm_size_t)bytes, PAGE_SIZE);
 	IOReturn ret = md != nullptr ? md->prepare() : kIOReturnNoMemory;
 	bool whole = ret == kIOReturnSuccess;
 	for (uint64_t at = 0; whole && at < bytes; at += 0x1000) {
