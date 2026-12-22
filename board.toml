@@ -309,8 +309,18 @@ text_fixups = ["dyld_shared_cache_arm64e.03,5de1134,08060037,1f2003d5"]
 
 [os_overrides."macos-27.3-26C5035r".payload.adt]
 chip_id = "6050"   # hex: T6050, the chip of Mac17,11
-# The 5 GiB window proven with 24A446. owned_memory_outside_ranges = 64 would add the free RAM outside it; not before the first boots.
+# TB324ZC 16 GB: 12 GiB of the 12.25 GiB the firmware offers with WUJI_RAM16. UEFI, the device tree and this size go together.
+owned_memory_size = "0x300000000"
 loader_inputs = true
+
+[os_overrides."macos-27.3-26C5035r".device_tree]
+source = "device:dts/wuji16.dts"
+
+[os_overrides."macos-27.3-26C5035r".firmware]
+preflight = ["scripts/wuji-firmware-check.py"]
+
+[os_overrides."macos-27.3-26C5035r".firmware.defines]
+WUJI_RAM16 = "1"
 
 [os_overrides."macos-27.3-26C5035r".payload.runtime]
 # The official runtime step: the GPU addon (Metal plugin, boot shim) and its trust cache. No audio, Wi-Fi or Bluetooth in it yet.
