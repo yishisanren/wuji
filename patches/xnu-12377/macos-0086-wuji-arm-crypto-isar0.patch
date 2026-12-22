@@ -1,0 +1,44 @@
+wuji: tell programs about the CPU's AES, PMULL, SHA-1 and SHA-256 instructions
+
+The kernel is built with the BCM2837 board configuration, which does not define __ARM_V8_CRYPTO_EXTENSIONS__, so hw.optional.arm.FEAT_AES,
+FEAT_PMULL, FEAT_SHA1, FEAT_SHA256 and the commpage's kHasARMv8Crypto stayed 0 on a CPU that has them: libraries that ask (BoringSSL, OpenSSL,
+Go, Rust) took their software paths. ID_AA64ISAR0_EL1 answers now, as it does for the features above it. arm-crypto=0 is the old behaviour.
+The kernel's own cryptography does not change: Apple's corecrypto module uses the instructions without asking.
+After X/0017-opd2515-arm-crypto-isar0.patch of OPPO-Pad-Mini-macOS-Release. macOS only.
+
+diff --git a/osfmk/arm/commpage/commpage.c b/osfmk/arm/commpage/commpage.c
+index 1f672e9..b6acbc7 100644
+--- a/osfmk/arm/commpage/commpage.c
++++ b/osfmk/arm/commpage/commpage.c
+@@ -73,6 +73,7 @@ static int commpage_cpus( void );
+ #if defined (__arm64__)
+ #include <arm64/proc_reg.h>
+ #include <pexpert/arm64/apt_msg.h>
++#include <pexpert/pexpert.h>
+ #endif
+ 
+ 
+@@ -454,6 +455,23 @@ commpage_init_arm_optional_features_isar0(uint64_t *commpage_bits)
+ 	gARM_FEAT_AES = 1;
+ 	gARM_FEAT_SHA256 = 1;
+ 	bits |= kHasARMv8Crypto;
++#else
++	{
++		/* wuji: the BCM2837 board configuration names no crypto extensions; the CPU does (macos-0086). */
++		uint32_t arm_crypto = 1;
++
++		PE_parse_boot_argn("arm-crypto", &arm_crypto, sizeof(arm_crypto));
++		if (arm_crypto != 0) {
++			gARM_FEAT_AES = (isar0 & ID_AA64ISAR0_EL1_AES_MASK) >= ID_AA64ISAR0_EL1_AES_EN;
++			gARM_FEAT_PMULL = (isar0 & ID_AA64ISAR0_EL1_AES_MASK) >= ID_AA64ISAR0_EL1_AES_PMULL_EN;
++			gARM_FEAT_SHA1 = (isar0 & ID_AA64ISAR0_EL1_SHA1_MASK) >= ID_AA64ISAR0_EL1_SHA1_EN;
++			gARM_FEAT_SHA256 = (isar0 & ID_AA64ISAR0_EL1_SHA2_MASK) >= ID_AA64ISAR0_EL1_SHA2_EN;
++			/* One bit for all four. */
++			if (gARM_FEAT_AES && gARM_FEAT_PMULL && gARM_FEAT_SHA1 && gARM_FEAT_SHA256) {
++				bits |= kHasARMv8Crypto;
++			}
++		}
++	}
+ #endif /* __ARM_V8_CRYPTO_EXTENSIONS__ */
+ 
+ 	*commpage_bits |= bits;
