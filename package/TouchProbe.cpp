@@ -862,12 +862,15 @@ void touchThread(void *, wait_result_t) {
 
 // kern.wuji_tap, only with wuji-f 0x10000000, write-only, root only: a 70 ms tap for tests with nobody at the tablet.
 // Bits 0-14 x (0..30479, the short side), 15-29 y (0..20319, the long side). A real finger wins: EBUSY, or it takes the tap over.
+// Bit 30 alone: a short press of the power key instead.
+extern "C" bool sheng_buttons_press(uint32_t mask, uint32_t ms);   // ButtonProbe.cpp
 SYSCTL_DECL(_kern);
 namespace {
 int tapSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
     int value = 0;
     if (!req->newptr) return EPERM;
     if (const int err = SYSCTL_IN(req, &value, sizeof(value))) return err;
+    if (value == 1 << 30) return sheng_buttons_press(1u << 1, 0) ? 0 : ENXIO;   // held for the key's shortest time
     const int x = value & 0x7fff, y = value >> 15 & 0x7fff;
     if (value >> 30 || x >= (int)kXUnits || y >= (int)kYUnits) return EINVAL;
     for (uint32_t down = 1;; down = 0) {
