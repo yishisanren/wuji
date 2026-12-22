@@ -486,10 +486,12 @@ public:
         if (type != 0) return IOEthernetInterface::newUserClient(owningTask, securityID, type, handler);
         // airportd looks for its hardware once, at launch, and never again on a Data volume that already has a network configuration
         // (macos-boot-13: Wi-Fi "Off", no auto-join). While the module comes up (wuji-f 0x20002, about 2 s) its first connection waits;
-        // 10 s in all, so that a module that never comes up holds nobody for longer.
-        static unsigned waited;
-        while (!isAwdl && !gWifiKernelRequest && (wuji_wifi_board_flags() & 0x20002u) == 0x20002u && waited < 10000) { __atomic_fetch_add(&waited, 50u, __ATOMIC_RELAXED); IOSleep(50); }
-        if (!(isAwdl ? gAwdlKernelRequest : gWifiKernelRequest)) return kIOReturnNotReady;
+        // 10 s in all, so that a module that never comes up holds nobody for longer. wifip2pd binds awdl0 once in the same way.
+        static unsigned waits[2];
+        unsigned &waited = waits[isAwdl];
+        int (*volatile &handlerSlot)(unsigned long, void *, void *, uint32_t) = isAwdl ? gAwdlKernelRequest : gWifiKernelRequest;
+        while (!handlerSlot && (wuji_wifi_board_flags() & 0x20002u) == 0x20002u && __atomic_load_n(&waited, __ATOMIC_RELAXED) < 10000) { __atomic_fetch_add(&waited, 50u, __ATOMIC_RELAXED); IOSleep(50); }
+        if (!handlerSlot) return kIOReturnNotReady;
         ShengWifiUserClient *client = OSTypeAlloc(ShengWifiUserClient);
         if (!client || !client->initWithTask(owningTask, securityID, type)) { OSSafeReleaseNULL(client); return kIOReturnNoMemory; }
         client->setIsAwdl(isAwdl);

@@ -834,6 +834,10 @@ wifi_objects = [Path(line.split(' ', 1)[1]) for line in subprocess.check_output(
     text=True).splitlines() if line.startswith('OBJ ')]
 require(len(wifi_objects) > 100, 'Ath12kWifi objects')
 input_objects += [OUT / 'WujiWifi.o', OUT / 'WujiWifiProbe.o', OUT / 'WifiNet.late.o', *wifi_objects]
+if MACOS:   # awdl0 (AirDrop): UniXNU-sheng 639d6a0 package/WifiAwdl.cpp (but nw_wifi_country_get), on ShengEthernet.cpp's second controller; no classes
+    compile_cpp(ROOT / 'kits/wuji/WifiAwdl.cpp', OUT / 'WifiAwdl.o', ('-I', str(WIFI / 'include')))
+    data_const_strings(OUT / 'WifiAwdl.o')
+    input_objects.append(OUT / 'WifiAwdl.o')
 # The audio service iOS's audio server plug-in opens (UniXNU-sheng 639d6a0 package/ShengAudioService.cpp verbatim, interface
 # ShengAudioAbi.h; the plug-in is sheng's hal/ShengAudioPlugIn.c in the addon). Its classes register late, as WifiNet.cpp's:
 # kits/wuji/WujiAudio.cpp publishService runs the initializer taken out of __mod_init_func. Its literals (class and property names)
@@ -1164,7 +1168,7 @@ sources = [
                                               'WujiSensors.c', 'WujiSensors.h', 'WujiSensorsCore.c', 'WujiSensorsCore.h')),
     hid_probe, ROOT / 'kits/wuji/ButtonProbe.cpp', ROOT / 'kits/wuji/TouchProbe.cpp', ROOT / 'kits/wuji/WujiTouchCore.c', ROOT / 'kits/wuji/WujiBacklight.cpp',
     ROOT / 'kits/wuji/WujiDisplayStandby.cpp', Path(__file__).resolve().with_name(f'hid-device-{BUILD}.json'),
-    ROOT / 'kits/wuji/WujiWifi.c', ROOT / 'kits/wuji/WujiWifiProbe.cpp', ROOT / 'kits/wuji/WifiNet.cpp', ROOT / 'scripts/build-ath12k-wifi.py',
+    ROOT / 'kits/wuji/WujiWifi.c', ROOT / 'kits/wuji/WujiWifiProbe.cpp', ROOT / 'kits/wuji/WujiLogScrub.h', ROOT / 'kits/wuji/WifiNet.cpp', ROOT / 'scripts/build-ath12k-wifi.py',
     ROOT / 'kits/wuji/ShengAudioService.cpp', ROOT / 'kits/wuji/ShengAudioAbi.h', ROOT / 'kits/wuji/WujiAudio.cpp', ROOT / 'kits/wuji/WujiCarve.h',
     ROOT / 'kits/wuji/WujiThermalLevel.cpp', ROOT / 'kits/wuji/WujiThermalLevel.h',
     ROOT / 'kits/wuji/WujiMpss.c', ROOT / 'kits/wuji/WujiMpssCore.h', ROOT / 'kits/wuji/QcomTftp.c', ROOT / 'kits/wuji/QcomTftp.h',
@@ -1181,6 +1185,7 @@ sources = [
 ]
 if MACOS:
     sources += [ROOT / 'kits/wuji/ShengEthernet.cpp', ROOT / 'kits/wuji/WifiAwdlIoucRing.h',
+                ROOT / 'kits/wuji/WifiAwdl.cpp', ROOT / 'kits/wuji/WifiAwdl.h', ROOT / 'kits/wuji/WifiAwdlCore.h',
                 ROOT / 'kits/wuji/WujiCell.cpp', ROOT / 'kits/wuji/WujiCellNet.h',
                 ROOT / 'kits/wuji/WujiXhciHost.cpp', ROOT / 'kits/wuji/WujiXhciHost.h', ROOT / 'kits/wuji/OriginalUsbXhciABI.h',
                 Path(__file__).resolve().with_name(f'usb-xhci-{BUILD}.json'),

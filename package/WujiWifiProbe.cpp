@@ -52,6 +52,8 @@
 #include <stdint.h>
 #include "WujiWifi.h"
 #include "WujiLog.h"
+#include "WujiLogScrub.h"
+#include "WifiAwdl.h"
 
 // A string kept in __DATA_CONST, as WUJI_LOG keeps its formats (the native __TEXT hole is nearly full). WUJI_WIFI_FORMAT_CHECK builds
 // the file with plain literals and printf checking instead (a compile-only check).
@@ -216,7 +218,9 @@ void rddmScan();
 extern "C" int boot_log_export_put(uint32_t generation, uint32_t total, uint32_t offset, const void *data, uint32_t size) __attribute__((weak_import));
 bool has(const char *s, const char *w) {for (; *s; ++s) {size_t k = 0; while (w[k] && s[k] == w[k]) ++k; if (!w[k]) return true;} return false;}
 bool hasRddm(const char *s) {return has(s, K("MHI_CB_EE_RDDM"));}
-void pLog(int level, const char *line) {
+void pLog(int level, const char *raw) {
+    char line[256];   // without the hardware addresses in it
+    wuji_log_scrub(raw, line, sizeof line);
     // one line per channel would push the start-up messages out of the ring
     if (has(line, K("chan scan list")) || has(line, K("mac channel ["))) {++gLogRepeats; return;}
     // nor may the lines of every received buffer and interrupt (the beacon count is in [wifi-nw])
@@ -548,6 +552,7 @@ void netStart() {
     struct nw_wifi_status status; nw_wifi_status_get(&status);
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
     sheng_wifi_net_start(status.mac);
+    sheng_wifi_awdl_start(status.mac);   // WifiAwdl.cpp: awdl0, with boot-arg awdl=1
 #else
     if (!&sheng_wifi_net_start || !&native_wifi_net_static_init) {native_wifi_logf(3, K("wifi: network side (WifiNet.cpp) not in this build")); return;}
     void *handle = OSMetaClass::preModLoad(g_kernel_kmod_info.name);
@@ -940,10 +945,16 @@ bool gStarted;
 
 // A cached Data firmware file by name, for the board's own test hooks (WifiNet.cpp's join.txt).
 extern "C" int sheng_wifi_file(const char *name, const uint8_t **data, size_t *size) {return pFwGet(name, data, size);}
-// WifiNet.cpp (verbatim) calls the AWDL side on a power change through a weak import, which the kernel link cannot leave undefined.
-// iPadOS has no AWDL interface: sheng's WifiAwdl.cpp non-macOS stub (package/WifiAwdl.cpp:592). Not weak: a weak definition becomes
-// a coalesced chained-fixup bind in the native kernel, which XnuPrelink refuses ("Chained fixup imports are not supported").
+// Weak imports the kernel link cannot leave undefined. Not weak here: a weak definition becomes a coalesced chained-fixup bind in the
+// native kernel, which XnuPrelink refuses ("Chained fixup imports are not supported").
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+// WifiAwdl.cpp tells the Bluetooth driver when AWDL sits on channel 6. shortcut: ours has no use for it yet; if headphones stutter
+// during AirDrop, port the QcaBluetooth side (sheng's sheng_bt_set_awdl_coex).
+extern "C" void sheng_bt_set_awdl_coex(int) {}
+#else
+// WifiNet.cpp tells the AWDL side about a power change; iPadOS has no AWDL interface and WifiAwdl.cpp is not built.
 extern "C" void sheng_wifi_awdl_radio_power(int) {}
+#endif
 
 // The Wi-Fi address in the device tree before launchd, as sheng's wifiThread publishes it first thing from the late probe
 // (WifiProbe.cpp:1671): MobileGestaltHelper rebuilds its dropped cache at about 61 s (gestalt-cache=0) and, under vmm-present, answers
