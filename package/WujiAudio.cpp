@@ -549,7 +549,7 @@ bool startSmp2p() {
     return true;
 }
 
-// qcom_pas_start + qcom_q6v5_wait_for_start: up to 5 s for ready, fatal failing at once; unwind as qcom_pas_start does.
+// qcom_pas_start + qcom_q6v5_wait_for_start: up to 5 s for ready, fatal failing at once.
 bool startDsp() {
     const uint64_t t = mach_absolute_time();
     const int rc = wuji_audio_pas_start();
@@ -562,8 +562,7 @@ bool startDsp() {
     native_adsp_stats[8] = (int32_t)msSince(t);
     WUJI_LOG("audio: adsp started, slave-kernel %#x after %d ms\n", g->slave, native_adsp_stats[8]);
     if (!came || (g->slave & kFatal)) {
-        readCrashReason();
-        wuji_audio_pas_stop();
+        readCrashReason();   // nothing taken back: a PAS shutdown can hang TrustZone here, and the DSP may still run on its votes
         fail(StReady, came ? -14 : -60);
         return false;
     }
