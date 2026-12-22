@@ -469,8 +469,8 @@ bool feed(Session *s, wuji_media *m) {
         Frame &f = s->frames[s->feed % FrameSlots];
         const bool any = !s->stopping && s->feed < s->next && s->given < MaxGiven;
         IOLockUnlock(s->lock);
-        uint8_t *cpu;
-        uint32_t room;
+        uint8_t *cpu = nullptr;
+        uint32_t room = 0;
         const int index = any ? wuji_media_input_space(m, &cpu, &room) : -1;
         if (index < 0) return true;
         // Only this thread takes a frame out of Waiting: it stays as it is.

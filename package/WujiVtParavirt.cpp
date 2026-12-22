@@ -153,7 +153,7 @@ class AppleVideoToolboxParavirtualizationUserClient : public IOUserClient {
     IOLock *surfaceLock_;
     IOUserClient *surfaces_, *holder_;
     VtSurface known_[KnownSurfaces];
-    uint32_t knownCount_;
+    uint32_t knownCount_, held_;                // held_: the known ones, and those that were looked up and not taken
 
     IOReturn makeQueue();
     IOReturn buffers(uint64_t size, uint64_t *out);
@@ -353,10 +353,10 @@ bool Connection::look(uint32_t id, VtSurface &surface) {        // the surface l
             return true;
         }
     }
-    if (knownCount_ == KnownSurfaces) {         // another pool, and another: let the old ones go
+    if (held_ == KnownSurfaces) {               // another pool, and another: let the old ones go
         surfaces_->clientClose();
         OSSafeReleaseNULL(surfaces_);
-        knownCount_ = 0;
+        knownCount_ = held_ = 0;
     }
     if (!surfaces_) {
         const IOReturn r = surfaceRoot->newUserClient(task_, task_, 0, nullptr, &surfaces_);
@@ -384,6 +384,7 @@ bool Connection::look(uint32_t id, VtSurface &surface) {        // the surface l
             mach_port_deallocate(get_task_ipcspace(task_), mach_port_name_t(port));
         }
     }
+    held_ += !r;
     const bool good = !r && bytes == SurfaceBytes && readSurface(result, id, surface);
     if (!good) VTLOG("surface %u: %#x, %#x bytes, planes %u: not taken", id, r, bytes, result[0x58]);
     if (good) known_[knownCount_++] = surface;
@@ -401,7 +402,7 @@ void Connection::forget() {
     if (surfaces_) surfaces_->clientClose();
     OSSafeReleaseNULL(surfaces_);
     OSSafeReleaseNULL(holder_);
-    knownCount_ = 0;
+    knownCount_ = held_ = 0;
     IOLockUnlock(surfaceLock_);
 }
 
