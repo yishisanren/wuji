@@ -47,6 +47,9 @@ struct dwc3_platform {
                      enum dwc3_sync_direction direction);
     void (*barrier)(void *cookie);
     void (*trace)(void *cookie, enum dwc3_trace event, uint32_t a, uint32_t b);
+    /* wuji: for dwc3_stop, and for the reset of a start that is not the first of this boot (again): interrupts are on there. */
+    void (*sleep_ms)(void *cookie, uint32_t msec);
+    uint32_t again;
 };
 
 struct dwc3;
@@ -85,11 +88,12 @@ struct dwc3_snapshot {
 };
 /* Read-only diagnostics, for callers that already own powered MMIO access. */
 void dwc3_snapshot(struct dwc3 *dev, struct dwc3_snapshot *snapshot);
-/* Stops DMA. Do not release mapping until this succeeds. */
+/* Stops DMA. Do not release mapping until this succeeds. wuji: takes up to about 5 s (sleep_ms); once the core has halted every event
+ * ring is masked, its leftover count acknowledged and its address taken away. dwc3_init sets all of it up again. */
 int dwc3_stop(struct dwc3 *dev);
-/* wuji: after dwc3_stop: every event ring masked, its leftover count acknowledged and its address taken away, read back. 0: nothing of
- * the core points at memory any more, so its DMA mapping may be changed. dwc3_init sets all of it up again. */
-int dwc3_park(struct dwc3 *dev);
+/* wuji: reads only, after dwc3_stop: 1: the core is halted and none of its event rings points at memory, so its DMA mapping may be
+ * changed. */
+int dwc3_parked(struct dwc3 *dev);
 
 /* Descriptor view for host conformance tests and the firmware USB backend.
  * type uses USB descriptor IDs; full_speed selects bulk wMaxPacketSize=64. */

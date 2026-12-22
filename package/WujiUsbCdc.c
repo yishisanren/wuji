@@ -42,7 +42,11 @@ static struct {
     uint64_t deadline;
     unsigned int deadline_active, deadline_expired, core_initialized;
     uint32_t opens, dtr;    /* wuji: port opens (DTR rising edges) and DTR as last set, from core_trace */
-    uint32_t configs;       /* wuji: SET_CONFIGURATION 1 requests, from core_trace */
+    uint32_t configs, configured;   /* wuji: SET_CONFIGURATION 1 requests, and whether the last one holds, from core_trace */
+    uint32_t links;         /* wuji: wuji_usb_cdc_links */
+    uint32_t again;         /* wuji: not the first start */
+    uint32_t awake;         /* wuji: interrupts are on, though usb_busy is held (unmask) */
+    void (*sleep)(unsigned msec);
 } native;
 
 /* verbatim */
@@ -90,7 +94,14 @@ static int acquire(uint64_t *saved_daif)
 }
 static void release(uint64_t saved_daif)
 {
+    native.awake = 0;
     __atomic_store_n(&usb_busy, 0u, __ATOMIC_RELEASE);
+    __asm__ volatile("msr daif, %0" :: "r"(saved_daif) : "memory");
+}
+/* wuji: interrupts as the caller had them, with the core still ours: for what may take seconds. Whoever else asks finds it busy. */
+static void unmask(uint64_t saved_daif)
+{
+    native.awake = 1;
     __asm__ volatile("msr daif, %0" :: "r"(saved_daif) : "memory");
 }
 /* verbatim */
@@ -206,6 +217,12 @@ static void delay_us(void *cookie, uint32_t usec)
     }
     if (counter() - start < ticks) native.status.io_failed = 1;
 }
+/* wuji: dwc3_platform.sleep_ms */
+static void sleep_ms(void *cookie, uint32_t msec)
+{
+    if (native.awake && native.sleep) native.sleep(msec);
+    else while (msec--) delay_us(cookie, 1000);
+}
 static int cache_sync(void *cpu, size_t bytes, enum dwc3_sync_direction direction,
                        const void *arena, size_t arena_bytes)
 {
@@ -254,8 +271,19 @@ static void core_trace(void *cookie, enum dwc3_trace event, uint32_t a, uint32_t
                (event == DWC3_TRACE_SETUP && (a >> 16) == 0x0009u && (a & 0xffffu) <= 1u && b == 0u)) {
         /* SET_CONFIGURATION exactly as setup_request accepts it (wValue <= 1, wIndex 0, wLength 0); a stalled one keeps DTR */
         if (event == DWC3_TRACE_SETUP && (a & 0xffffu)) __atomic_store_n(&native.configs, native.configs + 1u, __ATOMIC_RELEASE);
+        __atomic_store_n(&native.configured, event == DWC3_TRACE_SETUP ? a & 0xffffu : 0u, __ATOMIC_RELAXED);
+        __atomic_store_n(&native.links, native.links + 1u, __ATOMIC_RELEASE);
         __atomic_store_n(&native.dtr, 0u, __ATOMIC_RELAXED);
     }
+}
+/* wuji: before the controller is touched again: the power domain's own register, then the module's gate, which reads the rest of the
+ * clock controller first and the core's registers only if that allows it. */
+static int powered(void)
+{
+    QUSB_U32 gdscr;
+    QUSB_INHERITED now;
+    return physical_read(0, QUSB_GCC_BASE + QUD_GCC_GDSCR_OFFSET, &gdscr) && (gdscr >> 31) && !(gdscr & 3u) &&
+           QcomUsbInspectInherited(physical_read, 0, &now) == QusbQualified;
 }
 static int halt_inherited(void)
 {
@@ -422,6 +450,8 @@ int wuji_usb_cdc_init(const struct wuji_usb_cdc_platform *wp)
         ret = native.status.phase == QCOM_USB_DEBUG_ACTIVE; goto out;
     }
     native.status.phase = QCOM_USB_DEBUG_PREPARING;
+    native.sleep = wp->sleep_ms;
+    if (native.again) unmask(flags);
     if (dwc3_context_bytes() > NATIVE_CONTEXT_BYTES) {
         fail(QCOM_USB_DEBUG_CONTEXT_TOO_SMALL, 0); goto out;
     }
@@ -483,6 +513,11 @@ int wuji_usb_cdc_init(const struct wuji_usb_cdc_platform *wp)
         native.status.dma_mode = QCOM_USB_DEBUG_DMA_BYPASS_BANK;
         dma_result = QcomUsbBypassPlan(physical_read, 0, native.status.dma_pa,
                                        (QUSB_U32)DWC3_DMA_BYTES, &native.bypass_lease);
+        /* wuji: a later start does not hold the SMMU's lock and has nothing to change there. */
+        if (dma_result == QusbQualified && native.again && native.bypass_lease.active) {
+            native.bypass_lease.active = 0;
+            dma_result = QusbWriteFailed;
+        }
         if (dma_result == QusbQualified)
             dma_result = QcomUsbBypassEnter(physical_read, physical_write, barrier, 0,
                                             &native.bypass_lease);
@@ -505,6 +540,7 @@ int wuji_usb_cdc_init(const struct wuji_usb_cdc_platform *wp)
     platform.read32 = core_read; platform.write32 = core_write;
     platform.delay_us = delay_us; platform.dma_sync = dma_sync;
     platform.barrier = barrier; platform.trace = core_trace;
+    platform.sleep_ms = sleep_ms; platform.again = native.again;
     identity.vid = QUD_USB_VID; identity.pid = QUD_USB_PID;
     identity.manufacturer = id_manufacturer; identity.product = id_product; identity.serial = id_serial;
     native.core = (struct dwc3 *)(void *)native.context;
@@ -517,6 +553,7 @@ int wuji_usb_cdc_init(const struct wuji_usb_cdc_platform *wp)
     ret = dwc3_start(native.core);
     if (ret || native.status.io_failed) {
         fail(QCOM_USB_DEBUG_CORE_START_FAILED, ret);
+        unmask(flags);      /* wuji: dwc3_stop may take seconds */
         (void)restore_after_failure(); ret = 0; goto out;
     }
     native.status.phase = QCOM_USB_DEBUG_ACTIVE;
@@ -601,19 +638,34 @@ uint32_t wuji_usb_cdc_opens(uint32_t *dtr)
     if (dtr) *dtr = __atomic_load_n(&native.dtr, __ATOMIC_RELAXED);
     return __atomic_load_n(&native.opens, __ATOMIC_ACQUIRE);
 }
-uint32_t wuji_usb_cdc_configs(void) { return __atomic_load_n(&native.configs, __ATOMIC_ACQUIRE); }
-/* wuji: stopped for good, as opposed to given up half way: nothing leased any more and the controller itself says that it is halted. */
-static int stopped_clean(void)
+uint32_t wuji_usb_cdc_configs(uint32_t *configured)
 {
-    return native.status.phase == QCOM_USB_DEBUG_STOPPED && !native.status.stop_failed && !native.status.vbus_owned &&
-           !native.status.phy_owned && !native.bypass_lease.active && phy_core_halted();
+    if (configured) *configured = __atomic_load_n(&native.configured, __ATOMIC_RELAXED);
+    return __atomic_load_n(&native.configs, __ATOMIC_ACQUIRE);
 }
-int wuji_usb_cdc_park(void)
+uint32_t wuji_usb_cdc_links(void) { return __atomic_load_n(&native.links, __ATOMIC_ACQUIRE); }
+int wuji_usb_cdc_powered(void)
 {
     uint64_t flags;
     int ret;
     if (!acquire(&flags)) return 0;
-    ret = stopped_clean() && !dwc3_park(native.core) && !native.status.io_failed;
+    ret = powered();
+    release(flags);
+    return ret;
+}
+/* wuji: stopped for good, as opposed to given up half way: nothing leased any more, and the controller itself says that it is halted and
+ * off the memory. */
+static int stopped_clean(void)
+{
+    return native.status.phase == QCOM_USB_DEBUG_STOPPED && !native.status.stop_failed && !native.status.vbus_owned &&
+           !native.status.phy_owned && !native.bypass_lease.active && powered() && dwc3_parked(native.core) && !native.status.io_failed;
+}
+int wuji_usb_cdc_parked(void)
+{
+    uint64_t flags;
+    int ret;
+    if (!acquire(&flags)) return 0;
+    ret = stopped_clean();
     release(flags);
     return ret;
 }
@@ -628,11 +680,12 @@ int wuji_usb_cdc_rearm(void)
         opens = native.opens; configs = native.configs;
         bytes_zero(&native, sizeof(native));
         native.opens = opens; native.configs = configs;    /* what counts for the callers goes on counting */
+        native.again = 1;
     }
     release(flags);
     return ret;
 }
-/* from qcom_usb_debug_stop: the bypass lease only */
+/* from qcom_usb_debug_stop: the bypass lease only; wuji: with interrupts on, and not a register of a core without power or clocks */
 int wuji_usb_cdc_stop(void)
 {
     uint64_t flags;
@@ -641,8 +694,9 @@ int wuji_usb_cdc_stop(void)
         !native.bypass_lease.active && !native.status.vbus_owned && !native.status.phy_owned) return 0;
     if (native.status.stop_failed) return 0;
     if (!acquire(&flags)) return 0;
+    unmask(flags);
     native.deadline_active = 0;
-    if ((native.core_initialized && dwc3_stop(native.core)) ||
+    if (!powered() || (native.core_initialized && dwc3_stop(native.core)) ||
         (!native.core_initialized && !halt_inherited())) {
         native.status.stop_failed = 1;
         fail(QCOM_USB_DEBUG_HALT_TIMEOUT, 0); goto out;

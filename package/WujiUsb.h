@@ -24,11 +24,19 @@ void wuji_usb_start(void);
 // bits 2 and up: how many times the host opened the port), [6] passes, [7] bytes skipped because the console ring lapped the
 // reader while the port was open.
 extern volatile uint32_t wuji_usb_stats[8];
-// kern.wuji_usbhost: "stop N" takes the serial port off the bus for N (1 to 30) seconds and starts it again; "bank N" does that N (1 to
-// 20) times with the controller's SMMU bank switched to the identity map for a second meanwhile; "lane" switches the USB lines to the
-// other port for 3 s; "load" loads AppleUSBXHCI and registers our subclass; "0" ends the running one early, by the normal way back.
-// Each turn arms a reset (BR_GUARD_USB) that only the host's "usbh-ack NUMBER" line, with the number the log asks for, takes away.
-// 0, or EINVAL, EBUSY (one is running, or was given up), ENXIO (no serial port, no watchdog). text: the last round, for reading.
+// kern.wuji_usbhost: one round each time, once. "stop N #ID" takes the serial port off the bus for N (1 to 30) seconds and starts it again;
+// "bank #ID" the same with the controller's SMMU bank switched to the identity map for a second meanwhile; "lane #ID" switches the USB
+// lines to the other port for 3 s, good only if the controller saw them go; "load #ID" loads AppleUSBXHCI and registers our subclass; "0"
+// ends the running one early, by the normal way back. ID: the asker's own eight digits (0-9a-f), in every line about the round.
+// A round arms a reset (BR_GUARD_USB) before it touches anything. When it is over and the port is there, the log says, every 5 s,
+//   wuji usbh: #ID round N: result R, port started S times, answer usbh-ack NUMBER R
+// and only the host's line "usbh-ack NUMBER R" takes the reset away. NUMBER is a new one after each disconnect or bus reset, the one
+// before is worth nothing then. R: 0, or an errno (ENODEV: not begun, not as the boot loader left it; EAGAIN: not begun, the display is not
+// up; EIO: done, not good). Without a guard nothing is begun, and there is no question: ENXIO nobody pings the watchdog, ETIMEDOUT a
+// reset is on its way.
+// Returns 0, or EINVAL, EBUSY (one is running, or was given up), EEXIST (that ID was the last round's), ENXIO (no serial port).
+// text: the last round, "#ID round N: WORD COUNT: STAGE, result R, T ms", for reading; before the first one how the watchdog is, which the
+// guard rests on: "no round yet; watchdog status 0, time 0, enable 0, P pings", P one more every 10 s.
 int wuji_usbhost_command(const char *text);
 void wuji_usbhost_text(char *out, size_t size);
 #ifdef __cplusplus

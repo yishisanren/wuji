@@ -54,8 +54,8 @@ bool wuji_xhci_load(WujiXhciLoad &result) {
     result.existed = known(kFamily);
     result.kext = OSKextLoadKextWithIdentifier(kKext);
     result.exists = known(kFamily);
-    // Its own start may fail without hardware; the class is what counts.
-    const bool loaded = (result.kext == kOSReturnSuccess || result.kext == kOSKextReturnStartStopError) && result.exists;
+    // A failed start (kOSKextReturnStartStopError) may leave the class there too, of a kext that is on its way out: nothing is built on that.
+    const bool loaded = result.kext == kOSReturnSuccess && result.exists;
     if (loaded && !registered) {
         if (void *handle = OSMetaClass::preModLoad(g_kernel_kmod_info.name)) {
             wuji_xhci_static_init();

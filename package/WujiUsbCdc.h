@@ -90,6 +90,7 @@ struct wuji_usb_cdc_platform {
     uintptr_t gcc_va, usb_va, smmu_va;
     void *arena;
     uint64_t arena_pa;
+    void (*sleep_ms)(unsigned msec);    /* wuji: IOSleep; only with interrupts on */
 };
 
 /* For the log: whether the host configured the device and opened the port (DTR), and the core's own counters (dwc3_snapshot,
@@ -105,7 +106,8 @@ extern "C" {
 /* Once, and once more after each wuji_usb_cdc_rearm that returned 1 (with the same platform), always from the one thread, with
  * interrupts enabled. The windows must stay mapped and the arena wired for good (the DMA arena is never
  * released: a failed stop may leave the core able to write it). Returns 1 when the core runs in device mode with the run bit set;
- * enumeration completes in wuji_usb_cdc_service. */
+ * enumeration completes in wuji_usb_cdc_service. The first start masks interrupts throughout and may plan writes to the SMMU, as ever;
+ * a later one sleeps in the core's reset and is refused if it would have to write there. */
 int wuji_usb_cdc_init(const struct wuji_usb_cdc_platform *platform);
 /* One pass: while the port is open (configured, DTR set: dwc3_ready), queue the console ring's bytes [*pos, end) the transmit
  * ring has room for (ring_bytes is the ring's size, a power of two; a byte n of the stream is at ring[n % ring_bytes]); then
@@ -122,16 +124,22 @@ size_t wuji_usb_cdc_read(void *bytes, size_t count);
  * event handling (so a close and reopen within one pass still counts). A bus reset, a disconnect or SET_CONFIGURATION clears
  * DTR without a request; the next DTR request then counts again. *dtr (if not null): DTR as the host last set it. Lock free. */
 uint32_t wuji_usb_cdc_opens(uint32_t *dtr);
-/* How many times the host has configured the device (SET_CONFIGURATION 1), counted as the opens are. Neither count starts again with
+/* How many times the host has configured the device (SET_CONFIGURATION 1), counted as the opens are; *configured (if not null): whether
+ * it still is, no disconnect, bus reset or other configuration since. Neither count starts again with wuji_usb_cdc_rearm. Lock free. */
+uint32_t wuji_usb_cdc_configs(uint32_t *configured);
+/* Counts what makes an end of anything half said over the port: a disconnect, a bus reset, a SET_CONFIGURATION. Starts again with
  * wuji_usb_cdc_rearm. Lock free. */
-uint32_t wuji_usb_cdc_configs(void);
+uint32_t wuji_usb_cdc_links(void);
+/* 1: power domain up, all five clocks running, no reset: the controller's registers may be touched. Asks the clock controller first. */
+int wuji_usb_cdc_powered(void);
 /* Halt the core and give back what was changed (QSCRATCH VBUS bits, GUSB2PHYCFG suspend bits, the SMMU lease if any). 1: all of it
- * done. 0: it was not running, or something was left half way; then nothing may be reset, released or started again. */
+ * done, and none of its event rings points at memory. 0: it was not running, or something was left half way; then nothing may be reset,
+ * released or started again. Sleeps, up to about 5 s. */
 int wuji_usb_cdc_stop(void);
-/* After a stop that returned 1: no event ring of the core points at memory any more (dwc3_park). 1: the DMA mapping may be changed. */
-int wuji_usb_cdc_park(void);
-/* After a stop that returned 1, checked again on the controller itself: forget the run that ended, so that wuji_usb_cdc_init does the
- * whole start again. 0: not cleanly stopped, nothing was touched. */
+/* After a stop that returned 1, asked of the controller itself, reads only. 1: it is powered, halted and off the memory: the DMA mapping
+ * may be changed. */
+int wuji_usb_cdc_parked(void);
+/* As wuji_usb_cdc_parked; and forget the run that ended, so that wuji_usb_cdc_init does the whole start again. 0: nothing was touched. */
 int wuji_usb_cdc_rearm(void);
 void wuji_usb_cdc_get_status(struct qcom_usb_debug_status *status);
 void wuji_usb_cdc_get_link(struct wuji_usb_cdc_link *link);

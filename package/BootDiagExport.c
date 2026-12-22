@@ -234,11 +234,11 @@ static int wuji_usbhost SYSCTL_HANDLER_ARGS {
     wuji_usbhost_text(text, sizeof text);
     return SYSCTL_OUT(req, text, strlen(text) + 1);
   }
-  if (req->newlen >= 16) return EINVAL;
+  if (req->newlen >= 32) return EINVAL;
   const int result = SYSCTL_IN(req, text, req->newlen);
   return result ? result : wuji_usbhost_command(text);
 }
-SNS_TEXT(d_usbhost, "USB host mode steps: stop N, bank N, lane, load, 0 ends one; read the last round");
+SNS_TEXT(d_usbhost, "USB host mode steps: stop N, bank, lane, load, each with #ID; 0 ends one; read the last round");
 SYSCTL_PROC(_kern, OID_AUTO, wuji_usbhost, CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, wuji_usbhost, "A", d_usbhost);
 
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
