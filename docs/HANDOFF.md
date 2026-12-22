@@ -283,7 +283,7 @@ DEVICE_DIR=$PWD NO_COLOR=1 bash scripts/build/package27.sh 2>&1 | tee /tmp/packa
 | 0x2 | WIFI | 开 | Wi-Fi |
 | 0x4 | AUDIO | 开 | 音频服务 |
 | 0x8 | DISPLAY120 | 开 | DPU 调查，以及 120 Hz 路径的总开关（WujiDpu.c） |
-| 0x10 | GPU_GOV | 关 | gpu-hyper：不设 `pandora_gpu_perf` 时启用 governor，设了则做 step test。都还没启动测过 |
+| 0x10 | GPU_GOV | 关 | gpu-hyper：不设 `pandora_gpu_perf` 时启用 governor，设了则由 `kern.wuji_gpu_test` 逐档投票（`package/WujiGpuTest.h`）。都还没启动测过 |
 | 0x20 | panel standby | 开 | `disp-standby=2` |
 | 0x40 | SENSORS | 关 | 草稿 |
 | 0x80 | BLUETOOTH | 开 | 包括 0071 运行时挂载 |
@@ -416,7 +416,7 @@ Data 持久化在 `/data/unixnu/wuji-data.img`（8200 MiB）里。store 窗口�
 | Wi-Fi | ✅ 可用（每次重启都要手动连接） | 官方 Ath12kWifi + supplicant。MAC 在 launchd 之前发布，所以 MobileGestalt 的 wifi 能力为 true，设置里能看到 Wi-Fi 行（apfs-131，b10-verify）。en0 大约在 95 s 起来。系统存不住网络密码（limits） |
 | 蓝牙 | ✅ 开启 | QCA UART 3.2 Mbaud，bluetoothd 拿到 transport（apfs-129/131），已开电，LE 扫描能收到真实广播。设置里的开关从“关→开”没有测过。RX 是轮询方式，A2DP 吞吐量没有调过 |
 | 音频 | 🟡 部分 | ADSP 和 SPF 正常运行；扬声器能播放系统声音（apfs-132 锁屏声：878 个 period，0 丢失）。0073 RT clamp 修复了 CoreAudio IO 线程被拒的问题。音量上限 -6 dB。**麦克风不可用** |
-| GPU | 🟡 固定频率 | 固定 500 MHz（`pandora_gpu_perf=9`），legacy 表。ios-hyper 形状的表在 apfs-135 上 165 s 时 reset，正在二分（见第 7 节）。governor 和 step test（0x10）没有启动测过 |
+| GPU | 🟡 固定频率 | 固定 500 MHz（`pandora_gpu_perf=9`），legacy 表。ios-hyper 形状的表在 apfs-135 上 165 s 时 reset，正在二分（见第 7 节）。governor 和 `kern.wuji_gpu_test`（0x10）没有启动测过 |
 | CPU、温控、电源 | ✅ 可用 | governor 带活动下限加 600 ms 触摸 boost，95 °C 降频，112 °C 暂停。ThermalLevel 服务（0x800000）已应答 thermalmonitord（apfs-133）。低电保护（WujiBattery.cpp，无 wuji-f 位）：拔电、放电、开机 ≥120 s，且（≤3 % 并 <3800 mV 连续 2 次，或 ≤3450 mV 连续 3 次），60 s 宽限后 sync，再走 0035 复位 |
 | 功耗 | 📊 | 熄屏待机约 **2.65 W**（apfs-132，按电源键熄屏后的窗口）。亮屏静止约 **4.4–5.1 W**（apfs-133-A 在 186–246 s 为 5.14/4.38/3.74 W；apfs-132 为 4.96/4.99 W）。亮屏且画面不变时 backboardd 仍在持续合成，约 **192 次 submit/s**，GPU 占用 41 %（b11a-anomalies.md） |
 | AppSync 和 USB 配对 | ✅ 可用 | apfs-134：配对后识别为 iPad17,3 / 24A446，WujiCheck 安装并运行 |
