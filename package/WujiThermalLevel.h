@@ -1,15 +1,15 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
-/* The thermal pressure level iPadOS gets from wuji's temperatures (wuji-f 0x800000): UniXNU-sheng 639d6a0 package/ThermalLevel.h
+/* The thermal pressure level iPadOS and macOS get from wuji's temperatures (wuji-f 0x800000): UniXNU-sheng 639d6a0 package/ThermalLevel.h
  * (the wire format of AppleSMCSensorDispatcher, the trip/hysteresis rule, the stale rule, the client counts, the boot log row) with
- * wuji's inputs, trips and iOS units, as data and arithmetic a host test can run (tests/wuji_thermallevel_host.c).
+ * wuji's inputs, trips and each system's units, as data and arithmetic a host test can run (tests/wuji_thermallevel_host.c).
  * WujiThermalLevel.cpp is the service.
  *
  * iPadOS 27 (24A446) thermalmonitord reads it the way sheng found macOS's does: J820AP-Info.plist sets
  * generalProductConfig.usesSMCSensorExchange; -[SensorDispatcherHelper init] matches "AppleSMCSensorDispatcher", opens type 0 and
  * asks selectors 0 and 1 (60 bytes); a 1 s loop reads selector 2 (60 bytes) and hands a changed mTPL (not -1, not -12700) to
  * -[NotificationManager setThermalPressureLevelNotification:], which is notify_set_state + notify_post of
- * com.apple.system.thermalpressurelevel with no mapping. So the value is OSThermalPressureLevel in iOS units (OSThermalNotification.h,
- * not macOS): Nominal 0, Light 10, Moderate 20, Heavy 30, Trapping 40, Sleeping 50. sheng's 1..4 would read as nominal here.
+ * com.apple.system.thermalpressurelevel with no mapping. So the value is OSThermalPressureLevel in the system's own units. iOS (OSThermalNotification.h):
+ * Nominal 0, Light 10, Moderate 20, Heavy 30, Trapping 40, Sleeping 50. sheng's 1..4 would read as nominal here.
  * Only mTPL is published; mTLL (the legacy level: backlight caps, app termination, restart) needs Apple's chassis model and is left
  * out, which the daemon reads as "no such key" (-1).
  *
@@ -22,7 +22,7 @@
  *   CPU cores  95 (5) moderate: wuji_cpu's step-down (perf B1 P5)   105 (5) heavy: DT thermal-hal   112 (4) trapping: wuji_cpu pause
  *   GPU        95 (5) moderate: wuji_cpu's GPU cap                   105 (5) heavy: DT gpuss tj        no trapping trip
  *   battery    42 (1.5)  45 (1.5)  48 (1.5)  (sheng's)     charger: shown only (sheng's 8/12/15 not used, see above)
- * Sleeping is never sent (wuji has no platform sleep). The value published is capped at WUJI_THERMAL_IOS_CAP: 30 (Heavy) for the
+ * Sleeping is never sent (wuji has no platform sleep). On iPadOS the value is capped at WUJI_THERMAL_IOS_CAP: 30 (Heavy) for the
  * first boot, since Trapping on iOS may raise SpringBoard's thermal UI, which is not checked in the binaries; wuji_cpu pauses at
  * 112 C by itself anyway. */
 #ifndef WUJI_THERMAL_LEVEL_H
