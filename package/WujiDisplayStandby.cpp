@@ -52,7 +52,8 @@ extern volatile int32_t native_backlight_stats[16];
 bool wuji_dpu_refresh(bool on);   // WujiDpu.c
 void sheng_wifi_wake(void);       // WujiWifiProbe.cpp: its thread looks at wuji_wifi_save now
 // kern.wuji_idle: what stops when nothing needs it. 1: the DPU's transfers while the panel sleeps, 2: the Wi-Fi receiver between beacons
-// (power save) while it sleeps, 4: the DPU's transfers while the picture stays the same.
+// (power save) while it sleeps, 4: the DPU's transfers while the picture stays the same, 8: the Wi-Fi chip's PCIe link (ASPM L1)
+// while the panel sleeps.
 int32_t wuji_idle = 6;
 volatile uint32_t wuji_wifi_save;
 void wuji_display_frame(void);
@@ -267,7 +268,8 @@ void idleSwitch(bool dark) {
     const int32_t what = dark ? __atomic_load_n(&wuji_idle, __ATOMIC_RELAXED) : 0;
     if (!dark) wuji_display_frame();   // before the panel wakes: it lost its memory
     else if (what & 1) (void)wuji_dpu_refresh(false);
-    if (__atomic_exchange_n(&wuji_wifi_save, (what & 2) != 0, __ATOMIC_RELAXED) != ((what & 2) != 0)) sheng_wifi_wake();
+    const uint32_t save = (uint32_t)what & 10;
+    if (__atomic_exchange_n(&wuji_wifi_save, save, __ATOMIC_RELAXED) != save) sheng_wifi_wake();
 }
 
 // With the panel awake: the transfers stop once no frame came for kStillMs; wuji_display_frame starts them again. A frame that comes while

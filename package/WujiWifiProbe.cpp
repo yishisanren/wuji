@@ -834,8 +834,10 @@ void wifiStack(const wuji_wifi_ep &ep, const wuji_wifi_arena &arena) {
         nw_wifi_status joined{}; nw_wifi_status_get(&joined);
         const bool up = joined.state == NW_STA_UP;
         if (const uint32_t save = up ? __atomic_load_n(&wuji_wifi_save, __ATOMIC_RELAXED) : 0; save != saving) {
+            const uint32_t changed = save ^ saving;
             saving = save;
-            if (up) native_wifi_logf(6, K("wifi: power save %u on %d stations"), save, nw_ath12k_power_save(save != 0));
+            if (up && (changed & 2)) native_wifi_logf(6, K("wifi: power save %u on %d stations"), save & 2, nw_ath12k_power_save((save & 2) != 0));
+            if (changed & 8) native_wifi_logf(6, K("wifi: PCIe L1 %u: %d"), save & 8, wuji_wifi_board_l1((save & 8) != 0));
         }
         msiConfirm();
         if (!busy) {

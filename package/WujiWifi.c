@@ -94,7 +94,7 @@ static const struct wifi_window wifi_windows[W_NWIN] WIFI_CONST = {
 };
 static vm_offset_t wifi_va[W_NWIN];
 static int wifi_fault;
-static unsigned wifi_phase, wifi_msi_cap, wifi_pm_cap, wifi_pcie_cap;
+static unsigned wifi_phase, wifi_msi_cap, wifi_pm_cap, wifi_pcie_cap, wifi_l1;
 static unsigned wifi_ltssm_up = ~0u, wifi_bar_checked;   /* PARF LTSSM state read at link-up; BAR0 decode path checked once */
 static const char *wifi_step;
 static uint32_t wifi_flags;
@@ -584,7 +584,8 @@ wifi_link_ok(uint32_t *ltssm, uint32_t *elbi, uint32_t *link, unsigned ms)
 		WIFI_TRY(wifi_rd(W_DBI, 0xf28, elbi));
 		WIFI_TRY(wifi_rd(W_DBI, 0x80, link));
 		unsigned state = *ltssm & 0x3f;
-		if (*elbi != ~0u && (*elbi & 0x400) && *link != ~0u && (*link & 1u << 29) && (state == 0x11 || state == wifi_ltssm_up))
+		if (*elbi != ~0u && (*elbi & 0x400) && *link != ~0u && (*link & 1u << 29) &&
+		    (state == 0x11 || state == wifi_ltssm_up || (wifi_l1 && state >= 0x12 && state <= 0x14)))   /* L0s, on the way to L1, L1 */
 			return 0;
 		if (wifi_now(NULL) >= end) {
 			WUJI_LOG("wuji wifi: BAR0 gate: link down: PARF LTSSM %#x (%#x at link-up) ELBI %#x LNKSTA %#x; no BAR0 access\n",
@@ -1146,6 +1147,39 @@ wuji_wifi_board_health(void)
 			WUJI_LOG("wuji wifi: endpoint BAR0 %#x/%#x command %#x after a reset: restored (%u)\n", bar0, bar1, cmd, wifi_restored);
 	}
 	return wifi_bar_gate();
+}
+
+/* The endpoint's link control: a read that found no endpoint is all ones and must not be written back. */
+static int
+wifi_ep_aspm(uint32_t aspm)
+{
+	uint32_t v;
+	WIFI_TRY(wifi_rd(W_CFG, wifi_pcie_cap + 0x10, &v));
+	return v == ~0u ? EIO : wifi_wr(W_CFG, wifi_pcie_cap + 0x10, (v & 0xfffcu) | aspm);
+}
+
+/* ASPM L1: an idle link stops its lanes, and either end's next access wakes it. PCIe: the root port allows it first and forbids it last.
+ * No L1 substates: they need CLKREQ#, which wifi_pcie_link holds low. */
+int
+wuji_wifi_board_l1(int on)
+{
+	uint32_t rc, ep;
+	if (!wifi_pcie_cap) return ENOTSUP;
+	WIFI_TRY(wifi_rd(W_DBI, 0x7c, &rc));
+	WIFI_TRY(wifi_rd(W_CFG, wifi_pcie_cap + 0xc, &ep));
+	if (ep == ~0u) return EIO;
+	if (!(rc & ep & 1u << 11)) return ENOTSUP;
+	if (on) {
+		wifi_l1 = 1;   /* before the link may be found there */
+		WIFI_TRY(wifi_modify(W_PARF, 0x20, 1u << 5, 0));   /* PM_CTRL: L1 requests are no longer refused */
+		WIFI_TRY(wifi_modify(W_DBI, 0x80, 0xffff0003u, 2));
+		return wifi_ep_aspm(2);
+	}
+	WIFI_TRY(wifi_ep_aspm(0));
+	WIFI_TRY(wifi_modify(W_DBI, 0x80, 0xffff0003u, 0));
+	wifi_sleep(NULL, 1000);
+	wifi_l1 = 0;
+	return 0;
 }
 
 int
