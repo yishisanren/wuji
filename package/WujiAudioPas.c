@@ -154,6 +154,9 @@ scm_smc(uint64_t fn, uint64_t arginfo, uint64_t x2, uint64_t x3, uint64_t x4, ui
 			}
 			delay(1000);
 		}
+		if (w.a0 != 0 || w.a2 != SCM_WAKE_ONE) {
+			break;                  /* never woken: not ours to resume (WujiMpss.c), and no 16 times 5 s under this lock */
+		}
 		scm_smc_raw(SCM_FN(SCM_SVC_WAITQ, SCM_WAITQ_RESUME), SCM_ARGS(1), call, 0, 0, 0, res);
 	}
 	lck_mtx_unlock(lock);
@@ -357,7 +360,7 @@ mdt_loadable(const struct elf32_phdr *p)
 }
 
 static int
-mdt_segment(const char *base, const uint8_t *img, size_t img_size, const struct elf32_phdr *p, unsigned i,
+mdt_segment(const char *dir, const char *base, const uint8_t *img, size_t img_size, const struct elf32_phdr *p, unsigned i,
     const uint8_t **out, uint8_t **owned, size_t *owned_size)
 {
 	char name[48];
@@ -368,7 +371,7 @@ mdt_segment(const char *base, const uint8_t *img, size_t img_size, const struct 
 		return 0;
 	}
 	snprintf(name, sizeof(name), kSegFmt, base, i);
-	int err = wuji_audio_file(kAdspDir, name, owned, owned_size);
+	int err = wuji_audio_file(dir, name, owned, owned_size);
 	if (err || *owned_size != p->p_filesz) {
 		WUJI_LOG("audio: %s: %d (%lu bytes, segment wants %u)\n", name, err, (unsigned long)*owned_size, p->p_filesz);
 		if (!err) {
@@ -393,17 +396,24 @@ load_old(void)
 	return v;
 }
 
+/* 0, EIO: TrustZone said no, ETIMEDOUT: it put the call to sleep and never finished it. */
 static int
-pas_load(const char *base, unsigned pas, uint64_t region_pa, uint64_t region_size)
+scm_error(const struct scm_res *r)
+{
+	return r->a0 == SCM_WAITQ_SLEEP ? ETIMEDOUT : (r->a0 || r->a1) ? EIO : 0;
+}
+
+int
+wuji_audio_pas_load(const char *dir, const char *base, unsigned pas, uint64_t region_pa, uint64_t region_size)
 {
 	char name[48];
 	uint8_t *img = NULL;
 	size_t size = 0;
 	snprintf(name, sizeof(name), kMbnFmt, base);
-	int err = wuji_audio_file(kAdspDir, name, &img, &size);
+	int err = wuji_audio_file(dir, name, &img, &size);
 	if (err == ENOENT) {
 		snprintf(name, sizeof(name), kMdtFmt, base);
-		err = wuji_audio_file(kAdspDir, name, &img, &size);
+		err = wuji_audio_file(dir, name, &img, &size);
 	}
 	if (err) {
 		WUJI_LOG("audio: %s: %d\n", name, err);
@@ -458,7 +468,7 @@ pas_load(const char *base, unsigned pas, uint64_t region_pa, uint64_t region_siz
 	size_t owned_size = 0;
 	if (ehdr_size + hash_size == size) {
 		seg = img + ehdr_size;          /* a split .mdt: the hash right after the headers, whatever its p_offset says */
-	} else if ((err = mdt_segment(base, img, size, &ph[hash], hash, &seg, &owned, &owned_size))) {
+	} else if ((err = mdt_segment(dir, base, img, size, &ph[hash], hash, &seg, &owned, &owned_size))) {
 		IOFreeData(img, size);
 		return err;
 	}
@@ -468,16 +478,16 @@ pas_load(const char *base, unsigned pas, uint64_t region_pa, uint64_t region_siz
 	struct scm_res r;
 	scm_smc(SCM_FN(2, 1), SCM_ARGS(2) | (SCM_RW << 6), pas, md_pa, 0, 0, &r);
 	WUJI_LOG("audio: pas %u init_image -> a0 %#llx (%d) a1 %#llx\n", pas, r.a0, (int)(int32_t)r.a0, r.a1);
-	if (r.a0 || r.a1) {
+	if ((err = scm_error(&r))) {
 		IOFreeData(img, size);
-		return EIO;
+		return err;
 	}
 	if (reloc) {
 		scm_smc(SCM_FN(2, 2), SCM_ARGS(3), pas, region_pa, hi - lo, 0, &r);
 		WUJI_LOG("audio: pas %u mem_setup %#llx+%#llx -> a0 %#llx a1 %#llx\n", pas, region_pa, hi - lo, r.a0, r.a1);
-		if (r.a0 || r.a1) {
+		if ((err = scm_error(&r))) {
 			IOFreeData(img, size);
-			return EIO;
+			return err;
 		}
 	}
 	vm_size_t region = (vm_size_t)((region_size + 0xfff) & ~0xfffull);
@@ -502,7 +512,7 @@ pas_load(const char *base, unsigned pas, uint64_t region_pa, uint64_t region_siz
 			break;
 		}
 		seg = NULL;
-		if (ph[i].p_filesz && (err = mdt_segment(base, img, size, &ph[i], i, &seg, &owned, &owned_size))) {
+		if (ph[i].p_filesz && (err = mdt_segment(dir, base, img, size, &ph[i], i, &seg, &owned, &owned_size))) {
 			break;
 		}
 		wuji_carve_store((volatile uint8_t *)(dev + off), seg, ph[i].p_filesz,
@@ -527,6 +537,23 @@ pas_auth(unsigned pas)
 	absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
 	WUJI_LOG("audio: pas %u auth_and_reset -> a0 %#llx a1 %#llx (%llu ms)\n", pas, r.a0, r.a1, ns / 1000000);
 	return (r.a0 || r.a1) ? EIO : 0;
+}
+
+/* For WujiVideo.c. TrustZone's "busy" (nothing was done) is asked again without the lock, as WujiMpss.c does. */
+int
+wuji_audio_scm(uint32_t svc, uint32_t cmd, uint64_t arginfo, const uint64_t x[4], uint64_t out[2])
+{
+	struct scm_res r = {0, 0, 0, 0};
+	for (unsigned n = 0; n < 20; n++) {
+		scm_smc(SCM_FN(svc, cmd), arginfo, x[0], x[1], x[2], x[3], &r);
+		if ((int32_t)r.a0 != -12) {     /* QCOM_SCM_V2_EBUSY */
+			break;
+		}
+		IOSleep(30);
+	}
+	out[0] = r.a0;
+	out[1] = r.a1;
+	return scm_error(&r);
 }
 
 /* ---- the start (pandora_adsp.c:2765-2822) ---------------------------------------------------------------------------- */
@@ -582,10 +609,10 @@ wuji_audio_pas_start(void)
 	(void)arc_vote(kLcx, AD_PROXY_LEVEL);
 	(void)arc_vote(kLmx, AD_PROXY_LEVEL);
 	/* qcom_pas_load + qcom_pas_start: the DTB image (own PAS id), then the main image. */
-	if ((err = pas_load(kAdspDtb, AD_PAS_DTB, AD_DTB_PA, AD_DTB_SIZE)) || (err = pas_auth(AD_PAS_DTB))) {
+	if ((err = wuji_audio_pas_load(kAdspDir, kAdspDtb, AD_PAS_DTB, AD_DTB_PA, AD_DTB_SIZE)) || (err = pas_auth(AD_PAS_DTB))) {
 		goto fail;
 	}
-	if ((err = pas_load(kAdspMain, AD_PAS_MAIN, AD_MEM_PA, AD_MEM_SIZE)) || (err = pas_auth(AD_PAS_MAIN))) {
+	if ((err = wuji_audio_pas_load(kAdspDir, kAdspMain, AD_PAS_MAIN, AD_MEM_PA, AD_MEM_SIZE)) || (err = pas_auth(AD_PAS_MAIN))) {
 		/* No PAS shutdown on any failure: on this SoC it can hang TrustZone (Opd2515Rproc.cpp). The DTB image stays loaded. */
 		goto fail;
 	}
