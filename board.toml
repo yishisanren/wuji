@@ -307,8 +307,9 @@ kernel_args = ["debug=0x14e", "kt_fixed_zones=120", "-no_slto_panic", "use_conti
 # As UniXNU-sheng: WindowServer presents 8-bit BGRA instead of half float (QuartzCore framebuffer_pixel_format, tbnz -> nop).
 # The two CoreUI ones (CUICreateDisplayShapeAndComputeCornerRadius: no part 9, the camera island) are of OPPO-Pad-Mini-macOS-Release
 # (board/opd2515/board.toml, BSD-2-Clause-Patent): with the island WindowServer shrinks a rotated screen to a safe rectangle, a frame the
-# display driver refuses.
-text_fixups = ["dyld_shared_cache_arm64e.03,5de1134,08060037,1f2003d5", "dyld_shared_cache_arm64e.03,6fcd28c,3f270071,3f230071", "dyld_shared_cache_arm64e.03,6fcd7b4,400900b4,4a000014"]
+# display driver refuses. The fourth lets Apple's OpenGL-over-Metal renderer (arm64e slice, GLDDeviceRec::initWithDisplayMask) take its
+# plain desktop settings for a GPU vendor it does not know: it aborted Safari and every other caller of CGLQueryRendererInfo.
+text_fixups = ["dyld_shared_cache_arm64e.03,5de1134,08060037,1f2003d5", "dyld_shared_cache_arm64e.03,6fcd28c,3f270071,3f230071", "dyld_shared_cache_arm64e.03,6fcd7b4,400900b4,4a000014", "AppleMetalOpenGLRenderer,9aa38,e00000b4,1f2003d5"]
 
 [os_overrides."macos-27.3-26C5035r".adt.product.u32]
 # The panel has a small camera hole and no notch.
