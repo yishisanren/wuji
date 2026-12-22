@@ -1355,6 +1355,12 @@ gpu_perf_from_legacy(uint32_t l)
 
 static uint32_t hfi_seq;
 
+/* A GPU SMMU fault, the GMU's own fault bits or a firmware error packet: latched, and no vote goes out after it in this boot. */
+#define GPU_BAD_SMMU 1u
+#define GPU_BAD_GMU  2u
+static uint32_t gpu_bad;
+static void gpu_latch(uint32_t why) { (void)__atomic_fetch_or(&gpu_bad, why, __ATOMIC_RELAXED); }
+
 /* cmd-db aux data of a .lvl resource: u16 levels. */
 static unsigned
 gpu_lvl(const char *res, uint16_t *out, unsigned max)
@@ -1535,9 +1541,14 @@ gpu_clx_enable(void)
 	    ok2 ? "ACKED" : "NOT ACKED", ok3 ? "ACKED" : "NOT ACKED", ok4 ? "ACKED" : "NOT ACKED");
 }
 
-/* a6xx_hfi_send_msg: msg[0] is filled with the header; true when the GMU acked without error. */
+/*
+ * a6xx_hfi_send_msg: msg[0] is filled with the header; true when the GMU acked without error. UNTIL_MS 0: the bring-up's messages, judged
+ * as ever. Else a run-time vote: all of it by that time (gpu_now_ms), an ack that is whole and names this request (KGSL
+ * gen8_receive_ack_cmd), and a firmware error packet before it is latched and fails the vote (gpu_fault_seen finds one behind it).
+ */
+static uint64_t gpu_now_ms(void);
 static bool
-hfi_send(uint32_t id, uint32_t *msg, uint32_t dwords)
+hfi_send_until(uint32_t id, uint32_t *msg, uint32_t dwords, uint64_t until_ms)
 {
 	uint32_t *cq = hfi_q(0), *rq = hfi_q(1);
 	uint32_t *cdata = (uint32_t *)(gmu_bufs[3].va + 0x1000), *rdata = (uint32_t *)(gmu_bufs[3].va + 0x2000);
@@ -1549,6 +1560,7 @@ hfi_send(uint32_t id, uint32_t *msg, uint32_t dwords)
 	uint32_t w = cq[11], r = cq[10];
 	if (w >= HFI_QUEUE_DWORDS || r >= HFI_QUEUE_DWORDS) {   /* wuji: never index cdata with a corrupt header */
 		GPU_LOG("[PUGPU]: HFI command queue header bad (r %u w %u)\n", r, w);
+		gpu_latch(GPU_BAD_GMU);
 		return false;
 	}
 	uint32_t space = (r - w - 1) & (HFI_QUEUE_DWORDS - 1);
@@ -1571,9 +1583,12 @@ hfi_send(uint32_t id, uint32_t *msg, uint32_t dwords)
 	gmu_wr(GMU_HOST2GMU_INTR_SET, 1);
 
 	/* a6xx_hfi_wait_for_ack */
-	for (unsigned tries = 0; tries < 8; tries++) {
+	for (unsigned tries = 0; until_ms || tries < 8; tries++) {
 		bool ok;
-		uint32_t info = gpu_poll(gpu_gmu, GMU_REG(GMU_GMU2HOST_INTR_INFO), 1, 1, 1000000, &ok);
+		uint32_t info = gpu_poll(gpu_gmu, GMU_REG(GMU_GMU2HOST_INTR_INFO), 1, 1, until_ms ? 10000 : 1000000, &ok);
+		if (until_ms && !ok && gpu_now_ms() < until_ms) {
+			continue;
+		}
 		if (!ok) {
 			printf("[PUGPU]: HFI id %u seq %u: no response (intr info %08x, cmd r %u w %u)\n", id, seq,
 			    info, (hfi_inval(cq, 48), cq[10]), cq[11]);
@@ -1588,17 +1603,21 @@ hfi_send(uint32_t id, uint32_t *msg, uint32_t dwords)
 			uint32_t ri = rq[10];
 			if (ri >= HFI_QUEUE_DWORDS || rq[11] >= HFI_QUEUE_DWORDS || drained >= HFI_QUEUE_DWORDS / 4) {
 				GPU_LOG("[PUGPU]: HFI response queue bad (r %u w %u, %u drained)\n", ri, rq[11], drained);
+				gpu_latch(GPU_BAD_GMU);
 				return false;
 			}
 			if (ri == rq[11]) {
 				rq[8] = 1;      /* rx_request */
 				hfi_clean(rq, 48);
+				if (until_ms && gpu_now_ms() >= until_ms) {
+					return false;
+				}
 				break;
 			}
 			uint32_t resp[19] = {0}, hdr = rdata[ri], size = (hdr >> 8) & 0xff;
 			if (size == 0 || size > 19) {
 				printf("[PUGPU]: HFI response size %u too large (hdr %08x)\n", size, hdr);
-				return false;
+				return false;          /* it stays at the head: gpu_fault_seen latches it */
 			}
 			for (uint32_t i = 0; i < size; i++) {
 				resp[i] = rdata[ri];
@@ -1611,7 +1630,14 @@ hfi_send(uint32_t id, uint32_t *msg, uint32_t dwords)
 			if ((resp[0] & 0xff) == HFI_F2H_MSG_ERROR) {
 				printf("[PUGPU]: HFI firmware error packet: code %u (%08x %08x)\n", resp[1], resp[2],
 				    resp[3]);
+				if (until_ms) {
+					gpu_latch(GPU_BAD_GMU);
+					return false;
+				}
 				continue;
+			}
+			if (until_ms && ((resp[0] >> 16) & 15) != 1) {
+				continue;       /* not an ack: a message of the firmware's own */
 			}
 			uint32_t rseq = (resp[1] >> 20) & 0xfff;
 			{
@@ -1623,13 +1649,26 @@ hfi_send(uint32_t id, uint32_t *msg, uint32_t dwords)
 					printf("[PUGPU]: HFI response %08x for %08x error %u\n", resp[0], resp[1], resp[2]);
 				}
 			}
-			if (rseq != seq) {
+			if (rseq != seq && !(until_ms && size < 3)) {
 				continue;
+			}
+			if (until_ms) {
+				/* bit 19 of the header: KGSL's record flag, which an ack may or may not carry */
+				if (size < 3 || (resp[0] & 0xff) != id || ((resp[1] ^ msg[0]) & ~(1u << 19)) || resp[2]) {
+					GPU_LOG("[PUGPU]: HFI id %u: bad ack %08x for %08x error %u\n", id, resp[0], resp[1], resp[2]);
+					return false;
+				}
 			}
 			return resp[2] == 0;
 		}
 	}
 	return false;
+}
+
+static bool
+hfi_send(uint32_t id, uint32_t *msg, uint32_t dwords)
+{
+	return hfi_send_until(id, msg, dwords, 0);
 }
 
 /* a8xx_hfi_send_perf_table. */
@@ -4796,6 +4835,9 @@ gpu_watch(void)
 			gpu_hang_dump(ring);   /* 5 s and more without progress, work pending */
 			dumped = ring;
 		}
+		if (fsr & ~0x400u) {
+			gpu_latch(GPU_BAD_SMMU);        /* cleared below, maybe before the voting thread has seen it */
+		}
 		if (fsr && fsr != last_fsr) {
 			printf("[PUGPU] WATCH: SMMU fault fsr %08x far %08x%08x fsynr0 %08x\n", fsr,
 			    gpu_rd(gpu_smmu_va, gpu_smmu.cb + 0x64), gpu_rd(gpu_smmu_va, gpu_smmu.cb + 0x60),
@@ -4867,6 +4909,7 @@ gpu_fault_check(void)
 		gpu_fault_fsr = fsr;
 		return;
 	}
+	gpu_latch(GPU_BAD_SMMU);
 	const uint32_t far_lo = gpu_rd(gpu_smmu_va, gpu_smmu.cb + 0x60);
 	if (fsr == gpu_fault_fsr && far_lo == gpu_fault_far) {
 		return;
@@ -4905,14 +4948,29 @@ gpu_retired(void)
 	return mem[1];
 }
 
+/*
+ * Whether votes are over: gpu_bad, after a look at the SMMU, at the GMU's fault bits (KGSL GMU_AO_INT_MASK: watchdog bite, fence error,
+ * AHB bus error; the CM3 fault, bit 15 in KGSL and 23 in Linux) and for an error packet nobody has read
+ * or a queue whose indices or next size are no such thing (hfi_send_until's rule).
+ */
 static bool
-gpu_vote(uint32_t perf)
+gpu_fault_seen(void)
 {
-	static uint32_t vote[4];
-	vote[1] = 1;            /* ack_type: blocking */
-	vote[2] = perf;
-	vote[3] = gpu_opps[perf - 1].bw;      /* the level's qcom,bus-freq */
-	return hfi_send(HFI_H2F_MSG_GX_BW_PERF_VOTE, vote, 4);
+	gpu_fault_check();
+	uint32_t *rq = hfi_q(1);
+	const uint32_t *rdata = (const uint32_t *)(gmu_bufs[3].va + 0x2000);
+	hfi_inval(rq, 48);
+	const uint32_t ao = gmu_rd(GMU_AO_HOST_INTR_STATUS), info = gmu_rd(GMU_GMU2HOST_INTR_INFO), r = rq[10], w = rq[11];
+	bool error = r >= HFI_QUEUE_DWORDS || w >= HFI_QUEUE_DWORDS;
+	if (!error && r != w) {
+		hfi_inval(rdata + r, 4);
+		const uint32_t hdr = rdata[r];
+		error = (hdr & 0xff) == HFI_F2H_MSG_ERROR || ((hdr >> 8) & 0xff) - 1 > 18;
+	}
+	if ((ao & 0x29u) || (info & 0x808000u) || error) {
+		gpu_latch(GPU_BAD_GMU);
+	}
+	return __atomic_load_n(&gpu_bad, __ATOMIC_RELAXED) != 0;
 }
 
 /* The lowest level up to TOP whose frequency is at least HZ (TOP when none is). */
@@ -4933,18 +4991,20 @@ gpu_level_for(uint64_t hz, uint32_t top)
  * over 50 % and 90 %, and the submissions. Busy near 100 % in the UI stretch says the fixed 500 MHz is the limit; low busy with slow
  * frames points at the CPU (SUBMIT) or DDR (P8) instead.
  */
-static bool gpu_level_unknown;     /* a vote was not acked (gpu_vote_lost) */
+static bool gpu_level_unknown;     /* a vote was not acked, or a fault was latched (gpu_vote_lost) */
 
 static void
 gpu_busy_thread(void *arg, wait_result_t result)
 {
 	(void)arg;
 	(void)result;
-	gmu_wr(GMU_AO_GPU_CX_BUSY_MASK, 0xff000000u);
-	gmu_wr(GMU_POWER_COUNTER_SELECT_XO0, (gmu_rd(GMU_POWER_COUNTER_SELECT_XO0) & ~0xffu) | (1u << 5));
-	gmu_wr(GMU_POWER_COUNTER_ENABLE_A8, 1);
-	if (!gpu_level_unknown) GPU_LOG("[PUGPU] BUSY: counting at the fixed %u MHz, %u KBps (no DCVS), a row every 30 s\n",
-	    gpu_opps[gpu_fixed_perf ? gpu_fixed_perf - 1 : 0].hz / 1000000, gpu_ddr_kbps[gpu_fixed_bw]);
+	if (!gpu_level_unknown) {       /* else the voting thread has set the counter up, and from here on nothing is written */
+		gmu_wr(GMU_AO_GPU_CX_BUSY_MASK, 0xff000000u);
+		gmu_wr(GMU_POWER_COUNTER_SELECT_XO0, (gmu_rd(GMU_POWER_COUNTER_SELECT_XO0) & ~0xffu) | (1u << 5));
+		gmu_wr(GMU_POWER_COUNTER_ENABLE_A8, 1);
+		GPU_LOG("[PUGPU] BUSY: counting at the fixed %u MHz, %u KBps (no DCVS), a row every 30 s\n",
+		    gpu_opps[gpu_fixed_perf ? gpu_fixed_perf - 1 : 0].hz / 1000000, gpu_ddr_kbps[gpu_fixed_bw]);
+	}
 	uint64_t last_busy = gpu_busy_ticks(), last_t = mach_absolute_time(), win_busy = 0, win_ns = 0, peak = 0;
 	uint32_t last_seq = gpu_seqno, over50 = 0, over90 = 0;
 	for (unsigned s = 1; ; s++) {
@@ -4985,15 +5045,18 @@ gpu_gmu_health(const char *who, uint32_t level)
 	    dq[11], gmu_rd(GMU_CM3_FW_INIT_RESULT), gmu_rd(GMU_PWR_CLK_STATUS), gmu_rd(0x1f7e9));
 }
 
-/* GX_BW_PERF_VOTE with these two words (gt_msgs). */
+/* GX_BW_PERF_VOTE with these two words (gt_msgs), acked by UNTIL_MS; not sent after a latched fault. */
 static bool
-gpu_vote_raw(uint32_t perf, uint32_t bw)
+gpu_vote_raw(uint32_t perf, uint32_t bw, uint64_t until_ms)
 {
 	static uint32_t vote[4];
+	if (gpu_fault_seen()) {
+		return false;
+	}
 	vote[1] = 1;            /* ack_type: blocking */
 	vote[2] = perf;
 	vote[3] = bw;
-	return hfi_send(HFI_H2F_MSG_GX_BW_PERF_VOTE, vote, 4);
+	return hfi_send_until(HFI_H2F_MSG_GX_BW_PERF_VOTE, vote, 4, until_ms);
 }
 
 static uint64_t
@@ -5007,6 +5070,8 @@ gpu_now_ms(void)
 /* wuji_cpu.c (0077) and WujiBattery.cpp; WujiGpuTest.h gt_guard_hz has the fields. */
 extern volatile int32_t wuji_cpu_thermal_now[4] __attribute__((weak_import));
 extern volatile int32_t native_battery_stats[16] __attribute__((weak_import));
+extern volatile uint64_t wuji_cpu_thermal_at __attribute__((weak_import));
+extern volatile uint64_t native_battery_at __attribute__((weak_import));
 static int32_t gpu_batt(unsigned i) { return &native_battery_stats[0] ? native_battery_stats[i] : 0; }
 static int32_t gpu_heat(unsigned i) { return &wuji_cpu_thermal_now[0] ? wuji_cpu_thermal_now[i] : 0; }
 
@@ -5015,25 +5080,62 @@ static uint32_t
 gpu_guard_top(void)
 {
 	static struct gt_guard guard;
-	const uint32_t looks = (uint32_t)gpu_heat(3);
-	return gpu_level_for(gt_guard_hz(&guard, gpu_now_ms(), looks, gpu_heat(2), gpu_batt(0), gpu_batt(1), gpu_batt(4), gpu_batt(5)), NGPU - 1);
+	uint64_t gpu_ms = 0, batt_ms = 0;       /* read before the readings and before the clock: never newer than either */
+	if (&wuji_cpu_thermal_at) absolutetime_to_nanoseconds(__atomic_load_n(&wuji_cpu_thermal_at, __ATOMIC_ACQUIRE), &gpu_ms);
+	if (&native_battery_at) absolutetime_to_nanoseconds(__atomic_load_n(&native_battery_at, __ATOMIC_ACQUIRE), &batt_ms);
+	const int32_t heat = gpu_heat(2), stage = gpu_batt(0), percent = gpu_batt(1), temp = gpu_batt(4), flags = gpu_batt(5);
+	return gpu_level_for(gt_guard_hz(&guard, gpu_now_ms(), gpu_ms / NSEC_PER_MSEC, batt_ms / NSEC_PER_MSEC, heat, stage, percent, temp,
+	    flags), NGPU - 1);
+}
+
+/* The highest level any vote may name now: the readings, wuji_cpu's temperature cap (0213) and the body's (0257). */
+static uint32_t
+gpu_cap(void)
+{
+	const uint32_t tcap = __atomic_load_n(&pandora_gpu_thermal_top, __ATOMIC_RELAXED);
+	const uint32_t bcap = __atomic_load_n(&pandora_gpu_body_top, __ATOMIC_RELAXED);
+	return MIN(gpu_guard_top(), MIN(tcap ? tcap : NGPU, bcap ? bcap : NGPU));
+}
+
+/* DCVS and the governor: level WANT with its qcom,bus-freq, or the cap as it is now when that is lower. *AT (0: vote anyway) follows. */
+static bool
+gpu_vote(uint32_t want, uint32_t *at)
+{
+	want = MIN(want, gpu_cap());
+	if (want != *at) {
+		if (!gpu_vote_raw(want, gpu_opps[want - 1].bw, gpu_now_ms() + GT_VOTE_MS)) {
+			return false;
+		}
+		*at = want;
+	}
+	return true;
 }
 
 enum { GT_OFF, GT_ON, GT_DEAD };
 static uint32_t gt_state, gt_cap;       /* the test thread's: whether a write is taken, and the highest level it may name */
 static uint64_t gt_mail;                /* a count of writes << 32 | the last value */
 
-/* A vote was not acked: the GMU may or may not have moved. One try for 500 MHz, DDR 2, and no vote after it. Does not return. */
+/*
+ * The end of the votes in this boot; does not return. A vote was not acked: the GMU may or may not have moved, so one try for 500 MHz
+ * DDR 2 (or the cap). A fault is latched: not even that. LEVEL: the last one acked.
+ */
 static void
-gpu_vote_lost(const char *who)
+gpu_vote_lost(const char *who, uint32_t level)
 {
 	gpu_level_unknown = true;
 	__atomic_store_n(&gt_state, GT_DEAD, __ATOMIC_RELEASE);
-	GPU_LOG("[PUGPU] %s: VOTE LOST: no ack, the GPU's real level is unknown; one try for 500 MHz ddr %u\n", who, GT_HOME_DDR);
-	gpu_sleep(200);         /* the line out over USB first */
-	const bool ok = gpu_vote_raw(gpu_perf_from_legacy(GT_HOME_PERF), GT_HOME_DDR);
-	GPU_LOG("[PUGPU] %s: that try: ack %d; the real level stays unknown, no more votes until the next boot\n", who, ok);
-	gpu_gmu_health("lost, asked", gpu_perf_from_legacy(GT_HOME_PERF));
+	if (!gpu_fault_seen()) {
+		GPU_LOG("[PUGPU] %s: VOTE LOST: no ack, the GPU's real level is unknown; one try for 500 MHz ddr %u, or the cap\n", who, GT_HOME_DDR);
+		gpu_sleep(200);         /* the line out over USB first */
+		const struct gt_step home = gt_home(gpu_cap());
+		const bool ok = gpu_vote_raw(home.level, home.ddr, gpu_now_ms() + GT_VOTE_MS);
+		GPU_LOG("[PUGPU] %s: that try, level %u ddr %u: ack %d; the real level stays unknown, no more votes until the next boot\n", who,
+		    home.level, home.ddr, ok);
+	}
+	if (gpu_bad) {
+		GPU_LOG("[PUGPU] FAULT LATCHED (%s): %u (1 SMMU, 2 GMU); no more votes until the next boot\n", who, gpu_bad);
+	}
+	gpu_gmu_health("votes over, last ack", MAX(level, 1u));
 	gpu_busy_thread(NULL, THREAD_AWAKENED);
 }
 
@@ -5042,7 +5144,7 @@ gpu_dcvs_thread(void *arg, wait_result_t result)
 {
 	(void)arg;
 	(void)result;
-	uint32_t top = NGPU - 1, cur = 1;
+	uint32_t top = NGPU - 1, cur = 0;
 	if (PE_parse_boot_argn("pandora_gpu_perf_max", &top, sizeof(top))) top = gpu_perf_from_legacy(top);
 	top = MAX(1u, MIN(top, (uint32_t)NGPU - 1));
 	gmu_wr(GMU_AO_GPU_CX_BUSY_MASK, 0xff000000u);
@@ -5056,10 +5158,9 @@ gpu_dcvs_thread(void *arg, wait_result_t result)
 	lmin = MAX(1u, MIN(lmin, top));
 	const uint32_t initial = MAX(gpu_level_for(DCVS_INITIAL_HZ, top), lmin);
 	const uint32_t nom = gpu_level_for(578000000u, NGPU - 1);   /* gpu-hyper: 10 in the legacy table, 7 in the kgsl one */
-	if (!gpu_vote(initial)) {
-		gpu_vote_lost("DCVS");
+	if (!gpu_vote(initial, &cur)) {
+		gpu_vote_lost("DCVS", cur);
 	}
-	cur = initial;
 	printf("[PUGPU] DCVS: on, levels 1..%u (%u..%u MHz), every %u ms, from %u MHz\n", top,
 	    gpu_opps[0].hz / 1000000, gpu_opps[top - 1].hz / 1000000, DCVS_TICK_MS, gpu_opps[cur - 1].hz / 1000000);
 	uint64_t last_busy = gpu_busy_ticks(), last_t = mach_absolute_time(), idle_since = last_t;
@@ -5074,7 +5175,9 @@ gpu_dcvs_thread(void *arg, wait_result_t result)
 		clock_interval_to_deadline(doze ? 1000u : DCVS_TICK_MS, NSEC_PER_MSEC, &deadline);
 		(void)assert_wait_deadline(&gpu_dcvs_chan, THREAD_UNINT, deadline);
 		thread_block(THREAD_CONTINUE_NULL);
-		gpu_fault_check();   /* 0324 */
+		if (gpu_fault_seen()) {   /* 0324 */
+			gpu_vote_lost("DCVS", cur);
+		}
 		const uint64_t busy = gpu_busy_ticks(), t = mach_absolute_time();
 		/* wuji: every 2 s, the GMU's side: AO host interrupts, GMU2HOST info, the response and debug queues'
 		 * read/write indices (nobody drains the debug queue), the CM3 init result; to see what builds up after DCVS
@@ -5138,37 +5241,30 @@ gpu_dcvs_thread(void *arg, wait_result_t result)
 			idle_since = t;
 		}
 		want = MAX(MAX(want, floor), lmin);
-		const uint32_t tcap = __atomic_load_n(&pandora_gpu_thermal_top, __ATOMIC_RELAXED);
-		if (tcap != 0 && want > tcap) {
-			want = tcap;    /* 0213: temperature cap, over every other reason */
-		}
-		const uint32_t bcap = __atomic_load_n(&pandora_gpu_body_top, __ATOMIC_RELAXED);
-		if (bcap != 0 && want > bcap) {
-			want = bcap;    /* 0257: the body temperature's cap, likewise */
-		}
-		want = MIN(want, gpu_guard_top());
+		const uint32_t cap = gpu_cap();
+		want = MIN(want, cap);  /* over every other reason, the floor included */
 		if (want != cur) {
-			/* wuji: wuji-gpu-dcvs-step=N moves at most N levels a tick (0: any jump, as upstream). */
+			/* wuji: wuji-gpu-dcvs-step=N moves at most N levels a tick (0: any jump, as upstream), but down to a cap at once (gpu_vote). */
 			if (step && want > cur + step) want = cur + step;
 			if (step && cur > want + step) want = cur - step;
+			const uint32_t was = cur;
 			/* wuji: every crossing of the NOM boundary (level 10, 578 MHz), to see the last one before a reset. */
 			if ((want >= nom) != (cur >= nom) && nom_logs < 4000) {
 				nom_logs++;
 				printf("[PUGPU] DCVS %u -> %u MHz (busy %llu%%, floor %u)\n", gpu_opps[cur - 1].hz / 1000000,
 				    gpu_opps[want - 1].hz / 1000000, (unsigned long long)(busy_ns * 100 / ns), floor);
 			}
-			if (!gpu_vote(want)) {
-				gpu_vote_lost("DCVS");
+			if (!gpu_vote(want, &cur)) {
+				gpu_vote_lost("DCVS", cur);
 			}
-			hold = want > cur ? 1 : 0;
-			cur = want;
+			hold = cur > was ? 1 : 0;
 			changes++;
 			down = 0;
 		}
 		{
 			uint64_t idle_ns;
 			absolutetime_to_nanoseconds(t - idle_since, &idle_ns);
-			doze = !active && cur == initial && since >= boost_until && idle_ns >= DCVS_IDLE_NS;
+			doze = !active && cur == MIN(initial, cap) && since >= boost_until && idle_ns >= DCVS_IDLE_NS;
 		}
 		if (win_ns >= 10ull * NSEC_PER_SEC) {
 			char used[200];
@@ -5205,8 +5301,8 @@ gpu_dcvs_thread(void *arg, wait_result_t result)
  * at about 900 MHz (902); work in hand with nothing retired for 5 s: the resting level; a vote the GMU does not ack ends the
  * governor (gpu_vote_lost). wuji's changes: the busy share comes from the GMU's XO busy counter (as the DCVS thread), the
  * frame time from the fence interrupt (gpu_frame_note), the ceiling is 1050 MHz (ios-hyper's top) under wuji_cpu's GPU thermal
- * and body caps and gpu_guard_top, the bandwidth of each level is its DT bus-freq (as ios-hyper), and each crossing of
- * 500 <-> 578 MHz is logged.
+ * and body caps and gpu_guard_top (gpu_cap; the 422 MHz floor and the resting level give way to them), the bandwidth of each
+ * level is its DT bus-freq (as ios-hyper), and each crossing of 500 <-> 578 MHz is logged.
  */
 #define GOV_LOOK_MS        16u
 #define GOV_IDLE_LOOKS     ((300u + GOV_LOOK_MS - 1) / GOV_LOOK_MS)
@@ -5225,10 +5321,11 @@ gpu_dcvs_thread(void *arg, wait_result_t result)
 
 static uint32_t gov_crossings;
 
-/* ios-hyper gov_to: vote INDEX (its bus-freq with it) unless already there. */
+/* ios-hyper gov_to: vote INDEX (its bus-freq with it), or the cap when lower, unless already there. */
 static bool
 gov_to(uint32_t *at, uint32_t index, uint32_t *votes)
 {
+	index = MIN(index, gpu_cap());
 	if (index == *at) {
 		return true;
 	}
@@ -5237,11 +5334,10 @@ gov_to(uint32_t *at, uint32_t index, uint32_t *votes)
 		GPU_LOG("[PUGPU] gov: %u -> %u MHz (crossing %u)\n", gpu_opps[*at - 1].hz / 1000000, gpu_opps[index - 1].hz / 1000000,
 		    gov_crossings + 1);
 	}
-	if (!gpu_vote(index)) {
+	if (!gpu_vote(index, at)) {
 		return false;
 	}
 	gov_crossings += cross;
-	*at = index;
 	(*votes)++;
 	return true;
 }
@@ -5285,7 +5381,9 @@ gpu_gov_thread(void *arg, wait_result_t result)
 			(void)assert_wait_deadline(&gpu_dcvs_chan, THREAD_UNINT, deadline);
 			thread_block(THREAD_CONTINUE_NULL);
 		}
-		gpu_fault_check();   /* 0324 */
+		if (gpu_fault_seen()) {   /* 0324 */
+			break;
+		}
 		const uint64_t now = mach_absolute_time(), busy = gpu_busy_ticks();
 		uint64_t ns = 0, longest_ns = 0;
 		absolutetime_to_nanoseconds(now - then, &ns);
@@ -5297,13 +5395,7 @@ gpu_gov_thread(void *arg, wait_result_t result)
 		absolutetime_to_nanoseconds(__atomic_exchange_n(&gpu_frame_longest_abs, 0, __ATOMIC_RELAXED), &longest_ns);
 		const uint32_t submitted_now = __atomic_load_n(&gpu_seqno, __ATOMIC_RELAXED), done_now = gpu_retired();
 		const bool all_done = (int32_t)(submitted_now - done_now) <= 0;
-		uint32_t cap = top;
-		const uint32_t tcap = __atomic_load_n(&pandora_gpu_thermal_top, __ATOMIC_RELAXED);
-		const uint32_t bcap = __atomic_load_n(&pandora_gpu_body_top, __ATOMIC_RELAXED);
-		if (tcap != 0 && tcap < cap) cap = tcap;     /* 0213 */
-		if (bcap != 0 && bcap < cap) cap = bcap;     /* 0257 */
-		cap = MIN(cap, gpu_guard_top());
-		cap = MAX(cap, MIN(top, least));
+		const uint32_t cap = MIN(top, gpu_cap());
 		if (done_now != done || took_ns != 0 || all_done) {
 			done = done_now;
 			stuck = 0;
@@ -5358,6 +5450,9 @@ gpu_gov_thread(void *arg, wait_result_t result)
 			}
 			ok = gov_to(&at, want, &votes);
 		}
+		if (ok && at > cap) {
+			ok = gov_to(&at, cap, &votes);  /* no work and not yet at rest: still under the cap */
+		}
 		if (!ok) {
 			break;
 		}
@@ -5375,7 +5470,8 @@ gpu_gov_thread(void *arg, wait_result_t result)
 				ms_at[l] = 0;
 			}
 			GPU_LOG("[PUGPU] gov: %llu s, worked %llu ms, %u votes, %u crossings in all, %u looks raised for a frame, caps %u/%u; "
-			    "MHz:ms%s\n", since / NSEC_PER_SEC, worked_ns / 1000000, votes, gov_crossings, frames, tcap, bcap, line);
+			    "MHz:ms%s\n", since / NSEC_PER_SEC, worked_ns / 1000000, votes, gov_crossings, frames, pandora_gpu_thermal_top,
+			    pandora_gpu_body_top, line);
 			if (++says % 2 == 0) gpu_gmu_health("gov", at);
 			worked_ns = 0;
 			votes = frames = 0;
@@ -5383,14 +5479,15 @@ gpu_gov_thread(void *arg, wait_result_t result)
 		}
 	}
 	__atomic_store_n(&gpu_gov_frames, false, __ATOMIC_RELEASE);
-	gpu_vote_lost("gov");
+	gpu_vote_lost("gov", at);
 }
 
 /*
  * kern.wuji_gpu_test (WujiGpuTest.h has the value): with wuji-f WUJI_F_GPU_GOV and pandora_gpu_perf this thread is the only one that
  * votes. Nothing is voted until the first write. Each vote has a line 200 ms before it (so it is out over USB if the vote is what
  * resets) and one after the ack; a status row every second. A value lasts 60 s unless it is written again; it is dropped, and 500 MHz
- * DDR 2 voted, when the lease ends or a level is over a cap. That needs this thread and the GMU alive: it is no hardware watchdog.
+ * DDR 2 (or the cap) voted, when the lease ends or a level is over a cap; caps, lease, a newer write and faults are asked for again
+ * right before each message (gt_may, gpu_fault_seen). That needs this thread and the GMU alive: it is no hardware watchdog.
  */
 static int
 wuji_gpu_test SYSCTL_HANDLER_ARGS
@@ -5421,13 +5518,24 @@ wuji_gpu_test SYSCTL_HANDLER_ARGS
 SYSCTL_DECL(_kern);
 SYSCTL_PROC(_kern, OID_AUTO, wuji_gpu_test, CTLTYPE_INT | CTLFLAG_WR | CTLFLAG_LOCKED | CTLFLAG_MASKED, NULL, 0, wuji_gpu_test, "I", "");
 
-/* 1: acked, 0: the ring did not empty (quiet), nothing sent, -1: a message was not acked. */
-static int
-gpu_test_vote(uint32_t n, const struct gt *g, struct gt_step to)
+/*
+ * One switch; g->at follows each ack. False: a message was not acked, or a fault is latched. The value is dropped when the ring does not
+ * empty (quiet) or the split would pass a level's bus-max; when gt_may says no, the caller's next look decides.
+ */
+static bool
+gpu_test_vote(uint32_t n, struct gt *g, struct gt_step to, uint64_t seen)
 {
 	uint32_t m[2][2];
 	const bool quiet = (g->mode & GT_QUIET) != 0;
-	const unsigned parts = gt_msgs(g->at, to, (g->mode & GT_SPLIT) != 0, m);
+	unsigned parts = gt_msgs(g->at, to, (g->mode & GT_SPLIT) != 0, m);
+	if (!parts && g->run) {
+		GPU_LOG("[PUGPU] GT stop: vote %u not sent, no split from ddr %u to %u within the bus-max\n", n, g->at.ddr, to.ddr);
+		g->run = false;
+		return true;
+	}
+	if (!parts) {
+		parts = gt_msgs(g->at, to, false, m);   /* the way home is always open */
+	}
 	GPU_LOG("[PUGPU] GT %u: %u/%u -> %u/%u, %u message(s), quiet %d; submitted %u retired %u\n", n, gpu_opps[g->at.level - 1].hz / 1000000,
 	    g->at.ddr, gpu_opps[to.level - 1].hz / 1000000, to.ddr, parts, quiet, gpu_seqno, gpu_retired());
 	gpu_sleep(200);
@@ -5439,21 +5547,33 @@ gpu_test_vote(uint32_t n, const struct gt *g, struct gt_step to)
 				lck_mtx_unlock(&gpu_lock);
 				GPU_LOG("[PUGPU] GT stop: vote %u not sent, the ring did not empty in 200 ms; submitted %u retired %u\n", n, gpu_seqno,
 				    gpu_retired());
-				return 0;
+				gt_not_quiet(g, gpu_now_ms());
+				return true;
 			}
 			gpu_sleep(1);
 		}
 	}
 	const uint32_t submitted = gpu_seqno, retired = gpu_retired(), busy = gr(RBBM_STATUS_A8XX);
+	const uint64_t until = gpu_now_ms() + GT_VOTE_MS;       /* the whole switch: submissions wait for the lock meanwhile */
 	unsigned done = 0;
-	while (done < parts && gpu_vote_raw(m[done][0], m[done][1])) {
-		done++;
+	bool may = true, ok = true;
+	while (done < parts) {
+		const uint32_t cap = gpu_cap();
+		may = gt_may(g, to, gpu_now_ms(), cap, __atomic_load_n(&gt_mail, __ATOMIC_ACQUIRE), seen);
+		if (!may || !(ok = gpu_vote_raw(m[done][0], m[done][1], until))) {
+			break;
+		}
+		gt_acked(&g->at, m[done++]);
 	}
 	if (quiet) {
 		lck_mtx_unlock(&gpu_lock);
 	}
-	GPU_LOG("[PUGPU] GT %u: %u of %u acked; at the vote submitted %u retired %u rbbm %08x\n", n, done, parts, submitted, retired, busy);
-	return done == parts ? 1 : -1;
+	if (!may) {
+		GPU_LOG("[PUGPU] GT %u: held back after %u of %u: a cap, the lease or a newer write\n", n, done, parts);
+	} else {
+		GPU_LOG("[PUGPU] GT %u: %u of %u acked; at the vote submitted %u retired %u rbbm %08x\n", n, done, parts, submitted, retired, busy);
+	}
+	return ok;
 }
 
 static void
@@ -5472,10 +5592,10 @@ gpu_test_thread(void *arg, wait_result_t result)
 		uint64_t now = gpu_now_ms();
 		gpu_sleep(g.run && g.r.every_ms ? (g.next_ms > now ? (unsigned)MIN(100ull, g.next_ms - now) : 1u) : 100u);
 		now = gpu_now_ms();
-		gpu_fault_check();
-		const uint32_t tcap = __atomic_load_n(&pandora_gpu_thermal_top, __ATOMIC_RELAXED);
-		const uint32_t bcap = __atomic_load_n(&pandora_gpu_body_top, __ATOMIC_RELAXED);
-		const uint32_t cap = MIN(gpu_guard_top(), MIN(tcap ? tcap : NGPU, bcap ? bcap : NGPU));
+		if (gpu_fault_seen()) {
+			gpu_vote_lost("GT", g.at.level);
+		}
+		const uint32_t cap = gpu_cap();
 		__atomic_store_n(&gt_cap, cap, __ATOMIC_RELAXED);
 		__atomic_store_n(&gt_state, GT_ON, __ATOMIC_RELEASE);
 		const uint64_t mail = __atomic_load_n(&gt_mail, __ATOMIC_ACQUIRE);
@@ -5491,25 +5611,20 @@ gpu_test_thread(void *arg, wait_result_t result)
 		struct gt_step want;
 		const enum gt_why why = gt_look(&g, now, cap, &want);
 		if (why != GT_GO) {
-			GPU_LOG("[PUGPU] GT stop: %s, back to 500 MHz ddr %u\n", why == GT_CAPPED ? "over a cap (the row below)" : "not renewed for 60 s", GT_HOME_DDR);
+			GPU_LOG("[PUGPU] GT stop: %s, back to 500 MHz ddr %u or the cap\n", why == GT_CAPPED ? "over a cap (the row below)" :
+			    "not renewed for 60 s", GT_HOME_DDR);
 		}
 		if (want.level != g.at.level || want.ddr != g.at.ddr) {
-			const int sent = gpu_test_vote(++votes, &g, want);
-			if (sent < 0) {
-				gpu_vote_lost("GT");
-			}
-			if (sent) {
-				g.at = want;
-			} else {
-				gt_not_quiet(&g, gpu_now_ms());
+			if (!gpu_test_vote(++votes, &g, want, seen)) {
+				gpu_vote_lost("GT", g.at.level);
 			}
 		}
 		if (now - beat >= 1000 || why != GT_GO) {
 			const uint64_t busy = gpu_busy_ticks(), ms = MAX(1ull, now - beat);
 			GPU_LOG("[PUGPU] GT row: %u/%u, run %d lease %llu s, %u votes, busy %llu%%, submitted %u retired %u; cap %u (%u/%u) gpu %d batt %d "
 			    "%d%% %d mA\n", gpu_opps[g.at.level - 1].hz / 1000000, g.at.ddr, g.run, g.run ? (GT_LEASE_MS - (now - g.lease_ms)) / 1000 : 0,
-			    votes, MIN(100ull, (busy - last_busy) / 192 / ms), gpu_seqno, gpu_retired(), cap, tcap, bcap, gpu_heat(2), gpu_batt(4),
-			    gpu_batt(1), gpu_batt(3));
+			    votes, MIN(100ull, (busy - last_busy) / 192 / ms), gpu_seqno, gpu_retired(), cap, pandora_gpu_thermal_top,
+			    pandora_gpu_body_top, gpu_heat(2), gpu_batt(4), gpu_batt(1), gpu_batt(3));
 			gpu_gmu_health("GT", g.at.level);
 			last_busy = busy;
 			beat = now;
