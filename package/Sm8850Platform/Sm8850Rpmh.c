@@ -234,8 +234,28 @@ wuji_rpmh_vrm_enable(const char *name, uint32_t enable)
 	return err;
 }
 
-/* The DRV has one vote for a resource and the last write wins, so what is written is the highest of the users' votes. With no user left
- * nothing is written: what the boot loader had voted (the display may hang on it) is not known, and 0 would drop it. */
+/* The boot loader's vote for SH0 and MC0 (commit, valid, average 1168, peak 9139: 12 GB/s, memory at 3187 MHz): MC0's as the AOP's table
+ * of the DRVs' DDR votes shows it before anybody voted, SH0's the same by the memory going back to 3187 MHz with it. Left at the top after
+ * the modem's start they kept the memory at 5333 MHz: 2.95 W with the display off, not 2.55 W. Other resources: 0, not known. */
+static uint32_t
+rpmh_boot_vote(struct rpmh_owner *o, uint32_t address)
+{
+	QcomRpmhResource r;
+	if (WUJI_RPMH_SLAVE(address) != WUJI_RPMH_BCM) return 0;
+	if ((rpmh_find_locked(o, "SH0", &r) || r.address != address) && (rpmh_find_locked(o, "MC0", &r) || r.address != address)) return 0;
+	return 3u << 29 | 1168u << 14 | 9139u;
+}
+
+/* The higher of two votes: of a BCM's average and of its peak, each. An ARC's is one number below the average's bits. */
+static uint32_t
+rpmh_higher(uint32_t a, uint32_t b)
+{
+	const uint32_t peak = 0x3fffu;
+	return ((a & ~peak) > (b & ~peak) ? a & ~peak : b & ~peak) | ((a & peak) > (b & peak) ? a & peak : b & peak);
+}
+
+/* The DRV has one vote for a resource and the last write wins, so what is written is the highest of the users' votes and the boot loader's.
+ * With no user left and the boot loader's not known nothing is written: the display may hang on it, and 0 would drop it. */
 static int
 rpmh_vote_locked(struct rpmh_owner *o, enum rpmh_user user, uint32_t address, uint32_t vote, bool withdraw)
 {
@@ -252,10 +272,10 @@ rpmh_vote_locked(struct rpmh_owner *o, enum rpmh_user user, uint32_t address, ui
 	if (withdraw && !(before & bit)) return 0;
 	o->shared[i].users = withdraw ? before & (uint8_t)~bit : before | bit;
 	if (!withdraw) o->shared[i].vote[user] = vote;
-	uint32_t highest = 0;
+	uint32_t highest = rpmh_boot_vote(o, address);
 	for (unsigned u = 0; u < RpmhUsers; u++)
-		if (o->shared[i].users >> u & 1 && o->shared[i].vote[u] > highest) highest = o->shared[i].vote[u];
-	const int err = o->shared[i].users ? rpmh_write_locked(o, &address, &highest, 1, NULL) : 0;
+		if (o->shared[i].users >> u & 1) highest = rpmh_higher(highest, o->shared[i].vote[u]);
+	const int err = o->shared[i].users || highest ? rpmh_write_locked(o, &address, &highest, 1, NULL) : 0;
 	/* Not written: the record is as it was, and what was to be withdrawn still is. One that timed out may have gone up: it stays recorded. */
 	if (err && (withdraw || err != ETIMEDOUT)) {
 		o->shared[i].users = before;
