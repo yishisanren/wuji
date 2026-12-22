@@ -26,6 +26,7 @@
 #define PARAM_PCM_OUTPUT 0x08001008u
 #define PARAM_MEDIA_FORMAT 0x0800100Cu
 #define PARAM_CODEC_DMA_INTF 0x08001063u
+#define PARAM_MFC_OUTPUT_MF 0x08001024u
 #define PARAM_HW_EP_POWER_MODE 0x08001176u
 #define CONTAINER_GC 0x0B001001u
 #define MEDIA_PCM 0x09001000u
@@ -46,6 +47,7 @@
 
 #define AR_MOD_WR_SHMEM 0x07001000u
 #define AR_MOD_PCM_CNV 0x07001003u
+#define AR_MOD_MFC 0x07001015u
 #define AR_MOD_PCM_DEC 0x07001005u
 #define AR_MOD_I2S_SINK 0x0700100Au
 #define AR_IID_PLAY_SHMEM 0x6001u
@@ -55,6 +57,7 @@
 #define AR_MOD_RD_SHMEM 0x07001001u
 #define AR_MOD_PCM_ENC 0x07001004u
 #define AR_MOD_CODEC_DMA_SOURCE 0x07001024u
+#define AR_IID_CAP_MFC 0x6021u
 #define AR_IID_CAP_CNV 0x6022u
 #define AR_IID_CAP_ENC 0x6023u
 #define AR_IID_CAP_SHMEM 0x6024u
@@ -156,9 +159,11 @@ static const Container kMicC WAR_CONST = {WAR_SG_MIC, POS_GLOBAL_DEV};
 static const Module kMicM[1] WAR_CONST = {{AR_MOD_CODEC_DMA_SOURCE, AR_IID_MIC_DMA, 0, 1}};
 static const Sg kCapSg WAR_CONST = {WAR_SG_CAPTURE, PERF_LOW_LATENCY, DIR_TX, SCENARIO_RECORD};
 static const Container kCapC WAR_CONST = {WAR_SG_CAPTURE, POS_GLOBAL_DEV};
-static const Module kCapM[3] WAR_CONST = {{AR_MOD_PCM_CNV, AR_IID_CAP_CNV, 1, 1}, {AR_MOD_PCM_ENC, AR_IID_CAP_ENC, 1, 1},
+static const Module kCapM[4] WAR_CONST = {{AR_MOD_MFC, AR_IID_CAP_MFC, 1, 1}, {AR_MOD_PCM_CNV, AR_IID_CAP_CNV, 1, 1}, {AR_MOD_PCM_ENC, AR_IID_CAP_ENC, 1, 1},
                                           {AR_MOD_RD_SHMEM, AR_IID_CAP_SHMEM, 1, 0}};
 static const Link kCapL[3] WAR_CONST = {{AR_IID_MIC_DMA, AR_IID_CAP_CNV}, {AR_IID_CAP_CNV, AR_IID_CAP_ENC}, {AR_IID_CAP_ENC, AR_IID_CAP_SHMEM}};
+static const Link kCapMfcL[4] WAR_CONST = {{AR_IID_MIC_DMA, AR_IID_CAP_MFC}, {AR_IID_CAP_MFC, AR_IID_CAP_CNV}, {AR_IID_CAP_CNV, AR_IID_CAP_ENC},
+                                          {AR_IID_CAP_ENC, AR_IID_CAP_SHMEM}};
 
 uint32_t wuji_ar_open_speaker_device(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token)
 {
@@ -175,9 +180,10 @@ uint32_t wuji_ar_open_mic_device(uint8_t *out, uint32_t capacity, uint32_t port,
     return graph_open(out, capacity, port, token, &kMicSg, &kMicC, kMicM, 1, 0, 0);
 }
 
-uint32_t wuji_ar_open_capture_stream(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token)
+uint32_t wuji_ar_open_capture_stream(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token, int mfc)
 {
-    return graph_open(out, capacity, port, token, &kCapSg, &kCapC, kCapM, 3, kCapL, 3);
+    return mfc ? graph_open(out, capacity, port, token, &kCapSg, &kCapC, kCapM, 4, kCapMfcL, 4)
+               : graph_open(out, capacity, port, token, &kCapSg, &kCapC, kCapM + 1, 3, kCapL, 3);
 }
 
 static void hw_ep_mf(W *w, uint32_t iid, const WarFormat *f)
@@ -247,13 +253,20 @@ uint32_t wuji_ar_config_mic_device(uint8_t *out, uint32_t capacity, uint32_t por
     return finish(&w);
 }
 
-uint32_t wuji_ar_config_capture_stream(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token, const WarFormat *f)
+uint32_t wuji_ar_config_capture_stream(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token, const WarFormat *f, int mfc)
 {
     W w;
     begin(&w, out, capacity, port, WAR_APM_IID, token, WAR_OP_SET_CFG);
     const uint32_t cmd = cmd_payload_start(&w);
     pcm_output(&w, AR_IID_CAP_CNV, f, INTERLEAVED);
     pcm_output(&w, AR_IID_CAP_ENC, f, INTERLEAVED);
+    if (mfc) {
+        const uint32_t at = param_begin(&w, AR_IID_CAP_MFC, PARAM_MFC_OUTPUT_MF);
+        put32(&w, f->rate); put16(&w, f->bits); put16(&w, f->channels);
+        for (unsigned i = 0; i < f->channels; ++i) put16(&w, i + 1);                 /* FL, FR */
+        if (f->channels & 1) put16(&w, 0);
+        set32(&w, at + 8, w.n - at - PARAM_HEADER);                      /* exact size, last in the packet: as the port that records with it */
+    }
     cmd_payload_end(&w, cmd);
     return finish(&w);
 }

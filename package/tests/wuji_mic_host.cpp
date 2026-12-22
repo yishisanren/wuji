@@ -142,7 +142,8 @@ struct Dsp {
     uint32_t refuse = 0, refuseOn = 0, refuseTimes = 0, lose = 0, loseOn = 0, loseTimes = 0;
     uint32_t noRoomFor = 0;                                      // ms in which the link takes nothing of the microphone's
     bool silentMic = false, returnReadsLate = false, noToken = false, shortOnce = false, refuseReads = false;
-    uint32_t latency = 2, startDelay = 0;
+    uint32_t latency = 2, startDelay = 0, readBytes = 960;       // readBytes: what the scenario expects to be asked for
+    unsigned modules = 0, channels = 0;                          // of the capture stream's graph and format
     uint64_t noRoomUntil = 0;
 } dsp;
 static bool clocksOn() {return dsp.macro > 0 && dsp.dcodec > 0 && dsp.clock[0] && dsp.clock[1] && dsp.clock[2];}
@@ -166,7 +167,7 @@ static void dspTake(const uint8_t *p, uint32_t n) {
         assert(token & 0x80000000u);
         assert(dsp.graph[1].started && dsp.graph[3].started && "a buffer for a graph that does not run");
         const uint32_t from = le(p + 24) - 0xaf000000;
-        assert(le(p + 28) == 1 && le(p + 32) == 77 && from >= 0x8000 && from + 960 <= 0x10000 && le(p + 36) == 960);
+        assert(le(p + 28) == 1 && le(p + 32) == 77 && from >= 0x8000 && from + le(p + 36) <= 0x10000 && le(p + 36) == dsp.readBytes);
         if (dsp.refuseReads) {reply(0x02001005, token, {op, 7}, at); return;}
         dsp.reads.push_back({gNow, {p, p + n}});
         dsp.maxReads = std::max(dsp.maxReads, (unsigned)dsp.reads.size());
@@ -185,6 +186,17 @@ static void dspTake(const uint8_t *p, uint32_t n) {
     }
     for (uint32_t i = 40; op == 0x01001006 && i + 24 <= n; i += 4)   // the codec DMA interface: LPAIF type, index
         if (le(p + i) == 0x6070 && le(p + i + 4) == 0x08001063) c.b = le(p + i + 16) << 8 | le(p + i + 20);
+    if (op == 0x01001000 && c.a == 0x4003)                         // its modules, and the first link: microphone to converter
+        for (uint32_t i = 40; i + 16 <= n; i += 4) {
+            if (le(p + i) == 1 && le(p + i + 4) == 0x08001002) dsp.modules = le(p + i + 28);
+            if (le(p + i) == 0x6070) assert(le(p + i + 8) == (dsp.modules == 4 ? 0x6021u : 0x6022u));
+        }
+    if (op == 0x01001006 && c.a == 0x6022) {                        // the format converter is set exactly when it is there
+        const uint32_t last = le(p + n - 28);
+        assert((dsp.modules == 4) == (last == 0x6021 && le(p + n - 24) == 0x08001024 && le(p + n - 20) == 12 && le(p + n - 12) == 48000));
+    }
+    for (uint32_t i = 40; op == 0x01001006 && c.a == 0x6070 && i + 28 <= n; i += 4)
+        if (le(p + i) == 0x6070 && le(p + i + 4) == 0x08001063) dsp.channels = le(p + i + 24);
     dsp.all.push_back(c);
     if (dsp.loseTimes && dsp.lose == op && (!dsp.loseOn || dsp.loseOn == c.a)) {--dsp.loseTimes; return;}
     const bool refuse = dsp.refuseTimes && dsp.refuse == op && (!dsp.refuseOn || dsp.refuseOn == c.a);
@@ -234,14 +246,15 @@ static void dspMs() {
             }
         }
     }
-    if (dsp.graph[1].started && dsp.graph[3].started && gNow >= dsp.filledAt + 10) {
-        dsp.filledAt += 10;
+    const uint32_t fill = dsp.readBytes / 96 / (dsp.channels == 3 ? 2 : 1);   // ms of sound in a buffer
+    if (dsp.graph[1].started && dsp.graph[3].started && gNow >= dsp.filledAt + fill) {
+        dsp.filledAt += fill;
         if (!dsp.reads.empty() && !dsp.silentMic) {
             const Packet r = dsp.reads.front();
             dsp.reads.pop_front();
-            const uint32_t address = le(r.bytes.data() + 24), offset = dsp.shortOnce ? 64 : 0, bytes = dsp.shortOnce ? 480 : 960;
+            const uint32_t address = le(r.bytes.data() + 24), offset = dsp.shortOnce ? 64 : 0, bytes = dsp.shortOnce ? 480 : dsp.readBytes;
             dsp.shortOnce = false;
-            memset(gBuffer + (address - 0xaf000000), 0x77, 960);
+            memset(gBuffer + (address - 0xaf000000), 0x77, dsp.readBytes);
             for (unsigned i = 0; i < bytes / 2; ++i) ((int16_t *)(gBuffer + (address - 0xaf000000) + offset))[i] = micSample(dsp.blocks, i);
             ++dsp.blocks;
             reply(0x05001005, dsp.noToken ? 0 : le(r.bytes.data() + 16), {0, address, 1, 77, bytes, offset}, gNow);
@@ -448,7 +461,8 @@ static std::string commands(size_t from = 0) {                    // the DSP's c
     return s;
 }
 #define UP "+30c@19200000 +307@19200000 +312@19200000 "
-#define RUN "open4007 config6070 open4003 config6022 prepare4007 prepare4003 start4007 start4003 "
+#define OPENED "open4007 config6070 open4003 config6022 prepare4007 prepare4003 "
+#define RUN OPENED "start4007 start4003 "
 #define DOWN "stop4003 stop4007 close4003 close4007 -312 -307 -30c "
 static uint64_t micFrames() {return g->ctl->in_written;}
 static bool recording() {return (g->ctl->state & ShengAudioInputRunning) != 0;}
@@ -477,18 +491,25 @@ static void scenarios() {
     // VA is window 0, TX 1, pins 2. What was there: 0x5a000000, pins | 0x201.
     const Store want[] = {{2, 4, 0x5a000203, 0}, {2, 0, 0x5a0002c4, 0}, {2, 0x1000, 0x5a0000c4, 0}, {0, 0, 0x5a000001, 0}, {0, 4, 0x5a000003, 0},
         {0, 4, 0x5a000001, 0}, {0, 0x80, 0x5a000002, 0}, {1, 0, 0x5a000001, 0}, {1, 4, 0x5a000001, 0}, {0, 0x94, 0x5a000000, 0},
-        {0, 0x84, 0x5a000004, 0}, {0, 0x84, 0x5a000005, 0}, {1, 0x100, 0x5a000010, 0}, {1, 0x104, 0x5a000000, 0}, {1, 0x404, 0x5a000040, 0},
+        {0, 0x84, 0x5a000004, 0}, {0, 0x84, 0x5a000005, 0}, {1, 0x100, 0x5a000010, 0}, {1, 0x104, 0x5a000000, 0},
+        {1, 0x42c, 0x5a00000a, 0}, {1, 0x430, 0x5a000003, 0}, {1, 0x800, 0x5a000041, 0}, {1, 0x810, 0x5a00004c, 0}, {1, 0x814, 0x5a00001d, 0},
+        {1, 0x818, 0x5a00007c, 0}, {1, 0x81c, 0x5a00003c, 0}, {1, 0x820, 0x5a000067, 0}, {1, 0x824, 0x5a000016, 0}, {1, 0x828, 0x5a000003, 0},
+        {1, 0x834, 0x5a000059, 0}, {1, 0x838, 0x5a000006, 0},
+        {1, 0x404, 0x5a000040, 0},
         {1, 0x400, 0x5a000014, 0}, {1, 0x400, 0x5a000034, 0}, {1, 0x400, 0x5a000024, 0},
         {1, 0x404, 0x5a000000, 0}, {1, 0x418, 0x5a000002, 0}, {1, 0x418, 0x5a000000, 0}};   // 24, 00: as Android
     CHECK(gStores.size() == sizeof want / sizeof *want);
     for (size_t i = 0; i < gStores.size(); ++i)
         CHECK(gStores[i].window == want[i].window && gStores[i].offset == want[i].offset && gStores[i].value == want[i].value);
-    CHECK(gStores[17].at - gStores[16].at >= 40 && gStores[18].at - gStores[16].at >= 300 && gStores[20].at - gStores[19].at >= 2);
+    CHECK(gStores[29].at - gStores[28].at >= 40 && gStores[30].at - gStores[28].at >= 300 && gStores[32].at - gStores[31].at >= 2);
     const size_t before = gStores.size();
     ask(ShengAudioStopInput);
     serveFor(500);
     CHECK(commands() == UP RUN DOWN && !recording() && upAgain() && regsBack());
-    const uint32_t down[][2] = {{1, 0x400}, {1, 0x418}, {1, 0x400}, {1, 0x404}, {1, 0x104}, {1, 0x100}, {0, 0x84}, {0, 0x94}, {1, 4}, {1, 0}, {0, 0x80}, {0, 4},
+    const uint32_t down[][2] = {{1, 0x400}, {1, 0x418}, {1, 0x400}, {1, 0x404},
+        {1, 0x838}, {1, 0x834}, {1, 0x828}, {1, 0x824}, {1, 0x820}, {1, 0x81c}, {1, 0x818}, {1, 0x814}, {1, 0x810}, {1, 0x800}, {1, 0x430},
+        {1, 0x42c},
+        {1, 0x104}, {1, 0x100}, {0, 0x84}, {0, 0x94}, {1, 4}, {1, 0}, {0, 0x80}, {0, 4},
         {0, 0}, {2, 0x1000}, {2, 0}, {2, 4}};                     // mute, decimator, microphone clock, macro clocks, pins
     CHECK(gStores.size() == before + sizeof down / sizeof *down && gStores[before].value == 0x5a000034);
     for (size_t i = 0; i < sizeof down / sizeof *down; ++i) CHECK(gStores[before + i].window == down[i][0] && gStores[before + i].offset == down[i][1]);
@@ -723,7 +744,7 @@ static void scenarios() {
     CHECK(recording() && micFrames() > old && !g->ctl->in_frames && framesNow() - micFrames() < 48 * 220);
     for (unsigned i = 0; i < kRingFrames; ++i) CHECK(!static_cast<int16_t *>(g->inRing->getBytesNoCopy())[i]);
     serveFor(2500);
-    CHECK(!recording() && upAgain() && regsBack() && count("result 61,") == 1 && count("no answer") == 0);   // ENODATA, not a lost command
+    CHECK(!recording() && upAgain() && regsBack() && count("result 61,") == 1 && count("no answer") == 0 && count("no data; pins high of 64: clock 64, data 64; buffers out 0xff") == 1);
     dsp.silentMic = false;
 
     begin("a buffer half full, at an offset; buffers refused");
@@ -763,38 +784,46 @@ static void scenarios() {
     CHECK(recording() && native_audio_sync[3] == 1 && framesNow() - micFrames() < 1440 && ringGood(24000));
 
     begin("kern.wuji_mic");
-    CHECK(control(0) == EINVAL && control(3) == EINVAL && control(15) == EINVAL && control(48) == EINVAL && control(16 + 12) == EINVAL && control(18) == EINVAL && control(35) == EINVAL && control(-1) == EINVAL);
+    CHECK(control(0) == EINVAL && control(3) == EINVAL && control(15) == EINVAL && control(48) == EINVAL && control(16 + 8) == EINVAL && control(18) == EINVAL && control(35) == EINVAL && control(-1) == EINVAL);
+    CHECK(control(0x100) == EINVAL && control(0x101) == EINVAL && control(0x1010) == EINVAL && control(0x420) == EINVAL && control(0x820) == EINVAL);
     CHECK(gRails.empty() && !gTouches && commands().empty());
     CHECK(control(1) == 0 && commands() == UP "-312 -307 -30c " && !gTouches && upAgain());
     CHECK(control(2) == 0 && gTouches && upAgain() && regsBack() && count("mic register") >= 14);
-    for (int v : {16, 17, 20, 21, 24, 25}) {                     // microphone 0 or 1, + 4 VA, + 8 0x90
+    unsigned tests = 0;
+    for (int base : {16, 17, 20, 21}) for (int flags = 0; flags < 16; ++flags) {   // microphone 0 or 1, + 4 VA; converter, order, big buffers, both
+        const int v = base | flags << 8;
+        dsp.readBytes = v & 0x400 ? 7680 : 960;
+        ++tests;
         gStores.clear();
         size_t from = dsp.all.size();
         CHECK(control(v) == 0 && upAgain() && regsBack());
         const int mic = v & 1;
         const unsigned dec = v & 4 ? 0 : 1;
-        bool pin = false, select = false, clock = false, freq = false, other = false;
+        bool pin = false, select = false, clock = false, second = false, unmuted = false, other = false;
         for (const Store &s : gStores) {
             pin |= s.window == 2 && !s.offset && s.value == 0x5a0002c4;
             select |= s.window == dec && s.offset == 0x100 && s.value == (0x5a000000u | (uint32_t)(mic + 1) << 4);
             clock |= s.window == 0 && s.offset == 0x84 && s.value == 0x5a000005;
-            freq |= s.window == 1 && s.offset == 0x90;
+            second |= s.window == dec && s.offset == 0x108 && s.value == (0x5a000000u | (uint32_t)(2 - mic) << 4);
+            unmuted |= s.window == dec && s.offset == 0x480 && s.value == 0x5a000024;
             other |= s.window != dec && s.offset >= 0x100 && s.window != 2;
         }
         uint32_t interface = 0;
         for (size_t i = from; i < dsp.all.size(); ++i) if (dsp.all[i].b < 0x1000 && dsp.all[i].b) interface = dsp.all[i].b;
         CHECK(interface == (v & 4 ? 0x301u : 0x104u));
-        CHECK(pin && select && clock && freq == !!(v & 8) && !other && commands(from) == UP RUN DOWN);
+        CHECK(pin && select && clock && second == !!(v & 0x800) && unmuted == second && !other && dsp.modules == (v & 0x100 ? 4 : 3) && dsp.channels == (v & 0x800 ? 3 : 1));
+        CHECK(commands(from) == (v & 0x200 ? UP OPENED "start4003 start4007 " DOWN : UP RUN DOWN));
     }
-    CHECK(count("blocks 200, peak 2000") == 6 && count("audio: mic test") == 8);
+    dsp.readBytes = 960;
+    CHECK(count("blocks 200, peak 2000") == 32 && count("blocks 25, peak 2000") == 32 && count("audio: mic test") == tests + 2);
     gStuck = 1u << 16 | 0x400;
     CHECK(control(2) == EIO && count("registers wrong 1") == 1);
     gStuck = ~0u;
-    CHECK(control(33) == 0);                                     // recordings of macOS: microphone 1
+    CHECK(control(33 | 0x300) == 0);                             // recordings of macOS: microphone 1, with the converter, the stream first
     ask(ShengAudioStartInput);
     serveFor(500);
     CHECK(recording() && control(16) == EBUSY && recording());
-    CHECK((*(uint32_t *)(gRegs[1] + 0x100) & 0xff) == 0x20);
+    CHECK((*(uint32_t *)(gRegs[1] + 0x100) & 0xff) == 0x20 && dsp.modules == 4 && commands().rfind("start4003 start4007 ") == commands().size() - 20);
     sysctl_req r = {nullptr, false};
     CHECK(gOid->oid_handler(gOid, nullptr, 0, &r) == EPERM && !(gOid->oid_kind & CTLFLAG_ANYBODY) && !(gOid->oid_kind & CTLFLAG_RD));
 
