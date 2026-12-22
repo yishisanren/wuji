@@ -577,6 +577,7 @@ extern "C" void wuji_ui_probe_start(void);        // WujiUiProbe.c ("/" fsid che
 extern "C" void wuji_mpss_init(void);             // WujiMpss.c (boot-arg wuji-mpss=1): registers kern.wuji_mpss only; no thread, no hardware
 extern "C" void wuji_camera_init(void);           // WujiCamera.c (boot-arg wuji-cam=1): registers kern.wuji_cam only; no thread, no hardware
 extern "C" void wuji_ipa_init(void);              // WujiIpa.c (boot-arg wuji-mpss=1): registers kern.wuji_ipa only; no thread, no hardware
+extern "C" void wuji_cell_init(void);             // WujiCell.cpp (macOS, boot-arg wuji-mpss=1): registers kern.wuji_cell_loop only; no thread, no interface
 extern "C" void wuji_video_init(void);            // WujiVideo.c: registers kern.wuji_video only; no thread, no hardware
 // New features start late and one at a time, each named first (WUJI_LOG): apfs-103 and apfs-105 hung within a second of the
 // late probe, before the disk log or the USB serial console (wuji-f 0x1) could show which one. By 40 s the console is live, so the
@@ -728,6 +729,9 @@ void native_legacy_display_late_probe(void) {
     {thread_t t = nullptr; if (kernel_thread_start(wujiFeatureThread, nullptr, &t) == KERN_SUCCESS) thread_deallocate(t);}
     wuji_mpss_init();
     wuji_ipa_init();
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+    wuji_cell_init();
+#endif
     wuji_camera_init();
     wuji_video_init();
     if (&pudding_gpu_init) pudding_gpu_init();

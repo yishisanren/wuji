@@ -422,6 +422,9 @@ extern "C" __attribute__((weak)) volatile uint32_t native_ufs_dpu_state = 0;
 // weak definition with no strong one leaves a weak-def-coalesce chained import in the kernel, which XnuPrelink refuses.
 extern "C" bool native_adreno_ring_done_lockfree(uint32_t *, uint32_t *) { return false; }
 extern "C" void sheng_gpu_note_display_wait(void) {}
+// WujiCell.cpp's weak import, until the modem side (kits/wuji/WujiCell.h) is in the kernel: that one's arrival is a duplicate symbol here,
+// and this line goes. ENETDOWN: no session.
+extern "C" int wuji_cell_transmit(const uint8_t *, size_t) { return 50; }
 // macOS: the display driver (NativeLegacyDisplay.cpp) defines its own request layout, as UniXNU-sheng's stubs leave it to.
 #if !(defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX)
 extern "C" const unsigned native_legacy_request_layout[6] = {
@@ -963,23 +966,26 @@ if MACOS:
     if not (ionet_include / 'network').exists():
         (ionet_include / 'network').symlink_to(ionet)
     # The family's instance sizes as the collection has them: the source asserts the SDK headers give the same.
-    compile_cpp(ROOT / 'kits/wuji/ShengEthernet.cpp', ETH_OUT / 'ShengEthernet.o',
-                ('-I', str(ETH_OUT / 'include'), '-idirafter', f'{macsdk}/System/Library/Frameworks/Kernel.framework/Headers',
-                 f'-DSHENG_ETHERNET_CONTROLLER_SIZE={eth_abi["instance_size"]}',
-                 f'-DSHENG_ETHERNET_INTERFACE_SIZE={eth_abi["interface_instance_size"]}'))
-    eth_raw = (ETH_OUT / 'ShengEthernet.o').read_bytes()
-    eth_found = object_symbols(eth_raw)
+    # WujiCell.cpp: the modem's data session, a second controller of the same family.
+    eth_objects = {}
+    for stem in ('ShengEthernet', 'WujiCell'):
+        compile_cpp(ROOT / f'kits/wuji/{stem}.cpp', ETH_OUT / f'{stem}.o',
+                    ('-I', str(ETH_OUT / 'include'), '-idirafter', f'{macsdk}/System/Library/Frameworks/Kernel.framework/Headers',
+                     f'-DSHENG_ETHERNET_CONTROLLER_SIZE={eth_abi["instance_size"]}',
+                     f'-DSHENG_ETHERNET_INTERFACE_SIZE={eth_abi["interface_instance_size"]}'))
+        eth_raw = (ETH_OUT / f'{stem}.o').read_bytes()
+        eth_objects[stem] = eth_raw, object_symbols(eth_raw)
     eth_pure = int(eth_abi['pure_target'], 16)
     eth_bindings = {n: int(v, 16) + slide for n, v in eth_abi['bindings'].items()}
     family = tuple(f'{len(c)}{c}' for c in ('IONetworkController', 'IOEthernetController', 'IONetworkMedium', 'IONetworkInterface',
                                            'IOEthernetInterface', 'IOOutputQueue'))
-    eth_used = {n for n, _, k in eth_found if k == 1 and any(c in n for c in family)}
+    eth_used = {n for _, found in eth_objects.values() for n, _, k in found if k == 1 and any(c in n for c in family)}
 
-    def family_vtable(cls, base, slots):
-        """Check the vtable of cls, a subclass of the family's class base, against base's slots in the collection; the slots cls overrides."""
+    def family_vtable(stem, cls, base, slots):
+        """Check the vtable of cls (in stem.cpp), a subclass of the family's class base, against base's slots in the collection; the slots cls overrides."""
         vt = f'__ZTV{len(cls)}{cls}'
         own = (f'__ZN{len(cls)}{cls}', f'__ZNK{len(cls)}{cls}')
-        entries = object_vtable(eth_raw, eth_found, vt, len(slots) + 1)
+        entries = object_vtable(*eth_objects[stem], vt, len(slots) + 1)
         require(all(entries[:len(slots)]) and not entries[len(slots)], f'{vt}: exactly the {len(slots)} {base} entries')
         override_slot = {}
         for i, (name, word) in enumerate(entries[:len(slots)]):
@@ -1005,8 +1011,9 @@ if MACOS:
 
     eth_slots = [(int(t, 16), int(d, 16)) for t, d in eth_abi['slots']]
     interface_slots = [(int(t, 16), int(d, 16)) for t, d in eth_abi['interface_slots']]
-    eth_vt = family_vtable('ShengEthernet', 'IOEthernetController', eth_slots)
-    interface_vt = family_vtable('ShengWifiInterface', 'IOEthernetInterface', interface_slots)
+    eth_vt = family_vtable('ShengEthernet', 'ShengEthernet', 'IOEthernetController', eth_slots)
+    interface_vt = family_vtable('ShengEthernet', 'ShengWifiInterface', 'IOEthernetInterface', interface_slots)
+    cell_vt = family_vtable('WujiCell', 'WujiCell', 'IOEthernetController', eth_slots)
     for name in sorted(eth_used - set(eth_bindings)):
         require(False, f'{name}: bound to the collection')
     eth_text, eth_addresses = '.text\n.p2align 2\n', ''
@@ -1021,11 +1028,13 @@ if MACOS:
     (ETH_OUT / 'eth-addresses.S').write_text(eth_addresses)
     for stem in ('eth-bindings', 'eth-addresses'):
         run(['xcrun', 'clang', '-target', TRIPLE, '-isysroot', sdk, '-c', ETH_OUT / (stem + '.S'), '-o', ETH_OUT / (stem + '.o')])
-    eth_late = ETH_OUT / 'ShengEthernet.late.o'
-    run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func', '--globalize-symbol=__GLOBAL__sub_I_ShengEthernet.cpp',
-         ETH_OUT / 'ShengEthernet.o', eth_late])
-    input_objects += [eth_late, ETH_OUT / 'eth-bindings.o', ETH_OUT / 'eth-addresses.o']
-    print(f'Ethernet: {len(eth_used)} original bindings, {eth_vt} matches the original {len(eth_slots)} diversities, '
+    for stem in eth_objects:
+        run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func', f'--globalize-symbol=__GLOBAL__sub_I_{stem}.cpp',
+             ETH_OUT / f'{stem}.o', ETH_OUT / f'{stem}.late.o'])
+        input_objects.append(ETH_OUT / f'{stem}.late.o')
+    data_const_strings(ETH_OUT / 'WujiCell.late.o')
+    input_objects += [ETH_OUT / 'eth-bindings.o', ETH_OUT / 'eth-addresses.o']
+    print(f'Ethernet: {len(eth_used)} original bindings, {eth_vt} and {cell_vt} match the original {len(eth_slots)} diversities, '
           f'{interface_vt} the {len(interface_slots)} of IOEthernetInterface')
 # Panel standby (kits/wuji/WujiDisplayStandby.cpp, disp-standby=1/2): GopFramebuffer's display power hooks, as UniXNU-sheng PR #183.
 compile_cpp(ROOT / 'kits/wuji/WujiDisplayStandby.cpp', OUT / 'WujiDisplayStandby.o')
@@ -1073,6 +1082,7 @@ sources = [
 ]
 if MACOS:
     sources += [ROOT / 'kits/wuji/ShengEthernet.cpp', ROOT / 'kits/wuji/WifiAwdlIoucRing.h',
+                ROOT / 'kits/wuji/WujiCell.cpp', ROOT / 'kits/wuji/WujiCell.h', ROOT / 'kits/wuji/WujiCellNet.h',
                 Path(__file__).resolve().with_name(f'net-ether-{BUILD}.json')]
 (OUT / 'build-report.json').write_text(json.dumps(dict(
     source_sha256={source_name(p): sha(p) for p in sources},
