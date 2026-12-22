@@ -175,15 +175,21 @@ class WujiBattery : public IOPMPowerSource {
         __atomic_store_n(&native_battery_at, 0ull, __ATOMIC_RELEASE);
     }
     // At the end of a cycle, whose unanswered fields are not valid any more, and after the statistics words.
-    static void stamp(const ShengBatterySnapshot &s) {
-        if (s.temperature_valid && s.charge_known) __atomic_store_n(&native_battery_at, mach_absolute_time(), __ATOMIC_RELEASE);
+    // Not after a drop (dspState, another thread) that the work loop has not answered with resetCodec: these values are from before it.
+    void stamp(const ShengBatterySnapshot &s) {
+        if (!s.temperature_valid || !s.charge_known) return;
+        IOSimpleLockLock(ringLock);
+        if (!__atomic_load_n(&channelLost, __ATOMIC_ACQUIRE)) __atomic_store_n(&native_battery_at, mach_absolute_time(), __ATOMIC_RELEASE);
+        IOSimpleLockUnlock(ringLock);
     }
 
     static void dspState(void *context, int up) {
         WujiBattery *self = static_cast<WujiBattery *>(context);
         if (!up) {
+            IOSimpleLockLock(self->ringLock);
             __atomic_store_n(&self->channelLost, 1u, __ATOMIC_RELEASE);
-            __atomic_store_n(&native_battery_at, 0ull, __ATOMIC_RELEASE);   // at once; resetCodec again, after a cycle ending just now
+            __atomic_store_n(&native_battery_at, 0ull, __ATOMIC_RELEASE);   // at once, and stamp leaves it so
+            IOSimpleLockUnlock(self->ringLock);
         }
         __atomic_store_n(&self->channelUp, up ? 1u : 0u, __ATOMIC_RELEASE);
         __atomic_store_n(&self->channelChanged, 1u, __ATOMIC_RELEASE);

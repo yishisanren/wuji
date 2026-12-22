@@ -83,7 +83,8 @@ static uint64_t gpu_busy_ticks(void) { return busy_ticks; }
 static struct { uintptr_t va; uint64_t pa; } gmu_bufs[4], gpu_bufs[3];
 static uint32_t hfi_mem[0x3000 / 4], ring_mem[4];
 static uint32_t *hfi_q(unsigned q) { return hfi_mem + 6 + 12 * q; }
-static void hfi_inval(const void *p, size_t n) {}
+static bool endless;                                                // the firmware adds a message each time one is taken
+static void hfi_inval(const void *p, size_t n);
 static void hfi_clean(const void *p, size_t n) {}
 typedef uint64_t addr64_t;
 #define TRUE 1
@@ -97,6 +98,7 @@ static void put_answer(const uint32_t *w, unsigned n) {
   uint32_t *rq = hfi_q(1), *d = hfi_mem + 0x2000 / 4;
   for (unsigned i = 0; i < (n + 3) / 4 * 4; i++) { d[rq[11]] = i < n ? w[i] : 0xfafafafa; rq[11] = (rq[11] + 1) % HFI_QUEUE_DWORDS; }
 }
+static void hfi_inval(const void *p, size_t n) { if (endless && p == hfi_q(1)) put_answer((uint32_t[4]){4u << 8 | 9}, 4); }
 static void gmu_answers(void) {
   if (!answer_ms || now_ns / NSEC_PER_MSEC < answer_ms) return;
   const uint32_t h = answer_hdr, id = h & 0xff, ack[3] = {3u << 8 | 1u << 16 | id, h, answer == REFUSED ? 5 : 0}, err[4] = {4u << 8 | 100, 7, 8, 9};
@@ -180,7 +182,7 @@ static void run(const char *name, void (*thread)(void *, int), uint64_t ms, void
   on_ms = NULL;
 }
 static void good(void) {   // everything readable and cool, no fault, every vote acked
-  frozen = batt_frozen = false; on_vote = NULL; reply_at = 0; ao_irq = g2h = 0; fsr = 0x400; arg_min = arg_step = 0; lose_from = lose_only = 0; busy_percent = 0; gpu_seqno = retired = 100; retire_at_ms = 0; pandora_gpu_thermal_top = pandora_gpu_body_top = 0;
+  frozen = batt_frozen = endless = false; on_vote = NULL; reply_at = 0; ao_irq = g2h = 0; fsr = 0x400; arg_min = arg_step = 0; lose_from = lose_only = 0; busy_percent = 0; gpu_seqno = retired = 100; retire_at_ms = 0; pandora_gpu_thermal_top = pandora_gpu_body_top = 0;
   wuji_cpu_thermal_now[2] = 450; wuji_cpu_thermal_now[3] += 7;
   native_battery_stats[0] = 4; native_battery_stats[1] = 85; native_battery_stats[4] = 3000; native_battery_stats[5] = 1;
 }
@@ -490,6 +492,29 @@ static void late_error(void) {
   good(); run("an error packet between votes", gpu_test_thread, 20000, ev_late_error);
   CHECK(gt_state == GT_DEAD && highest(0) == 9 && sent[nsent - 1].ms <= 10100 && !lost_lines);
 }
+// A queue that is broken, at the vote or between two: latched, no vote after it, not even the way back.
+static void spoil(void) {
+  uint32_t *cq = hfi_q(0), *rq = hfi_q(1);
+  switch (which) {
+    case 0: rq[10] = HFI_QUEUE_DWORDS; break;
+    case 1: rq[11] = ~0u; break;
+    case 2: { const uint32_t none[4] = {30}; put_answer(none, 4); break; }                     // a message of no words
+    case 3: { const uint32_t much[4] = {20u << 8 | 30}; put_answer(much, 4); break; }          // of more than there are
+    case 4: cq[10] = HFI_QUEUE_DWORDS; break;                                                // seen at the next vote
+    case 5: endless = true; break;
+  }
+  g2h |= 1;
+}
+static void spoil_at(unsigned n) { if (n == 3) { spoil(); answer_ms = 0; } }
+static void ev_spoil(uint64_t ms) { if (AT(1)) CHECK(put(V(10, 3, 9, 3, 10)) == 0); if (AT(3.5) && !on_vote) spoil(); }
+static void queue(void) {
+  static const char *const names[] = {"read index", "write index", "a message of size 0", "a message of size 20", "command index", "no end of messages"};
+  for (which = 0; which < 6; which++) for (unsigned at_vote = 0; at_vote < 2; at_vote++) {
+    if (which >= 4 && at_vote == (which == 4)) continue;       // the mock GMU reads the one; the other only shows while a vote waits
+    good(); on_vote = at_vote ? spoil_at : NULL; run(names[which], gpu_test_thread, 20000, ev_spoil);
+    CHECK(nsent == 3 && !lost_lines && gt_state == GT_DEAD && put(T(9, 2)) == EIO);
+  }
+}
 static void deadline(void) {
   for (unsigned split = 0; split < 2; split++) for (unsigned k = 0; k < 3; k++) {
     good(); reply_with = k == 0 ? LOST : k == 1 ? JUNK_SLOW : JUNK_FAST; reply_at = 1 + split; the_write = GT_QUIET | (split ? GT_SPLIT : 0) | T(3, 1); run("the lock's time", gpu_test_thread, 30000, ev_write);
@@ -517,7 +542,7 @@ int main(int argc, char **argv) {
     {"1-bad-answers", bad_answers}, {"1-late-error", late_error}, {"1-slow-ack", slow_ack}, {"2-battery-old", battery_old}, {"2-battery-gone", battery_gone},
     {"3-first-vote", first_vote}, {"3-step-down", step_down}, {"3-slept", slept}, {"4-low-cap", low_cap}, {"4-low-cap-auto", low_cap_auto}, {"4-low-cap-dropped", low_cap_dropped},
     {"5-in-the-gap", in_the_gap}, {"5-lease-in-the-gap", lease_in_the_gap}, {"5-between-halves", between_halves}, {"5-between-halves-zero", between_halves_zero},
-    {"6-ddr5", ddr5}, {"6-split-between", split_between}, {"6-split-refused", split_refused}, {"9-faults", faults},
+    {"6-ddr5", ddr5}, {"6-split-between", split_between}, {"6-split-refused", split_refused}, {"9-faults", faults}, {"9-queue", queue},
     {"s1-deadline", deadline}, {"s2-ddr4", ddr4}, {"s3-counters", counters},
   };
   unsigned bad = 0;

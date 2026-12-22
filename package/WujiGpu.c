@@ -1560,6 +1560,7 @@ hfi_send_until(uint32_t id, uint32_t *msg, uint32_t dwords, uint64_t until_ms)
 	uint32_t w = cq[11], r = cq[10];
 	if (w >= HFI_QUEUE_DWORDS || r >= HFI_QUEUE_DWORDS) {   /* wuji: never index cdata with a corrupt header */
 		GPU_LOG("[PUGPU]: HFI command queue header bad (r %u w %u)\n", r, w);
+		gpu_latch(GPU_BAD_GMU);
 		return false;
 	}
 	uint32_t space = (r - w - 1) & (HFI_QUEUE_DWORDS - 1);
@@ -1602,6 +1603,7 @@ hfi_send_until(uint32_t id, uint32_t *msg, uint32_t dwords, uint64_t until_ms)
 			uint32_t ri = rq[10];
 			if (ri >= HFI_QUEUE_DWORDS || rq[11] >= HFI_QUEUE_DWORDS || drained >= HFI_QUEUE_DWORDS / 4) {
 				GPU_LOG("[PUGPU]: HFI response queue bad (r %u w %u, %u drained)\n", ri, rq[11], drained);
+				gpu_latch(GPU_BAD_GMU);
 				return false;
 			}
 			if (ri == rq[11]) {
@@ -1615,7 +1617,7 @@ hfi_send_until(uint32_t id, uint32_t *msg, uint32_t dwords, uint64_t until_ms)
 			uint32_t resp[19] = {0}, hdr = rdata[ri], size = (hdr >> 8) & 0xff;
 			if (size == 0 || size > 19) {
 				printf("[PUGPU]: HFI response size %u too large (hdr %08x)\n", size, hdr);
-				return false;
+				return false;          /* it stays at the head: gpu_fault_seen latches it */
 			}
 			for (uint32_t i = 0; i < size; i++) {
 				resp[i] = rdata[ri];
@@ -4893,7 +4895,8 @@ gpu_retired(void)
 
 /*
  * Whether votes are over: gpu_bad, after a look at the SMMU, at the GMU's fault bits (KGSL GMU_AO_INT_MASK: watchdog bite, fence error,
- * AHB bus error; the CM3 fault, bit 15 in KGSL and 23 in Linux) and for an error packet nobody has read.
+ * AHB bus error; the CM3 fault, bit 15 in KGSL and 23 in Linux) and for an error packet nobody has read
+ * or a queue whose indices or next size are no such thing (hfi_send_until's rule).
  */
 static bool
 gpu_fault_seen(void)
@@ -4902,11 +4905,12 @@ gpu_fault_seen(void)
 	uint32_t *rq = hfi_q(1);
 	const uint32_t *rdata = (const uint32_t *)(gmu_bufs[3].va + 0x2000);
 	hfi_inval(rq, 48);
-	const uint32_t ao = gmu_rd(GMU_AO_HOST_INTR_STATUS), info = gmu_rd(GMU_GMU2HOST_INTR_INFO), r = rq[10];
-	bool error = false;
-	if (r != rq[11] && r < HFI_QUEUE_DWORDS) {
+	const uint32_t ao = gmu_rd(GMU_AO_HOST_INTR_STATUS), info = gmu_rd(GMU_GMU2HOST_INTR_INFO), r = rq[10], w = rq[11];
+	bool error = r >= HFI_QUEUE_DWORDS || w >= HFI_QUEUE_DWORDS;
+	if (!error && r != w) {
 		hfi_inval(rdata + r, 4);
-		error = (rdata[r] & 0xff) == HFI_F2H_MSG_ERROR;
+		const uint32_t hdr = rdata[r];
+		error = (hdr & 0xff) == HFI_F2H_MSG_ERROR || ((hdr >> 8) & 0xff) - 1 > 18;
 	}
 	if ((ao & 0x29u) || (info & 0x808000u) || error) {
 		gpu_latch(GPU_BAD_GMU);

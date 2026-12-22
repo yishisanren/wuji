@@ -2,7 +2,7 @@
 # Host test of kern.wuji_gpu_test, the DCVS thread and the governor: the code itself (the HFI transport and the fault check included), cut
 # out of WujiGpu.c, against a clock, a GMU and sensors that are variables (wuji_gputest_host.c); then the battery's time stamp, cut out of
 # WujiBattery.cpp, with the real message codec (wuji_battstamp_host.cpp). usage: package/tests/wuji_gputest_host.sh [CASE]
-# SRC=DIR tests the sources in DIR instead of this tree's: with those of ca05425, the cases of the T28 review fail.
+# SRC=DIR tests the sources in DIR instead of this tree's: with those of ca05425, the T28 cases fail; with d5e641b's, 9-queue and battstamp.
 set -euo pipefail
 T=$(cd "$(dirname "$0")" && pwd); P=${SRC:-$T/..}; O=$(mktemp -d); trap 'rm -rf "$O"' EXIT
 cut_out() { python3 -I - "$P/$1" "$2" "$3" <<'PY'
