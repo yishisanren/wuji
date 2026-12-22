@@ -3027,6 +3027,7 @@ extern void pandora_gpu_release_ref(void *ref);
  * Fills PAGES[bytes >> 12] and returns the descriptor, NULL when there is no memory. Not under the lock: it can page. */
 extern void *pandora_gpu_sys_alloc(uint64_t bytes, uint64_t *pages);
 extern void pandora_gpu_retain_ref(void *ref);
+#define GPU_SYS_CHARGE(bytes)   (((uint64_t)(bytes) + PAGE_MASK) & ~(uint64_t)PAGE_MASK)     /* whole kernel pages */
 static uint64_t gpu_sys_bytes, gpu_sys_limit;   /* taken now (gpu_lock) and at most (pandora_gpu_init) */
 
 /* Under the lock: take a buffer's GPU mapping away; false when the TLB invalidate did not finish. */
@@ -3050,7 +3051,7 @@ gpu_bo_drop(struct gpu_bo *b, bool give_back)
 		kfree_data(b->pages, (vm_size_t)(b->bytes >> 12) * sizeof(uint64_t));
 		if (give_back) {
 			pandora_gpu_release_ref(b->ref);
-			gpu_sys_bytes -= b->sys ? b->bytes : 0;
+			gpu_sys_bytes -= b->sys ? GPU_SYS_CHARGE(b->bytes) : 0;
 		}
 	} else if (give_back) {
 		gpu_pool_free(b->off, b->bytes);
@@ -3095,6 +3096,7 @@ static struct {
 	unsigned window;                /* gpu_window_of index */
 	char name[24];                  /* the opening process (patch 0189: the watch log) */
 	uint32_t allocs, imports, maps, submits, frees, fence;
+	uint32_t opens;                 /* how often this number was given out: tells a client from the next one with its number */
 } gpu_clients[GPU_MAX_CLIENTS];
 /*
  * 0219: client windows. With the GPU context's input at 36 bits (GPU_INPUT_BITS) each client gets 4 GiB from
@@ -3419,6 +3421,7 @@ pandora_gpu_open(void)
 	for (unsigned i = 0; gpu_ready && window >= 0 && i < clients && c < 0; i++) {
 		if (!gpu_clients[i].used) {
 			gpu_clients[i].used = true;
+			gpu_clients[i].opens++;
 			gpu_clients[i].reset = true;
 			gpu_clients[i].pid = pid;
 			gpu_clients[i].window = (unsigned)window;
@@ -3528,26 +3531,27 @@ pandora_gpu_bo_alloc(int client, uint64_t bytes, uint32_t align_log2, bool conti
 	int err = ENOMEM;
 	lck_mtx_lock(&gpu_lock);
 	gpu_bo_reap();
+	const uint32_t opens = gpu_clients[client].opens;
 	const unsigned i = gpu_bo_free_slot();   /* 0331 */
 	const uint64_t off = i < GPU_MAX_BOS ? gpu_pool_alloc(bytes, 1ull << align_log2) : ~0ull;
-	if (off == ~0ull && i < GPU_MAX_BOS && !contiguous && bytes <= gpu_sys_limit - gpu_sys_bytes) {
+	if (off == ~0ull && i < GPU_MAX_BOS && !contiguous && gpu_sys_bytes + GPU_SYS_CHARGE(bytes) <= gpu_sys_limit) {
 		/* The pool is full: pages of the system, given back to it when the buffer goes. The slot is taken but no one's meanwhile, as
 		 * below, and has no pages yet, so nothing may drop it. */
 		struct gpu_bo *b = &gpu_bos[i];
 		*b = (struct gpu_bo){ .used = true, .sys = true, .client = GPU_BO_PENDING, .bytes = bytes };
-		gpu_sys_bytes += bytes;
+		gpu_sys_bytes += GPU_SYS_CHARGE(bytes);
 		lck_mtx_unlock(&gpu_lock);
 		uint64_t *pages = kalloc_data((vm_size_t)(bytes >> 12) * sizeof(uint64_t), Z_WAITOK);
 		void *ref = pages ? pandora_gpu_sys_alloc(bytes, pages) : NULL;
 		lck_mtx_lock(&gpu_lock);
 		if (!ref) {
 			kfree_data(pages, (vm_size_t)(bytes >> 12) * sizeof(uint64_t));
-			gpu_sys_bytes -= bytes;
+			gpu_sys_bytes -= GPU_SYS_CHARGE(bytes);
 			b->used = false;
 		} else {
 			b->pages = pages;
 			b->ref = ref;
-			if (!gpu_clients[client].used) {     /* closed meanwhile */
+			if (!gpu_clients[client].used || gpu_clients[client].opens != opens) {     /* closed meanwhile */
 				gpu_bo_drop(b, true);
 			} else {
 				b->client = client;
@@ -3566,7 +3570,7 @@ pandora_gpu_bo_alloc(int client, uint64_t bytes, uint32_t align_log2, bool conti
 		lck_mtx_unlock(&gpu_lock);
 		gpu_pool_zero(off, bytes);
 		lck_mtx_lock(&gpu_lock);
-		if (!gpu_clients[client].used) {     /* closed meanwhile */
+		if (!gpu_clients[client].used || gpu_clients[client].opens != opens) {     /* closed meanwhile */
 			gpu_bo_drop(b, true);
 		} else {
 			b->client = client;
