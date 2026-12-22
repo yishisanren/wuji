@@ -47,6 +47,7 @@ void wuji_cam_ring_mark(unsigned b);
 bool wuji_cam_ring_written(unsigned b);
 void wuji_cam_ring_fresh(unsigned b);
 void wuji_cam_ring_queue(unsigned b);
+uint32_t wuji_cam_ring_left(void);
 void wuji_cam_ring_poll(struct wuji_cam_look *look);
 bool wuji_cam_ring_fault(void);
 void wuji_cam_ring_tell(void);

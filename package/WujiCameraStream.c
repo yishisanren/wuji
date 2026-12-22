@@ -29,7 +29,7 @@ extern kern_return_t thread_terminate(thread_t);
 
 #define SLOTS     WUJI_CAM_SLOTS
 #define FRAME_NS  33333333ull
-#define STILL_NS  120000000ull       /* nothing finished for this long: queue again */
+#define STILL_NS  120000000ull       /* nothing finished for this long: look at the queue */
 #define REARMS    3u                 /* that often in a row, then it is over */
 #define BAD_RUN   30u                /* frames with receiver errors in a row */
 #define LATENCY   2u                 /* an exposure written during frame n shows in frame n + 2 (not measured on the tablet) */
@@ -259,13 +259,17 @@ stream(void)
 				end(wuji_cam_ring_fault() ? WujiCamFault : WujiCamNoFrames);
 				continue;
 			}
-			/* The same two, in the same order: whatever the queue still holds, no other buffer is written. */
-			WUJI_LOG("wuji cam: nothing for 120 ms after frame %llu: the buffers are queued again\n", t.number);
+			/* The same two, in the same order, and only into an empty queue: it holds no more than two. */
+			const uint32_t left = wuji_cam_ring_left();
+			WUJI_LOG("wuji cam: nothing for 120 ms after frame %llu, queue %#x%s\n", t.number, left,
+			    left ? "" : ": the buffers are queued again");
 			t.rearms++;
 			t.unsure = true;
 			still = ns;
-			queue(t.queued[0]);
-			queue(t.queued[1]);
+			if (!left) {
+				queue(t.queued[0]);
+				queue(t.queued[1]);
+			}
 		}
 		if (look.start && prompt && !t.unsure) {        /* else the frame may be nearly over, or not the one we think */
 			expose();
@@ -290,7 +294,7 @@ stream_thread(void *memory, __unused wait_result_t w)
 		__atomic_store_n(&t.shared->streaming, 1, __ATOMIC_RELEASE);
 		thread_wakeup(&s);
 		lck_mtx_unlock(&stream_lock);
-		WUJI_LOG("wuji cam: STREAM RUNS\n");
+		WUJI_LOG("wuji cam: STREAM RUNS, queue %#x\n", wuji_cam_ring_left());
 		stream();
 	}
 	end(WujiCamNoStart);                            /* unless there was a reason before */

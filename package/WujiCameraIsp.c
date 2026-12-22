@@ -1060,6 +1060,13 @@ wuji_cam_ring_queue(unsigned b)
 	queue_address(b);
 }
 
+/* What the write master itself says of its queue: 0 is empty. */
+uint32_t
+wuji_cam_ring_left(void)
+{
+	return rd(Tfe, WM_STATUS + 8);
+}
+
 void
 wuji_cam_ring_poll(struct wuji_cam_look *look)
 {
