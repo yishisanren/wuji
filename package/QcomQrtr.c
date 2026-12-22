@@ -18,11 +18,10 @@ void qcom_qrtr_init(QcomQrtr *q, uint32_t local_node, QcomQrtrSend send, void *s
     q->send_context = send_context;
 }
 
-static int emit(QcomQrtr *q, uint32_t type, uint32_t from_port, uint32_t node, uint32_t port, const uint8_t *data, uint32_t length)
+/* packet: room for the header, then length bytes of data and up to 3 more for the padding. */
+static int finish(QcomQrtr *q, uint32_t type, uint32_t from_port, uint32_t node, uint32_t port, uint8_t *packet, uint32_t length)
 {
-    uint8_t packet[MAX_PACKET];
     const uint32_t padded = (length + 3) & ~3u;
-    if (QCOM_QRTR_HEADER + padded > sizeof packet) return -1;
     put32(packet, 1);
     put32(packet + 4, type);
     put32(packet + 8, q->local_node);
@@ -31,10 +30,18 @@ static int emit(QcomQrtr *q, uint32_t type, uint32_t from_port, uint32_t node, u
     put32(packet + 20, length);
     put32(packet + 24, node);
     put32(packet + 28, port);
-    for (uint32_t i = 0; i < padded; ++i) packet[QCOM_QRTR_HEADER + i] = i < length ? data[i] : 0;
+    for (uint32_t i = length; i < padded; ++i) packet[QCOM_QRTR_HEADER + i] = 0;
     if (q->send(q->send_context, packet, QCOM_QRTR_HEADER + padded)) {q->tx_refused++; return -1;}
     q->tx_packets++;
     return 0;
+}
+
+static int emit(QcomQrtr *q, uint32_t type, uint32_t from_port, uint32_t node, uint32_t port, const uint8_t *data, uint32_t length)
+{
+    uint8_t packet[MAX_PACKET];
+    if (length > sizeof packet - QCOM_QRTR_HEADER) return -1;
+    for (uint32_t i = 0; i < length; ++i) packet[QCOM_QRTR_HEADER + i] = data[i];
+    return finish(q, type, from_port, node, port, packet, length);
 }
 
 static int control(QcomQrtr *q, uint32_t command, uint32_t node, uint32_t port, const uint32_t words[4])
@@ -107,6 +114,7 @@ int qcom_qrtr_receive(QcomQrtr *q, const uint8_t *packet, uint32_t length)
         unsigned i = 0;
         while (i < q->local_count && q->local[i].port != dst_port) ++i;
         if (i < q->local_count) q->local[i].receive(q->local[i].context, q, dst_port, src_node, src_port, data, size);
+        else if (q->other) q->other(q->send_context, q, dst_port, src_node, src_port, data, size);
         else q->rx_unrouted++;
         if (confirm) {  /* the sender waits for this before it sends more to the port */
             uint8_t pkt[CTRL_BYTES] = {0};
@@ -150,6 +158,11 @@ int qcom_qrtr_receive(QcomQrtr *q, const uint8_t *packet, uint32_t length)
 int qcom_qrtr_send_data(QcomQrtr *q, uint32_t from_port, uint32_t node, uint32_t port, const uint8_t *data, uint32_t length)
 {
     return emit(q, QCOM_QRTR_DATA, from_port, node, port, data, length);
+}
+
+int qcom_qrtr_send_packet(QcomQrtr *q, uint32_t from_port, uint32_t node, uint32_t port, uint8_t *packet, uint32_t length)
+{
+    return finish(q, QCOM_QRTR_DATA, from_port, node, port, packet, length);
 }
 
 /* ---- QMI ---- */

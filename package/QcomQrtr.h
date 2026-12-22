@@ -38,6 +38,7 @@ struct QcomQrtr {
     QcomQrtrSend send;
     void *send_context;
     QcomQrtrControl control;           /* optional, set after init; called with send_context */
+    QcomQrtrReceive other;             /* optional, as control: data for a port that is no service of ours (a client's, a transfer's) */
     struct {uint32_t service, instance, port; QcomQrtrReceive receive; void *context;} local[QCOM_QRTR_MAX_LOCAL];
     uint32_t local_count;
     struct {uint32_t service, instance, node, port;} remote[QCOM_QRTR_MAX_REMOTE];
@@ -56,6 +57,8 @@ void qcom_qrtr_start(QcomQrtr *q);
 int qcom_qrtr_receive(QcomQrtr *q, const uint8_t *packet, uint32_t length);
 /* A data packet from our port to the remote's node:port. capacity bounds the packet built on the stack. Returns 0 when queued. */
 int qcom_qrtr_send_data(QcomQrtr *q, uint32_t from_port, uint32_t node, uint32_t port, const uint8_t *data, uint32_t length);
+/* The same for data of any length, built in place: packet has QCOM_QRTR_HEADER bytes of room, the data, and 3 bytes for the padding. */
+int qcom_qrtr_send_packet(QcomQrtr *q, uint32_t from_port, uint32_t node, uint32_t port, uint8_t *packet, uint32_t length);
 /* The answer to a NEW_LOOKUP from node:port: those of our services that match (0: any), then the empty one that ends the listing. */
 void qcom_qrtr_answer_lookup(QcomQrtr *q, uint32_t node, uint32_t port, uint32_t service, uint32_t instance);
 /* Index of a remote service in the list, -1 when not announced. */
