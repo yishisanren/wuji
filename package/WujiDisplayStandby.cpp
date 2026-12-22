@@ -134,8 +134,6 @@ namespace {
 
 constexpr uint32_t kModeMax = SHENG_DISP_MODE_SOFT;   // modes 0..2 on wuji
 constexpr uint32_t kMaxLevel = 0xfff;
-// Pause after a "next:" line before the access it names: longer than the console's flush to disk (about once a second).
-constexpr unsigned kNextMs = 1200;
 // The worker re-plans at least this often while idle (every wait is bounded); the present path waits for a wake this long at most
 // (sheng: 1500 ms); a system sleep waits for the standby this long at most (sheng: 500 ms).
 constexpr unsigned kIdleMs = 2000, kWaitAwakeMs = 1500, kQuiesceMs = 500;
@@ -164,7 +162,6 @@ struct StandbyState {
     bool inSystemSleep;
     bool active;
     bool workerStarted;
-    bool firstDcsSent;
     uint64_t offRequestedAt;
     uint32_t workEvent;
     uint32_t awakeEvent;
@@ -224,11 +221,6 @@ bool dcs(StandbyState *st, uint8_t b0, uint8_t b1, uint8_t b2, unsigned length, 
         words[0] = 1u << 31 | 1u << 30 | 0x39u << 16 | length;
         words[1] = (length == 2 ? 0xffff0000u : 0xff000000u | (uint32_t)b2 << 16) | (uint32_t)b1 << 8 | b0;
         bytes = 8;
-    }
-    if (!st->firstDcsSent) {   // the first panel command of this boot (the backlight has only sent 0x51 so far)
-        st->firstDcsSent = true;
-        WUJI_LOG("wuji disp standby: next: first panel DCS command (%02x) through DSI0's command FIFO\n", b0);
-        IOSleep(kNextMs);
     }
     const int sent = wuji_backlight_fifo_send(words, 2, bytes, lowPower);
     if (sent > 0) {
