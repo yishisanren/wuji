@@ -45,6 +45,7 @@
 // zeros, DOWN, then the graph stops) and the b6 safety rules; without wuji-f 0x400 or 0x1000000 (or with the battery under 30 %, a
 // latched amplifier fault, three DSP stalls, or after wuji_audio_quiesce) the same ladder runs "dry": the same timing, the amplifiers
 // never called. b10: 0x1000000 (WUJI_F_AUDIO_SPEAKERS) is the service with the speakers and no boot tone (loadForService).
+// The microphones (WujiMic.c) run on this thread too, a step at a time and never waiting, only with the boot-arg wuji-mic=1 (g->mic).
 #include <IOKit/IOLib.h>
 #include "WujiLog.h"
 #include <IOKit/IOMemoryDescriptor.h>
@@ -65,6 +66,7 @@ extern "C" {
 #include "WujiAudioReach.h"
 #include "WujiSensors.h"
 #include "WujiSns.h"
+#include "WujiMic.h"
 #include "ShengAudioAbi.h"
 }
 #include "AppsSmmuLock.h"
@@ -204,6 +206,8 @@ struct State {
     uint8_t *storage;
     bool glinkStarted, agreedNoted, startedByUs, handedOver;
     bool sns, sending;   // sns: wuji-f 0x40, the sensors' two channels on this link (WujiSns.c); false changes nothing below
+    bool mic, commanding;   // mic: wuji-mic=1 (WujiMic.c); false changes nothing below. commanding: command() waits for the speaker
+    volatile uint32_t micGen;   // how many times the plug-in asked for the input
     uint64_t glinkAt, threadAt;
     uint32_t flags;
     // Answers (sheng's ring, parsed on arrival: the receive callback runs on this thread inside qcom_glink_poll).
@@ -415,7 +419,16 @@ void service() {serviceSmp2p(); serviceGlink();}
 void serviceSns() {
     if (g->sns && !g->sending) wuji_sns_service(&g->glink, (g->slave & kFatal) || g->glink.broken);
 }
-uint32_t idleMs() {return g->sns ? wuji_sns_idle_ms() : 250;}
+// The microphone's next step, in the same places; no command of its own while the speaker starts, stops or waits for one.
+void serviceMic() {
+    if (g->mic && g->serving && !g->sending)
+        wuji_mic_turn((__atomic_load_n(&g->want, __ATOMIC_ACQUIRE) & ShengAudioInputRunning) != 0, __atomic_load_n(&g->micGen, __ATOMIC_ACQUIRE),
+                      g->warm || g->commanding, (g->slave & kFatal) || g->glink.broken);
+}
+uint32_t idleMs() {
+    const uint32_t ms = g->sns ? wuji_sns_idle_ms() : 250;
+    return g->mic ? wuji_mic_idle_ms(ms) : ms;
+}
 
 // Runs the link until done() holds or ms pass, looking every step ms (or at once when the doorbell hook rings).
 template <typename F> bool waitUntil(uint32_t ms, uint32_t step, F done) {
@@ -425,6 +438,7 @@ template <typename F> bool waitUntil(uint32_t ms, uint32_t step, F done) {
         if (done()) return true;
         if (nowMs() >= end) return false;
         serviceSns();
+        serviceMic();
         (void)waitEvents(step);
     }
 }
@@ -433,6 +447,7 @@ template <typename F> bool waitUntil(uint32_t ms, uint32_t step, F done) {
 void receive(void *, QcomGlinkChannel *, const uint8_t *data, uint32_t length) {
     WarAnswer a;
     if (wuji_ar_parse(data, length, &a) == WarBad) return;
+    if (g->mic && wuji_mic_answer(&a)) return;   // before the ring: whoever waits on it (command, play, pump, serve) sees only the speaker's
     native_audio_stats[2] = native_audio_stats[2] + 1;
     native_audio_stats[12] = (int32_t)a.opcode;
     if (g->ringCount == kRing) {g->dropped++; return;}
@@ -478,6 +493,7 @@ bool send(const uint8_t *packet, uint32_t length, uint32_t ms = 2000) {
 void handleWriteDone(const WarAnswer &a);
 // sheng command(): sends and waits for the command's basic result (the map: its handle; PRM: its done), buffer answers on the side.
 bool command(uint32_t length, const uint8_t *packet, uint32_t opcode) {
+    struct Commanding {Commanding() {g->commanding = true;} ~Commanding() {g->commanding = false;}} commanding;
     if (!send(packet, length)) return false;
     const uint64_t end = nowMs() + 2000;
     WarAnswer a;
@@ -1188,7 +1204,7 @@ bool startOutput() {
 
 // sheng serve(0): want re-read every turn; a start once the plug-in asks (again after a failed or aborted run only on a new request),
 // the stop kKeepMs after the plug-in's (the path stays up and plays zeros meanwhile: a power-up would cut the next sound); input
-// requests are taken but nothing captures (no microphone path: the plug-in's input reads silence). Running: 20 ms pumps (2 ms link
+// requests are serviceMic's (without wuji-mic=1 nothing captures: the plug-in's input reads silence). Running: 20 ms pumps (2 ms link
 // polls, the checks every 50 ms); idle: the link every 250 ms (idleMs: more often with the sensors on), or at once on a request
 // (gPending bit 2).
 void serve() {
@@ -1211,6 +1227,7 @@ void serve() {
             (void)waitEvents(idleMs());
             service();
             serviceSns();
+            serviceMic();
             WarAnswer a;
             while (pop(a)) {}
         }
@@ -1268,6 +1285,10 @@ void serviceUp() {
     if (!__atomic_load_n(&g->published, __ATOMIC_ACQUIRE) && (g->publishTried || !publishEarly())) {
         WUJI_LOG("audio: service not published\n");
         return;
+    }
+    if (g->mic) {
+        const WujiMicLink link = {g->buffer.va, g->dspAddr, g->handle, static_cast<int16_t *>(g->inRing->getBytesNoCopy()), g->ctl};
+        wuji_mic_attach(&link);
     }
     __atomic_store_n(&g->serving, 1u, __ATOMIC_RELEASE);
     __atomic_or_fetch(&g->ctl->state, ShengAudioOutputReady, __ATOMIC_ACQ_REL);
@@ -1404,6 +1425,7 @@ State *makeState(uint32_t flags) {
     s->bits = (flags & WUJI_F_AUDIO_32) ? 32 : 16;
     s->failedGen = ~0u;
     s->masterEntry = -1;
+    s->mic = wuji_mic_init() != 0;
     g = s;
     return s;
 }
@@ -1422,6 +1444,14 @@ extern "C" void wuji_audio_wake(void) {
     __atomic_fetch_or(&gPending, 4u, __ATOMIC_RELEASE);
     thread_wakeup((event_t)&gPending);
 }
+
+// For WujiMic.c, on the audio thread only.
+extern "C" int wuji_audio_try_send(const uint8_t *packet, uint32_t length) {
+    if (!length || !g->channel->up) return -1;
+    const int rc = qcom_glink_send(&g->glink, g->channel, packet, length);
+    return rc == QcomGlinkOk ? 1 : rc == QcomGlinkAgain ? 0 : -1;
+}
+extern "C" uint64_t wuji_audio_frames(void) {return framesNow();}
 
 // LegacyDisplayProbe.cpp's feature thread, ~52 s (before launchd runs, so before audiomxd loads the plug-in at ~64 s): ShengAudio
 // published early (publishEarly). No hardware: allocations, the class registration, the service on the platform. Nothing unless wuji-f
@@ -1479,7 +1509,13 @@ extern "C" int sheng_audio_request(uint32_t selector) {
         __atomic_or_fetch(&g->want, ShengAudioOutputRunning, __ATOMIC_ACQ_REL);
         break;
     case ShengAudioStopOutput: __atomic_and_fetch(&g->want, ~(uint32_t)ShengAudioOutputRunning, __ATOMIC_ACQ_REL); break;
-    case ShengAudioStartInput: __atomic_or_fetch(&g->want, ShengAudioInputRunning, __ATOMIC_ACQ_REL); break;
+    case ShengAudioStartInput:
+        if (g->mic) {
+            (void)wuji_mic_prepare();   // in the caller's thread; a failure keeps the microphone off, the input then reads silence
+            __atomic_fetch_add(&g->micGen, 1u, __ATOMIC_ACQ_REL);
+        }
+        __atomic_or_fetch(&g->want, ShengAudioInputRunning, __ATOMIC_ACQ_REL);
+        break;
     case ShengAudioStopInput: __atomic_and_fetch(&g->want, ~(uint32_t)ShengAudioInputRunning, __ATOMIC_ACQ_REL); break;
     default: return -1;
     }

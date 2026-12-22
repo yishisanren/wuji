@@ -5,6 +5,7 @@
 #include <CoreAudio/AudioServerPlugIn.h>
 #include <TargetConditionals.h>
 #include <CoreFoundation/CoreFoundation.h>
+#include <dispatch/dispatch.h>
 #include <dlfcn.h>
 #if __has_feature(ptrauth_calls)
 #include <ptrauth.h>
@@ -41,6 +42,13 @@ static io_connect_t gConnect;
 static ShengAudioControl *gControl;
 static int16_t *gOut, *gIn;
 static UInt32 gIoUsers;
+// The input runs only while an app reads it: ReadInput (a real-time thread) leaves the host time here and nothing more, and checkInput
+// turns the service's input on, and off again kInputIdle after the last read or with the last user's StopIO. gInputOn and the timer's
+// suspension are gLock's.
+static _Atomic uint64_t gLastRead;
+static int gInputOn;
+static dispatch_source_t gInputCheck;
+static const Float64 kInputIdle = 2.0;   // seconds
 static Float32 gVolume = 1.0f;   // the volume control's scalar (slider position)
 static Float64 gHostTicksPerFrame;
 static void setHostClock(void);
@@ -121,6 +129,8 @@ static AudioStreamBasicDescription format(UInt32 channels) {
 }
 #define REPLY(type, value) do { if (inDataSize < sizeof(type)) return kAudioHardwareBadPropertySizeError; *(type *)outData = (value); *outDataSize = sizeof(type); return 0; } while (0)
 #define REPLY_STR(text) REPLY(CFStringRef, CFSTR(text))
+// The input's own delay (asked for with the input scope): the period being filled, and 40 ms in which the service has it ready.
+static const UInt32 kInLatency = SHENG_AUDIO_PERIOD_FRAMES, kInSafety = 4 * SHENG_AUDIO_PERIOD_FRAMES;
 static UInt32 latencyFrames(void) {return gControl ? gControl->lead_frames : 2 * SHENG_AUDIO_PERIOD_FRAMES;}
 
 // ---- IUnknown --------------------------------------------------------------------------------------------------------------------
@@ -326,10 +336,11 @@ static OSStatus propertyData(AudioObjectID o, const AudioObjectPropertyAddress *
         case kAudioDevicePropertyDeviceIsRunning: REPLY(UInt32, gIoUsers > 0);
         case kAudioDevicePropertyDeviceCanBeDefaultDevice: REPLY(UInt32, 1);
         case kAudioDevicePropertyDeviceCanBeDefaultSystemDevice: REPLY(UInt32, 1);
-        case kAudioDevicePropertyLatency: REPLY(UInt32, latencyFrames());
+        case kAudioDevicePropertyLatency: REPLY(UInt32, a->mScope == kAudioObjectPropertyScopeInput ? kInLatency : latencyFrames());
         // The service takes a period lead_frames before it plays (its own queue and the DSP's); the service measures and publishes it, so
         // the audio server writes each frame at least that early.
-        case kAudioDevicePropertySafetyOffset: REPLY(UInt32, latencyFrames() + 2 * SHENG_AUDIO_PERIOD_FRAMES);
+        case kAudioDevicePropertySafetyOffset: REPLY(UInt32, a->mScope == kAudioObjectPropertyScopeInput ? kInSafety :
+                                                       latencyFrames() + 2 * SHENG_AUDIO_PERIOD_FRAMES);
         case kAudioDevicePropertyNominalSampleRate: REPLY(Float64, kRate);
         case kAudioDevicePropertyAvailableNominalSampleRates: REPLY(AudioValueRange, ((AudioValueRange){kRate, kRate}));
         case kAudioDevicePropertyIsHidden: REPLY(UInt32, 0);
@@ -562,6 +573,17 @@ __attribute__((constructor)) static void watchAudioServer(void) {_dyld_register_
 #endif
 
 // ---- IO ----------------------------------------------------------------------------------------------------------------------------
+static void checkInput(void *context) {
+    (void)context;
+    pthread_mutex_lock(&gLock);
+    const uint64_t last = atomic_load_explicit(&gLastRead, memory_order_relaxed), now = mach_absolute_time();
+    const int reads = gIoUsers && last && (Float64)(int64_t)(now - last) < kInputIdle * kRate * gHostTicksPerFrame;
+    if (reads != gInputOn) {
+        gInputOn = reads;
+        call(reads ? ShengAudioStartInput : ShengAudioStopInput);
+    }
+    pthread_mutex_unlock(&gLock);
+}
 static OSStatus StartIO(AudioServerPlugInDriverRef d, AudioObjectID o, UInt32 client) {
     (void)d; (void)client;
     if (o != kDevice) return kAudioHardwareBadObjectError;
@@ -574,7 +596,12 @@ static OSStatus StartIO(AudioServerPlugInDriverRef d, AudioObjectID o, UInt32 cl
             setHostClock();   // again: the shared page may have been read back from disk since
             if (call(ShengAudioStartOutput) != KERN_SUCCESS) r = kAudioHardwareNotRunningError;
             else {
-                call(ShengAudioStartInput);
+                atomic_store_explicit(&gLastRead, 0, memory_order_relaxed);
+                if (!gInputCheck && (gInputCheck = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, NULL))) {
+                    dispatch_source_set_event_handler_f(gInputCheck, checkInput);
+                    dispatch_source_set_timer(gInputCheck, DISPATCH_TIME_NOW, 50 * NSEC_PER_MSEC, 10 * NSEC_PER_MSEC);
+                }
+                if (gInputCheck) dispatch_resume(gInputCheck);   // made suspended; suspended again by the last StopIO
                 const uint64_t host = mach_absolute_time(), anchor = gControl->out_anchor_host;
                 gZeroOrigin = host > anchor ? (uint64_t)((Float64)(host - anchor) / gHostTicksPerFrame) : 0;
                 gZeroSeed++;
@@ -589,7 +616,12 @@ static OSStatus StopIO(AudioServerPlugInDriverRef d, AudioObjectID o, UInt32 cli
     (void)d; (void)client;
     if (o != kDevice) return kAudioHardwareBadObjectError;
     pthread_mutex_lock(&gLock);
-    if (gIoUsers && --gIoUsers == 0) {call(ShengAudioStopOutput); call(ShengAudioStopInput);}
+    if (gIoUsers && --gIoUsers == 0) {
+        call(ShengAudioStopOutput);
+        call(ShengAudioStopInput);
+        gInputOn = 0;   // a check that waits for gLock now finds no user and does nothing
+        if (gInputCheck) dispatch_suspend(gInputCheck);
+    }
     pthread_mutex_unlock(&gLock);
     return 0;
 }
@@ -690,6 +722,7 @@ static OSStatus DoIOOperation(AudioServerPlugInDriverRef d, AudioObjectID o, Aud
         if (t > gControl->out_written) gControl->out_written = t;
         gControl->out_written_host = host;
     } else if (op == kAudioServerPlugInIOOperationReadInput && stream == kInStream) {
+        atomic_store_explicit(&gLastRead, host, memory_order_relaxed);
         // Frames the service has not captured yet read as silence, not as what the ring held one turn earlier; such reads are counted.
         const int32_t behind = (int32_t)(nowFrames - (int64_t)info->mInputTime.mSampleTime);
         if (!diag->behind_max || behind < diag->behind_min) diag->behind_min = behind;
