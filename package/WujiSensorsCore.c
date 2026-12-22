@@ -309,7 +309,8 @@ uint8_t wsn_orientation_update(WsnOrientState *state, int32_t x, int32_t y, int3
     if (m2 < (int64_t)(kG * 6 / 10) * (kG * 6 / 10) || m2 > (int64_t)kLimit * kLimit) {state->count = 0; return 0;}
     uint8_t candidate;
     if (zz * 4 > m2 * 3) {
-        candidate = z > 0 ? WSN_ORIENT_FACE_UP : WSN_ORIENT_FACE_DOWN;   /* within 30 degrees of flat */
+        state->count = 0;   /* within 30 degrees of flat: a tablet laid on the table keeps the picture it had */
+        return 0;
     } else if (xx * 16 > yy * 25) {
         candidate = x > 0 ? WSN_ORIENT_LANDSCAPE_LEFT : WSN_ORIENT_LANDSCAPE_RIGHT;   /* right edge up: home side right */
     } else if (yy * 16 > xx * 25) {
@@ -324,4 +325,19 @@ uint8_t wsn_orientation_update(WsnOrientState *state, int32_t x, int32_t y, int3
     state->current = candidate;
     state->count = 0;
     return candidate;
+}
+
+int32_t wsn_orientation_degrees(uint32_t orientation)
+{
+    if (orientation == WSN_ORIENT_PORTRAIT) return 0;
+    if (orientation == WSN_ORIENT_LANDSCAPE_LEFT) return 90;
+    if (orientation == WSN_ORIENT_PORTRAIT_UPSIDE_DOWN) return 180;
+    if (orientation == WSN_ORIENT_LANDSCAPE_RIGHT) return 270;
+    return -1;
+}
+
+int wsn_stream_stale(WsnFresh *f, uint32_t samples, uint64_t now_ms, uint32_t limit_ms)
+{
+    if (samples != f->samples || !f->at) {f->samples = samples; f->at = now_ms; return 0;}
+    return now_ms - f->at >= limit_ms;
 }

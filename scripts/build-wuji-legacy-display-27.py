@@ -681,10 +681,6 @@ compile_c(ROOT / 'kits/wuji/WujiAudioReach.c', OUT / 'WujiAudioReach.o')
 input_objects.append(OUT / 'WujiAudioReach.o')
 compile_cpp(ROOT / 'kits/wuji/WujiAudio.cpp', OUT / 'WujiAudio.o')
 input_objects.append(OUT / 'WujiAudio.o')
-# wuji sensors (kits/wuji/WujiSensors*.c, wuji-f 0x40): SEE client over the ADSP IPC router (needs the ADSP; a status line until then).
-compile_c(ROOT / 'kits/wuji/WujiSensorsCore.c', OUT / 'WujiSensorsCore.o')
-compile_c(ROOT / 'kits/wuji/WujiSensors.c', OUT / 'WujiSensors.o')
-input_objects += [OUT / 'WujiSensorsCore.o', OUT / 'WujiSensors.o']
 # Read-only census for the home indicator / Dock folder crash (kits/wuji/WujiUiProbe.c, wuji-f 0x8000).
 compile_c(ROOT / 'kits/wuji/WujiUiProbe.c', OUT / 'WujiUiProbe.o', 'bsd/DEVELOPMENT/wuji_ufs.o.json')
 input_objects.append(OUT / 'WujiUiProbe.o')
@@ -724,6 +720,14 @@ def data_const_strings(obj):
     Path(obj).write_bytes(b)
 
 
+# wuji sensors (kits/wuji/WujiSensors*.c, WujiSns*.c, QcomQrtr.c, wuji-f 0x40): the ADSP's IPC router and FastRPC file service on
+# WujiAudio.cpp's GLINK, and the SEE client on them. No jump tables, and every literal in __DATA_CONST: __TEXT is full.
+for stem, recipe in (('WujiSensorsCore', 'osfmk/DEVELOPMENT/startup.o.json'), ('WujiSensors', 'osfmk/DEVELOPMENT/startup.o.json'),
+                     ('WujiSnsCore', 'osfmk/DEVELOPMENT/startup.o.json'), ('QcomQrtr', 'osfmk/DEVELOPMENT/startup.o.json'),
+                     ('WujiSns', 'bsd/DEVELOPMENT/wuji_ufs.o.json')):
+    compile_c(ROOT / f'kits/wuji/{stem}.c', OUT / f'{stem}.o', recipe, ['-fno-jump-tables'])
+    data_const_strings(OUT / f'{stem}.o')
+    input_objects.append(OUT / f'{stem}.o')
 qbt_flags = ['-I', str(bt_src / 'include'), '-I', str(bt_src / 'src'), '-I', str(bt_src / 'shim'), '-I', str(bt_src / 'out/linux'),
              '-Wno-sign-compare', '-Wno-unused-parameter', '-Wno-shadow']
 # The front end the OS's bluetoothd uses, as sheng's build-qca-bluetooth.py selects it: src/qbt_transport.c on iPadOS (UART.SK kernel
@@ -1012,6 +1016,8 @@ sources = [
     keystore_source,
     ROOT / 'drivers/AppleKeyStoreState/NativeKeyStoreEvents.cpp',
     aes_source, ROOT / 'drivers/SoftwareAES/OriginalAESABI.h', aes_probe, aes_fixture,
+    *(ROOT / f'kits/wuji/{name}' for name in ('WujiSns.c', 'WujiSns.h', 'WujiSnsCore.c', 'WujiSnsCore.h', 'QcomQrtr.c', 'QcomQrtr.h',
+                                              'WujiSensors.c', 'WujiSensors.h', 'WujiSensorsCore.c', 'WujiSensorsCore.h')),
     hid_probe, ROOT / 'kits/wuji/ButtonProbe.cpp', ROOT / 'kits/wuji/TouchProbe.cpp', ROOT / 'kits/wuji/WujiTouchCore.c', ROOT / 'kits/wuji/WujiBacklight.cpp',
     ROOT / 'kits/wuji/WujiDisplayStandby.cpp', Path(__file__).resolve().with_name(f'hid-device-{BUILD}.json'),
     ROOT / 'kits/wuji/WujiWifi.c', ROOT / 'kits/wuji/WujiWifiProbe.cpp', ROOT / 'kits/wuji/WifiNet.cpp', ROOT / 'scripts/build-ath12k-wifi.py',

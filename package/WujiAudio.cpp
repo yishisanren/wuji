@@ -63,6 +63,8 @@ extern "C" {
 #include "QcomSmp2p.h"
 #include "WujiAudio.h"
 #include "WujiAudioReach.h"
+#include "WujiSensors.h"
+#include "WujiSns.h"
 #include "ShengAudioAbi.h"
 }
 #include "AppsSmmuLock.h"
@@ -201,6 +203,7 @@ struct State {
     QcomGlinkChannel *channel;
     uint8_t *storage;
     bool glinkStarted, agreedNoted, startedByUs, handedOver;
+    bool sns, sending;   // sns: wuji-f 0x40, the sensors' two channels on this link (WujiSns.c); false changes nothing below
     uint64_t glinkAt, threadAt;
     uint32_t flags;
     // Answers (sheng's ring, parsed on arrival: the receive callback runs on this thread inside qcom_glink_poll).
@@ -408,6 +411,11 @@ void serviceGlink() {
 }
 
 void service() {serviceSmp2p(); serviceGlink();}
+// The sensor thread's messages out, after the sound's own: never in the middle of one of its sends.
+void serviceSns() {
+    if (g->sns && !g->sending) wuji_sns_service(&g->glink, (g->slave & kFatal) || g->glink.broken);
+}
+uint32_t idleMs() {return g->sns ? wuji_sns_idle_ms() : 250;}
 
 // Runs the link until done() holds or ms pass, looking every step ms (or at once when the doorbell hook rings).
 template <typename F> bool waitUntil(uint32_t ms, uint32_t step, F done) {
@@ -416,6 +424,7 @@ template <typename F> bool waitUntil(uint32_t ms, uint32_t step, F done) {
         service();
         if (done()) return true;
         if (nowMs() >= end) return false;
+        serviceSns();
         (void)waitEvents(step);
     }
 }
@@ -448,6 +457,7 @@ bool nextAnswer(WarAnswer &a, uint32_t ms, uint32_t step) {
 bool send(const uint8_t *packet, uint32_t length, uint32_t ms = 2000) {
     if (!length || !g->channel) return false;
     int rc = QcomGlinkAgain;
+    g->sending = true;
     const bool sent = waitUntil(ms, 1, [&] {
         if (!g->channel->up) return false;
         rc = qcom_glink_send(&g->glink, g->channel, packet, length);
@@ -455,6 +465,7 @@ bool send(const uint8_t *packet, uint32_t length, uint32_t ms = 2000) {
         else if (rc == QcomGlinkAgain) native_adsp_audio[1] = native_adsp_audio[1] + 1;
         return rc != QcomGlinkAgain;
     });
+    g->sending = false;
     if (!sent || rc != QcomGlinkOk) {
         native_adsp_audio[2] = native_adsp_audio[2] + 1;
         native_adsp_audio[7] = (int32_t)length;
@@ -568,6 +579,7 @@ bool startGlink() {
     const QcomGlinkClient client = {channelState, receive};   // copied into the channel (WujiSoccp.cpp applyClients' glue)
     g->channel = g->storage ? qcom_glink_channel(&g->glink, kChannelName, kIntentSize, kIntentCount, g->storage, &client, nullptr, 0) : nullptr;
     if (!g->channel) {fail(StGlink, -12); return false;}
+    if (g->flags & WUJI_F_SENSORS) g->sns = wuji_sns_channels(&g->glink) == 0;   // before the first poll; a failure costs only the sensors
     g->glinkAt = mach_absolute_time();
     g->glinkStarted = true;
     stage(StGlink);
@@ -1177,8 +1189,10 @@ bool startOutput() {
 // sheng serve(0): want re-read every turn; a start once the plug-in asks (again after a failed or aborted run only on a new request),
 // the stop kKeepMs after the plug-in's (the path stays up and plays zeros meanwhile: a power-up would cut the next sound); input
 // requests are taken but nothing captures (no microphone path: the plug-in's input reads silence). Running: 20 ms pumps (2 ms link
-// polls, the checks every 50 ms); idle: the link every 250 ms, or at once on a request (gPending bit 2).
+// polls, the checks every 50 ms); idle: the link every 250 ms (idleMs: more often with the sensors on), or at once on a request
+// (gPending bit 2).
 void serve() {
+    if (g->sns) wuji_sns_serving();
     for (;;) {
         const uint32_t want = __atomic_load_n(&g->want, __ATOMIC_ACQUIRE);
         if (want & ShengAudioOutputRunning) {
@@ -1194,8 +1208,9 @@ void serve() {
         if (g->running) {
             if (!pump(20, kInFlight)) abortOutput();
         } else {
-            (void)waitEvents(250);
+            (void)waitEvents(idleMs());
             service();
+            serviceSns();
             WarAnswer a;
             while (pop(a)) {}
         }
@@ -1360,9 +1375,11 @@ void bringUp() {
     // Without the service the link is kept alive (the DSP's messages read, SMP2P answered): every 250 ms, or at once when WujiSoccp.cpp
     // forwards one of the DSP's doorbells.
     __atomic_store_n(&g->dead, 1u, __ATOMIC_RELEASE);
+    if (g->sns) wuji_sns_serving();
     for (;;) {
-        (void)waitEvents(250);
+        (void)waitEvents(idleMs());
         service();
+        serviceSns();
         WarAnswer a;
         while (pop(a)) {}
     }
@@ -1396,6 +1413,12 @@ extern "C" void wuji_audio_ipcc_doorbell(uint32_t id) {
     if (!g || (id >> 16) != kClient) return;   // review: nothing at all while wuji-f 0x4 is clear
     native_adsp_stats[2] = native_adsp_stats[2] + 1;
     __atomic_fetch_or(&gPending, 1u, __ATOMIC_RELEASE);
+    thread_wakeup((event_t)&gPending);
+}
+
+// The sensor thread (WujiSns.c, wuji-f 0x40) has a message to send: gPending bit 4.
+extern "C" void wuji_audio_wake(void) {
+    __atomic_fetch_or(&gPending, 4u, __ATOMIC_RELEASE);
     thread_wakeup((event_t)&gPending);
 }
 

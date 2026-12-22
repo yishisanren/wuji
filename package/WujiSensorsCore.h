@@ -87,8 +87,14 @@ typedef struct {
 } WsnOrientState;
 /* One accelerometer sample in mm/s^2 in the sensor's frame, already rotated into the display frame by the caller (x right, y up, z out
  * of the screen, Android's convention for the device frame). Returns the new orientation when it changed, 0 otherwise. A sample far from
- * 1 g (shaking) is ignored; a candidate must repeat 3 times in a row (0.3 s at 10 Hz) before it is reported. */
+ * 1 g (shaking) is ignored, one within 30 degrees of flat too (never FACE_UP/FACE_DOWN: what is shown stays); a candidate must repeat
+ * 3 times in a row (0.3 s at 10 Hz) before it is reported. */
 uint8_t wsn_orientation_update(WsnOrientState *state, int32_t x, int32_t y, int32_t z);
+/* The display rotation for an orientation, 0/90/180/270; -1 unknown. */
+int32_t wsn_orientation_degrees(uint32_t orientation);
+/* Whether the sample count has stood still for limit_ms. Zero f to start over. */
+typedef struct {uint64_t at; uint32_t samples;} WsnFresh;
+int wsn_stream_stale(WsnFresh *f, uint32_t samples, uint64_t now_ms, uint32_t limit_ms);
 
 #ifdef __cplusplus
 }

@@ -128,6 +128,42 @@ static const char d_awdl_rxcfg[] __attribute__((section("__DATA_CONST,__const"))
 SYSCTL_PROC(_kern, OID_AUTO, unixnu_awdl_rxcfg, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
             NULL, 0, unixnu_awdl_rxcfg, "I", d_awdl_rxcfg);
 
+// The tablet's sensors (WujiSns.c, WujiSensors.c, wuji-f 0x40). kern.wuji_orientation: the display rotation the tablet is held for,
+// 0/90/180/270, -1 unknown (off, no samples, flat since the start); polled by wuji-rotated. kern.wuji_accel: "x y z samples", mm/s^2 in
+// the display frame. kern.wuji_sns: reads the step reached (negative: failed in it), root writes a command (WujiSns.h wuji_sns_command).
+extern int32_t wuji_sensors_degrees(void) __attribute__((weak_import));
+extern volatile int32_t wuji_sensors_accel[4] __attribute__((weak_import));
+extern int wuji_sns_step(int *) __attribute__((weak_import));
+extern int wuji_sns_command(int) __attribute__((weak_import));
+#define SNS_TEXT(id, text) static const char id[] __attribute__((section("__DATA_CONST,__const"))) = text
+static int wuji_orientation SYSCTL_HANDLER_ARGS {
+#pragma unused(arg1, arg2)
+  int value = &wuji_sensors_degrees ? wuji_sensors_degrees() : -1;
+  return sysctl_handle_int(oidp, &value, 0, req);
+}
+SNS_TEXT(d_orientation, "Display rotation the tablet is held for, -1 unknown");
+SYSCTL_PROC(_kern, OID_AUTO, wuji_orientation, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, wuji_orientation, "I", d_orientation);
+static int wuji_accel SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+  SNS_TEXT(format, "%d %d %d %d");
+  if (!&wuji_sensors_accel) return ENOTSUP;
+  char text[56];
+  const volatile int32_t *a = wuji_sensors_accel;
+  const int n = scnprintf(text, sizeof text, format, a[0], a[1], a[2], a[3]);
+  return SYSCTL_OUT(req, text, (size_t)n + 1);
+}
+SNS_TEXT(d_accel, "Accelerometer: x y z in mm/s^2, sample count");
+SYSCTL_PROC(_kern, OID_AUTO, wuji_accel, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, wuji_accel, "A", d_accel);
+static int wuji_sns SYSCTL_HANDLER_ARGS {
+#pragma unused(arg1, arg2)
+  int value = 0;
+  int result = &wuji_sns_step ? wuji_sns_step(&value) : ENOTSUP;
+  if (!result) result = sysctl_handle_int(oidp, &value, 0, req);
+  return result || !req->newptr ? result : wuji_sns_command(value);
+}
+SNS_TEXT(d_sns, "Sensor link: step reached; write 1 retry, 2 skip the registry, 3 log, 16-23 axes");
+SYSCTL_PROC(_kern, OID_AUTO, wuji_sns, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, wuji_sns, "I", d_sns);
+
 extern void native_wifi_logf(int, const char *, ...) __attribute__((weak_import));
 /* Opt-in capture of the cache loader's own error log. Runs on the log writer,
  * reads one fixed file and stops after two minutes; ordinary boots do no I/O. */

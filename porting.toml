@@ -598,30 +598,36 @@ evidence = [
 id = "sensors"
 status = "planned"
 components = []
-paths = ["package/WujiSensors*"]
+paths = ["package/WujiSensors*", "package/WujiSns*", "package/QcomQrtr.*", "package/tests/wuji_sns_host.c"]
 inputs = [
   "Motion and light sensors sit on the sensor subsystem inside the ADSP (adspslpi_region@a1400000, ADSP and SLPI merged); no accelerometer, gyroscope or light sensor is on an APPS bus in wuji.dts.",
   "The ADSP IPC router declares the sensor service (qcom,no-wake-svc 0x190: QMI service 400, SNS_CLIENT); the FastRPC sensors static domain is compute-cb@3 (pd-type 3, SMMU SID 0x1005); the service-registry files name the domains: adspr.jsn root_pd, adsps.jsn sensor_pd, adspua.jsn audio_pd, adspuo.jsn ois_pd.",
 ]
 configuration = [
-  "wuji-f 0x40 starts package/WujiSensors.c, which waits for whoever owns the IPC router to hand it service 400 (wuji_sensors_attach / wuji_sensors_receive), then streams the accelerometer at 10 Hz through the SEE protobuf codec in WujiSensorsCore.c.",
+  "wuji-f 0x40 (with 0x4, whose thread starts the ADSP) runs package/WujiSns.c: IPCRTR with the service locator, FastRPC attach to the sensors domain, a read-only file service for the sensor registry; then package/WujiSensors.c streams the accelerometer at 10 Hz from QMI service 400.",
+  "The registry archive is /private/var/ngpu/firmware/sensors/sensors_registry.bin (OPDSNSR2), packed from the tablet's own Android partitions; it holds the unit's calibration and is never published.",
+  "kern.wuji_orientation (0/90/180/270, -1 unknown), kern.wuji_accel (x y z in mm/s^2, samples), kern.wuji_sns (step reached; root writes 1 retry, 2 skip the registry, 3 log, 16-23 axes).",
 ]
 procedure = [
-  "Start the ADSP (audio), bring up IPCRTR and the service locator (sheng QcomQrtr.c, ShengQrtr.c with the domain table checked against Android's servreg), then run the sensors static domain and enable wuji-f 0x40.",
+  "Boot with wuji-f 0x44 set; every step logs one sns: line. A failed step stops there: fix its cause and write kern.wuji_sns=1, no reboot.",
+  "Host test: package/tests/wuji_sns_host.c (command in its header).",
 ]
 findings = [
   "Observed on the device (apfs-109, apfs-111): wuji sensors: on, waiting for the ADSP's sensor service 400 (needs ADSP boot, IPCRTR, sensor_pd); nothing follows, because the ADSP is not started.",
   "WujiSensorsCore.c duplicates the QMI header and TLV code of sheng QcomQrtr.c; the SEE protobuf codec has no official counterpart.",
-  "The sensors static domain (FastRPC sensorspd and its remote reads of the sensor registry) has no owner in wuji or in the references; Android's sscrpcd creates it.",
+  "On Android sscrpcd attaches to the sensors static domain and serves its file reads; WujiSns.c does both, after OPPO-Pad-Mini-macOS-Release Opd2515Sensors.cpp.",
 ]
-completion = ["Accelerometer samples arrive at 10 Hz and the device orientation reaches backboardd through a HID service."]
+completion = ["Accelerometer samples arrive at 10 Hz and kern.wuji_orientation follows the tablet."]
 limits = [
-  "Needs the ADSP start, IPCRTR, the service locator and the sensors static domain, none of which run yet.",
+  "WujiSns.c has passed its host test only; nothing of it has run on the device.",
+  "Accelerometer only: no light sensor or gyroscope. After a DSP crash or an SMMU fault the sensors stay off until the next boot.",
+  "The DSP's writes to its registry are refused, nothing is stored.",
 ]
 next_action = [
-  "After the ADSP reaches SPF ready, add QcomQrtr.c/ShengQrtr.c with larger IPCRTR receive intents for SEE jumbo reports and make WujiSensors a QRTR client of service 400.",
+  "First boot with 0x40: follow the sns: lines, then check the axes with kern.wuji_accel in the four positions.",
 ]
 evidence = [
+  { kind = "source", reference = "package/WujiSns.c", result = "IPC router, FastRPC file service, SMMU context and step log." },
   { kind = "source", reference = "package/WujiSensors.c", result = "Service 400 client and orientation." },
   { kind = "source", reference = "package/WujiSensorsCore.c", result = "QMI framing and the SEE protobuf codec." },
 ]

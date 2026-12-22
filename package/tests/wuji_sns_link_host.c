@@ -1,0 +1,592 @@
+// Host test of WujiSns.c as a whole: the real file, its real cores, the real router and page-table kit, against a played DSP. Time is
+// simulated: whenever the sensor thread waits, milliseconds pass in which the audio thread's part runs (wuji_sns_service at the pace
+// wuji_sns_idle_ms gives, messages delivered through the channel callbacks) and the DSP answers. The DSP reaches the buffer as the
+// hardware does: stream 0x1005 through the SMR and S2CR we wrote, the bank's TTBR0 and our page tables.
+//   T=$(mktemp -d); for h in sys/systm mach/mach_time kern/clock kern/thread vm/pmap vm/vm_kern vm/vm_kern_xnu arm/caches_internal \
+//     pexpert/pexpert; do mkdir -p $T/${h%/*}; : > $T/$h.h; done
+//   clang -std=gnu11 -Wall -Wextra -Werror -Wno-format -fsanitize=address,undefined -I$T -I<UniXNU kits/ArmSmmu4K> -o $T/t \
+//     package/tests/wuji_sns_link_host.c <kits/ArmSmmu4K>/ArmSmmu4K{,Context,Program}.c -Ipackage && $T/t        (VERBOSE=1: the log)
+#include <assert.h>
+#include <errno.h>
+#include <setjmp.h>
+#include <stdarg.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/param.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#include "ArmSmmu4KStreams.h"
+
+/* ---- the kernel, as far as WujiSns.c uses it ---- */
+typedef uintptr_t vm_offset_t, vm_size_t, addr64_t;
+typedef uint32_t ppnum_t;
+typedef int wait_result_t, kern_return_t, boolean_t;
+typedef const void *event_t;
+typedef void *thread_t, *pmap_t;
+#define THREAD_NULL 0
+#define THREAD_UNINT 0
+#define THREAD_AWAKENED 0
+#define THREAD_CONTINUE_NULL 0
+#define KERN_SUCCESS 0
+#define NSEC_PER_MSEC 1000000
+#undef PAGE_SIZE
+#undef PAGE_MASK
+#define PAGE_SIZE 4096
+#define PAGE_MASK 4095
+#define TRUE 1
+#define KMA_DATA 0
+#define KMA_ZERO 0
+#define KMA_PERMANENT 0
+#define VM_KERN_MEMORY_IOKIT 0
+#define VM_WIMG_IO 0
+#define VM_WIMG_WCOMB 0
+#define ptoa_64(x) ((uint64_t)(x) << 12)
+#define atop_64(x) ((uint64_t)(x) >> 12)
+static pmap_t kernel_pmap;
+static void *kernel_map;
+static uint8_t gRegs[0x100000] __attribute__((aligned(4096))), gMemory[40][4096] __attribute__((aligned(4096)));
+static unsigned gPages;
+#define MEMORY_PA 0x8a0004000ull
+static char gLog[1 << 20];
+static size_t gLogged;
+static uint64_t gNow = 45000;                                    /* ms since boot */
+static uint64_t mach_absolute_time(void) {return gNow * 1000000;}
+static void absolutetime_to_nanoseconds(uint64_t t, uint64_t *ns) {*ns = t;}
+static __attribute__((format(printf, 1, 2))) void simLog(const char *format, ...)
+{
+    va_list ap;
+    va_start(ap, format);
+    const size_t at = gLogged;
+    gLogged += (size_t)vsnprintf(gLog + gLogged, sizeof gLog - gLogged, format, ap);
+    va_end(ap);
+    assert(gLogged < sizeof gLog);
+    if (getenv("VERBOSE")) printf("%7.3f %s", (double)gNow / 1000, gLog + at);
+}
+#define WUJI_LOG_H
+#define WUJI_LOG(...) simLog(__VA_ARGS__)
+static void *IOMallocZero(size_t n) {return calloc(1, n);}
+static void *IOMallocZeroData(size_t n) {return calloc(1, n);}
+static void *IOMallocData(size_t n) {return malloc(n);}
+static void IOFree(void *p, size_t n) {(void)n; free(p);}
+static void IOFreeData(void *p, size_t n) {(void)n; free(p);}
+static bool gOff;
+static int PE_parse_boot_argn(const char *name, void *value, int size) {(void)size; assert(!strcmp(name, "wuji-f")); *(uint32_t *)value = gOff ? 4 : 0x44; return 1;}
+static void (*gThread)(void *, wait_result_t);
+static kern_return_t kernel_thread_start(void (*f)(void *, wait_result_t), void *a, thread_t *t) {(void)a; (void)t; gThread = f; return KERN_SUCCESS;}
+static void thread_deallocate(thread_t t) {(void)t;}
+static thread_t current_thread(void) {return 0;}
+static void thread_set_thread_name(thread_t t, const char *n) {(void)t; (void)n;}
+static uint32_t gWait;
+static bool gWoken;
+static void assert_wait_timeout(event_t e, int i, uint32_t ms, uint32_t scale) {(void)e; (void)i; (void)scale; gWait = ms; gWoken = false;}
+static void clear_wait(thread_t t, int r) {(void)t; (void)r;}
+static void thread_wakeup(event_t e) {(void)e; gWoken = true;}
+static void tickMs(void);
+static void thread_block(void *c) {(void)c; while (gWait-- && !gWoken) tickMs();}
+static kern_return_t kmem_alloc_contig(void *map, vm_offset_t *va, vm_size_t bytes, vm_offset_t mask, ppnum_t a, ppnum_t b, int f, int tag)
+{
+    (void)map; (void)mask; (void)a; (void)b; (void)f; (void)tag;
+    assert(gPages + bytes / 4096 <= 40);
+    *va = (vm_offset_t)gMemory[gPages];
+    gPages += (unsigned)(bytes / 4096);
+    return KERN_SUCCESS;
+}
+static void clean_dcache64(addr64_t a, unsigned n, int p) {(void)a; (void)n; (void)p;}
+static void flush_dcache64(addr64_t a, unsigned n, int p) {(void)a; (void)n; (void)p;}
+
+/* ---- the SMMU: memory, except that writing the FSR clears it ---- */
+#define REG(at) (*(volatile uint32_t *)(gRegs + (at)))
+static ArmSmmu4KIo gInner;
+static int emulatedWrite(void *c, size_t at, uint32_t v) {const int r = gInner.write32(c, at, v); if (at >= 0x80000 && (at & 0xfff) == 0x58) REG(at) = 0; return r;}
+static ArmSmmu4KStatus emulatedProgram(const ArmSmmu4KIo *io, unsigned bank, const ArmSmmu4KContextConfig *c, unsigned budget, ArmSmmu4KProgramResult *r)
+{
+    ArmSmmu4KIo outer = *io;
+    gInner = *io;
+    outer.write32 = emulatedWrite;
+    return ArmSmmu4KProgramDisabledContext(&outer, bank, c, budget, r);
+}
+static uint32_t gIdr1 = 0x60000051;                              /* the tablet's */
+static void resetSmmu(void)
+{
+    static const uint32_t smr[] = {0x80000060, 0x80000540, 0x80000800, 0x800000b6, 0x800000a3, 0x80000040, 0x800000c0, 0x80000536, 0x80000523, 0x80001401, 0x80801001, 0x80201041};
+    static const uint32_t s2cr[] = {0, 1, 2, 3, 3, 4, 5, 3, 3, 79, 3, 3};
+    REG(0x20) = 0x4c017e7a; REG(0x24) = gIdr1; REG(0x28) = 0x5211;
+    for (unsigned i = 0; i < 12; ++i) {REG(0x800 + 4 * i) = smr[i]; REG(0xc00 + 4 * i) = s2cr[i];}
+    REG(0x80000 + 79 * 0x1000) = 1; *(uint64_t *)(gRegs + 0x80000 + 79 * 0x1000 + 0x20) = 1ull << 48;   /* Wi-Fi's bank, ASID 1 */
+}
+static vm_offset_t ml_io_map_unmappable(vm_offset_t pa, vm_size_t n, unsigned a) {(void)a; assert(pa == 0x15000000 && n == sizeof gRegs); return (vm_offset_t)gRegs;}
+static void pmap_set_cache_attributes(ppnum_t p, unsigned a) {(void)p; (void)a;}
+static ppnum_t pmap_find_phys(pmap_t p, addr64_t va)
+{
+    (void)p;
+    return (ppnum_t)((va == (addr64_t)gRegs ? 0x15000000 : MEMORY_PA + (va - (addr64_t)gMemory)) >> 12);
+}
+static bool sm8850_apps_smmu_lock(void) {return true;}
+static void sm8850_apps_smmu_unlock(void) {}
+#define ArmSmmu4KProgramDisabledContext emulatedProgram
+
+/* ---- WujiAudioPas.c, QcomGlink.c ---- */
+static uint8_t gRegistry[4096];
+static uint32_t gRegistryBytes;                                  /* 0: the file is not there */
+static int wuji_audio_file(const char *dir, const char *name, uint8_t **data, size_t *size)
+{
+    assert(!strcmp(dir, "sensors") && !strcmp(name, "sensors_registry.bin"));
+    if (!gRegistryBytes) return ENOENT;
+    *data = malloc(gRegistryBytes);
+    memcpy(*data, gRegistry, gRegistryBytes);
+    *size = gRegistryBytes;
+    return 0;
+}
+static void wuji_audio_file_free(uint8_t *data, size_t size) {(void)size; free(data);}
+/* The barriers go: "volatile" as a qualifier is never followed by a parenthesis. */
+#define __asm__
+#define volatile(...)
+#include "../WujiSns.c"
+#include "../WujiSensorsCore.c"
+#undef volatile
+#define le16 q_le16
+#define le32 q_le32
+#define put16 q_put16
+#define put32 q_put32
+#include "../QcomQrtr.c"
+#undef le16
+#undef le32
+#undef put16
+#undef put32
+#include "../WujiSnsCore.c"
+#include "../WujiSensors.c"
+
+/* ---- the DSP ---- */
+static struct {
+    /* the script */
+    bool deaf, noListener, longRequest, silent, late, never;     /* late: knows the sensor without a registry; never: not at all */
+    uint32_t wantAttach;                                         /* attach's result */
+    /* what happened */
+    uint32_t attaches, early, answersLeft, requests, lookups, streams, listener1, bytes;
+    bool registered, initialized, waiting;
+    uint32_t nextOut, nextIn;                                    /* IOVAs of next2's outputs */
+    uint64_t nextContext;
+    uint8_t fread[2000];
+} gDsp;
+static QcomGlinkChannel gChannels[2];
+static struct {uint8_t data[4096]; uint32_t length, channel; uint64_t at;} gInbox[64];
+static unsigned gInHead, gInTail;
+static uint64_t gGoneAt, gFaultAt, gSampleAt, gAudioAt, gEnd;
+static struct {uint64_t at; int command;} gCommands[4];
+static void (*gHook)(void);
+static uint32_t gMinIdle = 1000, gMaxIdle;
+
+static void deliver(uint32_t channel, const void *data, uint32_t length, uint32_t delay)
+{
+    const unsigned i = gInTail++ % 64;
+    assert(gInTail - gInHead <= 64 && length <= 4096);
+    memcpy(gInbox[i].data, data, length);
+    gInbox[i].length = length; gInbox[i].channel = channel; gInbox[i].at = gNow + delay;
+}
+/* The hardware's way from a DSP address to memory. */
+static uint8_t *reach(uint64_t address, uint32_t length)
+{
+    const uint32_t iova = (uint32_t)address;
+    assert(address >> 56 == 5 && !(address >> 32 & 0xffffff) && length <= 65536);
+    unsigned bank = 0, hits = 0;
+    for (unsigned i = 0; i < 122; ++i) {
+        const uint32_t smr = REG(0x800 + 4 * i);
+        if (smr >> 31 && !((smr ^ 0x1005) & ~(smr >> 16) & 0x7fff)) {bank = REG(0xc00 + 4 * i) & 255; ++hits;}
+    }
+    assert(hits == 1 && bank == 78 && REG(0x80000 + bank * 0x1000) & 1 && !(REG(0x80000 + bank * 0x1000) & 64));
+    const uint64_t ttbr = *(uint64_t *)(gRegs + 0x80000 + bank * 0x1000 + 0x20);
+    assert(ttbr >> 48 == 2);                                     /* ASID 1 is Wi-Fi's */
+    uint8_t *first = 0;
+    for (uint64_t at = iova & ~4095u; at < (uint64_t)iova + length; at += 4096) {
+        uint64_t table = ttbr & 0xfffffffff000ull;
+        for (int shift = 30; shift >= 12; shift -= 9) {
+            assert(table >= MEMORY_PA && table < MEMORY_PA + sizeof gMemory);
+            table = ((uint64_t *)((uint8_t *)gMemory + (table - MEMORY_PA)))[at >> shift & (shift == 30 ? 3 : 511)];
+            assert((table & 3) == 3);
+            table &= 0xfffffffff000ull;
+        }
+        uint8_t *p = (uint8_t *)gMemory + (table - MEMORY_PA) + (at < iova ? iova & 4095 : 0);
+        if (!first) first = p;
+    }
+    return first;
+}
+static void answer(uint64_t context, int32_t rv, uint32_t delay)
+{
+    uint8_t m[24] = {0};
+    wr64(m, context); wr32(m + 8, (uint32_t)rv); wr32(m + 20, 2);
+    wr32(m + 12, 1);
+    deliver(1, m, 24, delay);                                    /* the early wake-up first */
+    gDsp.early++;
+    wr32(m + 12, 0);
+    deliver(1, m, 24, delay + 1);
+}
+/* The next request to us through next2's outputs. */
+static uint32_t put(uint8_t *b, uint32_t at, const void *p, uint32_t n)
+{
+    wr32(b + at, n); at += 4;
+    if (n) {at = (at + 7) & ~7u; memcpy(b + at, p, n); at += n;}
+    return at;
+}
+static uint8_t gRequest[65536];
+static void request(void)
+{
+    if (!gDsp.waiting) return;
+    uint8_t *b = gRequest;
+    uint32_t handle = 1, sc, at = 0;
+    const char dir[] = "/mnt/vendor/persist/sensors/registry/registry", file[] = "/mnt/vendor/persist/sensors/registry/registry/sns_x";
+    memset(b, 0, sizeof gRequest);
+    if (gDsp.requests == 0) {
+        const uint32_t w[2] = {9, 256}, out[2] = {8, 256};
+        at = put(b, put(b, 0, w, 8), "apps_std", 9); memcpy(b + at, out, 8); at += 8;
+        handle = 0; sc = 0x00020200;
+    } else if (gDsp.requests == 1) {
+        const uint32_t w[2] = {31, sizeof dir};
+        at = put(b, put(b, 0, w, 8), dir, sizeof dir); wr32(b + at, 96); at += 4;
+        sc = 0x1f020100;
+    } else if (gDsp.requests == 2) {
+        const uint32_t w[4] = {gDsp.longRequest ? 30000 : 1, 1, sizeof file, 2};
+        static const char env[30000];
+        at = put(b, put(b, put(b, put(b, put(b, 0, w, 16), env, w[0]), "", 1), file, sizeof file), "r", 2); wr32(b + at, 4); at += 4;
+        sc = 0x13050100;
+    } else if (gDsp.requests == 3) {
+        const uint32_t w[2] = {1, 2000}, out[2] = {8, 2000};
+        at = put(b, 0, w, 8); memcpy(b + at, out, 8); at += 8;
+        sc = 0x04010200;
+    } else if (gDsp.requests == 4) {
+        const uint32_t w = 1;
+        at = put(b, 0, &w, 4);
+        sc = 0x03010000;
+    } else {
+        return;                                                  /* nothing more to ask: next2 stays unanswered */
+    }
+    gDsp.bytes = at;
+    const uint32_t out[4] = {0x700 + gDsp.requests, handle, sc, at};
+    memcpy(reach(WSN_RPC_DSP(gDsp.nextOut), 16), out, 16);
+    memcpy(reach(WSN_RPC_DSP(gDsp.nextIn), 16384), b, at < 16384 ? at : 16384);
+    gDsp.requests++;
+    gDsp.waiting = false;
+    answer(gDsp.nextContext, 0, 1);
+}
+static void checkReply(uint32_t context, uint32_t result, const uint8_t *r, uint32_t n)
+{
+    if (!context) {assert(result == UINT32_MAX && !n); return;}
+    if (context == 0x700) assert(!result && n == 24 + 256 && rd32(r + 8) == 1);
+    if (context == 0x701) assert(!result && n == 104 && rd32(r + 8 + 24) == 040555);
+    if (context == 0x702) assert(!result && n == 12 && rd32(r + 8) == 1);
+    if (context == 0x703) assert(!result && n == 24 + 2000 && rd32(r + 8) == 1500 && rd32(r + 12) == 1 && r[24] == 'x' && r[24 + 1499] == 'x' && !r[24 + 1500]);
+    if (context == 0x704) assert(!result && !n);
+}
+static void rpcMessage(const uint8_t *m, uint32_t length)
+{
+    assert(length == 40 && gDsp.early < 100000);
+    const uint64_t context = rd64(m + 8), base = rd64(m + 24), used = rd64(m + 32);
+    const uint32_t handle = rd32(m + 16), sc = rd32(m + 20), method = sc >> 24, nin = sc >> 16 & 255, n = nin + (sc >> 8 & 255);
+    assert((context & 0xff) == 2 && used >= 4096 && !(used & 4095) && !(base & 4095));
+    if (gDsp.deaf) return;
+    const uint8_t *meta = reach(base, (uint32_t)used);
+    uint64_t arg[8], len[8];
+    for (uint32_t i = 0; i < n; ++i) {
+        arg[i] = rd64(meta + 16 * i); len[i] = rd64(meta + 16 * i + 8);
+        if (!len[i]) continue;
+        assert(arg[i] >= (uint32_t)base + 4096 && arg[i] + len[i] <= (uint32_t)base + used);
+        assert(rd64(meta + 24 * n + 16 * i) == (5ull << 56 | (arg[i] & ~4095ull)) && rd32(meta + 16 * n + 8 * i) == 1);
+    }
+#define IN(i) reach(WSN_RPC_DSP(arg[i]), (uint32_t)len[i])
+    if (handle == 1) {                                           /* INIT_ATTACH */
+        assert(sc == 0x00010000 && !rd32(m) && len[0] == 4);
+        gDsp.attaches++;
+        answer(context, (int32_t)gDsp.wantAttach, 3);
+        if (!gDsp.wantAttach) {
+            const uint32_t p[13] = {1, 4, 5, QCOM_QRTR_PORT_CTRL, 0, 20, 1, QCOM_QRTR_PORT_CTRL, 4, 400, 1, 5, 77};
+            deliver(0, p, sizeof p, 300);
+        }
+        return;
+    }
+    assert(gDsp.attaches && rd32(m) == 1);
+    if ((handle == 0 || handle == 8) && method == (handle ? 2u : 0u)) {
+        const char *name = (const char *)IN(1);
+        assert(sc == (handle ? 0x02020200u : 0x00020200u) && rd32(IN(0)) == len[1] && rd32(IN(0) + 4) == len[3] && !name[len[1] - 1]);
+        assert(!strcmp(name, handle ? kListener1 : kListener));
+        const bool ok = handle == 8 || !gDsp.noListener;
+        wr32(IN(2), ok ? 0x55 : 0); wr32(IN(2) + 4, ok ? 0 : 0x80000001);
+        answer(context, 0, 2);
+        return;
+    }
+    if (handle == 0x55) {assert(sc == (gDsp.listener1 ? 0x02000000u : 0)); gDsp.registered = true; answer(context, 0, 2); return;}
+    if (handle == 7) gDsp.listener1 = 1;
+    assert(handle == (gDsp.listener1 ? 7u : 3u));
+    const uint32_t shift = gDsp.listener1 ? 2 : 0;
+    if (method == 3 + shift) {assert(!n); gDsp.initialized = true; answer(context, 0, 2); return;}
+    if (method == 5 + shift) {                                   /* get_in_bufs2(context, offset, length) */
+        const uint32_t offset = rd32(IN(0) + 4), want = rd32(IN(0) + 8);
+        assert(nin == 1 && n == 3 && len[2] == want && offset + want <= gDsp.bytes);
+        wr32(IN(1), gDsp.bytes);
+        memcpy(IN(2), gRequest + offset, want);
+        answer(context, 0, 2);
+        return;
+    }
+    assert(method == 4 + shift && nin == 2 && n == 4 && len[0] == 16 && len[2] == 16 && len[3] == 16384 && rd32(IN(0) + 12) == 16384);
+    assert(gDsp.registered && gDsp.initialized && !gDsp.waiting);
+    checkReply(rd32(IN(0)), rd32(IN(0) + 4), len[1] ? IN(1) : 0, rd32(IN(0) + 8));
+    assert(len[1] == rd32(IN(0) + 8));
+    gDsp.nextOut = (uint32_t)arg[2]; gDsp.nextIn = (uint32_t)arg[3]; gDsp.nextContext = context;
+    gDsp.waiting = true;
+    request();
+}
+static uint32_t field(uint8_t *p, uint32_t at, uint8_t key, const void *d, uint32_t n) {p[at++] = key; if ((key & 7) == 2) p[at++] = (uint8_t)n; memcpy(p + at, d, n); return at + n;}
+static void indication(const uint64_t suid[2], uint32_t id, const uint8_t *payload, uint32_t length)
+{
+    uint8_t s[18], e[128], m[200], q[300];
+    const uint64_t time = 1;
+    uint32_t n = field(s, field(s, 0, 0x09, &suid[0], 8), 0x11, &suid[1], 8), k = field(e, 0, 0x0d, &id, 4);
+    k = field(e, k, 0x11, &time, 8); k = field(e, k, 0x1a, payload, length);
+    n = field(m, field(m, 0, 0x0a, s, n), 0x12, e, k);
+    const uint32_t h[8] = {1, 1, 5, 77, 0, n + 12, 1, SensorPort};
+    const uint8_t qmi[12] = {4, 0, 0, 0x21, 0, (uint8_t)(n + 5), 0, 2, (uint8_t)(n + 2), 0, (uint8_t)n, 0};
+    memcpy(q, h, 32); memcpy(q + 32, qmi, 12); memcpy(q + 44, m, n);
+    deliver(0, q, (44 + n + 3) & ~3u, 2);
+}
+static const uint64_t kFinder[2] = {WSN_SUID_LOOKUP_WORD, WSN_SUID_LOOKUP_WORD}, kImu[2] = {0x1111, 0x2222};
+static void routerMessage(const uint8_t *m, uint32_t length)
+{
+    const uint32_t type = rd32(m + 4);
+    if (type == 2) {const uint32_t p[13] = {1, 2, 5, QCOM_QRTR_PORT_CTRL, 0, 20, 1, QCOM_QRTR_PORT_CTRL, 2}; deliver(0, p, sizeof p, 1);}
+    if (type != 1) return;
+    assert(rd32(m + 24) == 5 && rd32(m + 28) == 77 && rd32(m + 12) == SensorPort && length > 60);
+    const uint8_t *q = m + 32;
+    bool find = false;
+    for (uint32_t i = 0; i + 5 <= length - 32; ++i) find |= !memcmp(q + i, "accel", 5);
+    if (!find) {gDsp.streams++; gSampleAt = gNow + 100; return;}
+    gDsp.lookups++;
+    if (gDsp.never || (gDsp.requests < 5 && !gDsp.late)) return;                 /* it does not know the sensor before it has read the registry */
+    uint8_t p[40], s[18];
+    const uint32_t n = field(s, field(s, 0, 0x09, &kImu[0], 8), 0x11, &kImu[1], 8);
+    indication(kFinder, WSN_MSGID_SUID_EVENT, p, field(p, field(p, 0, 0x0a, "accel", 5), 0x12, s, n));
+}
+static QcomGlinkClient gClients[2];
+static void *gContexts[2];
+QcomGlinkChannel *qcom_glink_channel(QcomGlink *g, const char *name, uint32_t size, uint32_t count, uint8_t *storage, const QcomGlinkClient *client, void *context, int open_now)
+{
+    (void)g;
+    const unsigned i = !strcmp(name, "IPCRTR") ? 0 : 1;
+    assert(!open_now && size && count && count <= QCOM_GLINK_MAX_LOCAL_INTENTS && (i || !strcmp(name, "IPCRTR")));
+    storage[size * count - 1] = 0;
+    strcpy(gChannels[i].name, name);
+    gClients[i] = *client; gContexts[i] = context;
+    return &gChannels[i];
+}
+int qcom_glink_send(QcomGlink *g, QcomGlinkChannel *c, const void *data, uint32_t length)
+{
+    static unsigned n;
+    (void)g;
+    if (++n % 3 == 0) return QcomGlinkAgain;                     /* no intent just now */
+    const bool router = c == &gChannels[0];
+    uint8_t exact[512];
+    memcpy(exact, data, length);
+    if (router) routerMessage(exact, length); else rpcMessage(exact, length);
+    return QcomGlinkOk;
+}
+
+/* ---- one millisecond ---- */
+static jmp_buf gDone;
+static QcomGlink gGlink;
+static bool gAudioWake;
+void wuji_audio_wake(void) {gAudioWake = true;}
+static void tickMs(void)
+{
+    if (++gNow >= gEnd) longjmp(gDone, 1);
+    if (gHook) gHook();
+    for (unsigned i = 0; i < 4; ++i) if (gCommands[i].at == gNow) assert(!wuji_sns_command(gCommands[i].command));
+    if (gFaultAt == gNow) {REG(0x80000 + 78 * 0x1000 + 0x58) = 2; REG(0x80000 + 78 * 0x1000 + 0x60) = 0xdead000;}
+    if (gSampleAt && gNow >= gSampleAt) {
+        gSampleAt = gNow + 100;
+        const float v[3] = {9.8f, 0.1f, 0.2f};
+        uint8_t p[14] = {0x0a, 12};
+        memcpy(p + 2, v, 12);
+        if (!gDsp.silent) indication(kImu, WSN_MSGID_STD_SENSOR_EVENT, p, 14);
+    }
+    const uint32_t idle = wuji_sns_idle_ms();
+    if (gNow < gAudioAt && !gAudioWake) return;
+    gAudioWake = false;
+    gAudioAt = gNow + idle;
+    if (idle < gMinIdle) gMinIdle = idle;
+    gMaxIdle = idle;
+    const unsigned end = gInTail;
+    for (unsigned k = gInHead; k != end; ++k) {                  /* the poll: messages that are due, in order */
+        if (gInbox[k % 64].at > gNow) break;
+        gInHead = k + 1;
+        gClients[gInbox[k % 64].channel].receive(gContexts[gInbox[k % 64].channel], &gChannels[gInbox[k % 64].channel], gInbox[k % 64].data, gInbox[k % 64].length);
+    }
+    wuji_sns_service(&gGlink, gGoneAt && gNow >= gGoneAt);
+}
+
+static void pack(void)
+{
+    static const char *const names[] = {"sensors/registry/sns_x", "sensors/sns_reg_config"};
+    memcpy(gRegistry, "OPDSNSR2", 8);
+    wr32(gRegistry + 8, 2); wr32(gRegistry + 12, 16 + 256 + 1500 + 4);
+    for (unsigned i = 0; i < 2; ++i) {
+        memcpy(gRegistry + 16 + 128 * i, names[i], strlen(names[i]));
+        wr32(gRegistry + 16 + 128 * i + 120, i ? 272 + 1500 : 272); wr32(gRegistry + 16 + 128 * i + 124, i ? 4 : 1500);
+    }
+    memset(gRegistry + 272, 'x', 1500);
+    gRegistryBytes = 16 + 256 + 1500 + 4;
+}
+static int step(void) {int s = 99; assert(!wuji_sns_step(&s)); return s;}
+static int said(const char *text) {int n = 0; for (const char *p = gLog; (p = strstr(p, text)); ++p) ++n; return n;}
+static void play(uint32_t ms)
+{
+    resetSmmu();
+    gEnd = gNow + ms;
+    assert(!wuji_sns_channels(&gGlink) && gThread);
+    for (unsigned i = 0; i < 2; ++i) {gChannels[i].up = 1; gClients[i].state(gContexts[i], &gChannels[i], 1);}
+    wuji_sns_serving();
+    if (!setjmp(gDone)) gThread(0, 0);
+}
+static int smrFree(void) {for (unsigned i = 12; i < 122; ++i) if (REG(0x800 + 4 * i) >> 31) return 0; return !(REG(0x80000 + 78 * 0x1000) & 1);}
+
+/* ---- the scenarios, each in its own process ---- */
+static void normal(void)
+{
+    pack(); play(8000);
+    assert(step() == 12 && wuji_sensors_degrees() == 90 && wuji_sensors_accel[0] == 9800);
+    assert(gDsp.attaches == 1 && gDsp.requests == 5 && gDsp.streams == 1 && gDsp.lookups == 1 && !gL->late && gL->early == gDsp.early && !gL->poisoned);
+    assert(gMinIdle == 2 && gMaxIdle == 20 && !gDsp.listener1 && said("sns: smmu bank 78 slots 12 13 asid 2") == 1);
+    /* every step has its line */
+    const char *const lines[] = {"sns: channel IPCRTR up 1", "sns: channel fastrpcglink-apps-dsp up 1", "sns: qrtr node 5 hello", "sns: registry 2 files",
+                                 "sns: attach to the sensors domain, try 1: rv 0", "sns: service 400 at 5:77", "sns: listener ready", "sns: fopen ok",
+                                 "sns: accel SUID", "sns: first accel sample", "sns: orientation 90 degrees"};
+    for (unsigned i = 0; i < sizeof lines / sizeof lines[0]; ++i) if (said(lines[i]) != 1) {printf("missing: %s\n", lines[i]); abort();}
+}
+static void listener1(void)
+{
+    gDsp.noListener = true; pack(); play(8000);
+    assert(step() == 12 && gDsp.listener1 && said("trying adsp_listener1") == 1);
+}
+static void longRequest(void)
+{
+    gDsp.longRequest = true; pack(); play(8000);
+    assert(step() == 12 && gDsp.bytes < 100 && said("requests 5"));
+}
+static void cureHook(void) {if (gNow == 45000 + 29000) gDsp.deaf = false;}
+static void deafThenRetry(void)
+{
+    gDsp.deaf = true; pack();
+    gHook = cureHook;
+    gCommands[0].at = gNow + 30000; gCommands[0].command = 1;
+    play(40000);
+    assert(said("no answer from the DSP to handle 1 method 0") == 3 && gL->poisoned == 7 && said("sns: command 1 at step -7") == 1);
+    assert(step() == 12 && wuji_sensors_degrees() == 90);
+}
+static void refusedAttach(void)
+{
+    gDsp.wantAttach = 0x3e; pack(); play(8000);
+    assert(step() == -7 && gDsp.attaches == 3 && !gL->poisoned && wuji_sensors_degrees() == -1);
+}
+static void fileComesHook(void) {if (gNow == 45000 + 4000) pack();}
+static void noRegistry(void)
+{
+    gHook = fileComesHook;
+    gCommands[0].at = gNow + 3000; gCommands[0].command = 1;     /* still not there */
+    gCommands[1].at = gNow + 5000; gCommands[1].command = 1;
+    play(15000);
+    assert(said("not read: error 2") == 2 && step() == 12);
+}
+static void noRegistryLeft(void)
+{
+    play(5000);
+    assert(step() == -5 && smrFree() && !gPages && !gDsp.attaches);   /* neither hardware nor memory touched */
+}
+static void skipRegistry(void)
+{
+    gDsp.late = true;
+    gCommands[0].at = gNow + 2000; gCommands[0].command = 2;
+    const uint32_t p[13] = {1, 4, 5, QCOM_QRTR_PORT_CTRL, 0, 20, 1, QCOM_QRTR_PORT_CTRL, 4, 400, 1, 5, 77};
+    deliver(0, p, sizeof p, 500);
+    play(8000);
+    assert(!gDsp.attaches && gDsp.streams == 1 && wuji_sensors_degrees() == 90);
+}
+static void smmuRefused(void)
+{
+    gIdr1 = 0x60000002; pack();
+    play(3000);
+    assert(step() == -6 && smrFree() && !gDsp.attaches);
+}
+static void streamTaken(void)
+{
+    pack(); REG(0x800 + 4 * 30) = 0x80001045; REG(0xc00 + 4 * 30) = 3;
+    play(3000);
+    assert(step() == -6 && REG(0x800 + 4 * 30) == 0x80001045 && REG(0xc00 + 4 * 30) == 3 && !gDsp.attaches && said("plan -1") == 1);
+}
+static void dspDies(void)
+{
+    pack(); gGoneAt = gNow + 7000; play(9000);
+    assert(step() == -12 && wuji_sensors_degrees() == -1 && wuji_sns_idle_ms() == 250 && said("sns: stopped for this boot") == 1);
+    assert(wuji_sns_command(1) == ENXIO && wuji_sensors_accel[3] > 10);
+}
+static void dspDiesInCall(void)
+{
+    gDsp.deaf = true; pack(); gGoneAt = gNow + 1000; play(3000);
+    assert(gL->dead && step() < 0 && gNow < 45000 + 1200);       /* at once, not after the call's 5 s */
+}
+static void smmuFaults(void)
+{
+    pack(); gFaultAt = gNow + 7000; play(12000);
+    assert(gL->dead && wuji_sensors_degrees() == -1 && said("sns: smmu fault: fsr 0x2 far 0xdead000") == 1 && wuji_sns_idle_ms() == 250);
+}
+static void silenceHook(void) {gDsp.silent = gNow > 45000 + 7000 && gNow < 45000 + 15000; if (gNow == 45000 + 13500) assert(wuji_sensors_degrees() == -1);}
+static void samplesStop(void)
+{
+    pack(); gHook = silenceHook; play(20000);
+    assert(step() == 12 && wuji_sensors_degrees() == 90 && said("sns: no samples for 5000 ms") >= 1 && gDsp.streams >= 2 && gDsp.attaches == 1);
+}
+static void neverFound(void)
+{
+    pack(); gDsp.never = true;
+    play(150000);
+    assert(step() == -10 && gDsp.lookups == Lookups && said("no accelerometer after 60 lookups") == 1);
+}
+static void axes(void)
+{
+    pack(); gCommands[0].at = gNow + 5000; gCommands[0].command = 16 + WUJI_AXES_SWAP_XY; gCommands[1].at = gNow + 6000; gCommands[1].command = 3;
+    play(8000);
+    assert(wuji_sensors_degrees() == 0 && wuji_sensors_accel[1] == 9800 && said("sns: step 12") == 1);
+    assert(wuji_sns_command(0) == EINVAL && wuji_sns_command(24) == EINVAL);
+}
+static void off(void)
+{
+    int s;
+    gOff = true;
+    assert(wuji_sns_step(&s) == ENOTSUP && wuji_sns_command(1) == ENOTSUP && wuji_sensors_degrees() == -1 && !gLogged);
+}
+
+int main(void)
+{
+    static const struct {const char *name; void (*run)(void);} all[] = {
+        {"registry served, accelerometer found, orientation 90, a line for every step", normal},
+        {"old listener refused: adsp_listener1", listener1}, {"a 30 KB request fetched with get_in_bufs2", longRequest},
+        {"attach unanswered 3 times, slots retired, kern.wuji_sns=1 goes on to the end", deafThenRetry},
+        {"attach refused: stops at step 7", refusedAttach}, {"registry missing, then there: retried without a reboot", noRegistry},
+        {"registry missing: hardware untouched", noRegistryLeft}, {"kern.wuji_sns=2 without the registry", skipRegistry},
+        {"unknown SMMU: nothing written", smmuRefused}, {"stream already taken: nothing written", streamTaken},
+        {"DSP dies: orientation -1, off for this boot", dspDies}, {"DSP dies during a call: no 5 s wait", dspDiesInCall},
+        {"SMMU fault: off for this boot", smmuFaults}, {"samples stop for 5 s: -1, then recovery", samplesStop},
+        {"no accelerometer: 60 lookups, then step -10", neverFound}, {"axes and state commands", axes}, {"wuji-f 0x40 clear: nothing", off},
+    };
+    int bad = 0;
+    for (unsigned i = 0; i < sizeof all / sizeof all[0]; ++i) {
+        if (getenv("ONLY") && atoi(getenv("ONLY")) != (int)i) continue;
+        fflush(stdout);
+        const pid_t pid = fork();
+        if (!pid) {all[i].run(); fflush(stdout); _exit(0);}
+        int status = 0;
+        waitpid(pid, &status, 0);
+        printf("%s  %u %s\n", status ? "BAD" : "ok ", i, all[i].name);
+        bad |= status;
+    }
+    printf(bad ? "FAILED\n" : "all passed\n");
+    return bad != 0;
+}
