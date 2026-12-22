@@ -1,15 +1,16 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 /*
- * wuji cellular, experiments 1 and 2: does TrustZone let the modem (MPSS) run under our UEFI, Gunyah and XNU, and which services does it
- * offer once it has its files? The modem is started, watched, and stopped again, 15 s (=2) or 10 s (=3) at most after its start. No IPA,
+ * wuji cellular, experiments 1 to 3: does TrustZone let the modem (MPSS) run under our UEFI, Gunyah and XNU, and which services does it
+ * offer once it has its files? The modem is started, watched, and stopped again, 15 s (=2) or 16 s (=3) at most after its start. No IPA,
  * no radio, nothing written to the storage.
  *
  * Boot-arg wuji-mpss=1 registers the write-only, root-only sysctl kern.wuji_mpss; without it nothing here runs. From the computer:
  *   =1  the checks: firmware files, PAS support, SMEM, DSM segment 2 to the modem and back, the rmtfs buffer shared and back
  *   =2  the modem started, its storage server (rmtfs) says "no", and stopped; once a boot, only after =1 has passed
- *   =3  the same with its four files served from copies in memory; =2 and =3 together once a boot
+ *   =3  the same with its four files served from copies in memory and its configuration over TFTP (QcomTftp.c), two read-only questions
+ *       to its services, and its memory left to it until the restart; =2 and =3 together once a boot
  * All run in the caller's thread and return its errno: no thread is made here. Steps, parameters and the way back:
- * docs/2026-12-22-cellular-exp1.md and docs/2026-12-23-cellular-exp2.md of the port's workspace.
+ * docs/2026-12-22-cellular-exp1.md, 2026-12-23-cellular-exp2.md and -exp3.md of the port's workspace.
  *
  * Sources: Android's wuji.dts (remoteproc-mss@04080000, qcom,smp2p-modem, /reserved-memory); Linux qcom_q6v5_pas.c for the order;
  * scm_smc*, qmp_send, carve_store and the PAS calls are WujiAudioPas.c's (static there), proven on this tablet with the ADSP.
@@ -38,6 +39,7 @@
 #include "QcomSmp2p.h"
 #include "QcomGlink.h"
 #include "QcomQrtr.h"
+#include "QcomTftp.h"
 #include "WujiMpssCore.h"
 
 extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
@@ -61,6 +63,8 @@ MP_STR(kCx, "cx.lvl");
 MP_STR(kMss, "mss.lvl");
 MP_STR(kSh0, "SH0");
 MP_STR(kSh1, "SH1");
+MP_STR(kSn3, "SN3");
+MP_STR(kIp0, "IP0");
 MP_STR(kMc0, "MC0");
 MP_STR(kQmpOn, "{class: image, res: load_state, name: modem, val: on}");
 MP_STR(kQmpOff, "{class: image, res: load_state, name: modem, val: off}");
@@ -85,6 +89,21 @@ MP_STR(kNone, "told there is none");
 MP_STR(kGiven, "opened");
 MP_STR(kModemPd, "msm/modem/root_pd");
 MP_STR(kGps, "gps/gps_service");
+MP_STR(kRead, "read");
+MP_STR(kWrite, "write");
+MP_STR(kBadPath, "(a path refused, not printed)");
+MP_STR(kTftpOk, "ok");
+MP_STR(kTftpNotFound, "not found");
+MP_STR(kTftpRefused, "refused");
+MP_STR(kTftpNoRoom, "no room");
+MP_STR(kTftpEnded, "ended by the modem");
+MP_STR(kTftpCut, "cut off");
+MP_STR(kTftpNoAnswer, "no answer");
+MP_STR(kTftpFailed, "failed");
+static const char *const kTftpResults[] __attribute__((section("__DATA_CONST,__const"))) = {[QcomTftpOk] = kTftpOk,
+	[QcomTftpNotFound] = kTftpNotFound, [QcomTftpRefused] = kTftpRefused, [QcomTftpNoRoom] = kTftpNoRoom, [QcomTftpEnded] = kTftpEnded,
+	[QcomTftpCut] = kTftpCut, [QcomTftpNoAnswer] = kTftpNoAnswer, [QcomTftpFailed] = kTftpFailed};
+_Static_assert(sizeof(kTftpResults) / sizeof(kTftpResults[0]) == QcomTftpResults, "a word for each result");
 /* The names of rmtfs worth printing; the first MP_FILES are served by =3 from kFsDir/<what follows "/boot/modem_">. */
 #define MP_FILES         4u
 #define MP_FS_PREFIX     12u
@@ -138,21 +157,30 @@ static const char *const kPaths[] __attribute__((section("__DATA_CONST,__const")
 _Static_assert(4 * MP_MAX_VMS <= MP_ARG_MEM && MP_ARG_MEM + 16 <= MP_ARG_TO && MP_ARG_TO + 24 * MP_MAX_VMS <= MP_ARG_MORE &&
     MP_ARG_MORE + 32 <= MP_ARG_END && MP_LOW_ARGS + MP_ARG_END <= MP_LOW_SIZE, "the assignment's lists overlap");
 
-/* From auth_and_reset: watched up to 8 s, the stop acknowledged by 12 s, TrustZone's shutdown retried up to 15 s; =3 5, 8 and 10 s. */
-#define MP_RUN_MS        (mp_serving ? 5000u : 8000u)
-#define MP_STOP_MS       (mp_serving ? 8000u : 12000u)
-#define MP_OFF_MS        (mp_serving ? 10000u : 15000u)
+/* From auth_and_reset: watched up to 8 s, the stop acknowledged by 12 s, TrustZone's shutdown retried up to 15 s; =3 12, 14 and
+ * 16 s: without our SMP2P "ipa" entry the modem's IPA driver waits, and asserts at about 19 s (ios-hyper, same SoC). */
+#define MP_RUN_MS        (mp_serving ? 12000u : 8000u)
+#define MP_STOP_MS       (mp_serving ? 14000u : 12000u)
+#define MP_OFF_MS        (mp_serving ? 16000u : 15000u)
 #define MP_SCM_MS        10000u          /* one SCM call with its waits; on the way back from a start no longer than MP_OFF_MS leaves */
 #define MP_AFTER_OPEN_MS 1000u           /* once rmtfs has been asked and answered */
 /* =3 */
 #define MP_FILE_MAX      0x1000000u
 #define MP_HANDLES       10u             /* as the rmtfs daemon */
 #define MP_SECTOR        512u
-#define MP_QUIET_MS      500u            /* nothing read and no service told of for so long: that was all */
+#define MP_QUIET_MS      1500u           /* not a word from the modem for so long, and both questions answered: that was all */
 #define MP_SEND_MS       1000u           /* a packet the modem's side does not take is tried again for so long */
 #define MP_SERVER_LINES  64u
-#define MP_TFTP_LINES    40u
+#define MP_TFTP_LINES    60u
 #define MP_RMTFS_LINES   16u
+#define MP_QMI_PORT      4u              /* our two questions come from here; 1 to 3 are our services' */
+_Static_assert(16 + QCOM_QRTR_HEADER + 4 + QCOM_TFTP_MAX_BLOCK <= MP_GLINK_FIFO / 2, "GLINK takes no message over half its FIFO");
+/* What the services are asked, once each. A QRTR node and port are the QMI client: there is no client ID to get first. */
+enum { MP_DMS, MP_UIM, MP_QUESTIONS };
+static const struct {uint8_t service, message;} kQuestions[MP_QUESTIONS] __attribute__((section("__DATA_CONST,__const"))) = {
+	{2, 0x2d},                      /* DMS Get Operating Mode */
+	{11, 0x2f},                     /* UIM Get Card Status */
+};
 
 #define NEXT(format, ...) do { WUJI_LOG("mpss: next: " format "\n", ##__VA_ARGS__); IOSleep(50); } while (0)
 
@@ -161,9 +189,11 @@ static const uint8_t kChecks[] = {StFiles, StMemory, StPas, StSmem, StDsm2, StRm
 static const uint8_t kStart[] = {StFiles, StMemory, StPas, StSmem, StBus, StRails, StLoadState, StDsm1, StDsm2, StRmtfs, StSmp2p,
 	StDtb, StLoad, StStart, StWatch};
 
-/* One packet waiting for the modem's intent or FIFO room. */
+/* One packet waiting for the modem's intent or FIFO room; big holds one that data does not. */
 #define MP_QUEUE 64u
-struct mp_packet {uint32_t length; uint8_t data[512];};
+struct mp_packet {uint32_t length; uint8_t *big; uint8_t data[512];};
+#define MP_TFTP_QUEUE 8u                 /* TFTP sends more once so few wait */
+_Static_assert(MP_TFTP_QUEUE + QCOM_TFTP_TICK_PACKETS <= MP_QUEUE - 16, "room for the other answers");
 
 struct mp_run {
 	int value;                      /* 1, 2 or 3 */
@@ -200,8 +230,15 @@ struct mp_run {
 		uint32_t node;
 	} handle[MP_HANDLES];
 	vm_offset_t shared;             /* the rmtfs buffer */
-	uint64_t moved_at, queued_at;   /* mach time: the last read or new service; the queue's first packet became the first */
-	unsigned servers, lookups, locator, tftp, refused;
+	uint64_t moved_at, queued_at;   /* mach time: the modem's last packet; the queue's first packet became the first */
+	unsigned servers, lookups, locator, refused;
+	QcomTftp tftp;
+	uint32_t tftp_seen[MP_TFTP_LINES];
+	unsigned tftp_lines, tftp_requests, tftp_again, tftp_hidden;
+	struct {
+		bool asked, answered;
+		uint32_t node, port;
+	} question[MP_QUESTIONS];
 };
 
 static vm_offset_t mp_smem, mp_mutex, mp_ipcc, mp_qmp, mp_low;   /* ml_io_map windows: mapped once, for good */
@@ -481,34 +518,62 @@ qmp_send(const char *msg)
 	return 0;
 }
 
-/* ---- firmware files: /private/var/ngpu/firmware/qcom/modem/{modem,modem_dtb}.{mdt,bNN}, the tablet's own, never in a repository ---- */
+/* ---- firmware files: /private/var/ngpu/firmware/qcom/modem/{modem,modem_dtb}.{mdt,bNN}, the tablet's own, never in a repository;
+ * beside them modem_pr/ and modem_oem/, the configuration it reads over TFTP ---- */
 
-/* The segment's file, open, its size checked. */
 static int
-seg_open(const char *base, unsigned i, uint32_t want, vnode_t *vp)
+file_open(const char *name, vnode_t *vp, uint64_t *size)
 {
-	char name[32], path[128];
+	char path[256];
 	struct vnode_attr va;
 	vfs_context_t ctx = vfs_context_kernel();
 
-	snprintf(name, sizeof(name), kSegFmt, base, i);
 	snprintf(path, sizeof(path), kPathFmt, kFwRoot, kDir, name);
 	int err = vnode_open(path, FREAD, 0, 0, vp, ctx);
 	if (err) {
-		WUJI_LOG("mpss: %s: %d\n", name, err);
 		return err;
 	}
 	VATTR_INIT(&va);
 	VATTR_WANTED(&va, va_data_size);
 	err = vnode_getattr(*vp, &va, ctx);
-	if (!err && (vnode_vtype(*vp) != VREG || va.va_data_size != want)) {
-		WUJI_LOG("mpss: %s: %llu bytes, the header says %u\n", name, (unsigned long long)va.va_data_size, want);
+	*size = va.va_data_size;
+	if (!err && vnode_vtype(*vp) != VREG) {
 		err = EINVAL;
 	}
 	if (err) {
 		vnode_close(*vp, FREAD, ctx);
 	}
 	return err;
+}
+
+static int
+file_read(vnode_t vp, uint32_t at, uint8_t *to, uint32_t n)
+{
+	int resid = 0;
+	const int err = vn_rdwr(UIO_READ, vp, (caddr_t)to, (int)n, (off_t)at, UIO_SYSSPACE, IO_NOAUTH,
+	    vfs_context_ucred(vfs_context_kernel()), &resid, vfs_context_proc(vfs_context_kernel()));
+	return err ? err : resid ? EIO : 0;
+}
+
+/* The segment's file, open, its size checked. */
+static int
+seg_open(const char *base, unsigned i, uint32_t want, vnode_t *vp)
+{
+	char name[32];
+	uint64_t size = 0;
+
+	snprintf(name, sizeof(name), kSegFmt, base, i);
+	const int err = file_open(name, vp, &size);
+	if (err) {
+		WUJI_LOG("mpss: %s: %d\n", name, err);
+		return err;
+	}
+	if (size != want) {
+		WUJI_LOG("mpss: %s: %llu bytes, the header says %u\n", name, (unsigned long long)size, want);
+		vnode_close(*vp, FREAD, vfs_context_kernel());
+		return EINVAL;
+	}
+	return 0;
 }
 
 static int
@@ -579,7 +644,6 @@ fs_load(struct mp_run *m)
 static int
 seg_load(const char *base, unsigned i, const struct mpss_phdr *p, vm_offset_t dst, uint8_t *chunk)
 {
-	vfs_context_t ctx = vfs_context_kernel();
 	vnode_t vp = NULL;
 	int err = p->filesz ? seg_open(base, i, p->filesz, &vp) : 0;
 	if (err) {
@@ -587,18 +651,13 @@ seg_load(const char *base, unsigned i, const struct mpss_phdr *p, vm_offset_t ds
 	}
 	for (uint32_t at = 0; at < p->filesz && !err; at += MP_CHUNK) {
 		const uint32_t n = MIN(MP_CHUNK, p->filesz - at);
-		int resid = 0;
-		err = vn_rdwr(UIO_READ, vp, (caddr_t)chunk, (int)n, (off_t)at, UIO_SYSSPACE, IO_NOAUTH, vfs_context_ucred(ctx), &resid,
-		    vfs_context_proc(ctx));
-		if (!err && resid) {
-			err = EIO;
-		}
+		err = file_read(vp, at, chunk, n);
 		if (!err) {
 			carve_store((volatile uint32_t *)(dst + at), chunk, n, 0);
 		}
 	}
 	if (vp) {
-		vnode_close(vp, FREAD, ctx);
+		vnode_close(vp, FREAD, vfs_context_kernel());
 	}
 	if (!err) {
 		const uint32_t from = (p->filesz + 3) & ~3u;
@@ -754,17 +813,31 @@ static int
 qrtr_out(void *ctx, const uint8_t *packet, uint32_t length)
 {
 	struct mp_run *m = (struct mp_run *)ctx;
-	if (m->q_count == MP_QUEUE || length > sizeof(m->queue[0].data)) {
+	struct mp_packet *p = &m->queue[(m->q_head + m->q_count) % MP_QUEUE];
+	uint8_t *big = NULL;
+	if (m->q_count == MP_QUEUE || (length > sizeof(p->data) && !(big = (uint8_t *)IOMallocData(length)))) {
 		m->q_lost++;
 		return -1;
 	}
-	if (!m->q_count) {
+	if (!m->q_count++) {
 		m->queued_at = mach_absolute_time();
 	}
-	struct mp_packet *p = &m->queue[(m->q_head + m->q_count++) % MP_QUEUE];
 	p->length = length;
-	memcpy(p->data, packet, length);
+	p->big = big;
+	memcpy(big ? big : p->data, packet, length);
 	return 0;
+}
+
+static void
+queue_pop(struct mp_run *m)
+{
+	struct mp_packet *p = &m->queue[m->q_head];
+	if (p->big) {
+		IOFreeData(p->big, p->length);
+		p->big = NULL;
+	}
+	m->q_head = (m->q_head + 1) % MP_QUEUE;
+	m->q_count--;
 }
 
 /* The optional TLV of an answer; returns its length. */
@@ -818,7 +891,6 @@ rmtfs_move(struct mp_run *m, unsigned file, const QcomQmiMessage *msg)
 	} else {
 		m->file[file].reads++;
 		m->file[file].bytes += total;
-		m->moved_at = mach_absolute_time();
 	}
 	return 0;
 }
@@ -919,30 +991,185 @@ rmtfs_request(void *ctx, QcomQrtr *q, uint32_t port, uint32_t node, uint32_t fro
 	(void)qcom_qrtr_send_data(q, port, node, from, answer, MPSS_REFUSAL_BYTES + extra);
 }
 
-/* =3, service 4096: the modem's configuration files over TFTP. None is served in this round; what it asks for is what we want to know. */
+/* ---- =3, service 4096: the modem's configuration over TFTP ---- */
+
+/* A block at a time is read, whatever the file's size: 18.8 MB at once would fit the time limits, but not again for each piece asked for. */
+static int
+tftp_open(void *ctx, const char *path, void **file, uint32_t *size)
+{
+	vnode_t vp = NULL;
+	uint64_t bytes = 0;
+	(void)ctx;
+	const int err = file_open(path, &vp, &bytes);
+	if (err) {
+		return err;
+	}
+	if (bytes > UINT32_MAX) {
+		vnode_close(vp, FREAD, vfs_context_kernel());
+		return EFBIG;
+	}
+	*file = vp;
+	*size = (uint32_t)bytes;
+	return 0;
+}
+
+static int
+tftp_read(void *ctx, void *file, uint32_t at, uint8_t *to, uint32_t length)
+{
+	(void)ctx;
+	return file_read((vnode_t)file, at, to, length);
+}
+
+static void
+tftp_close(void *ctx, void *file)
+{
+	(void)ctx;
+	vnode_close((vnode_t)file, FREAD, vfs_context_kernel());
+}
+
+static uint8_t *
+tftp_alloc(void *ctx, uint32_t size)
+{
+	(void)ctx;
+	return (uint8_t *)IOMallocData(size);
+}
+
+static void
+tftp_free(void *ctx, uint8_t *data, uint32_t size)
+{
+	(void)ctx;
+	IOFreeData(data, size);
+}
+
+/* A line for each file read or written, and another should it end well once and badly once; the same again is only counted. */
+static void
+tftp_done(void *ctx, int writing, const char *path, uint32_t bytes, int result, uint32_t code)
+{
+	struct mp_run *m = (struct mp_run *)ctx;
+	const char *last = path ? path : kBadPath, *name = last;    /* name: the last two components */
+	uint32_t hash = 2166136261u ^ (writing ? 1 : 0) ^ (result == QcomTftpOk ? 2 : 0);
+
+	m->tftp_requests++;
+	for (const char *c = last; *c; c++) {
+		hash = (hash ^ (uint8_t)*c) * 16777619u;
+		if (*c == '/') {
+			name = last;
+			last = c + 1;
+		}
+	}
+	for (unsigned i = 0; i < m->tftp_lines; i++) {
+		if (m->tftp_seen[i] == hash) {
+			m->tftp_again++;
+			return;
+		}
+	}
+	if (m->tftp_lines == MP_TFTP_LINES) {
+		m->tftp_hidden++;
+		return;
+	}
+	m->tftp_seen[m->tftp_lines++] = hash;
+	WUJI_LOG("mpss: TFTP %s %s: %u bytes, %s (%u) after %u ms\n", writing ? kWrite : kRead, name, bytes, kTftpResults[result], code,
+	    ms_since(m->started));
+}
+
+static const QcomTftpOwner kTftpOwner __attribute__((section("__DATA_CONST,__const"))) = {tftp_open, tftp_read, tftp_close, tftp_alloc,
+	tftp_free, tftp_done};
+
 static void
 tftp_request(void *ctx, QcomQrtr *q, uint32_t port, uint32_t node, uint32_t from, const uint8_t *data, uint32_t length)
 {
-	static const uint8_t none[] __attribute__((section("__DATA_CONST,__const"))) = "\0\5\0\1file not found";
 	struct mp_run *m = (struct mp_run *)ctx;
-	char name[48];
-	uint32_t n = 0;
+	(void)q;
+	(void)port;
+	qcom_tftp_request(&m->tftp, node, from, data, length, ms_since(m->started));
+}
 
-	if (length < 2 || data[0] || (data[1] != 1 && data[1] != 2)) {  /* 1 reads, 2 writes */
+/* ---- =3: the two questions ---- */
+
+static void
+question_ask(struct mp_run *m, uint32_t service, uint32_t node, uint32_t port)
+{
+	for (unsigned i = 0; i < MP_QUESTIONS; i++) {
+		if (kQuestions[i].service != service || m->question[i].asked) {
+			continue;
+		}
+		const uint8_t ask[QCOM_QMI_HEADER] = {QCOM_QMI_REQUEST, (uint8_t)(i + 1), 0, kQuestions[i].message, 0, 0, 0};
+		m->question[i].node = node;
+		m->question[i].port = port;
+		m->question[i].asked = !qcom_qrtr_send_data(&m->qrtr, MP_QMI_PORT, node, port, ask, sizeof(ask));
+	}
+}
+
+/* UIM's card status: four 16-bit indices, the slots' count; each slot: the card's state, 4 bytes, the applications' count; each
+ * application: type, state, 4 bytes, an ID with its length, 7 bytes (libqmi; IH mpss.c uim_receive). Only the states are printed. */
+static bool
+card_status(const uint8_t *v, uint32_t size)
+{
+	uint32_t at = 9;
+	if (size < at || v[8] > 8) {
+		return false;
+	}
+	for (unsigned slot = 0; slot < v[8]; slot++) {
+		if (at + 6 > size || v[at + 5] > 8) {
+			return false;
+		}
+		const unsigned apps = v[at + 5];
+		WUJI_LOG("mpss: UIM: slot %u: card state %u, %u applications\n", slot + 1, v[at], apps);
+		at += 6;
+		for (unsigned a = 0; a < apps; a++) {
+			if (at + 7 > size || at + 14 + v[at + 6] > size) {
+				return false;
+			}
+			WUJI_LOG("mpss: UIM: slot %u application %u: state %u\n", slot + 1, a + 1, v[at + 1]);
+			at += 14u + v[at + 6];
+		}
+	}
+	return true;
+}
+
+static void
+question_answered(struct mp_run *m, uint32_t node, uint32_t port, const uint8_t *data, uint32_t length)
+{
+	QcomQmiMessage msg;
+	uint32_t size = 0;
+	uint16_t result[2] = {1, 0};            /* failed; the error */
+
+	if (qcom_qmi_parse(data, length, &msg) || msg.type != QCOM_QMI_RESPONSE || !msg.transaction || msg.transaction > MP_QUESTIONS) {
 		return;
 	}
-	if (m->tftp++ < MP_TFTP_LINES) {
-		for (uint32_t i = 2; i < length && data[i]; i++) {      /* what follows the last '/' */
-			if (data[i] == '/') {
-				n = 0;
-			} else if (n < sizeof(name) - 1) {
-				name[n++] = data[i] > 32 && data[i] < 127 ? (char)data[i] : '?';
-			}
-		}
-		name[n] = 0;
-		WUJI_LOG("mpss: TFTP %u %s: none\n", data[1], name);
+	const unsigned i = msg.transaction - 1u;
+	if (!m->question[i].asked || m->question[i].answered || m->question[i].node != node || m->question[i].port != port ||
+	    msg.message != kQuestions[i].message) {
+		return;
 	}
-	(void)qcom_qrtr_send_data(q, port, node, from, none, sizeof(none));
+	m->question[i].answered = true;
+	const uint8_t *value = qcom_qmi_tlv(&msg, 2, &size);
+	if (value && size == 4) {
+		memcpy(result, value, 4);
+	}
+	if (result[0]) {
+		WUJI_LOG("mpss: service %u does not say: error %u\n", kQuestions[i].service, result[1]);
+		return;
+	}
+	value = qcom_qmi_tlv(&msg, i == MP_DMS ? 1 : 0x10, &size);
+	if (value && i == MP_DMS && size == 1) {
+		WUJI_LOG("mpss: DMS: operating mode %u\n", value[0]);
+	} else if (!value || i == MP_DMS || !card_status(value, size)) {
+		WUJI_LOG("mpss: service %u: an answer we cannot read\n", kQuestions[i].service);
+	}
+}
+
+/* Data for a port of ours that is no service. */
+static void
+other_port(void *ctx, QcomQrtr *q, uint32_t port, uint32_t node, uint32_t from, const uint8_t *data, uint32_t length)
+{
+	struct mp_run *m = (struct mp_run *)ctx;
+	(void)q;
+	if (port == MP_QMI_PORT) {
+		question_answered(m, node, from, data, length);
+	} else {
+		qcom_tftp_data(&m->tftp, port, node, from, data, length, ms_since(m->started));
+	}
 }
 
 /* =3, service 64: the modem's own domain only; no other processor's services can be reached through us. */
@@ -971,8 +1198,14 @@ locator_request(void *ctx, QcomQrtr *q, uint32_t port, uint32_t node, uint32_t f
 static void
 router_reset(struct mp_run *m)
 {
-	m->q_count = 0;
+	qcom_tftp_stop(&m->tftp);
+	while (m->q_count) {
+		queue_pop(m);
+	}
 	m->qrtr.hello_sent = m->qrtr.hello_received = 0;
+	for (unsigned i = 0; i < MP_QUESTIONS; i++) {
+		m->question[i].asked = m->question[i].answered;         /* what had no answer is asked again */
+	}
 }
 
 static void
@@ -981,14 +1214,16 @@ router_control(void *ctx, QcomQrtr *q, uint32_t type, uint32_t node, uint32_t po
 	struct mp_run *m = (struct mp_run *)ctx;
 	if (type == QCOM_QRTR_BYE) {
 		router_reset(m);
+	} else if (type == QCOM_QRTR_DEL_CLIENT) {
+		qcom_tftp_gone(&m->tftp, w[0], w[1]);
 	} else if (type == QCOM_QRTR_NEW_LOOKUP && q->hello_sent) {
 		m->lookups++;
 		qcom_qrtr_answer_lookup(q, node, port, w[0], w[1]);
 	} else if (type == QCOM_QRTR_NEW_SERVER && (w[0] | w[1] | w[2] | w[3])) {
-		m->moved_at = mach_absolute_time();
 		if (m->servers++ < MP_SERVER_LINES) {
 			WUJI_LOG("mpss: service %u v%u i%u\n", w[0], w[1] & 0xff, w[1] >> 8);
 		}
+		question_ask(m, w[0], w[2], w[3]);
 	}
 }
 
@@ -1010,6 +1245,7 @@ channel_data(void *ctx, QcomGlinkChannel *c, const uint8_t *data, uint32_t lengt
 {
 	struct mp_run *m = (struct mp_run *)ctx;
 	(void)c;
+	m->moved_at = mach_absolute_time();
 	(void)qcom_qrtr_receive(&m->qrtr, data, length);
 }
 
@@ -1044,13 +1280,15 @@ service(struct mp_run *m)
 		}
 	}
 	(void)qcom_glink_poll(&m->glink);
+	if (m->value == 3 && m->q_count <= MP_TFTP_QUEUE) {
+		qcom_tftp_tick(&m->tftp, ms_since(m->started));
+	}
 	while (m->q_count) {
 		struct mp_packet *p = &m->queue[m->q_head];
-		if (qcom_glink_send(&m->glink, m->channel, p->data, p->length) != QcomGlinkOk) {
+		if (qcom_glink_send(&m->glink, m->channel, p->big ? p->big : p->data, p->length) != QcomGlinkOk) {
 			break;                  /* no intent or no room yet: the next look */
 		}
-		m->q_head = (m->q_head + 1) % MP_QUEUE;
-		m->q_count--;
+		queue_pop(m);
 		m->queued_at = mach_absolute_time();
 	}
 	m->sent = m->asked && !m->q_count;
@@ -1071,7 +1309,9 @@ link_start(struct mp_run *m)
 	(void)qcom_qrtr_add_service(&m->qrtr, 14, 1, 1, rmtfs_request, m);   /* rmtfs, version 1, instance 0; our port 1 */
 	if (m->value == 3) {
 		m->qrtr.control = router_control;
-		(void)qcom_qrtr_add_service(&m->qrtr, 4096, 1, 2, tftp_request, m);
+		m->qrtr.other = other_port;
+		qcom_tftp_init(&m->tftp, &m->qrtr, &kTftpOwner, m);
+		(void)qcom_qrtr_add_service(&m->qrtr, QCOM_TFTP_SERVICE, 1, 2, tftp_request, m);
 		(void)qcom_qrtr_add_service(&m->qrtr, QCOM_SERVLOC_SERVICE, QCOM_SERVLOC_INSTANCE, 3, locator_request, m);
 	}
 	m->channel = qcom_glink_channel(&m->glink, kIpcrtr, MP_INTENT_SIZE, MP_INTENTS, m->intents, &client, m, 0);
@@ -1079,21 +1319,13 @@ link_start(struct mp_run *m)
 	return 0;
 }
 
-static bool
-files_read(const struct mp_run *m)
-{
-	unsigned n = 0;
-	for (unsigned i = 0; i < MP_FILES; i++) {
-		n += m->file[i].opened && m->file[i].bytes;
-	}
-	return n == MP_FILES;
-}
-
 static int
 watch(struct mp_run *m)
 {
+	bool told = false;                      /* =3: both questions answered */
 	while (ms_since(m->started) < MP_RUN_MS) {
 		service(m);
+		told = m->question[MP_DMS].answered && m->question[MP_UIM].answered;
 		if (m->slave & MP_FATAL) {
 			WUJI_LOG("mpss: THE MODEM FAILED after %u ms\n", ms_since(m->started));
 			crash_reason();
@@ -1113,8 +1345,8 @@ watch(struct mp_run *m)
 				WUJI_LOG("mpss: CANNOT SEND: %u packets wait, %u lost\n", m->q_count, m->q_lost);
 				return EIO;
 			}
-			if (m->servers && files_read(m) && !m->q_count && ms_since(m->moved_at) > MP_QUIET_MS) {
-				WUJI_LOG("mpss: files read, no new service: enough after %u ms\n", ms_since(m->started));
+			if (told && !m->q_count && ms_since(m->moved_at) > MP_QUIET_MS) {
+				WUJI_LOG("mpss: both questions answered and the modem quiet: enough after %u ms\n", ms_since(m->started));
 				return 0;
 			}
 		} else if (m->sent && ms_since(m->asked_at) > MP_AFTER_OPEN_MS) {
@@ -1126,7 +1358,7 @@ watch(struct mp_run *m)
 	if (!m->ready) {
 		crash_reason();
 	}
-	return (m->value == 3 ? files_read(m) : m->sent) ? 0 : ETIMEDOUT;
+	return (m->value == 3 ? told : m->sent) ? 0 : ETIMEDOUT;
 }
 
 /* qcom_q6v5_request_stop, then the PAS shutdown, both within the time left from the start. */
@@ -1148,7 +1380,7 @@ modem_stop(struct mp_run *m)
 		ring(QCOM_IPCC_SIGNAL_SMP2P);
 	}
 	NEXT("pas %#x shutdown (SCM 2/6)", MP_PAS_MAIN);
-	while ((err = pas_off(MP_PAS_MAIN)) && m->may_run && ms_since(m->started) < MP_OFF_MS) {
+	while ((err = pas_off(MP_PAS_MAIN)) && m->may_run && ms_since(m->started) + 100 < MP_OFF_MS) {
 		IOSleep(100);
 	}
 	if (err == EIO && !m->may_run) {
@@ -1240,7 +1472,7 @@ rmtfs_share(struct mp_run *m)
 		carve_store((volatile uint32_t *)va, NULL, 0, (uint32_t)MP_RMTFS_SIZE);
 		settle();
 		if (m->value == 3) {
-			m->shared = va;         /* until the end of the run */
+			m->shared = va;         /* not touched any more once the modem is stopped */
 		} else {
 			ml_io_unmap(va, (vm_size_t)MP_RMTFS_SIZE);
 		}
@@ -1278,7 +1510,15 @@ step_up(void *ctx, unsigned step)
 		NEXT("RPMh votes SH0, MC0, SH1");
 		err = bcm_vote(kSh0, 0x3fff);
 		err = err ? err : bcm_vote(kMc0, 0x3fff);
-		return err ? err : bcm_vote(kSh1, 1);
+		err = err ? err : bcm_vote(kSh1, 1);
+		if (!err && m->value == 3) {
+			/* Its IPA with a clock and a way to memory, though nobody uses it: so ran the modem that only waited for our "ipa" entry
+			 * (ios-hyper), and one that touches an IPA without a clock takes the machine with it (NX patch 0116). Until the restart. */
+			NEXT("RPMh votes SN3, IP0");
+			err = bcm_vote(kSn3, 0x400);
+			err = err ? err : bcm_vote(kIp0, 1);
+		}
+		return err;
 	case StRails:
 		NEXT("RPMh votes cx.lvl, mss.lvl");
 		m->held |= 1u << step;
@@ -1342,6 +1582,12 @@ step_down(void *ctx, unsigned step)
 		WUJI_LOG("mpss: step %u stays as it is under the modem\n", step);
 		return EBUSY;
 	}
+	/* =3, 2026-12-23: the tablet hung where the rmtfs buffer was taken back and zeroed after the modem had used it. Nothing else wants
+	 * the three ranges (unused_by_xnu), and Android starts the modem as well when they were not given back. */
+	if (m->value == 3 && m->may_run && (step == StDsm1 || step == StDsm2 || step == StRmtfs)) {
+		WUJI_LOG("mpss: step %u: its memory stays with the modem until the restart\n", step);
+		return 0;
+	}
 	mp_stopping = m->started;               /* from here on the SCM calls keep to the time left */
 	switch (step) {
 	case StRails:                       /* cx.lvl is everybody's and stays, as in WujiSoccpStart.c; mss.lvl is the modem's own */
@@ -1360,10 +1606,6 @@ step_down(void *ctx, unsigned step)
 		break;
 	case StRmtfs:
 		err = assign(MP_RMTFS_PA, MP_RMTFS_SIZE, true, false);
-		if (!err && m->shared) {        /* parts of the modem's files */
-			carve_store((volatile uint32_t *)m->shared, NULL, 0, (uint32_t)MP_RMTFS_SIZE);
-			settle();
-		}
 		break;
 	case StSmp2p:
 		NEXT("doorbells of IPCC client %u off", MP_IPCC_CLIENT);
@@ -1417,8 +1659,13 @@ run(int value)
 		    m->auth_ok, m->ready, m->qrtr.rx_packets, m->qrtr.tx_packets, m->q_lost, m->opens, m->others, m->sent);
 	}
 	if (value == 3) {
-		WUJI_LOG("mpss: services %u, lookups %u, locator %u, TFTP %u, refused %u, bad packets %u\n", m->servers, m->lookups, m->locator,
-		    m->tftp, m->refused, m->qrtr.rx_bad);
+		qcom_tftp_free(&m->tftp);
+		WUJI_LOG("mpss: services %u, lookups %u, locator %u, refused %u, bad packets %u\n", m->servers, m->lookups, m->locator,
+		    m->refused, m->qrtr.rx_bad);
+		WUJI_LOG("mpss: TFTP requests %u, the same again %u, without a line %u\n", m->tftp_requests, m->tftp_again, m->tftp_hidden);
+	}
+	while (m->q_count) {
+		queue_pop(m);
 	}
 	for (unsigned i = 0; i < MP_FILES; i++) {
 		if (m->file[i].data) {

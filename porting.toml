@@ -543,7 +543,8 @@ configuration = ["No cellular component is selected."]
 procedure = ["Identify the modem firmware partitions and QRTR services."]
 findings = [
   "kern.wuji_mpss=2 (package/WujiMpss.c, boot-arg wuji-mpss=1), 2026-12-23: TrustZone accepts and starts the modem, it is ready after 336 ms, IPCRTR is up after 404 ms, it asks for /boot/modem_fs1 after 468 ms and stops when told there is none; all memory comes back.",
-  "kern.wuji_mpss=3 serves the four rmtfs files from copies in memory and lists the modem's QRTR services: host tests only, not run on the tablet yet.",
+  "kern.wuji_mpss=3 serves the four rmtfs files from copies in memory, 2026-12-23: the modem opens fs1 and fs2 after 470 ms, announces the services 66, 43, 15, 21, 51, 22, 24 and 23, then asks to write server_check.txt over TFTP again and again and gets no further. After the shutdown the tablet hung where the rmtfs buffer was taken back.",
+  "kern.wuji_mpss=3 with a TFTP server (package/QcomTftp.c), the operating mode and card state asked for, and the modem's memory left to it until the restart: host tests only, not run on the tablet yet.",
 ]
 completion = ["The modem boots, registers on a network and carries a data session."]
 limits = ["Outside the current bring-up scope."]
