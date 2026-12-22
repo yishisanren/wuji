@@ -80,7 +80,10 @@ char (*native_wifi_note)[112]; volatile uint32_t native_wifi_note_n;}
 
 extern kmod_info_t g_kernel_kmod_info;
 // WifiNet.cpp (sheng, verbatim): weak, so the board links before the network side is in the build.
+// macOS: WifiNet.cpp defines no classes there (en0 is ShengEthernet of the original IONetworkingFamily), so it has no initializer.
+#if !(defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX)
 extern "C" void native_wifi_net_static_init(void) __asm__("__GLOBAL__sub_I_WifiNet.cpp") __attribute__((weak_import));
+#endif
 extern "C" void sheng_wifi_net_start(const uint8_t mac[6]) __attribute__((weak_import));
 namespace {
 constexpr unsigned kTextLines = 512, kNoteLines = 128, kLine = 112;
@@ -543,6 +546,9 @@ extern "C" void native_wifi_logf(int level, const char *fmt, ...) {
 namespace {
 void netStart() {
     struct nw_wifi_status status; nw_wifi_status_get(&status);
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+    sheng_wifi_net_start(status.mac);
+#else
     if (!&sheng_wifi_net_start || !&native_wifi_net_static_init) {native_wifi_logf(3, K("wifi: network side (WifiNet.cpp) not in this build")); return;}
     void *handle = OSMetaClass::preModLoad(g_kernel_kmod_info.name);
     if (!handle) {native_wifi_logf(3, K("wifi: network classes: no module handle")); return;}
@@ -550,6 +556,7 @@ void netStart() {
     const OSReturn r = OSMetaClass::postModLoad(handle);
     if (r) {native_wifi_logf(3, K("wifi: network classes not registered: %d"), (int)r); return;}
     sheng_wifi_net_start(status.mac);
+#endif
 }
 
 // ---- the endpoint's MSIs as a real interrupt ----
