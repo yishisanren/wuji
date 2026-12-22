@@ -50,8 +50,12 @@ static inline int br_find(const struct br_arbiter *a, struct br_found *f) {
   }
   return f->apid < 0 ? 3 : 0;
 }
+// Until then STATUS can still say "done" of the command before, and a byte read is 0 (wuji: 0 for the second read in a row, and one more
+// look first was not enough). A command takes some 3 us on the wire.
+#define BR_SETTLE_US 5
+extern void IODelay(unsigned microseconds);
 static inline int br_wait(volatile uint32_t *base) {
-  (void)base[BR_STATUS / 4];   // the first look can still show the command before (wuji: a second read in a row gave 0 for its byte)
+  IODelay(BR_SETTLE_US);
   for (unsigned n = 0; n < BR_POLLS; ++n) {
     uint32_t s = base[BR_STATUS / 4];
     if (s & BR_STATUS_DONE) return (s & BR_STATUS_ERRORS) ? 2 : 0;

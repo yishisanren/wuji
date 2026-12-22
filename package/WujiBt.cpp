@@ -487,6 +487,7 @@ int spmiRead8(uint8_t reg, uint8_t *value) {
     const uint32_t off = gBt->spmiObsOff;
     if (!w.va) return -1;
     wr(w, off, (1u << 27) | ((uint32_t)reg << 4));
+    IODelay(5);                                     // BootResetCore.h's BR_SETTLE_US: the status before is the last command's
     for (unsigned i = 0; i < 1000; i++) {
         const uint32_t st = rd(w, off + 0x08);
         if (st & 1u) {
@@ -506,6 +507,7 @@ int spmiWrite8(uint8_t reg, uint8_t value) {
     if (!w.va) return -3;
     wr(w, off + 0x10, value);
     wr(w, off, (uint32_t)reg << 4);
+    IODelay(5);
     for (unsigned i = 0; i < 1000; i++) {
         const uint32_t st = rd(w, off + 0x08);
         if (st & 1u) return (st & 0x7eu) ? -5 : 0;

@@ -409,7 +409,12 @@ pmic_output(unsigned pin, uint8_t source)
 		}
 	}
 	const int err = pmic_read(pin, now);
-	return err ? err : memcmp(now, want, sizeof(now)) ? EIO : 0;
+	if (!err && memcmp(now, want, sizeof(now))) {
+		WUJI_LOG("wuji cam: PMIC pin %#x: power %#x pull %#x drive %#x source %#x mode %#x enable %#x is not what was written\n",
+		    pmic_ppid[pin], now[RegVin], now[RegPull], now[RegDrive], now[RegSource], now[RegMode], now[RegEnable]);
+		return EIO;
+	}
+	return err;
 }
 
 static int

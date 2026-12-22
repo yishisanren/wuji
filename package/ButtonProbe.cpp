@@ -238,6 +238,7 @@ extern "C" int wuji_spmi_write8(uint32_t ppid, uint8_t reg, uint8_t value) {
     __asm__ volatile("dmb oshst" ::: "memory");
     ch[0] = ((uint32_t)reg << 4) | 0u;
     __asm__ volatile("dsb osh" ::: "memory");
+    IODelay(BR_SETTLE_US);
     int rc = -6;
     for (unsigned i = 0; i < 1000; ++i) {
         const uint32_t st = ch[0x08 / 4];
