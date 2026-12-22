@@ -193,6 +193,7 @@ memory(void)
 }
 
 /* ---- the SMMU (WujiVideo.c smmu_locked, smmu_take_back) ---- */
+#define FSR_FAULT 0xc00001feu           /* the rest tells the table format: 0x400 on the tablet with nothing wrong */
 static uint32_t smmu_read(uint32_t at) {return load32(ip.smmu + at);}
 static void smmu_write(uint32_t at, uint32_t v) {write32(ip.smmu + at, v);}
 static int io_read32(__unused void *c, size_t at, uint32_t *v) {if (at > IP_SMMU_BYTES - 4) return EIO; *v = smmu_read((uint32_t)at); return 0;}
@@ -373,7 +374,7 @@ smmu_locked(void)
 		}
 	}
 	const uint32_t fsr = smmu_read(cb + 0x58);
-	if (fsr) {
+	if (fsr & FSR_FAULT) {
 		bad |= 64;
 	}
 	ip.gfsr = smmu_read(0x48);              /* old ones may be anybody's: only news count */
@@ -396,7 +397,7 @@ smmu_faults(void)
 	}
 	const uint32_t fsr = smmu_read(ip.context + 0x58), global = smmu_read(0x48);
 	int err = 0;
-	if (fsr) {
+	if (fsr & FSR_FAULT) {
 		uint64_t far = 0;
 		(void)io_read64(0, ip.context + 0x60, &far);
 		ILOG("SMMU FAULT: fsr %#x far %#llx fsynr0 %#x", fsr, far, smmu_read(ip.context + 0x68));
