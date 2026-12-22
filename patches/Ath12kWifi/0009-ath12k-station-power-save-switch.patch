@@ -17,7 +17,7 @@ diff --git a/mac.c b/mac.c
 +/* The board's switch for the firmware's station power save, which the
 + * mac80211 above never asks for: on while the display is off. Wireless
 + * worker only, takes the wiphy lock. Returns the number of stations set.
-+ * shortcut: a join while it is on starts without it, until the next switch.
++ * A join makes the station anew, without it: the board asks again then.
 + */
 +int nw_ath12k_power_save(bool on)
 +{
@@ -58,11 +58,11 @@ diff --git a/mac.c b/mac.c
  	for_each_ar(ah, ar, i) {
  		cancel_work_sync(&ar->regd_channel_update_work);
  		cancel_work_sync(&ar->regd_update_work);
-@@ -14751,6 +14788,7 @@
- 		ath12k_err(ab, "ieee80211 registration failed: %d\n", ret);
- 		goto err_cleanup_if_combs;
+@@ -14787,6 +14824,7 @@
+ 		ath12k_debugfs_register(ar);
  	}
-+	nw_ps_hw = hw;
  
- 	if (is_monitor_disable)
- 		/* There's a race between calling ieee80211_register_hw()
++	nw_ps_hw = hw;
+ 	return 0;
+ 
+ err_unregister_hw:

@@ -5252,7 +5252,7 @@ gpu_dcvs_thread(void *arg, wait_result_t result)
 			if (step && cur > want + step) want = cur - step;
 			const uint32_t was = cur;
 			/* wuji: every crossing of the NOM boundary (level 10, 578 MHz), to see the last one before a reset. */
-			if ((want >= nom) != (cur >= nom) && nom_logs < 4000) {
+			if ((want >= nom) != (cur >= nom) && nom_logs < 200) {
 				nom_logs++;
 				printf("[PUGPU] DCVS %u -> %u MHz (busy %llu%%, floor %u)\n", gpu_opps[cur - 1].hz / 1000000,
 				    gpu_opps[want - 1].hz / 1000000, (unsigned long long)(busy_ns * 100 / ns), floor);

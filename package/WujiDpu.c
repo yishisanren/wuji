@@ -1091,28 +1091,35 @@ wuji_dpu_counts(uint64_t out[8])
 }
 
 /*
- * The boot loader's autorefresh sends the frame buffer to the panel on every tear effect, also to a panel that sleeps. off: it stops (the
- * DPU then reads no memory and the DSI link carries only the panel's commands), with dpu_autorefresh_set's steps; on: as it was, before the
- * panel wakes. Only without WUJI_F_DPU_SCANOUT: its flips wait for a transfer. One caller, WujiDisplayStandby.cpp's thread.
+ * The boot loader's autorefresh sends the frame buffer to the panel on every tear effect, also when the panel sleeps or the picture has not
+ * changed (it shows its own memory). off: it stops, with dpu_autorefresh_set's steps (the DPU then reads no memory and the DSI link carries
+ * only the panel's commands); one caller, WujiDisplayStandby.cpp's thread. on: as it was, one write (Linux setup_autorefresh_config), from
+ * any thread. Returns whether it changed. Only without WUJI_F_DPU_SCANOUT: its flips wait for a transfer.
  */
-void
+bool
 wuji_dpu_refresh(bool on)
 {
-	static uint32_t kept;
+	static uint32_t kept;   /* the configuration while it is off, else 0 */
 	const uint32_t i = DPU_INTF(1);
-	if (!dpu_va || sc.ready || (on && !kept)) {
-		return;
+	if (on) {
+		const uint32_t was = __atomic_load_n(&kept, __ATOMIC_SEQ_CST) ? __atomic_exchange_n(&kept, 0u, __ATOMIC_SEQ_CST) : 0u;
+		if (was) {
+			dpu_wr(i + INTF_AUTOREFRESH, was);
+			__asm__ volatile ("dsb sy" ::: "memory");
+		}
+		return was != 0u;
+	}
+	if (!dpu_va || sc.ready) {
+		return false;
 	}
 	const uint32_t ar = dpu_rd(i + INTF_AUTOREFRESH), vdisplay = dpu_rd(i + INTF_TEAR_INIT) & 0xffffu;
-	if (!on && (!(ar & AUTOREFRESH_EN) || !(dpu_rd(i + INTF_TEAR_CHECK) & 1u) || !vdisplay)) {
-		return;
+	if (!(ar & AUTOREFRESH_EN) || !(dpu_rd(i + INTF_TEAR_CHECK) & 1u) || !vdisplay) {
+		return false;
 	}
-	const uint32_t frames = dpu_rd(i + INTF_FRAME_COUNT);
-	IOSleep(on ? 0 : 50);
-	const uint32_t sent = dpu_rd(i + INTF_FRAME_COUNT) - frames;   /* does the tear effect go on while the panel sleeps? */
 	uint32_t us = 0;
-	const bool idle = dpu_autorefresh_set(on ? kept : 0u, vdisplay, &us);
-	kept = on ? 0u : ar;
-	WUJI_LOG("wuji dpu: autorefresh %08x -> %08x (%u transfers in the 50 ms before an off, done %u, %u us)\n",
-	    ar, dpu_rd(i + INTF_AUTOREFRESH), sent, (unsigned)idle, us);
+	if (!dpu_autorefresh_set(0u, vdisplay, &us)) {
+		WUJI_LOG("wuji dpu: a transfer still runs %u us after autorefresh off\n", us);
+	}
+	__atomic_store_n(&kept, ar, __ATOMIC_SEQ_CST);
+	return true;
 }

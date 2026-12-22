@@ -49,11 +49,13 @@ uint32_t wuji_backlight_panel_wake(void);
 uint32_t wuji_backlight_wake_level(void);
 uint32_t wuji_backlight_dsi0_read(uint32_t reg);
 extern volatile int32_t native_backlight_stats[16];
-void wuji_dpu_refresh(bool on);   // WujiDpu.c
+bool wuji_dpu_refresh(bool on);   // WujiDpu.c
 void sheng_wifi_wake(void);       // WujiWifiProbe.cpp: its thread looks at wuji_wifi_save now
-// kern.wuji_idle: what else stops while the panel sleeps. 1: the DPU's transfers, 2: the Wi-Fi receiver between beacons (power save).
+// kern.wuji_idle: what stops when nothing needs it. 1: the DPU's transfers while the panel sleeps, 2: the Wi-Fi receiver between beacons
+// (power save) while it sleeps, 4: the DPU's transfers while the picture stays the same.
 int32_t wuji_idle;
 volatile uint32_t wuji_wifi_save;
+void wuji_display_frame(void);
 // GopFramebuffer NativeLegacyDisplay.cpp: [8] counts the compositor's blank frames (the blank transfer calls notify(true) right after).
 extern volatile uint32_t native_legacy_swapstat[16] __attribute__((weak_import));
 }
@@ -263,8 +265,24 @@ bool wakeOnce(StandbyState *st, bool lowPower) {
 
 void idleSwitch(bool dark) {
     const int32_t what = dark ? __atomic_load_n(&wuji_idle, __ATOMIC_RELAXED) : 0;
-    if (!dark || (what & 1)) wuji_dpu_refresh(!dark);
+    if (!dark) wuji_display_frame();   // before the panel wakes: it lost its memory
+    else if (what & 1) (void)wuji_dpu_refresh(false);
     if (__atomic_exchange_n(&wuji_wifi_save, (what & 2) != 0, __ATOMIC_RELAXED) != ((what & 2) != 0)) sheng_wifi_wake();
+}
+
+// With the panel awake: the transfers stop once no frame came for kStillMs; wuji_display_frame starts them again. A frame that comes while
+// they are being stopped is seen by the second look at gFrames. Returns how long to wait until the next look. This file's thread only.
+constexpr unsigned kStillMs = 250;
+volatile uint32_t gFrames;
+unsigned stillStep() {
+    static uint32_t seen;
+    static uint64_t until;
+    if (!(__atomic_load_n(&wuji_idle, __ATOMIC_RELAXED) & 4)) return kIdleMs;
+    const uint32_t frames = __atomic_load_n(&gFrames, __ATOMIC_SEQ_CST);
+    if (frames != seen) {seen = frames; until = deadlineIn(kStillMs); return kStillMs;}
+    if (mach_absolute_time() < until) return kStillMs;
+    if (wuji_dpu_refresh(false) && __atomic_load_n(&gFrames, __ATOMIC_SEQ_CST) != frames) (void)wuji_dpu_refresh(true);
+    return kIdleMs;
 }
 
 // Always ends with the backlight writing directly again, so the panel can never remain dark by this file's hand.
@@ -350,7 +368,14 @@ void standbyWorkerThread(void *arg, wait_result_t) {
                 __atomic_store_n(&st->waitNeeded, 0u, __ATOMIC_RELEASE);
                 thread_wakeup(reinterpret_cast<event_t>(&st->awakeEvent));
             }
-            assert_wait_deadline(reinterpret_cast<event_t>(&st->workEvent), THREAD_UNINT, deadlineIn(kIdleMs));
+            unsigned wait = kIdleMs;
+            if (st->state == SHENG_DISP_STATE_AWAKE && !targetSleep) {
+                IOLockUnlock(st->lock);
+                wait = stillStep();
+                IOLockLock(st->lock);
+                if (st->state != SHENG_DISP_STATE_AWAKE || st->wantOff || st->inSystemSleep) continue;   // asked meanwhile: no wake-up waits
+            }
+            assert_wait_deadline(reinterpret_cast<event_t>(&st->workEvent), THREAD_UNINT, deadlineIn(wait));
             IOLockUnlock(st->lock);
             thread_block(THREAD_CONTINUE_NULL);
             IOLockLock(st->lock);
@@ -573,12 +598,18 @@ extern "C" bool wuji_display_dark(void) {
     return st && __atomic_load_n(&st->hints, __ATOMIC_RELAXED) == 3u;
 }
 
+// A frame comes (sheng_display_standby_wait_awake) or was shown (LegacyDisplayProbe.cpp): the transfers go on or start again.
+extern "C" void wuji_display_frame(void) {
+    __atomic_add_fetch(&gFrames, 1u, __ATOMIC_SEQ_CST);
+    (void)wuji_dpu_refresh(true);
+}
+
 // GopFramebuffer, before it presents a frame: returns at once unless the panel is (going) asleep; then wakes it and waits for it,
 // bounded at 1.5 s.
 extern "C" void sheng_display_standby_wait_awake(void) {
     StandbyState *st = __atomic_load_n(&gState, __ATOMIC_ACQUIRE);
-    if (__builtin_expect(!st || __atomic_load_n(&st->waitNeeded, __ATOMIC_ACQUIRE) == 0u, 1)) return;
-    standbyWaitAwakeSlow(st);
+    if (__builtin_expect(st && __atomic_load_n(&st->waitNeeded, __ATOMIC_ACQUIRE) != 0u, 0)) standbyWaitAwakeSlow(st);
+    wuji_display_frame();
 }
 
 // Platform sleep (ShengSleep.cpp on sheng; wuji has none yet): enter the standby before the system sleeps, bounded at 500 ms.

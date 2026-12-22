@@ -645,7 +645,7 @@ void msiWait(unsigned ms) {
 }  // namespace
 // The network side calls this after it queued a frame: the WiFi thread sends it now instead of at its next wake.
 extern "C" volatile uint32_t wuji_wifi_save;   // WujiDisplayStandby.cpp: the display is off
-extern "C" int nw_ath12k_power_save(bool on) __attribute__((weak_import));   // patches/Ath12kWifi/0009
+extern "C" int nw_ath12k_power_save(bool on);   // patches/Ath12kWifi/0009
 extern "C" void sheng_wifi_wake(void) {__atomic_store_n(&gMsiWake, 1u, __ATOMIC_RELEASE); thread_wakeup(event_t(&gMsiWake));}
 namespace {
 
@@ -830,10 +830,12 @@ void wifiStack(const wuji_wifi_ep &ep, const wuji_wifi_arena &arena) {
         activeNs += stepNs; rounds++;
         if (stepNs > longestStep) longestStep = stepNs;
         if (!netDone && nw_wifi_stats.stage >= 4) {netDone = true; netStart();}
-        if (const uint32_t save = __atomic_load_n(&wuji_wifi_save, __ATOMIC_RELAXED); save != saving && &nw_ath12k_power_save) {
+        // A join makes the station anew, without power save: it is asked for again once the link is up.
+        nw_wifi_status joined{}; nw_wifi_status_get(&joined);
+        const bool up = joined.state == NW_STA_UP;
+        if (const uint32_t save = up ? __atomic_load_n(&wuji_wifi_save, __ATOMIC_RELAXED) : 0; save != saving) {
             saving = save;
-            const int stations = nw_ath12k_power_save(save != 0);
-            native_wifi_logf(6, K("wifi: power save %u on %d stations"), save, stations);
+            if (up) native_wifi_logf(6, K("wifi: power save %u on %d stations"), save, nw_ath12k_power_save(save != 0));
         }
         msiConfirm();
         if (!busy) {

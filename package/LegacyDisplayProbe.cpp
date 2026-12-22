@@ -276,7 +276,7 @@ extern "C" unsigned native_legacy_prepare_report(char *out,unsigned cap) {
     }
     return at;
 }
-extern "C" void wuji_display_standby_hint(uint32_t hint,bool on);   // WujiDisplayStandby.cpp
+extern "C" {void wuji_display_standby_hint(uint32_t hint,bool on);bool wuji_display_dark(void);void wuji_display_frame(void);}   // WujiDisplayStandby.cpp
 void native_legacy_swap_validation_observed(bool accepted,unsigned reason,const void *request,const void *surface) {
     if(accepted)native_legacy_swap_stage(0);
     if(accepted)native_legacy_swap_accepted_count=native_legacy_swap_accepted_count+1;
@@ -317,6 +317,7 @@ void native_legacy_gpu_fallback_observed(int status) {
     native_legacy_gpu_last_status=(uint32_t)status;native_legacy_gpu_fallbacks=native_legacy_gpu_fallbacks+1;
 }
 __attribute__((noinline)) void native_legacy_retirement_observed(IOService *display) {
+    if(!wuji_display_dark())wuji_display_frame();   // its pixels are in the scanout buffer: the panel gets them even after a slow copy
     const unsigned char *bytes=reinterpret_cast<const unsigned char *>(display);
     uint64_t current=0,pending=0;uint32_t completed=0,presented=0,frames=0;
     memcpy(&current,bytes+5472,8);memcpy(&pending,bytes+5480,8);
