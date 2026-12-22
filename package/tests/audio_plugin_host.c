@@ -109,7 +109,7 @@ int main(void)
     /* four threads at once: the requests stay in pairs */
     pthread_t t[3];
     pthread_create(&t[0], 0, timerThread, 0); pthread_create(&t[1], 0, clockThread, 0); pthread_create(&t[2], 0, readThread, 0);
-    for (unsigned i = 0; i < 400; ++i) {start(); usleep(i % 8 ? i * 7 % 3000 : 20000); stop();}
+    for (unsigned i = 0; i < 400; ++i) {start(); usleep(i % 3 ? i * 7 % 3000 : 20000); stop();}
     over = 1;
     for (unsigned i = 0; i < 3; ++i) pthread_join(t[i], 0);
     int out = 0, in = 0;

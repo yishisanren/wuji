@@ -141,7 +141,7 @@ struct Dsp {
     // What a scenario changes. refuse / lose: opcode and subgraph (or clock id, vote block; 0 any), counted down.
     uint32_t refuse = 0, refuseOn = 0, refuseTimes = 0, lose = 0, loseOn = 0, loseTimes = 0;
     uint32_t noRoomFor = 0;                                      // ms in which the link takes nothing of the microphone's
-    bool silentMic = false, returnReadsLate = false, shortOnce = false, refuseReads = false;
+    bool silentMic = false, returnReadsLate = false, noToken = false, shortOnce = false, refuseReads = false;
     uint32_t latency = 2, startDelay = 0;
     uint64_t noRoomUntil = 0;
 } dsp;
@@ -214,7 +214,7 @@ static void dspTake(const uint8_t *p, uint32_t n) {
         if (c.a == 0x4007 && op == 0x01001002) assert(clocksOn() && *(uint32_t *)(gRegs[0]) & 1);
     }
     if (!refuse && op == 0x01001003 && c.a == 0x4003 && dsp.returnReadsLate) {   // what it still had comes back when the next recording runs
-        for (const Packet &r : dsp.reads) reply(0x05001005, le(r.bytes.data() + 16), {0, le(r.bytes.data() + 24), 1, 77, 960, 0}, gNow + 400);
+        for (const Packet &r : dsp.reads) reply(0x05001005, dsp.noToken ? 0 : le(r.bytes.data() + 16), {0, le(r.bytes.data() + 24), 1, 77, 960, 0}, gNow + 400);
         dsp.reads.clear();
     }
     reply(0x02001005, token, {op, refuse ? 9u : 0u}, at);
@@ -244,7 +244,7 @@ static void dspMs() {
             memset(gBuffer + (address - 0xaf000000), 0x77, 960);
             for (unsigned i = 0; i < bytes / 2; ++i) ((int16_t *)(gBuffer + (address - 0xaf000000) + offset))[i] = micSample(dsp.blocks, i);
             ++dsp.blocks;
-            reply(0x05001005, le(r.bytes.data() + 16), {0, address, 1, 77, bytes, offset}, gNow);
+            reply(0x05001005, dsp.noToken ? 0 : le(r.bytes.data() + 16), {0, address, 1, 77, bytes, offset}, gNow);
         }
     }
     if (!dsp.graph[1].open) dsp.reads.clear();
@@ -606,6 +606,10 @@ static void scenarios() {
     begin("three commands without an answer end it for the boot, the sound goes on");
     ask(ShengAudioStartOutput);
     serveFor(1500);
+    ask(ShengAudioStartInput);                                          // (what a good one before had does not count for them)
+    serveFor(500);
+    ask(ShengAudioStopInput);
+    serveFor(500);
     dsp.lose = 0x01001000; dsp.loseOn = 0x4007; dsp.loseTimes = 9;
     dsp.refuse = 0x01001004; dsp.refuseOn = 0x4007; dsp.refuseTimes = 9;   // it was never opened
     for (unsigned i = 0; i < 4; ++i) {
@@ -626,7 +630,9 @@ static void scenarios() {
     serveFor(1000);
     CHECK(recording() && count("no answer") == 0 && !dsp.starved);
 
+    for (int noToken = 0; noToken < 2; ++noToken) {
     begin("buffers that come back after the stop do not enter the next recording");
+    dsp.noToken = noToken;
     dsp.returnReadsLate = true;
     ask(ShengAudioStartInput);
     serveFor(500);
@@ -640,6 +646,45 @@ static void scenarios() {
     ask(ShengAudioStopInput);
     serveFor(300);
     CHECK(count("stale 8,") == 1 && upAgain());
+    }
+
+    begin("a buffer from two recordings ago does not enter the third, whose own it is not");
+    uint32_t then = 0;
+    unsigned sent3 = 0;
+    for (unsigned r = 0; r < 3; ++r) {
+        ask(ShengAudioStartInput);
+        serveFor(500);
+        CHECK(recording() && dsp.reads.size());
+        if (r == 0) then = le(dsp.reads.back().bytes.data() + 16);
+        if (r == 2) for (const Packet &read : dsp.reads) {              // the addresses of now, with the token of then
+            WarAnswer a = {};
+            a.opcode = 0x05001005; a.token = then; a.address = le(read.bytes.data() + 24) | 1ull << 32; a.data_bytes = 960;
+            const uint64_t frames = g->ctl->in_frames;
+            CHECK(wuji_mic_answer(&a) == 1 && g->ctl->in_frames == frames);
+            ++sent3;
+        }
+        serveFor(300);
+        CHECK(recording());
+        ask(ShengAudioStopInput);
+        serveFor(300);
+    }
+    CHECK(sent3 && count(("stale " + std::to_string(sent3) + ",").c_str()) == 1 && upAgain());
+
+    static const uint32_t keeps[][2] = {{0x01001010, 0x312}, {0x01001004, 0x4007}, {0x01001004, 0x4003}};
+    for (const auto &k : keeps) {
+        begin("the DSP does not take something back: said, and no second recording on top of it");
+        ask(ShengAudioStartInput);
+        serveFor(500);
+        CHECK(recording());
+        dsp.refuse = k[0]; dsp.refuseOn = k[1]; dsp.refuseTimes = 1;
+        ask(ShengAudioStopInput);
+        serveFor(500);
+        CHECK(!recording() && regsBack() && count("result 5,") == 1 && count("LOCKED") == 1);
+        const size_t sent = dsp.all.size();
+        ask(ShengAudioStartInput);
+        serveFor(500);
+        CHECK(!recording() && dsp.all.size() == sent && control(16) == ENXIO);
+    }
 
     begin("a stop in the middle of the start");
     for (unsigned ms = 1; ms < 60; ms += 2) {

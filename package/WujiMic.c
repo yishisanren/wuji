@@ -95,9 +95,10 @@ struct mic {
 	/* The audio thread's only, from here on. */
 	unsigned step, test, how;       /* test: 0 a recording for the plug-in */
 	int error;
-	bool locked, failed;
+	bool locked, failed, leak;      /* leak: the DSP did not let go of something on the way down */
 	uint32_t failed_gen, gen;
-	uint32_t held, lost, refused;   /* lost: unanswered commands this boot */
+	uint32_t held, sure;            /* what the DSP may have given us, and what it said it has */
+	uint32_t lost, refused;         /* lost: unanswered commands this boot */
 	bool trying, sent, answered;    /* the step's command: tried, sent, answered */
 	uint32_t token, serial, status, attempt;
 	uint64_t since;
@@ -107,6 +108,7 @@ struct mic {
 	uint64_t regs_at, hpf_at, data_at;
 	bool running, unmuted, settled, done;
 	uint32_t round, next, out;      /* buffers: which set, asked so far, a bit for each one the DSP has */
+	uint32_t slot_token[2 * MIC_READS];     /* the READ each one went out with */
 	uint32_t read_refused;
 	uint64_t pos;                   /* the frame of the timeline the next sample goes to */
 	int64_t base;
@@ -211,7 +213,7 @@ regs_on(struct mic *m)
 	set(m, m->va, 0x84, 7u << 1, 2u << 1);
 	set(m, m->va, 0x84, 1, 1);
 	/* Decimator 0. 0x100: 7:4 the digital microphone from 1 (0 none), 3:0 the SoundWire one. 0x104 bit 0: 0 digital, 1 SoundWire.
-	 * 0x404: 6:5 high-pass (0 4 Hz, 1 75 Hz, 2 150 Hz), 2:1 mode (0 normal), bit 7 in Linux a digital input. Android records from
+	 * 0x404: 6:5 high-pass (0 4 Hz, 1 75 Hz, 2 150 Hz), 2:1 mode (0 normal), bit 0 phase, bit 7 in Linux a digital input. Android records from
 	 * these microphones with 0 in all of it, so bit 7 stays clear; 150 Hz only to begin with, as both do: run() takes it back.
 	 * 0x400: 3:0 rate (4 is 48 kHz), bit 4 mute, bit 5 clock on. */
 	set(m, dec, 0x100, 0xf0, ((m->how & PickMic) + 1) << 4);
@@ -327,7 +329,8 @@ captured(struct mic *m, const WarAnswer *a)
 	const uint64_t now = now_ms();
 	uint32_t count = 0;
 
-	if (at % MIC_BYTES || slot >= 2 * MIC_READS || !(m->out & 1u << slot)) {
+	if (at % MIC_BYTES || slot >= 2 * MIC_READS || !(m->out & 1u << slot) ||
+	    ((a->token & MIC_TOKEN) && a->token != m->slot_token[slot])) {      /* (a DSP that gives no token back: the two sets only) */
 		m->stale++;
 		return;
 	}
@@ -410,7 +413,8 @@ run(struct mic *m, uint64_t now)
 		if (m->out & 1u << slot) {
 			break;
 		}
-		const int sent = wuji_audio_try_send(b, wuji_ar_read(b, sizeof(b), MIC_PORT, MIC_TOKEN | (++m->serial & ~MIC_TOKEN),
+		const uint32_t token = MIC_TOKEN | (++m->serial & ~MIC_TOKEN);
+		const int sent = wuji_audio_try_send(b, wuji_ar_read(b, sizeof(b), MIC_PORT, token,
 		    m->link.dsp + MIC_OFFSET + slot * MIC_BYTES, m->link.handle, MIC_BYTES));
 		if (sent < 0) {
 			m->error = EIO;
@@ -419,15 +423,16 @@ run(struct mic *m, uint64_t now)
 			break;
 		}
 		m->out |= 1u << slot;
+		m->slot_token[slot] = token;
 		m->next++;
 	}
 }
 
 /* ---- the commands ---- */
 
-/* The bit in held of a vote or clock step, up or down. */
+/* What a step gets or gives back, as a bit of held; 0 for the others. */
 static uint32_t
-vote_bit(unsigned step)
+held_bit(unsigned step)
 {
 	switch (step) {
 	case StMacro: case StUnMacro: return HasMacro;
@@ -435,6 +440,8 @@ vote_bit(unsigned step)
 	case StClkTx: case StUnclkTx: return HasClk;
 	case StClkVa: case StUnclkVa: return HasClk << 1;
 	case StClkRxTx: case StUnclkRxTx: return HasClk << 2;
+	case StOpenDev: case StCloseDev: return HasDev;
+	case StOpenStream: case StCloseStream: return HasStream;
 	}
 	return 0;
 }
@@ -445,7 +452,7 @@ build(const struct mic *m, uint8_t *b, uint32_t token)
 {
 	const WarFormat f = {SHENG_AUDIO_RATE, 16, 1};
 	const bool va = m->how & PickVa;
-	const uint32_t n = WGPR_MAX_PACKET, bit = vote_bit(m->step);
+	const uint32_t n = WGPR_MAX_PACKET, bit = held_bit(m->step);
 	uint32_t op = 0, sg = WAR_SG_MIC;
 
 	if (m->step > StRun && bit && !(m->held & bit)) {
@@ -470,8 +477,8 @@ build(const struct mic *m, uint8_t *b, uint32_t token)
 	case StStartDev: op = WAR_OP_GRAPH_START; break;
 	case StStopStream: sg = WAR_SG_CAPTURE; __attribute__((fallthrough));
 	case StStopDev: op = m->held & HasGraph ? WAR_OP_GRAPH_STOP : 0; break;
-	case StCloseStream: sg = WAR_SG_CAPTURE; op = m->held & HasStream ? WAR_OP_GRAPH_CLOSE : 0; break;
-	case StCloseDev: op = m->held & HasDev ? WAR_OP_GRAPH_CLOSE : 0; break;
+	case StCloseStream: sg = WAR_SG_CAPTURE; __attribute__((fallthrough));
+	case StCloseDev: op = WAR_OP_GRAPH_CLOSE; break;
 	case StUnclkRxTx: case StUnclkVa: case StUnclkTx:
 		return wuji_ar_prm_clock(b, n, WAR_PRM_IID, token, kClk[StUnclkTx - m->step], 0, 0);
 	case StUnDcodec: return wuji_ar_prm_vote(b, n, WAR_PRM_IID, token, WAR_HW_DCODEC, 0);
@@ -493,17 +500,13 @@ static void
 holds(struct mic *m)
 {
 	switch (m->step) {
-	case StOpenDev: m->held |= HasDev; break;
-	case StOpenStream: m->held |= HasStream; break;
 	case StPrepDev: m->held |= HasGraph; break;
-	case StStopDev: m->held &= ~HasGraph; break;
-	case StCloseStream: m->held &= ~HasStream; break;
-	case StCloseDev: m->held &= ~HasDev; break;
+	case StStopDev: m->held &= ~(uint32_t)HasGraph; break;
 	default:
 		if (m->step < StRun) {
-			m->held |= vote_bit(m->step);
+			m->held |= held_bit(m->step);
 		} else {
-			m->held &= ~vote_bit(m->step);
+			m->held &= ~held_bit(m->step);
 		}
 	}
 }
@@ -512,7 +515,7 @@ holds(struct mic *m)
 static void
 command_over(struct mic *m)
 {
-	const uint32_t bit = vote_bit(m->step), status = m->answered ? m->status : ~0u;
+	const uint32_t bit = held_bit(m->step), status = m->answered ? m->status : ~0u;
 	const unsigned vote = m->step - StMacro;
 
 	if (vote < COUNT(m->said)) {
@@ -526,12 +529,14 @@ command_over(struct mic *m)
 		m->refused++;
 		WUJI_LOG("audio: mic step %u: refused, status %#x\n", m->step, status);
 		if (m->step < StRun) {
-			m->held &= ~(bit | (m->step == StOpenDev ? HasDev : m->step == StOpenStream ? HasStream : 0));
+			m->held &= ~bit;
 		}
 	}
 	if (m->step > StRun) {
+		m->leak |= status && (m->sure & bit);   /* (a STOP may be refused, nothing ran yet: its CLOSE follows) */
 		go(m, m->step + 1);
 	} else if (!status) {
+		m->sure |= bit;
 		if (m->step >= StClkTx && m->step <= StClkRxTx) {
 			m->took[m->step - StClkTx] = m->attempt + 1;
 		}
@@ -553,7 +558,7 @@ begin(struct mic *m, unsigned test, uint32_t gen)
 	m->how = test >= TestRecord ? test - TestRecord : __atomic_load_n(&m->pick, __ATOMIC_ACQUIRE);
 	m->gen = gen;
 	m->error = 0;
-	m->held = m->refused = 0;
+	m->held = m->sure = m->refused = 0;
 	m->regs = m->wrong = 0;
 	m->stale = 0;
 	m->blocks = m->samples = 0;
@@ -573,6 +578,10 @@ end(struct mic *m)
 	}
 	if (!m->error && m->wrong && m->test == TestRegs) {
 		m->error = EIO;
+	}
+	if (m->leak) {                  /* what the DSP holds now is not known: no second recording on top of it */
+		m->locked = true;
+		m->error = m->error ? m->error : EIO;
 	}
 	WUJI_LOG("audio: mic %s %u: microphone %u through %s, 0x90 %u: result %d, registers wrong %u, blocks %u, peak %d, mean %u, nonzero %u of %u, "
 	    "range %d..%d, short %u bad %u stale %u, lag %d resyncs %u, refused %u lost %u%s\n", m->test ? kTest : kRecording, m->test,
