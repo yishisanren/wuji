@@ -202,7 +202,7 @@ regs_on(struct mic *m)
 	/* Its decimator 0. 0x100: 7:4 the digital microphone from 1 (0 none), 3:0 the SoundWire one. 0x104 bit 0: 0 digital, 1 SoundWire.
 	 * 0x404: 6:5 high-pass (0 4 Hz, 1 75 Hz, 2 150 Hz), 2:1 mode (0 normal), bit 0 phase, bit 7 in Linux a digital input. Android records from
 	 * these microphones with 0 in all of it, so bit 7 stays clear; 150 Hz only to begin with, as both do: run() takes it down.
-	 * 0x40c: 7:0 the gain in dB, signed. 0x400: 3:0 rate (4 is 48 kHz), bit 4 mute, bit 5 clock on. */
+	 * 0x400: 3:0 rate (4 is 48 kHz), bit 4 mute, bit 5 clock on. 0x40c: 7:0 the gain in dB, signed. */
 	set(m, m->tx, 0x100, 0xf0, (m->which + 1) << 4);
 	set(m, m->tx, 0x104, 1, 0);
 	set(m, m->tx, 0x42c, 0x3f, 0x0a);
@@ -210,9 +210,9 @@ regs_on(struct mic *m)
 		set(m, m->tx, kTune[i].offset, 0xff, kTune[i].value);
 	}
 	set(m, m->tx, 0x404, 0xff, 2u << 5);
-	set(m, m->tx, 0x40c, 0xff, MIC_GAIN);
 	set(m, m->tx, 0x400, 0x1f, 1u << 4 | 4);
 	set(m, m->tx, 0x400, 1u << 5, 1u << 5);
+	set(m, m->tx, 0x40c, 0xff, MIC_GAIN);           /* still muted, and after the clock, as Linux: "apply gain after decimator is enabled" */
 	for (unsigned i = 0; i < m->regs; i++) {
 		const struct mic_reg *r = &m->reg[i];
 		const uint32_t v = rd32(r->window, r->offset);

@@ -539,6 +539,7 @@ void (*volatile gSink)(void *);
 void *volatile gSinkContext;
 constexpr unsigned kMax = 10, kXUnits = 30480, kYUnits = 20320;
 unsigned gActive;
+IOLock *gTapLock;   // only with kern.wuji_tap: then two threads publish
 void publish(uint32_t mask, const int *px, const int *py) {
     unsigned count = 0;
     native_touch_seq = native_touch_seq + 1;
@@ -554,6 +555,13 @@ void publish(uint32_t mask, const int *px, const int *py) {
     native_touch_seq = native_touch_seq + 1;
     wuji_touch_frames[4] = (int32_t)count; wuji_touch_frames[5] = wuji_touch_frames[5] + 1;
     if (void (*sink)(void *) = __atomic_load_n(&gSink, __ATOMIC_ACQUIRE)) sink(gSinkContext);
+}
+// The touch thread's fingers.
+void report(uint32_t mask, const int *px, const int *py) {
+    if (gTapLock) IOLockLock(gTapLock);
+    gActive = mask;
+    publish(mask, px, py);
+    if (gTapLock) IOLockUnlock(gTapLock);
 }
 // apfs-45: the 0x0a grid is raw counts, not deltas (on screen: phantom touches all over, the Clock app opened by itself). As the
 // Goodix host algorithm does with the firmware's reference, a baseline is taken here: the mean of the first 32 frames (nothing on the
@@ -679,8 +687,7 @@ void thpFrame(const uint8_t *d, unsigned rows, unsigned cols) {
         WUJI_LOG("wuji touch: up %u after %u frames (reason %u)\n", id, age[id],
                  (unsigned)gCore->end_reason[id + 1]);
     }
-    gActive = mask;
-    publish(mask, px, py);
+    report(mask, px, py);
 }
 // wuji: contacts are lifted only by thpFrame, which runs only on a new frame: when frames stop (read errors, SPI dead, firmware stuck on
 // one index, the panel not scanning) every reported finger stayed down in backboardd. touchLoop lifts them all after 250 ms without a
@@ -692,8 +699,7 @@ void liftStalled() {
         WUJI_LOG("wuji touch: no new frame for 250 ms with contacts %#x down: lifted (%d bad frames, SPI dead %d)\n", gActive,
                  wuji_touch_frames[1], gDead ? 1 : 0);
     if (gCore) for (unsigned s = 0; s < NVT_SLOTS; s++) gCore->slots[s].active = 0;
-    gActive = 0;
-    publish(0, nullptr, nullptr);
+    report(0, nullptr, nullptr);
 }
 // The running loop: a frame whenever the IRQ line is low; while touched every frame, otherwise at most 60 a second (apfs-45 read every frame the panel made, about 120 a
 // second, each 3402 bytes with the CPU spinning on the DMA: the tablet ran hot); the grid's range every 2 s.
@@ -854,8 +860,8 @@ void touchThread(void *, wait_result_t) {
 }
 }
 
-// kern.wuji_tap, only with wuji-f 0x10000000, write-only, root only: one finger for tests with nobody at
-// the tablet. Bits 0-14 x (0..30479, the short side), 15-29 y (0..20319, the long side), 30 down; 0 lifts it. A real finger wins: EBUSY.
+// kern.wuji_tap, only with wuji-f 0x10000000, write-only, root only: a 70 ms tap for tests with nobody at the tablet.
+// Bits 0-14 x (0..30479, the short side), 15-29 y (0..20319, the long side). A real finger wins: EBUSY, or it takes the tap over.
 SYSCTL_DECL(_kern);
 namespace {
 int tapSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
@@ -863,10 +869,15 @@ int tapSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
     if (!req->newptr) return EPERM;
     if (const int err = SYSCTL_IN(req, &value, sizeof(value))) return err;
     const int x = value & 0x7fff, y = value >> 15 & 0x7fff;
-    if (value < 0 || x >= (int)kXUnits || y >= (int)kYUnits || (value && !(value >> 30))) return EINVAL;
-    if (gActive) return EBUSY;
-    publish(value >> 30, &x, &y);
-    return 0;
+    if (value >> 30 || x >= (int)kXUnits || y >= (int)kYUnits) return EINVAL;
+    for (uint32_t down = 1;; down = 0) {
+        IOLockLock(gTapLock);
+        const bool busy = gActive != 0;
+        if (!busy) publish(down, &x, &y);
+        IOLockUnlock(gTapLock);
+        if (busy || !down) return busy ? EBUSY : 0;
+        IOSleep(70);
+    }
 }
 struct sysctl_oid gTapOid;
 void tapInit() {
@@ -874,7 +885,7 @@ void tapInit() {
     static const char kName[] __attribute__((section("__DATA_CONST,__const"))) = "wuji_tap";
     static const char kFmt[] __attribute__((section("__DATA_CONST,__const"))) = "I";
     uint32_t f = 0;
-    if (!PE_parse_boot_argn(kF, &f, sizeof(f)) || !(f & 0x10000000u)) return;
+    if (!PE_parse_boot_argn(kF, &f, sizeof(f)) || !(f & 0x10000000u) || !(gTapLock = IOLockAlloc())) return;
     gTapOid.oid_parent = &sysctl__kern_children;
     gTapOid.oid_number = OID_AUTO;
     gTapOid.oid_kind = CTLTYPE_INT | CTLFLAG_WR | CTLFLAG_LOCKED | CTLFLAG_OID2;
