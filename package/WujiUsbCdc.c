@@ -585,6 +585,15 @@ size_t wuji_usb_cdc_write(const void *bytes, size_t count)
     release(flags);
     return accepted;
 }
+size_t wuji_usb_cdc_read(void *bytes, size_t count)
+{
+    uint64_t flags;
+    size_t n;
+    if (native.status.phase != QCOM_USB_DEBUG_ACTIVE || !acquire(&flags)) return 0;
+    n = dwc3_read(native.core, bytes, count);
+    release(flags);
+    return n;
+}
 uint32_t wuji_usb_cdc_opens(uint32_t *dtr)
 {
     if (dtr) *dtr = __atomic_load_n(&native.dtr, __ATOMIC_RELAXED);

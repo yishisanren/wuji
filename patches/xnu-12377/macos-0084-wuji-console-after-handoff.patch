@@ -1,0 +1,22 @@
+wuji: the macOS screen handoff keeps the console running
+
+NativeLegacyDisplay::handOffConsole pauses the video console (kPEDisableScreen) at the first swap. gc_pause also set
+disableConsoleOutput, which returns from console_write before the log ring: the second macOS boot lost every line after its first
+frame at 57 s. Only the drawing stops now.
+
+diff --git a/osfmk/console/video_console.c b/osfmk/console/video_console.c
+--- a/osfmk/console/video_console.c
++++ b/osfmk/console/video_console.c
+@@ -2827,7 +2827,11 @@
+ {
+ 	VCPUTC_LOCK_LOCK();
+ 
+-	disableConsoleOutput = (pause && !console_is_serial());
++	/*
++	 * wuji: the screen stops (gc_enabled), the console does not. macOS hands the screen over with this pause, and there is no serial
++	 * console on this board: with disableConsoleOutput set, the log ring, the log file and the USB port lost every later line.
++	 */
++	disableConsoleOutput = FALSE;
+ 	gc_enabled           = (!pause && !graphics_now);
+ 
+ 	VCPUTC_LOCK_UNLOCK();

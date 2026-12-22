@@ -79,3 +79,4 @@ arm64-sleep-hook.patch
 macos-0081-wuji-extents.patch
 0082-wuji-no-unlocked-mirror-write.patch
 macos-0083-wuji-builtin-boot-args.patch
+macos-0084-wuji-console-after-handoff.patch

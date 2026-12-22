@@ -115,6 +115,8 @@ int wuji_usb_cdc_service(const char *ring, uint64_t ring_bytes, uint64_t *pos, u
 /* Queue bytes for the host (a marker line), only while the port is open and only what fits now; returns how many were taken
  * (the caller sends the rest later: nothing is counted as dropped). */
 size_t wuji_usb_cdc_write(const void *bytes, size_t count);
+/* What the host has sent, at most COUNT bytes; 0 when there is none or another caller holds the core this instant. */
+size_t wuji_usb_cdc_read(void *bytes, size_t count);
 /* How many times the host has opened the port: rising edges of DTR in SET_CONTROL_LINE_STATE, counted inside the core's
  * event handling (so a close and reopen within one pass still counts). A bus reset, a disconnect or SET_CONFIGURATION clears
  * DTR without a request; the next DTR request then counts again. *dtr (if not null): DTR as the host last set it. Lock free. */

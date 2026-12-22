@@ -709,7 +709,12 @@ AGXDeviceUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments
 			    client_, (unsigned long long)w.fence, (unsigned long long)(w.timeout_ns / 1000000ull), waits);
 		}
 	} else if (ret != kIOReturnSuccess) {
-		uc_log("[PUGPU-UC] client %d method %u in %u out %u -> 0x%x", client_, m, in_len, out_len, ret);
+		/* wuji: a client out of memory asks again at once (macOS: thousands of lines a second); the first 40, then every 4096th. */
+		static uint32_t failures;
+		const uint32_t n = __atomic_add_fetch(&failures, 1u, __ATOMIC_RELAXED);
+		if (n <= 40u || (n & 4095u) == 0) {
+			uc_log("[PUGPU-UC] client %d method %u in %u out %u -> 0x%x", client_, m, in_len, out_len, ret);
+		}
 	}
 	return ret;
 }

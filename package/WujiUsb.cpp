@@ -22,6 +22,7 @@
 //     moves, 10 ms when idle, 50 ms after 5 s without a host (no interrupt: the DWC3 IRQ is not ours). Interrupts are masked
 //     only inside one pass (bounded by the core's own 10 ms command timeouts).
 #include <IOKit/IOLib.h>
+#include <IOKit/IOService.h>
 #include <IOKit/IOMemoryDescriptor.h>
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IOBufferMemoryDescriptor.h>
@@ -37,6 +38,8 @@ volatile uint32_t wuji_usb_stats[8];
 extern char *volatile wuji_log_ring;
 extern uint64_t wuji_log_ring_total;
 }
+
+extern "C" void wuji_autoreset_note_reboot(void) __attribute__((weak_import));   // 0035: reset 5 s later
 
 namespace {
 // WujiUsbSoc.h's windows (that header is C11; these must stay equal to QUD_GCC_BASE/_BYTES, QUD_DWC3_*, QUD_SMMU_*).
@@ -65,6 +68,8 @@ WUJI_USB_TEXT(kNotConfigured, "not configured");
 WUJI_USB_TEXT(kOpen, "open");
 WUJI_USB_TEXT(kClosed, "closed");
 WUJI_USB_TEXT(kOpenNote, "\n[wuji usb: port open %u: replaying console bytes %llu..%llu, then live]\n");
+WUJI_USB_TEXT(kCommandReset, "reset");
+WUJI_USB_TEXT(kCommandKey, "wuji-usb-line");
 WUJI_USB_TEXT(kSkipNote, "\n[wuji usb: %llu console bytes skipped]\n");
 
 struct Window {IOMemoryMap *map; volatile uint32_t *va;};
@@ -205,6 +210,30 @@ uint64_t replayFrom(const char *ring, uint64_t total, uint64_t done) {
     return from;
 }
 
+// A line from the host, only on images with the USB console (wuji-f 0x1). "reset" goes back to the boot loader through
+// wuji-autoreset (log flush, PSCI reset). Any other line becomes the IOResources property wuji-usb-line, which a bring-up job of
+// the image's addon may read; without that job nothing happens.
+void takeInput() {
+    static char line[1024];
+    static uint32_t used;
+    char in[64];
+    const size_t n = wuji_usb_cdc_read(in, sizeof in);
+    for (size_t i = 0; i < n; i++) {
+        if (in[i] != '\n' && in[i] != '\r') {
+            if (used < sizeof line - 1) line[used++] = in[i];
+            continue;
+        }
+        line[used] = 0;
+        if (used && !strcmp(line, kCommandReset)) {
+            if (&wuji_autoreset_note_reboot) wuji_autoreset_note_reboot();
+        } else if (OSString *text = used ? OSString::withCString(line) : nullptr) {
+            IOService::publishResource(kCommandKey, text);
+            text->release();
+        }
+        used = 0;
+    }
+}
+
 // Step 3. Never returns while the core runs.
 // The console ring is the bounded store of early output: nothing goes to the port until the host opens it (DTR, which is when a
 // program on the Mac holds the tty; what arrives before that is thrown away there), and each new open (a DTR rising edge,
@@ -260,6 +289,7 @@ void serve() {
             status(kStopped);
             return;
         }
+        takeInput();
         wuji_usb_stats[6] = ++passes;
         if (events > 0 || pos != before) hot = 256;
         if (passes % 100 == 0) {
