@@ -11,3 +11,4 @@
 0006-ath12k-dp-rx-purge-incomplete-msdu.patch
 0007-ath12k-reg-complete-on-dropped-event.patch
 0008-ath12k-wcn7860-no-11d-offload-scan.patch
+0009-ath12k-station-power-save-switch.patch

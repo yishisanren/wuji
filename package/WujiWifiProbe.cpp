@@ -644,6 +644,8 @@ void msiWait(unsigned ms) {
 }
 }  // namespace
 // The network side calls this after it queued a frame: the WiFi thread sends it now instead of at its next wake.
+extern "C" volatile uint32_t wuji_wifi_save;   // WujiDisplayStandby.cpp: the display is off
+extern "C" int nw_ath12k_power_save(bool on) __attribute__((weak_import));   // patches/Ath12kWifi/0009
 extern "C" void sheng_wifi_wake(void) {__atomic_store_n(&gMsiWake, 1u, __ATOMIC_RELEASE); thread_wakeup(event_t(&gMsiWake));}
 namespace {
 
@@ -820,6 +822,7 @@ void wifiStack(const wuji_wifi_ep &ep, const wuji_wifi_arena &arena) {
     backoff.off = (wuji_wifi_board_flags() & WUJI_F_WIFI_POLL_1MS) != 0;
     pLog(6, backoff.off ? K("wifi: idle back-off off (wuji-f 0x40000000): 1 ms polling until an MSI")
                         : K("wifi: idle back-off 10/20 ms while polling with the station off or idle"));
+    uint32_t saving = 0;
     for (uint64_t n = 0;; ++n) {
         const uint64_t began = pNowNs();
         const int busy = nw_wifi_step();
@@ -827,6 +830,11 @@ void wifiStack(const wuji_wifi_ep &ep, const wuji_wifi_arena &arena) {
         activeNs += stepNs; rounds++;
         if (stepNs > longestStep) longestStep = stepNs;
         if (!netDone && nw_wifi_stats.stage >= 4) {netDone = true; netStart();}
+        if (const uint32_t save = __atomic_load_n(&wuji_wifi_save, __ATOMIC_RELAXED); save != saving && &nw_ath12k_power_save) {
+            saving = save;
+            const int stations = nw_ath12k_power_save(save != 0);
+            native_wifi_logf(6, K("wifi: power save %u on %d stations"), save, stations);
+        }
         msiConfirm();
         if (!busy) {
             if (msiTrusted()) {const unsigned wait = nw_wifi_wait_ms(1000); if (wait) msiWait(wait);}

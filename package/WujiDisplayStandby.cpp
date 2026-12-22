@@ -49,6 +49,11 @@ uint32_t wuji_backlight_panel_wake(void);
 uint32_t wuji_backlight_wake_level(void);
 uint32_t wuji_backlight_dsi0_read(uint32_t reg);
 extern volatile int32_t native_backlight_stats[16];
+void wuji_dpu_refresh(bool on);   // WujiDpu.c
+void sheng_wifi_wake(void);       // WujiWifiProbe.cpp: its thread looks at wuji_wifi_save now
+// kern.wuji_idle: what else stops while the panel sleeps. 1: the DPU's transfers, 2: the Wi-Fi receiver between beacons (power save).
+int32_t wuji_idle;
+volatile uint32_t wuji_wifi_save;
 // GopFramebuffer NativeLegacyDisplay.cpp: [8] counts the compositor's blank frames (the blank transfer calls notify(true) right after).
 extern volatile uint32_t native_legacy_swapstat[16] __attribute__((weak_import));
 }
@@ -256,9 +261,16 @@ bool wakeOnce(StandbyState *st, bool lowPower) {
     return true;
 }
 
+void idleSwitch(bool dark) {
+    const int32_t what = dark ? __atomic_load_n(&wuji_idle, __ATOMIC_RELAXED) : 0;
+    if (!dark || (what & 1)) wuji_dpu_refresh(!dark);
+    if (__atomic_exchange_n(&wuji_wifi_save, (what & 2) != 0, __ATOMIC_RELAXED) != ((what & 2) != 0)) sheng_wifi_wake();
+}
+
 // Always ends with the backlight writing directly again, so the panel can never remain dark by this file's hand.
 bool executeExitStandby(StandbyState *st) {
     const uint64_t t0 = mach_absolute_time();
+    idleSwitch(false);
     bool ok = false;
     for (unsigned attempt = 0; attempt < 3 && !ok; attempt++) {
         if (attempt) {
@@ -363,6 +375,7 @@ void standbyWorkerThread(void *arg, wait_result_t) {
             const int32_t err = st->audit.last_err;
             thread_wakeup(reinterpret_cast<event_t>(&st->awakeEvent));
             IOLockUnlock(st->lock);
+            if (ok) idleSwitch(true);
             if (ok) WUJI_LOG("wuji disp standby: panel off (display off, sleep in) in %u ms\n", ms);
             else WUJI_LOG("wuji disp standby: panel off failed (err %d), panel on again, state %u\n", err, state);
         } else if (action == SHENG_DISP_ACTION_EXIT_SOFT || action == SHENG_DISP_ACTION_EXIT_CLKGATE ||

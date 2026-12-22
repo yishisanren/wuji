@@ -1,0 +1,68 @@
+ath12k: a switch for the firmware's station power save
+
+mac80211's own powersave setting is never made here (no nl80211 SET_POWER_SAVE in the control protocol), so the station's
+receiver stays on for good. nw_ath12k_power_save(on) runs ath12k's own ath12k_mac_vif_setup_ps on the joined station; the board
+calls it from its wireless worker when the display goes off or on (package/WujiWifiProbe.cpp).
+
+diff --git a/mac.c b/mac.c
+--- a/mac.c
++++ b/mac.c
+@@ -4483,6 +4483,42 @@
+ 			    psmode, arvif->vdev_id, ret);
+ }
+ 
++static struct ieee80211_hw *nw_ps_hw;
++int nw_ath12k_power_save(bool on);
++
++/* The board's switch for the firmware's station power save, which the
++ * mac80211 above never asks for: on while the display is off. Wireless
++ * worker only, takes the wiphy lock. Returns the number of stations set.
++ * shortcut: a join while it is on starts without it, until the next switch.
++ */
++int nw_ath12k_power_save(bool on)
++{
++	struct ieee80211_hw *hw = nw_ps_hw;
++	struct ath12k_link_vif *arvif;
++	struct ath12k *ar;
++	int i, n = 0;
++
++	if (!hw)
++		return -ENODEV;
++
++	wiphy_lock(hw->wiphy);
++	for_each_ar(ath12k_hw_to_ah(hw), ar, i) {
++		if (!ar->ab->hw_params->supports_sta_ps)
++			continue;
++		list_for_each_entry(arvif, &ar->arvifs, list) {
++			if (!arvif->is_up ||
++			    arvif->ahvif->vdev_type != WMI_VDEV_TYPE_STA ||
++			    arvif->ahvif->vdev_subtype != WMI_VDEV_SUBTYPE_NONE)
++				continue;
++			arvif->ahvif->ps = on;
++			ath12k_mac_vif_setup_ps(arvif);
++			n++;
++		}
++	}
++	wiphy_unlock(hw->wiphy);
++	return n;
++}
++
+ static bool ath12k_mac_supports_tpc(struct ath12k *ar, struct ath12k_vif *ahvif,
+ 				    const struct cfg80211_chan_def *chandef)
+ {
+@@ -14448,6 +14484,7 @@
+ 	struct ath12k *ar;
+ 	int i;
+ 
++	nw_ps_hw = NULL;
+ 	for_each_ar(ah, ar, i) {
+ 		cancel_work_sync(&ar->regd_channel_update_work);
+ 		cancel_work_sync(&ar->regd_update_work);
+@@ -14751,6 +14788,7 @@
+ 		ath12k_err(ab, "ieee80211 registration failed: %d\n", ret);
+ 		goto err_cleanup_if_combs;
+ 	}
++	nw_ps_hw = hw;
+ 
+ 	if (is_monitor_disable)
+ 		/* There's a race between calling ieee80211_register_hw()

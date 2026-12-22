@@ -152,6 +152,9 @@ static int wuji_power_lit_read SYSCTL_HANDLER_ARGS {
 }
 SNS_TEXT(d_power_lit, "Short power presses with the display lit");
 SYSCTL_PROC(_kern, OID_AUTO, wuji_power_lit, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, wuji_power_lit_read, "I", d_power_lit);
+extern int32_t wuji_idle;   // WujiDisplayStandby.cpp
+SNS_TEXT(d_idle, "Off while the panel sleeps: 1 DPU, 2 Wi-Fi");
+SYSCTL_INT(_kern, OID_AUTO, wuji_idle, CTLFLAG_RW | CTLFLAG_LOCKED, &wuji_idle, 0, d_idle);
 static int wuji_accel SYSCTL_HANDLER_ARGS {
 #pragma unused(oidp, arg1, arg2)
   SNS_TEXT(format, "%d %d %d %d");
