@@ -1,6 +1,7 @@
 # qcom_iris: where it is from, and what was changed
 
-GPL-2.0-only (`LICENSE`), all of this directory. `WujiVideoDecode.c` one level up uses it and has the same licence. Compiled only with
+GPL-2.0-only (`LICENSE`), all of this directory. `WujiVideoDecode.c` and `WujiVideoMedia.c` one level up use it and have the
+same licence. Compiled only with
 `WUJI_VIDEO=1` (`scripts/build-wuji-legacy-display-27.py`); a kernel that links it is for the device of whoever built it: GPL-2.0-only
 does not go together with XNU's APSL-2.0 and Apple's kexts in a binary that is passed on.
 
@@ -18,5 +19,18 @@ Both patches are from `patches/` of https://github.com/Reixo0/nx809j-mainline at
 are. Every other file is byte for byte the source's: `LICENSE`, `src/{IrisSession,IrisBuffers,IrisHfi}.c`,
 `include/{QcomIrisSession,QcomIrisHfi,QcomIrisBuffers}.h`, `shim/linux/types.h`, `deps/linux/…/iris/{iris_hfi_gen1_defines,iris_hfi_gen2_defines,iris_vpu_buffer}.h`.
 
-Not taken: `kernel/` (IrisMedia, VtHost, VtParavirt), `src/{IrisCore,IrisIova,IrisMmu,IrisSystem,IrisVpu}.c` and their headers, `QcomIrisColor.h`:
-`WujiVideo.c` does the core, its SMMU and its memory.
+Not taken: `kernel/IrisMedia.cpp`, `src/{IrisCore,IrisIova,IrisMmu,IrisSystem,IrisVpu}.c` and their headers, `QcomIrisColor.h`:
+`WujiVideo.c` does the core, its SMMU and its memory, and there is one owner of them, not two.
+
+## One level up: VideoToolbox's channel
+
+These are from the same release's `kernel/`, which its own headers put under BSD-2-Clause-Patent, or new. They are not here because they
+are not GPL; they are compiled with `WUJI_VIDEO=1` only, like everything here.
+
+| File | Licence | From | What is different, and why |
+|---|---|---|---|
+| `WujiVtWire.h` | BSD-2-Clause-Patent | `kernel/VtWire.h` | cut down to what a decoder needs; every length is checked before it is used, also in the property lists |
+| `WujiVtParavirt.cpp` | BSD-2-Clause-Patent | `kernel/VtParavirt.cpp`, the surface part of `kernel/VtHost.cpp` | a message is copied before it is read; a call and a close may run side by side; the queue never waits; a program's surfaces are written to only where the picture fits; no encoder |
+| `WujiVtHost.cpp`, `WujiVt.h` | BSD-2-Clause-Patent | the messages and answers of `kernel/VtHost.cpp`; the code is new | theirs lends the core to several sessions by throwing sessions out and playing their streams again, and waits with its locks held; here is one session, a budget for its input, a thread of its own, and nothing taken from anybody |
+| `WujiVideoMedia.c` | GPL-2.0-only | new, in the place of `kernel/IrisMedia.cpp` | calls the session code here, hence the licence |
+| `WujiVideoMedia.h` | BSD-2-Clause-Patent | new | an interface, no code of theirs |

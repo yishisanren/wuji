@@ -731,8 +731,9 @@ def data_const_strings(obj):
 # QcomQrtr.c is UniXNU-sheng's with lookups, DEL_CLIENT and a control callback added. The hardware clock
 # (kits/wuji/WujiRtc.c). No jump tables, and every literal in __DATA_CONST: __TEXT is full.
 # The video core (kits/wuji/WujiVideo.c): kern.wuji_video starts and stops its firmware. WUJI_VIDEO=1 on the build command line adds the
-# decoder and its self test, whose session code (kits/wuji/qcom_iris, PROVENANCE.md there) is GPL-2.0-only: such a kernel is for the
-# device of whoever built it and not to be passed on. Without it nothing of that is compiled.
+# decoder, its self test and VideoToolbox's channel to it (kern.vt_paravirt), whose session code (kits/wuji/qcom_iris, PROVENANCE.md
+# there) is GPL-2.0-only: such a kernel is for the device of whoever built it and not to be passed on. Without it nothing of that is
+# compiled.
 VIDEO = os.environ.get('WUJI_VIDEO') == '1'
 for stem, recipe in (('WujiSensorsCore', 'osfmk/DEVELOPMENT/startup.o.json'), ('WujiSensors', 'osfmk/DEVELOPMENT/startup.o.json'),
                      ('WujiSnsCore', 'osfmk/DEVELOPMENT/startup.o.json'), ('QcomQrtr', 'osfmk/DEVELOPMENT/startup.o.json'),
@@ -753,14 +754,25 @@ if VIDEO:
     IRIS_LINUX = IRIS / 'deps/linux/drivers/media/platform/qcom/iris'
     iris_flags = ['-fno-jump-tables', '-I', str(IRIS / 'include'), '-I', str(IRIS / 'shim'), '-I', str(IRIS_LINUX),
                   '-Wno-unused-parameter', '-Wno-sign-compare']      # Linux's buffer calculator
-    video_sources = [ROOT / 'kits/wuji/WujiVideoDecode.c', *(IRIS / f'src/{n}.c' for n in ('IrisSession', 'IrisBuffers', 'IrisHfi')),
+    video_sources = [ROOT / 'kits/wuji/WujiVideoDecode.c', ROOT / 'kits/wuji/WujiVideoMedia.c', *(IRIS / f'src/{n}.c' for n in ('IrisSession', 'IrisBuffers', 'IrisHfi')),
                      IRIS_LINUX / 'iris_vpu_buffer.c']
     for src in video_sources:
         compile_c(src, OUT / f'{src.stem}.o', 'bsd/DEVELOPMENT/wuji_ufs.o.json', iris_flags)
         data_const_strings(OUT / f'{src.stem}.o')
         input_objects.append(OUT / f'{src.stem}.o')
-    video_sources += [p for p in sorted(IRIS.rglob('*')) if p.suffix == '.h']
-    print('video: decoder and self test linked (GPL-2.0-only: not to be passed on)')
+    # VideoToolbox's channel. The two classes of WujiVtParavirt.cpp have Apple's names and register late, as WujiThermalLevel's do:
+    # wuji_vt_publish runs the initializer taken out of __mod_init_func.
+    channel = [ROOT / 'kits/wuji/WujiVtHost.cpp', ROOT / 'kits/wuji/WujiVtParavirt.cpp']
+    for src in channel:
+        compile_cpp(src, OUT / f'{src.stem}.o', ('-fno-jump-tables',))
+    run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func', '--globalize-symbol=__GLOBAL__sub_I_WujiVtParavirt.cpp',
+         OUT / 'WujiVtParavirt.o', OUT / 'WujiVtParavirt.late.o'])
+    for obj in (OUT / 'WujiVtHost.o', OUT / 'WujiVtParavirt.late.o'):
+        data_const_strings(obj)
+        input_objects.append(obj)
+    video_sources += [*channel, *(ROOT / f'kits/wuji/{n}.h' for n in ('WujiVideoMedia', 'WujiVt', 'WujiVtWire')),
+                      *(p for p in sorted(IRIS.rglob('*')) if p.suffix == '.h')]
+    print("video: decoder, self test and VideoToolbox's channel linked (GPL-2.0-only: not to be passed on)")
 qbt_flags = ['-I', str(bt_src / 'include'), '-I', str(bt_src / 'src'), '-I', str(bt_src / 'shim'), '-I', str(bt_src / 'out/linux'),
              '-Wno-sign-compare', '-Wno-unused-parameter', '-Wno-shadow']
 # The front end the OS's bluetoothd uses, as sheng's build-qca-bluetooth.py selects it: src/qbt_transport.c on iPadOS (UART.SK kernel
