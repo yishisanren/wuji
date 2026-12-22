@@ -18,6 +18,7 @@ static uint32_t boot_offset;
 static int (*reader)(uint64_t *);
 static void (*setter)(uint64_t);
 volatile uint64_t armdt_platform_clock_floor;
+void IODelay(unsigned microseconds) { (void)microseconds; }
 
 vm_offset_t ml_io_map(vm_offset_t pa, vm_size_t size) {
     if (pa == RTC_CORE && size == sizeof core) return (vm_offset_t)core;
