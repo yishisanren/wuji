@@ -723,8 +723,9 @@ def data_const_strings(obj):
 # wuji sensors (kits/wuji/WujiSensors*.c, WujiSns*.c, QcomQrtr.c, wuji-f 0x40): the ADSP's IPC router and FastRPC file service on
 # WujiAudio.cpp's GLINK, and the SEE client on them. Cellular, experiments 1 to 5 (kits/wuji/WujiMpss.c, boot-arg wuji-mpss=1):
 # kern.wuji_mpss starts and stops the modem, =3 with its files served (QcomTftp.c: its configuration), =4 to =6 with the IPA beside it. The microphones (kits/wuji/WujiMic.c,
-# wuji-mic=0 leaves them out), on WujiAudio.cpp's thread. The front camera, steps 1 and 2 (kits/wuji/WujiCamera.c and
-# WujiCameraIsp.c, boot-arg wuji-cam=1): kern.wuji_cam. QcomQrtr.c is UniXNU-sheng's with lookups, DEL_CLIENT and a control callback added. The hardware clock
+# wuji-mic=0 leaves them out), on WujiAudio.cpp's thread. The front camera (kits/wuji/WujiCamera.c, WujiCameraIsp.c and
+# WujiCameraStream.c, boot-arg wuji-cam=1): kern.wuji_cam and, with WujiCameraService.cpp below, the service WujiCamera.
+# QcomQrtr.c is UniXNU-sheng's with lookups, DEL_CLIENT and a control callback added. The hardware clock
 # (kits/wuji/WujiRtc.c). No jump tables, and every literal in __DATA_CONST: __TEXT is full.
 # The video core (kits/wuji/WujiVideo.c): kern.wuji_video starts and stops its firmware. WUJI_VIDEO=1 on the build command line adds the
 # decoder and its self test, whose session code (kits/wuji/qcom_iris, PROVENANCE.md there) is GPL-2.0-only: such a kernel is for the
@@ -735,6 +736,7 @@ for stem, recipe in (('WujiSensorsCore', 'osfmk/DEVELOPMENT/startup.o.json'), ('
                      ('QcomTftp', 'osfmk/DEVELOPMENT/startup.o.json'),
                      ('WujiSns', 'bsd/DEVELOPMENT/wuji_ufs.o.json'), ('WujiMpss', 'bsd/DEVELOPMENT/wuji_ufs.o.json'),
                      ('WujiCamera', 'bsd/DEVELOPMENT/wuji_ufs.o.json'), ('WujiCameraIsp', 'bsd/DEVELOPMENT/wuji_ufs.o.json'),
+                     ('WujiCameraStream', 'bsd/DEVELOPMENT/wuji_ufs.o.json'),
                      ('WujiIpa', 'bsd/DEVELOPMENT/wuji_ufs.o.json'),     # kern.wuji_ipa: the modem's packet engine; kern.wuji_mpss=4 and up drive it too
                      ('WujiVideo', 'bsd/DEVELOPMENT/wuji_ufs.o.json'),   # kern.wuji_video: the video core's firmware; WUJI_VIDEO=1: test clips decoded
                      ('WujiMic', 'bsd/DEVELOPMENT/wuji_ufs.o.json'), ('WujiRtc', 'osfmk/DEVELOPMENT/startup.o.json')):
@@ -819,6 +821,12 @@ run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func', '--global
      OUT / 'WujiThermalLevel.o', OUT / 'WujiThermalLevel.late.o'])
 data_const_strings(OUT / 'WujiThermalLevel.late.o')
 input_objects.append(OUT / 'WujiThermalLevel.late.o')
+# The front camera's service (kits/wuji/WujiCameraService.cpp), its classes late in the same way: wuji_camera_init, with wuji-cam=1.
+compile_cpp(ROOT / 'kits/wuji/WujiCameraService.cpp', OUT / 'WujiCameraService.o')
+run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func', '--globalize-symbol=__GLOBAL__sub_I_WujiCameraService.cpp',
+     OUT / 'WujiCameraService.o', OUT / 'WujiCameraService.late.o'])
+data_const_strings(OUT / 'WujiCameraService.late.o')
+input_objects.append(OUT / 'WujiCameraService.late.o')
 if not gpu_objects:
     for p in sorted((ROOT / 'kits/ArmSmmu4K').glob('ArmSmmu4K*.c')):
         compile_c(p, OUT / (p.stem + '.o'), 'bsd/DEVELOPMENT/wuji_ufs.o.json',
@@ -1059,6 +1067,7 @@ sources = [
     ROOT / 'kits/wuji/WujiIpaQmi.h',
     ROOT / 'kits/wuji/WujiVideo.c', ROOT / 'kits/wuji/WujiVideoCore.h', ROOT / 'kits/wuji/WujiVideo.h', *video_sources, ROOT / 'kits/wuji/WujiAudioPas.c', ROOT / 'kits/wuji/WujiAudio.h',
     ROOT / 'kits/wuji/WujiCameraIsp.c', ROOT / 'kits/wuji/WujiCameraIsp.h',
+    ROOT / 'kits/wuji/WujiCameraStream.c', ROOT / 'kits/wuji/WujiCameraService.cpp', ROOT / 'kits/wuji/WujiCameraProto.h',
     ROOT / 'kits/wuji/QcomRpmh.c', ROOT / 'kits/wuji/Sm8850Platform/Sm8850Rpmh.c', ROOT / 'kits/wuji/WujiWcnPower.c',
     WIFI / 'tools/source-lock.json', *sorted(WIFI_PATCHES.glob('*.patch')),
 ]

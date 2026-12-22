@@ -9,7 +9,8 @@
  *   =2  the three voltages written and read back, outputs off; only after =1                 reads back 20 + chip
  *   =3  power up in order, the sensor's identity read, power down; only after =1 and =2      reads back 0xd154
  *   =10 to =13  clocks, versions, color bars, one frame; each only after the one before      reads back 100 times itself
- *   =0  stops a run, and tries again whatever an earlier way back could not put back         reads back 0
+ *   =0  stops a run or a stream, tries again whatever an earlier way back could not put back reads back 0
+ * While a program streams (step 3, WujiCameraStream.c), all but =0 give EBUSY, 16.
  * chip: 1 WL2868C, 2 ET5907, 3 FAN53870. A failure reads back as -errno. Every run ends with everything as it was found, read back;
  * if that fails only =0 is accepted. Steps and log lines: docs/2026-12-23-camera-step1.md and -step2.md of the port's workspace.
  *
@@ -78,10 +79,12 @@ static struct {
 	/* the highest step that passed with every one below it: 1 to 3, then 4 to 7 for =10 to =13. =13 does without =12: the test
 	 * generator sends no packet on the tablet, nor on another SM8850, where the sensor alone then worked. */
 	int passed;
+	bool stream;                       /* the run is a stream: no pause for the log, and more reasons to end */
+	uint32_t ons[CamRails + 1], offs[CamRails + 1];     /* the rails and the sensor's clock, since the boot */
 	int result;                        /* what kern.wuji_cam reads as */
 	uint64_t power_at;                 /* when the first rail went on, 0: off */
 } cam;
-static int cam_stop;                       /* =0 is waiting */
+static int cam_stop;                       /* how many =0 are waiting */
 LCK_GRP_DECLARE(cam_grp, "wuji_cam");
 LCK_MTX_DECLARE(cam_lock, &cam_grp);       /* held for a whole run */
 
@@ -91,7 +94,9 @@ LCK_MTX_DECLARE(cam_lock, &cam_grp);       /* held for a whole run */
 static void
 first_access(void)
 {
-	IOSleep(1200);
+	if (!cam.stream) {
+		IOSleep(1200);
+	}
 }
 
 static uint32_t
@@ -102,10 +107,16 @@ ms_since(uint64_t t)
 	return (uint32_t)(ns / 1000000);
 }
 
+bool
+wuji_cam_off_asked(void)
+{
+	return __atomic_load_n(&cam_stop, __ATOMIC_ACQUIRE) != 0;
+}
+
 static int
 go_on(void)
 {
-	if (__atomic_load_n(&cam_stop, __ATOMIC_ACQUIRE)) {
+	if ((cam.stream && wuji_cam_stream_go_on()) || wuji_cam_off_asked()) {     /* the stream notes the reason */
 		return ECANCELED;
 	}
 	return cam.power_at && ms_since(cam.power_at) > UP_MS ? ETIMEDOUT : 0;
@@ -517,6 +528,9 @@ ldo_look(unsigned *chip, uint8_t *enable, uint8_t volt[CAM_LDOS])
 static void
 power_is_off(void)
 {
+	for (unsigned rail = 0; rail < CamRails; rail++) {
+		cam.offs[rail] += cam.ons[rail] != cam.offs[rail];
+	}
 	if (cam.power_at) {
 		WUJI_LOG("wuji cam: power off, %u ms after the first rail\n", ms_since(cam.power_at));
 		cam.power_at = 0;
@@ -577,6 +591,7 @@ way_back(void)
 		CAM_NEXT("clock C11A_E0 off");
 		const int err = wuji_rpmh_vrm_enable(kMclk, 0);
 		cam.clock_on = err != 0;
+		cam.offs[CamRails] += !err;
 		KEEP(err);
 		IOSleep(1);
 	}
@@ -626,12 +641,14 @@ sensor_power_and_id(void)
 	IOSleep(1);
 	cam.power_at = mach_absolute_time();
 	for (unsigned rail = 0; rail < CamRails; rail++) {
+		cam.ons[rail] += cam.ons[rail] == cam.offs[rail];
 		TRY(rail_switch(rail, true));
 		IOSleep(1);
 	}
 	TRY(pmic_output(PmReset, SOURCE_HIGH));
 	IOSleep(4);
 	CAM_NEXT("clock C11A_E0 on");
+	cam.ons[CamRails]++;
 	cam.clock_on = true;                        /* before the call: one that timed out may still have gone through */
 	TRY(wuji_rpmh_vrm_enable(kMclk, 1));
 	IOSleep(11);                                /* 1 ms, and 10 ms more as UniXNU-OPPO */
@@ -708,26 +725,12 @@ way_up(int value)
 	return value == 2 ? 0 : sensor_power_and_id();
 }
 
+/* One level, up and back, with cam_lock held. */
 static int
-run(int value)
+one_level(int value)
 {
 	const int step = value < 10 ? value : value - 6;
 	int err = 0;
-	if (value < 0 || value > 13 || (value > 3 && value < 10)) {
-		return EINVAL;
-	}
-	if (!value) {
-		__atomic_store_n(&cam_stop, 1, __ATOMIC_RELEASE);
-		lck_mtx_lock(&cam_lock);          /* a run looks at cam_stop between its steps, and every step has an end */
-		__atomic_store_n(&cam_stop, 0, __ATOMIC_RELEASE);
-	} else if (!lck_mtx_try_lock(&cam_lock)) {
-		return EBUSY;
-	} else if (cam.cut || step > cam.passed + 1 + (value == 13) || !all_back()) {
-		err = cam.cut || !all_back() ? EPERM : EAGAIN;
-		WUJI_LOG("wuji cam: =%d refused: %d (steps passed so far: %d)%s\n", value, err, cam.passed, cam.cut ? ": RESTART FIRST" : "");
-		lck_mtx_unlock(&cam_lock);
-		return err;
-	}
 	WUJI_LOG("wuji cam: BEGIN %d\n", value);
 	if (value) {
 		err = value < 10 ? way_up(value) : wuji_cam_isp_up(value);
@@ -740,11 +743,88 @@ run(int value)
 		wuji_cam_frame_drop();
 	}
 	err = err ? err : back;
-	cam.result = err ? -err : value >= 10 ? value * 100 : value == 3 ? (int)SENSOR_ID : value ? value * 10 + (int)cam.chip : 0;
 	WUJI_LOG("wuji cam: END %d: result %d, taken back %d%s\n", value, err, back,
 	    !all_back() ? " (NOT ALL: WRITE 0)" : cam.cut ? " (REGULATOR HELD OFF: RESTART)" : "");
+	return err;
+}
+
+static int
+run(int value)
+{
+	const int step = value < 10 ? value : value - 6;
+	int err = 0;
+	if (value < 0 || value > 13 || (value > 3 && value < 10)) {
+		return EINVAL;
+	}
+	if (!value) {
+		__atomic_add_fetch(&cam_stop, 1, __ATOMIC_ACQ_REL);
+		lck_mtx_lock(&cam_lock);          /* a run looks at cam_stop between its steps, and every step has an end */
+		__atomic_sub_fetch(&cam_stop, 1, __ATOMIC_ACQ_REL);
+	} else if (!lck_mtx_try_lock(&cam_lock)) {
+		return EBUSY;
+	} else if (cam.cut || step > cam.passed + 1 + (value == 13) || !all_back()) {
+		err = cam.cut || !all_back() ? EPERM : EAGAIN;
+		WUJI_LOG("wuji cam: =%d refused: %d (steps passed so far: %d)%s\n", value, err, cam.passed, cam.cut ? ": RESTART FIRST" : "");
+		lck_mtx_unlock(&cam_lock);
+		return err;
+	}
+	err = one_level(value);
+	cam.result = err ? -err : value >= 10 ? value * 100 : value == 3 ? (int)SENSOR_ID : value ? value * 10 + (int)cam.chip : 0;
+	if (!value && all_back()) {
+		wuji_cam_stream_unstuck();
+	}
 	lck_mtx_unlock(&cam_lock);
 	return err;
+}
+
+/* ---- the stream (WujiCameraStream.c): a run of its own thread, as long as somebody watches ---- */
+int
+wuji_cam_stream_begin(void)
+{
+	if (!lck_mtx_try_lock(&cam_lock)) {
+		return EBUSY;
+	}
+	if (cam.cut || !all_back()) {
+		WUJI_LOG("wuji cam: no stream: %s\n", cam.cut ? "RESTART FIRST" : "WRITE 0 FIRST");
+		lck_mtx_unlock(&cam_lock);
+		return EPERM;
+	}
+	cam.stream = true;
+	return 0;
+}
+
+int
+wuji_cam_stream_up(void *memory)
+{
+	static const uint8_t check[] = {1, 2, 3, 10, 11};     /* not =12, whose generator sends nothing, nor =13, which is a stream */
+	for (unsigned i = 0; i < sizeof(check); i++) {
+		int err = cam.passed > (int)i ? 0 : go_on();
+		if (!err && cam.passed <= (int)i) {
+			err = one_level(check[i]);
+		}
+		if (err) {
+			WUJI_LOG("wuji cam: no stream: check =%u gives %d\n", check[i], err);
+			return err;
+		}
+	}
+	return wuji_cam_isp_ring_up(memory);
+}
+
+int
+wuji_cam_stream_end(bool *left)
+{
+	const int back = way_back();
+	bool even = wuji_cam_isp_uneven() < 0;
+	for (unsigned i = 0; i <= CamRails; i++) {
+		even &= cam.ons[i] == cam.offs[i];
+	}
+	*left = !all_back();
+	WUJI_LOG("wuji cam: stream taken back: %d; switched on and off %s (rails %u, clock %u, first uneven clock or vote %d)%s\n", back,
+	    even ? "evenly" : *left ? "not yet evenly" : "UNEVENLY", cam.ons[CamVio], cam.ons[CamRails], wuji_cam_isp_uneven(),
+	    *left ? " (NOT ALL: WRITE 0)" : cam.cut ? " (REGULATOR HELD OFF: RESTART)" : "");
+	cam.stream = false;
+	lck_mtx_unlock(&cam_lock);
+	return back;
 }
 
 /* ---- what WujiCameraIsp.c needs, during a run ---- */
@@ -808,6 +888,7 @@ wuji_camera_init(void)
 	if (PE_parse_boot_argn(kBootArg, &on, sizeof(on)) && on == 1) {
 		sysctl_register_oid(&cam_oid);
 		wuji_cam_isp_init();
+		wuji_cam_service_publish();
 		WUJI_LOG("wuji cam: kern.wuji_cam is there: 1 regulator chip, 2 voltages, 3 sensor identity, 10 to 13 one frame, 0 off\n");
 	}
 }

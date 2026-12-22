@@ -50,6 +50,7 @@ uint32_t wuji_backlight_wake_level(void);
 uint32_t wuji_backlight_dsi0_read(uint32_t reg);
 extern volatile int32_t native_backlight_stats[16];
 bool wuji_dpu_refresh(bool on);   // WujiDpu.c
+void wuji_cam_stream_dark(bool dark);   // WujiCameraStream.c
 void sheng_wifi_wake(void);       // WujiWifiProbe.cpp: its thread looks at wuji_wifi_save now
 // kern.wuji_idle: what stops when nothing needs it. 1: the DPU's transfers while the panel sleeps, 2: the Wi-Fi receiver between beacons
 // (power save) while it sleeps, 4: the DPU's transfers while the picture stays the same, 8: the Wi-Fi chip's PCIe link (ASPM L1)
@@ -265,6 +266,7 @@ bool wakeOnce(StandbyState *st, bool lowPower) {
 }
 
 void idleSwitch(bool dark) {
+    wuji_cam_stream_dark(dark);        // a stream ends by itself; nothing here waits for it
     const int32_t what = dark ? __atomic_load_n(&wuji_idle, __ATOMIC_RELAXED) : 0;
     if (!dark) wuji_display_frame();   // before the panel wakes: it lost its memory
     else if (what & 1) (void)wuji_dpu_refresh(false);

@@ -6,7 +6,8 @@
  *   =12  color bars: TPG15 -> CSID0 -> TFE0's write master 23 -> SMMU -> memory, 640x480; the sensor stays without power
  *   =13  the sensor -> CSIPHY2 -> the same way, 3264x2448; the second frame is kept
  * kern.wuji_cam_frame, root only: the frame of the last =12 or =13, packed RAW10, from the offset (uint64_t) written in the same call;
- * zeroed and freed by the next =12, =13 or =0. Steps, log lines and what they mean: docs/2026-12-23-camera-step2.md of the port's workspace.
+ * zeroed and freed by the next =12, =13, =0 or stream. The stream (step 3, WujiCameraStream.c) comes up as =13 does, with four buffers
+ * in memory that programs can map, and keeps two of them queued. Steps, log lines and what they mean: docs/2026-12-23-camera-step2.md of the port's workspace.
  *
  * Nothing here takes an interrupt: the status registers are polled. The CSI supplies are the storage's, USB's and the display's too:
  * they are on, and are not voted here. A write master that does not stop keeps its clocks, page tables and memory.
@@ -32,6 +33,7 @@
 #include "Sm8850Platform/Sm8850GeniUart.h"
 #include "Sm8850Platform/Sm8850Rpmh.h"
 #include "WujiCameraIsp.h"
+#include "WujiCameraProto.h"
 
 extern ppnum_t pmap_find_phys(pmap_t, addr64_t);
 extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
@@ -102,8 +104,11 @@ static const struct {
 #define SID        0x1c00u           /* TFE's stream, wuji DT; its qcom,actlr entry is 1 */
 #define ACTLR      1u
 #define IOVA(b)    (0x10000000u + 0x1000000u * (b))    /* 16 MiB apart: at least 6 MiB of nothing around each buffer */
-#define TABLE_PAGES 16u              /* 4 KiB each: levels 1 and 2, at most 5 of level 3 for a buffer */
-#define TABLE_BYTES 65536u
+#define BUFS       WUJI_CAM_SLOTS
+/* 4 KiB each: one of level 1, one of level 2 (1 GiB, all of IOVA()), and of level 3 (2 MiB each) ceil(0x988000 / 0x200000) = 5 for a
+ * buffer: 1 + 1 + 4 * 5 = 22, 88 KiB, which 16 KiB pages make 96. */
+#define TABLE_PAGES (2u + 5u * BUFS)
+#define TABLE_BYTES ((TABLE_PAGES * 4096u + 0x3fffu) & ~0x3fffu)
 #define FRAME_US   1000000u          /* two frames take 67 ms, and the sensor's own time limit holds as well */
 #define FSR_FAULT  0xc00001feu
 
@@ -144,7 +149,9 @@ static struct {
 	unsigned armed;
 	uint32_t cb, asid, slot, s2cr;       /* our context bank, 0: none; and what was in the free slot */
 	bool bank_on;                        /* the way back: the slot is free, the bank not yet off */
-	vm_offset_t buf[2], tables;
+	vm_offset_t buf[BUFS], tables;
+	unsigned bufs;                       /* 2, or all of them for the stream */
+	void *ring;                          /* the stream's memory, which all buf[] are in */
 	uint64_t tables_pa;
 	uint32_t bytes;                      /* of one frame */
 	bool frame;                          /* buf[1] is a picture */
@@ -361,15 +368,21 @@ power_undo(const struct isp_power *p, uint32_t old)
 }
 
 static const char *const votes[] ISP_CONST = {kMxc, kMmcx, kMx, kMm1, kMm0, kSh0, kMc0};
+#define VOTES (sizeof(votes) / sizeof(votes[0]))
+static struct {
+	uint32_t on, off;
+} tally[POWER_STEPS + VOTES];                /* since the boot: power[], then votes[]; the same twice whenever nothing is on */
 
 /* Votes to the top of the range: what the boot loader left for the display cannot be read, and must not come out lower. */
 static int
 power_up(void)
 {
 	NEXT("votes for mxc, mmcx, mx, MM1, MM0, SH0, MC0");
-	while (isp.votes < sizeof(votes) / sizeof(votes[0])) {
+	while (isp.votes < VOTES) {
 		const int err = wuji_rpmh_vote(RpmhCamera, votes[isp.votes], UINT32_MAX);
-		isp.votes += !err || err == ETIMEDOUT;  /* one that timed out may have gone through */
+		if (!err || err == ETIMEDOUT) {         /* one that timed out may have gone through */
+			tally[POWER_STEPS + isp.votes++].on++;
+		}
 		TRY(err);
 	}
 	TRY(block_open(Gcc));
@@ -380,7 +393,7 @@ power_up(void)
 			TRY(block_open(CamCc));
 		}
 		NEXT("power %u: %#x", isp.steps, p->reg);
-		isp.steps++;
+		tally[isp.steps++].on++;
 		TRY(power_step(p, &isp.old[isp.steps - 1]));
 	}
 	return 0;
@@ -398,12 +411,14 @@ power_down(void)
 			WUJI_LOG("wuji cam: power %u: %#x DID NOT GO BACK: reads %#x\n", isp.steps - 1, left, rd(power[isp.steps - 1].block, left));
 			return EIO;
 		}
+		tally[isp.steps - 1].off++;
 	}
 	for (; isp.votes; isp.votes--) {
 		const int err = wuji_rpmh_vote(RpmhCamera, votes[isp.votes - 1], 0);
 		if (err) {
 			return err;
 		}
+		tally[POWER_STEPS + isp.votes - 1].off++;
 	}
 	return 0;
 }
@@ -445,8 +460,14 @@ memory_down(void)
 	if (isp.cb || (isp.armed & ArmReceiver)) {
 		return;                                 /* something may still write there */
 	}
-	for (unsigned b = 0; b < 2; b++) {
-		if (isp.buf[b] && !(b && isp.frame)) {
+	if (isp.ring) {
+		bzero((void *)(wuji_cam_memory_at(isp.ring) + WUJI_CAM_DATA), BUFS * WUJI_CAM_SLOT_BYTES);
+		wuji_cam_memory_put(isp.ring);          /* whoever still maps it keeps it */
+		isp.ring = NULL;
+		bzero(isp.buf, sizeof(isp.buf));
+	}
+	for (unsigned b = 0; b < BUFS; b++) {
+		if (isp.buf[b] && !(b == 1 && isp.frame)) {
 			bzero((void *)isp.buf[b], round_page(isp.bytes));
 			kmem_free(kernel_map, isp.buf[b], round_page(isp.bytes));
 			isp.buf[b] = 0;
@@ -465,12 +486,26 @@ wuji_cam_frame_drop(void)
 	memory_down();
 }
 
+/* A part of a buffer out of the CPU's caches, which the camera does not see. */
+static void
+flush(unsigned b, uint32_t off, uint32_t bytes)
+{
+	for (uint32_t n; bytes; off += n, bytes -= n) {
+		n = MIN(bytes, (uint32_t)PAGE_SIZE - off % (uint32_t)PAGE_SIZE);
+		flush_dcache64((addr64_t)ptoa_64(pmap_find_phys(kernel_pmap, isp.buf[b] + off)) + off % PAGE_SIZE, n, TRUE);
+	}
+}
+
 static int
 memory_up(uint32_t bytes)
 {
 	isp.bytes = bytes;
-	NEXT("memory: twice %u bytes", bytes);
-	for (unsigned b = 0; b < 2; b++) {
+	isp.bufs = isp.ring ? BUFS : 2;
+	NEXT("memory: %u times %u bytes", isp.bufs, bytes);
+	for (unsigned b = 0; b < isp.bufs && isp.ring; b++) {
+		isp.buf[b] = wuji_cam_memory_at(isp.ring) + WUJI_CAM_DATA + b * WUJI_CAM_SLOT_BYTES;
+	}
+	for (unsigned b = 0; b < isp.bufs && !isp.ring; b++) {
 		if (kmem_alloc(kernel_map, &isp.buf[b], round_page(bytes), KMA_DATA_SHARED | KMA_ZERO, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
 			isp.buf[b] = 0;
 			return ENOMEM;
@@ -484,12 +519,12 @@ memory_up(uint32_t bytes)
 	return 0;
 }
 
-/* Both buffers as physically contiguous runs: how many, and into r unless it is NULL. */
+/* The buffers as physically contiguous runs: how many, and into r unless it is NULL. */
 static unsigned
 runs(ArmSmmu4KRange *r)
 {
 	unsigned n = 0;
-	for (unsigned b = 0; b < 2; b++) {
+	for (unsigned b = 0; b < isp.bufs; b++) {
 		uint64_t next = 0;
 		for (uint32_t off = 0; off < isp.bytes; off += PAGE_SIZE) {
 			const uint64_t pa = ptoa_64(pmap_find_phys(kernel_pmap, isp.buf[b] + off));
@@ -611,10 +646,10 @@ smmu_up_locked(const ArmSmmu4KRange *r, unsigned n)
 		return EBUSY;
 	}
 
-	const ArmSmmu4KConfig config = {32, widths[width], isp.tables_pa, 2 * (isp.bytes / 4096 + PAGE_SIZE / 4096)};
+	const ArmSmmu4KConfig config = {32, widths[width], isp.tables_pa, isp.bufs * (isp.bytes / 4096 + PAGE_SIZE / 4096)};
 	ArmSmmu4KResult built = {0};
 	const ArmSmmu4KStatus status = ArmSmmu4KBuild(&config, r, n, (uint64_t *)isp.tables, TABLE_PAGES, &built);
-	if (status != ArmSmmu4KSuccess || built.start_level != 1 || built.leaf_pages != 2 * (round_page(isp.bytes) / 4096)) {
+	if (status != ArmSmmu4KSuccess || built.start_level != 1 || built.leaf_pages != isp.bufs * (round_page(isp.bytes) / 4096)) {
 		WUJI_LOG("wuji cam: SMMU: page tables for %u runs: status %d\n", n, status);
 		return EIO;
 	}
@@ -667,6 +702,15 @@ struct shape {
 	uint32_t width, height, stride;      /* stride: packed RAW10, a multiple of 16 bytes */
 };
 static const struct shape bars = {640, 480, 800}, full = {3264, 2448, 4080};
+
+/* The write master takes an address off its queue at each frame's start. */
+static void
+queue_address(unsigned b)
+{
+	wr(Tfe, WM_ADDRESS, IOVA(b) >> 8);
+	wr(Csid, CSID_AUP, RDI0_BIT);
+	wr(Csid, CSID_RUP_AUP, 1);
+}
 
 static int
 receiver_start(const struct shape *s, uint32_t source)
@@ -917,24 +961,33 @@ receiver_tell(void)
 	}
 }
 
+/* What the receiver, the path and the write master have seen since the last time. */
+static void
+receiver_poll(uint32_t now[3])
+{
+	static const uint16_t from[3] = {CSID_RX, CSID_RDI0, CSID_BUF_DONE};
+	for (unsigned i = 0; i < 3; i++) {
+		now[i] = rd(Csid, from[i]);
+		if (now[i]) {
+			wr(Csid, from[i] + 8u, now[i]);
+		}
+	}
+	if (now[0] | now[1] | now[2]) {
+		wr(Csid, CSID_IRQ_CMD, 1);
+	}
+}
+
 static int
 capture(void)
 {
-	static const uint16_t from[3] = {CSID_RX, CSID_RDI0, CSID_BUF_DONE};
 	const uint64_t begin = mach_absolute_time();
 	uint32_t written = 0, starts = 0, ends = 0, seen[3] = {0, 0, 0}, us;
 	int err = 0;
 	while ((us = us_since(begin)) < FRAME_US && written < 2 && !(err = wuji_cam_go_on())) {
 		uint32_t now[3];
+		receiver_poll(now);
 		for (unsigned i = 0; i < 3; i++) {
-			now[i] = rd(Csid, from[i]);
-			if (now[i]) {
-				wr(Csid, from[i] + 8u, now[i]);
-			}
 			seen[i] |= now[i];
-		}
-		if (now[0] | now[1] | now[2]) {
-			wr(Csid, CSID_IRQ_CMD, 1);
 		}
 		starts += (now[1] & RDI_SOF) != 0;
 		ends += (now[1] & RDI_EOF) != 0;
@@ -963,19 +1016,147 @@ capture(void)
 	if (written < 2) {
 		return ETIMEDOUT;
 	}
-	for (uint32_t off = 0; off < isp.bytes; off += PAGE_SIZE) {     /* what the CPU may have read ahead of the camera's writes */
-		flush_dcache64((addr64_t)ptoa_64(pmap_find_phys(kernel_pmap, isp.buf[1] + off)), PAGE_SIZE, TRUE);
-	}
+	flush(1, 0, isp.bytes);                 /* what the CPU may have read ahead of the camera's writes */
 	isp.frame = true;
 	return seen[0] & RX_BAD ? EIO : 0;      /* the picture is kept all the same: it shows what kind of error */
 }
 
+/* ---- the stream's part (WujiCameraStream.c), on its thread ---- */
+#define MARK 0xa5u       /* neither black, nor white, nor what 48 pixels in a row can be */
+
+/* Marks the end of a buffer, so that a finished picture shows. */
+void
+wuji_cam_ring_mark(unsigned b)
+{
+	const uint32_t at = isp.bytes - WUJI_CAM_MARK;
+	memset((void *)(isp.buf[b] + at), MARK, WUJI_CAM_MARK);
+	flush(b, at, WUJI_CAM_MARK);
+}
+
+bool
+wuji_cam_ring_written(unsigned b)
+{
+	const uint32_t at = isp.bytes - WUJI_CAM_MARK;
+	const volatile uint8_t *p = (const volatile uint8_t *)(isp.buf[b] + at);
+	flush(b, at, WUJI_CAM_MARK);
+	for (unsigned i = 0; i < WUJI_CAM_MARK; i++) {
+		if (p[i] != MARK) {
+			return true;
+		}
+	}
+	return false;
+}
+
+/* What the CPU may have read ahead of the camera's writes goes, for every mapping. */
+void
+wuji_cam_ring_fresh(unsigned b)
+{
+	flush(b, 0, isp.bytes);
+}
+
+void
+wuji_cam_ring_queue(unsigned b)
+{
+	queue_address(b);
+}
+
+void
+wuji_cam_ring_poll(struct wuji_cam_look *look)
+{
+	uint32_t now[3];
+	receiver_poll(now);
+	*look = (struct wuji_cam_look){(now[1] & RDI_SOF) != 0, (now[2] & RDI0_WRITTEN) != 0, now[0] & RX_BAD};
+}
+
+/* The SMMU's fault status: where a write went that we did not allow. */
+bool
+wuji_cam_ring_fault(void)
+{
+	return rd(Smmu, isp.cb + 0x58) & FSR_FAULT;
+}
+
+void
+wuji_cam_ring_tell(void)
+{
+	WUJI_LOG("wuji cam: write master: last address %#x, last frame's %#x, queue %#x, now %#x; violation %#x overflow %#x size %#x; "
+	    "SMMU %#x at %#llx\n", rd(Tfe, WM_STATUS), rd(Tfe, WM_STATUS + 4), rd(Tfe, WM_STATUS + 8), rd(Tfe, WM_STATUS + 12),
+	    rd(Tfe, TFE_VIOLATION), rd(Tfe, TFE_VIOLATION + 4), rd(Tfe, TFE_VIOLATION + 0xc), rd(Smmu, isp.cb + 0x58),
+	    (unsigned long long)rd64(Smmu, isp.cb + 0x60));
+	receiver_tell();
+}
+
+/* Exposure in lines and gain in 1024ths, held to the sensor's limits, and what the registers can say of it. */
+#define GAIN_MAX  (16u * 1024)
+#define LINES_MAX (2500u - 4)                /* of a frame's 2500; more would slow the sensor down */
+_Static_assert(WUJI_CAM_LINES_MAX == LINES_MAX && WUJI_CAM_GAIN_MAX == GAIN_MAX, "WujiCameraIsp.h");
+
+static unsigned
+gain_step(uint32_t gain)
+{
+	unsigned step = 0;
+	while (step < 4 && gain >= 2048u << step) {
+		step++;
+	}
+	return step;
+}
+
+void
+wuji_cam_exposure_clamp(uint32_t *lines, uint32_t *gain)
+{
+	*lines = MIN(MAX(*lines, WUJI_CAM_LINES_MIN), LINES_MAX);
+	*gain = MIN(MAX(*gain, WUJI_CAM_GAIN_MIN), GAIN_MAX);
+	*gain &= ~((8u << gain_step(*gain)) - 1);       /* 1/128 of 1x, 2x, 4x ... */
+}
+
+/* The only sensor registers written while it streams, of clamped values; in the time of one frame, they count together. */
+int
+wuji_cam_exposure_write(uint32_t lines, uint32_t gain)
+{
+	static const uint8_t coarse[5] ISP_CONST = {0x00, 0x08, 0x09, 0x0b, 0x0f};     /* 1x to 16x */
+	const uint32_t half = lines * 2;                /* in half lines */
+	const unsigned step = gain_step(gain);
+	const struct {
+		uint16_t reg;
+		uint8_t v;
+	} set[5] = {
+		{0x3e00, (uint8_t)(half >> 12)}, {0x3e01, (uint8_t)(half >> 4)}, {0x3e02, (uint8_t)(half << 4)},
+		{0x3e08, coarse[step]}, {0x3e07, (uint8_t)(gain >> (3 + step))},     /* 0x80 is 1.0 */
+	};
+	int err = 0;
+	for (unsigned i = 0; !err && i < 5; i++) {
+		err = wuji_cam_sensor_write(set[i].reg, set[i].v);
+	}
+	return err;
+}
+
 /* ---- what WujiCamera.c calls ---- */
+/* The stream's way up; the memory is held from here until nothing can write there any more. */
+int
+wuji_cam_isp_ring_up(void *memory)
+{
+	wuji_cam_frame_drop();
+	wuji_cam_memory_get(memory);
+	isp.ring = memory;
+	return wuji_cam_isp_up(WUJI_CAM_RING);
+}
+
+/* Something switched on more often than off, or the other way round: its place in power[] and votes[], or -1. */
+int
+wuji_cam_isp_uneven(void)
+{
+	for (unsigned i = 0; i < POWER_STEPS + VOTES; i++) {
+		if (tally[i].on != tally[i].off) {
+			return (int)i;
+		}
+	}
+	return -1;
+}
+
 int
 wuji_cam_isp_up(int value)
 {
-	const struct shape *s = value == 13 ? &full : &bars;
-	if (value >= 12) {
+	const struct shape *s = value >= 13 ? &full : &bars;
+	if (value >= 12 && value != WUJI_CAM_RING) {
 		wuji_cam_frame_drop();
 	}
 	TRY(power_up());
@@ -987,6 +1168,10 @@ wuji_cam_isp_up(int value)
 		return 0;
 	}
 	TRY(memory_up(s->stride * s->height));
+	if (value == WUJI_CAM_RING) {
+		wuji_cam_ring_mark(0);                          /* the two receiver_start() queues */
+		wuji_cam_ring_mark(1);
+	}
 	TRY(smmu_up());
 	if (value == 12) {
 		TRY(receiver_start(s, 1u << 27 | 3u << 28));    /* the third of the CSID's test generators */
@@ -994,17 +1179,23 @@ wuji_cam_isp_up(int value)
 	} else {
 		TRY(wuji_cam_sensor_up());
 		TRY(sensor_set());
+		if (value == WUJI_CAM_RING) {
+			TRY(wuji_cam_exposure_write(LINES_MAX, 1024));   /* the table's, and the gain it leaves to the reset */
+		}
 		TRY(receiver_start(s, 3u << 20));               /* PHY 2, counted from 1 */
 		TRY(phy_start());
 		isp.armed |= ArmSensor;
 		TRY(wuji_cam_sensor_write(SENSOR_STREAM, 1));
 	}
-	return capture();
+	return value == WUJI_CAM_RING ? 0 : capture();
 }
 
 int
 wuji_cam_isp_stop(void)
 {
+	if (isp.armed & ArmSensor) {
+		(void)wuji_cam_sensor_write(SENSOR_STREAM, 0);  /* its power goes too, whatever it answers */
+	}
 	const int err = isp.armed & ArmReceiver ? receiver_stop() : 0;
 	if (isp.armed & ArmTpg) {
 		tpg_reset();
@@ -1014,9 +1205,6 @@ wuji_cam_isp_stop(void)
 		wr(Phy, PHY_POWER, 0);
 		wr(Phy, PHY_RESET, 1);
 		IODelay(30);
-	}
-	if (isp.armed & ArmSensor) {
-		(void)wuji_cam_sensor_write(SENSOR_STREAM, 0);  /* its power goes next, whatever it answers */
 	}
 	isp.armed &= ArmReceiver;
 	return err;
