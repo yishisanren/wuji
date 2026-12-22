@@ -723,12 +723,12 @@ def data_const_strings(obj):
 # wuji sensors (kits/wuji/WujiSensors*.c, WujiSns*.c, QcomQrtr.c, wuji-f 0x40): the ADSP's IPC router and FastRPC file service on
 # WujiAudio.cpp's GLINK, and the SEE client on them. Cellular, experiments 1 and 2 (kits/wuji/WujiMpss.c, boot-arg wuji-mpss=1):
 # kern.wuji_mpss starts and stops the modem, =3 with its files served. The microphones (kits/wuji/WujiMic.c, wuji-mic=0 leaves them out), on
-# WujiAudio.cpp's thread. The front camera, step 1 (kits/wuji/WujiCamera.c, boot-arg wuji-cam=1): kern.wuji_cam. QcomQrtr.c is
+# WujiAudio.cpp's thread. The front camera, steps 1 and 2 (kits/wuji/WujiCamera.c and WujiCameraIsp.c, boot-arg wuji-cam=1): kern.wuji_cam. QcomQrtr.c is
 # UniXNU-sheng's with lookups, DEL_CLIENT and a control callback added. The hardware clock (kits/wuji/WujiRtc.c). No jump tables, and every literal in __DATA_CONST: __TEXT is full.
 for stem, recipe in (('WujiSensorsCore', 'osfmk/DEVELOPMENT/startup.o.json'), ('WujiSensors', 'osfmk/DEVELOPMENT/startup.o.json'),
                      ('WujiSnsCore', 'osfmk/DEVELOPMENT/startup.o.json'), ('QcomQrtr', 'osfmk/DEVELOPMENT/startup.o.json'),
                      ('WujiSns', 'bsd/DEVELOPMENT/wuji_ufs.o.json'), ('WujiMpss', 'bsd/DEVELOPMENT/wuji_ufs.o.json'),
-                     ('WujiCamera', 'bsd/DEVELOPMENT/wuji_ufs.o.json'),
+                     ('WujiCamera', 'bsd/DEVELOPMENT/wuji_ufs.o.json'), ('WujiCameraIsp', 'bsd/DEVELOPMENT/wuji_ufs.o.json'),
                      ('WujiMic', 'bsd/DEVELOPMENT/wuji_ufs.o.json'), ('WujiRtc', 'osfmk/DEVELOPMENT/startup.o.json')):
     compile_c(ROOT / f'kits/wuji/{stem}.c', OUT / f'{stem}.o', recipe, ['-fno-jump-tables'])
     data_const_strings(OUT / f'{stem}.o')
@@ -1031,6 +1031,7 @@ sources = [
     ROOT / 'kits/wuji/WujiMpss.c', ROOT / 'kits/wuji/WujiMpssCore.h', ROOT / 'kits/wuji/WujiMic.c', ROOT / 'kits/wuji/WujiMic.h',
     ROOT / 'kits/wuji/WujiRtc.c', ROOT / 'kits/wuji/WujiRtcCore.h',
     ROOT / 'kits/wuji/WujiCamera.c', ROOT / 'kits/wuji/WujiCameraCore.h',
+    ROOT / 'kits/wuji/WujiCameraIsp.c', ROOT / 'kits/wuji/WujiCameraIsp.h',
     ROOT / 'kits/wuji/QcomRpmh.c', ROOT / 'kits/wuji/Sm8850Platform/Sm8850Rpmh.c', ROOT / 'kits/wuji/WujiWcnPower.c',
     WIFI / 'tools/source-lock.json', *sorted(WIFI_PATCHES.glob('*.patch')),
 ]

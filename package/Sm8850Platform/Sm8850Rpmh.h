@@ -35,8 +35,14 @@ int wuji_rpmh_write(const uint32_t *addresses, const uint32_t *values, unsigned 
 int wuji_rpmh_vrm_on(const char *name, uint32_t mv, uint32_t mode);
 /* The enable of a VRM resource (rail or clock: +4) alone. */
 int wuji_rpmh_vrm_enable(const char *name, uint32_t enable);
-/* An ARC (slave 3) vote: the index of the first level at or above level (qcom_rpmh_level_index); *index (may be NULL) gets it. */
+/* An ARC (slave 3) vote: the index of the first level at or above level (qcom_rpmh_level_index); *index (may be NULL) gets it. Its
+ * callers count as one user, RpmhOthers: among themselves the last one wins, but never below a vote of the users below. */
 int wuji_rpmh_arc(const char *name, uint32_t level, uint32_t *index);
+/* A vote of a user of its own, for an ARC (as above) or a BCM (level: average and peak, at most 0x3fff). Written is the highest of all
+ * users' votes. Level 0 withdraws: down to the highest of the rest, or nothing written when nobody else is recorded. A first vote
+ * replaces the boot loader's, which cannot be read: vote UINT32_MAX, the top, where something else may hang on the resource. */
+enum rpmh_user { RpmhOthers, RpmhCamera, RpmhVideo, RpmhUsers };
+int wuji_rpmh_vote(enum rpmh_user user, const char *name, uint32_t level);
 #ifdef __cplusplus
 }
 #endif

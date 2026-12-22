@@ -16,6 +16,7 @@ extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
 #define RSC_ACTIVE_TCS  3u       /* qcom,tcs-config <2 3>: the ACTIVE type first, TCS 0..2 */
 #define RSC_WAIT_US     100000u  /* wuji's bound (WujiWifi.c, TouchProbe.cpp, WujiBt.cpp): 100 ms */
 #define CMD_ISSUED_COMPLETED 0x10100u
+#define RPMH_SHARED     24u      /* resources with a recorded vote; the board's ARC votes and MM1 are fewer */
 
 struct rpmh_owner {
 	IOLock *lock;
@@ -25,6 +26,10 @@ struct rpmh_owner {
 	unsigned commands;        /* commands per TCS, at most 4 (qcom_rpmh_active_request) */
 	int state;                /* 0 unchecked, 1 ready, < 0: -errno for good */
 	uint32_t requests, timeouts;
+	struct {
+		uint32_t address, vote[RpmhUsers];
+		uint8_t users;            /* bit u: user u votes */
+	} shared[RPMH_SHARED];
 };
 static struct rpmh_owner *rpmh;
 
@@ -229,6 +234,36 @@ wuji_rpmh_vrm_enable(const char *name, uint32_t enable)
 	return err;
 }
 
+/* The DRV has one vote for a resource and the last write wins, so what is written is the highest of the users' votes. With no user left
+ * nothing is written: what the boot loader had voted (the display may hang on it) is not known, and 0 would drop it. */
+static int
+rpmh_vote_locked(struct rpmh_owner *o, enum rpmh_user user, uint32_t address, uint32_t vote, bool withdraw)
+{
+	unsigned i = 0;
+	while (i < RPMH_SHARED && o->shared[i].address != address) i++;
+	if (i == RPMH_SHARED) {
+		if (withdraw) return 0;
+		for (i = 0; i < RPMH_SHARED && o->shared[i].users; i++) {}
+		if (i == RPMH_SHARED) return ENOSPC;
+		o->shared[i].address = address;
+	}
+	const uint8_t bit = (uint8_t)(1u << user), before = o->shared[i].users;
+	const uint32_t was = o->shared[i].vote[user];
+	if (withdraw && !(before & bit)) return 0;
+	o->shared[i].users = withdraw ? before & (uint8_t)~bit : before | bit;
+	if (!withdraw) o->shared[i].vote[user] = vote;
+	uint32_t highest = 0;
+	for (unsigned u = 0; u < RpmhUsers; u++)
+		if (o->shared[i].users >> u & 1 && o->shared[i].vote[u] > highest) highest = o->shared[i].vote[u];
+	const int err = o->shared[i].users ? rpmh_write_locked(o, &address, &highest, 1, NULL) : 0;
+	/* Not written: the record is as it was, and what was to be withdrawn still is. One that timed out may have gone up: it stays recorded. */
+	if (err && (withdraw || err != ETIMEDOUT)) {
+		o->shared[i].users = before;
+		o->shared[i].vote[user] = was;
+	}
+	return err;
+}
+
 int
 wuji_rpmh_arc(const char *name, uint32_t level, uint32_t *index)
 {
@@ -240,9 +275,33 @@ wuji_rpmh_arc(const char *name, uint32_t level, uint32_t *index)
 	uint32_t hlvl = 0;
 	int err = rpmh_find_locked(o, name, &r);
 	if (!err && (WUJI_RPMH_SLAVE(r.address) != WUJI_RPMH_ARC || qcom_rpmh_level_index(&r, level, &hlvl))) err = EINVAL;
-	if (!err) err = rpmh_write_locked(o, &r.address, &hlvl, 1, NULL);
+	if (!err) err = rpmh_vote_locked(o, RpmhOthers, r.address, hlvl, false);
 	IOLockUnlock(o->lock);
 	if (index) *index = hlvl;
 	if (err) WUJI_LOG("wuji rpmh: ARC %s level %u -> %d\n", name, level, err);
+	return err;
+}
+
+int
+wuji_rpmh_vote(enum rpmh_user user, const char *name, uint32_t level)
+{
+	struct rpmh_owner *o = rpmh_get();
+	if (!o) return ENOMEM;
+	if (!name || user <= RpmhOthers || user >= RpmhUsers) return EINVAL;
+	IOLockLock(o->lock);
+	QcomRpmhResource r;
+	uint32_t vote = 0;
+	int err = rpmh_find_locked(o, name, &r);
+	if (!err && WUJI_RPMH_SLAVE(r.address) == WUJI_RPMH_ARC) {
+		err = qcom_rpmh_level_index(&r, level, &vote) ? EINVAL : 0;
+	} else if (!err && WUJI_RPMH_SLAVE(r.address) == WUJI_RPMH_BCM) {
+		const uint32_t both = level < 0x3fffu ? level : 0x3fffu;
+		vote = 3u << 29 | both << 14 | both;   /* commit, valid, average, peak: equal fields, so the higher word is the higher vote */
+	} else if (!err) {
+		err = EINVAL;
+	}
+	if (!err) err = rpmh_vote_locked(o, user, r.address, vote, !level);
+	IOLockUnlock(o->lock);
+	WUJI_LOG("wuji rpmh: user %u votes %s %#x -> %d\n", user, name, level ? vote : 0, err);
 	return err;
 }

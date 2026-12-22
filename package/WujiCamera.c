@@ -1,15 +1,17 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 /*
  * wuji front camera, step 1: which regulator chip feeds it, and does the sensor answer? No camera clock controller, no power domain,
- * no CSI, no RPMh rail: only the regulator chip, two PMIC pins, one RPMh clock and two bit-banged I2C buses.
+ * no CSI, no RPMh rail: only the regulator chip, two PMIC pins, one RPMh clock and two bit-banged I2C buses. Step 2, from =10 on, is
+ * WujiCameraIsp.c.
  *
  * Boot-arg wuji-cam=1 registers kern.wuji_cam (root writes); without it nothing here runs, and until it is written nothing is touched.
  *   =1  the regulator chip's identity, enables and voltages, read only                       reads back 10 + chip
  *   =2  the three voltages written and read back, outputs off; only after =1                 reads back 20 + chip
  *   =3  power up in order, the sensor's identity read, power down; only after =1 and =2      reads back 0xd154
+ *   =10 to =13  clocks, versions, color bars, one frame; each only after the one before      reads back 100 times itself
  *   =0  stops a run, and tries again whatever an earlier way back could not put back         reads back 0
  * chip: 1 WL2868C, 2 ET5907, 3 FAN53870. A failure reads back as -errno. Every run ends with everything as it was found, read back;
- * if that fails only =0 is accepted. Steps and log lines: docs/2026-12-23-camera-step1.md of the port's workspace.
+ * if that fails only =0 is accepted. Steps and log lines: docs/2026-12-23-camera-step1.md and -step2.md of the port's workspace.
  *
  * Sources: wuji's Android devicetree; the sensor module's power sequence and this tablet's regulator ranges (out/android-facts-4);
  * the open-drain I2C is UniXNU-OPPO 0.5.1 Opd2515Camera.cpp's (TlmmPin, BitBangI2c), with a bus that does not answer made an error.
@@ -25,6 +27,7 @@
 #include "WujiLog.h"
 #include "Sm8850Platform/Sm8850Rpmh.h"
 #include "WujiCameraCore.h"
+#include "WujiCameraIsp.h"
 
 extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
 extern int wuji_spmi_read8(uint32_t ppid, uint8_t reg, uint8_t *value);    /* ButtonProbe.cpp, boot-arg buttons=1 */
@@ -36,7 +39,7 @@ CAM_STR(kBootArg, "wuji-cam");
 CAM_STR(kMclk, "C11A_E0");       /* 19.2 MHz, wuji DT cam-sensor1 clocks <rpmhcc 0x11> */
 CAM_STR(kOidName, "wuji_cam");
 CAM_STR(kOidFmt, "I");
-CAM_STR(kOidText, "Front camera: 1 regulator chip, 2 voltages, 3 sensor identity, 0 off");
+CAM_STR(kOidText, "Front camera: 1 regulator chip, 2 voltages, 3 sensor identity, 10 clocks, 11 versions, 12 color bars, 13 one frame, 0 off");
 
 #define SENSOR_ADDR    0x36u     /* the sensor module's 0x6c >> 1; an EEPROM shares the bus, so no other address is tried */
 #define SENSOR_ID_REG  0x3107u
@@ -72,7 +75,7 @@ static struct {
 	bool ldo_saved, clock_on;
 	bool cut;                          /* its enable pin was pulled low to get the power off: only a restart brings it back */
 	unsigned chip;                     /* the one =1 found, for the rest of this boot */
-	int passed;                        /* the highest of =1, =2, =3 that passed with every one below it */
+	int passed;                        /* the highest step that passed with every one below it: 1 to 3, then 4 to 7 for =10 to =13 */
 	int result;                        /* what kern.wuji_cam reads as */
 	uint64_t power_at;                 /* when the first rail went on, 0: off */
 } cam;
@@ -560,7 +563,7 @@ static int
 way_back(void)
 {
 	uint8_t reg[PmicRegs];
-	int first = 0;
+	int first = wuji_cam_isp_stop();
 #define KEEP(call) do { const int e = (call); first = first ? first : e; } while (0)
 	KEEP(pin_restore(SenSda));     /* no pull-up into a sensor without power */
 	KEEP(pin_restore(SenScl));
@@ -585,6 +588,7 @@ way_back(void)
 		KEEP(pin_restore(LdoScl));
 	}
 	KEEP(pmic_restore(PmReset));
+	KEEP(wuji_cam_isp_down());
 #undef KEEP
 	return first;
 }
@@ -592,7 +596,7 @@ way_back(void)
 static bool
 all_back(void)
 {
-	bool left = cam.ldo_saved || cam.clock_on;
+	bool left = cam.ldo_saved || cam.clock_on || !wuji_cam_isp_back();
 	for (unsigned i = 0; i < Pins; i++) {
 		left |= cam.pin[i].saved;
 	}
@@ -701,8 +705,9 @@ way_up(int value)
 static int
 run(int value)
 {
+	const int step = value < 10 ? value : value - 6;
 	int err = 0;
-	if (value < 0 || value > 3) {
+	if (value < 0 || value > 13 || (value > 3 && value < 10)) {
 		return EINVAL;
 	}
 	if (!value) {
@@ -711,27 +716,62 @@ run(int value)
 		__atomic_store_n(&cam_stop, 0, __ATOMIC_RELEASE);
 	} else if (!lck_mtx_try_lock(&cam_lock)) {
 		return EBUSY;
-	} else if (cam.cut || value > cam.passed + 1 || !all_back()) {
+	} else if (cam.cut || step > cam.passed + 1 || !all_back()) {
 		err = cam.cut || !all_back() ? EPERM : EAGAIN;
-		WUJI_LOG("wuji cam: =%d refused: %d (passed so far: %d)%s\n", value, err, cam.passed, cam.cut ? ": RESTART FIRST" : "");
+		WUJI_LOG("wuji cam: =%d refused: %d (steps passed so far: %d)%s\n", value, err, cam.passed, cam.cut ? ": RESTART FIRST" : "");
 		lck_mtx_unlock(&cam_lock);
 		return err;
 	}
 	WUJI_LOG("wuji cam: BEGIN %d\n", value);
 	if (value) {
-		err = way_up(value);
+		err = value < 10 ? way_up(value) : wuji_cam_isp_up(value);
 	}
 	const int back = way_back();
 	if (value) {
 		const bool ok = !err && !back;
-		cam.passed = ok ? MAX(cam.passed, value) : MIN(cam.passed, value - 1);
+		cam.passed = ok ? MAX(cam.passed, step) : MIN(cam.passed, step - 1);
+	} else {
+		wuji_cam_frame_drop();
 	}
 	err = err ? err : back;
-	cam.result = err ? -err : value == 3 ? (int)SENSOR_ID : value ? value * 10 + (int)cam.chip : 0;
+	cam.result = err ? -err : value >= 10 ? value * 100 : value == 3 ? (int)SENSOR_ID : value ? value * 10 + (int)cam.chip : 0;
 	WUJI_LOG("wuji cam: END %d: result %d, taken back %d%s\n", value, err, back,
 	    !all_back() ? " (NOT ALL: WRITE 0)" : cam.cut ? " (REGULATOR HELD OFF: RESTART)" : "");
 	lck_mtx_unlock(&cam_lock);
 	return err;
+}
+
+/* ---- what WujiCameraIsp.c needs, during a run ---- */
+int
+wuji_cam_go_on(void)
+{
+	return go_on();
+}
+
+void
+wuji_cam_first_access(void)
+{
+	first_access();
+}
+
+int
+wuji_cam_sensor_up(void)
+{
+	return way_up(3);
+}
+
+int
+wuji_cam_sensor_write(uint16_t reg, uint8_t value)
+{
+	const uint8_t out[3] = {(uint8_t)(reg >> 8), (uint8_t)reg, value};
+	return i2c_transfer(SenSda, SENSOR_ADDR, out, 3, NULL, 0);
+}
+
+int
+wuji_cam_sensor_read(uint16_t reg, uint8_t *value)
+{
+	const uint8_t out[2] = {(uint8_t)(reg >> 8), (uint8_t)reg};
+	return i2c_transfer(SenSda, SENSOR_ADDR, out, 2, value, 1);
 }
 
 static int
@@ -761,6 +801,7 @@ wuji_camera_init(void)
 	uint32_t on = 0;
 	if (PE_parse_boot_argn(kBootArg, &on, sizeof(on)) && on == 1) {
 		sysctl_register_oid(&cam_oid);
-		WUJI_LOG("wuji cam: kern.wuji_cam is there: 1 regulator chip, 2 voltages, 3 sensor identity, 0 off\n");
+		wuji_cam_isp_init();
+		WUJI_LOG("wuji cam: kern.wuji_cam is there: 1 regulator chip, 2 voltages, 3 sensor identity, 10 to 13 one frame, 0 off\n");
 	}
 }
