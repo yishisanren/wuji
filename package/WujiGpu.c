@@ -4021,7 +4021,7 @@ pandora_gpu_submit(int client, const uint64_t *iova, const uint64_t *bytes, cons
 			memcpy(at, access + i * 16 + 8, sizeof(at));
 			const uint64_t from = at[0], to = from + (at[1] & 0x3fffffffu);
 			struct gpu_bo *b = gpu_bo_get(client, named);
-			if (!b || from == to || to > b->bytes >> 12) {
+			if (!b || !b->iova || from == to || to > b->bytes >> 12 || !(at[1] >> 30)) {
 				scoped = false;   /* not to be trusted: every import, as without a list */
 				break;
 			}

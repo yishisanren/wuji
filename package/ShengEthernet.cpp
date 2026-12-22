@@ -488,7 +488,7 @@ public:
         // (macos-boot-13: Wi-Fi "Off", no auto-join). While the module comes up (wuji-f 0x20002, about 2 s) its first connection waits;
         // 10 s in all, so that a module that never comes up holds nobody for longer.
         static unsigned waited;
-        while (!isAwdl && !gWifiKernelRequest && (wuji_wifi_board_flags() & 0x20002u) == 0x20002u && waited < 10000) { waited += 50; IOSleep(50); }
+        while (!isAwdl && !gWifiKernelRequest && (wuji_wifi_board_flags() & 0x20002u) == 0x20002u && waited < 10000) { __atomic_fetch_add(&waited, 50u, __ATOMIC_RELAXED); IOSleep(50); }
         if (!(isAwdl ? gAwdlKernelRequest : gWifiKernelRequest)) return kIOReturnNotReady;
         ShengWifiUserClient *client = OSTypeAlloc(ShengWifiUserClient);
         if (!client || !client->initWithTask(owningTask, securityID, type)) { OSSafeReleaseNULL(client); return kIOReturnNoMemory; }

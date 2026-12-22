@@ -544,7 +544,9 @@ void publish(uint32_t mask, const int *px, const int *py) {
     __asm__ volatile("dmb ish" ::: "memory");
     for (unsigned id = 0; id < kMax; id++) {
         if (!(mask & (1u << id))) continue;
-        native_touch_ids[count] = (int)id; native_touch_xs[count] = px[id]; native_touch_ys[count] = py[id]; count++;
+        // From 1: ShengHidInput zeroes the report's unused fingers, so the event driver reads "contact 0 is up, a palm" there. With a real
+        // contact 0, its own lift was then dropped as a repeat, and a macOS gesture (Show Desktop) never ended.
+        native_touch_ids[count] = (int)id + 1; native_touch_xs[count] = px[id]; native_touch_ys[count] = py[id]; count++;
     }
     native_touch_count = count;
     __asm__ volatile("dmb ish" ::: "memory");
