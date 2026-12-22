@@ -124,10 +124,6 @@ bool WujiCell::start(IOService *provider)
     OSSafeReleaseNULL(automatic);
     OSSafeReleaseNULL(media);
     if (!medium || !setSelectedMedium(medium)) return false;
-    // The name in System Settings. SystemConfiguration (configd, SCNetworkInterface.c) names an Ethernet interface that is not built in by the
-    // property "Product Name" where the nearest IOProviderClass above the interface is a USB one; otherwise it says "Ethernet Adapter (en1)".
-    setProperty("IOProviderClass", "IOUSBHostInterface");
-    setProperty("Product Name", "蜂窝网络");
     return attachInterface(reinterpret_cast<IONetworkInterface **>(&interface), false);
 }
 
@@ -257,17 +253,25 @@ bool make()
     void *handle = loaded == kOSReturnSuccess || loaded == kOSKextReturnStartStopError ? OSMetaClass::preModLoad(g_kernel_kmod_info.name) : nullptr;
     if (handle) wuji_cell_static_init();
     WujiCell *cell = nullptr;
-    IOService *parent = IOService::getResourceService();
-    bool attached = false;
+    IOService *root = IOService::getResourceService(), *radio = nullptr;
+    unsigned attached = 0;
     if (!handle) gState = -1;
     else if (OSMetaClass::postModLoad(handle)) gState = -2;
-    else if (!(cell = OSTypeAlloc(WujiCell)) || !cell->init(nullptr) || !parent) gState = -3;
-    else if (!(attached = cell->attach(parent))) gState = -4;
-    else if (!cell->start(parent)) gState = -5;
-    else gState = 1;
+    else if (!root || !(radio = OSTypeAlloc(IOService)) || !radio->init(nullptr) || !(cell = OSTypeAlloc(WujiCell)) || !cell->init(nullptr)) gState = -3;
+    else {
+        // What the system takes it for (configd: SCNetworkInterface.c, ifnamer.c). Below a "radio" its service comes after Wi-Fi's; as any other
+        // Ethernet's it would come before, and all traffic with it. An interface that is not built in gets no name while the screen is locked.
+        radio->setName("radio");
+        radio->setProperty("name", "radio");
+        radio->setProperty("built-in", true);
+        attached = !radio->attach(root) ? 0 : !cell->attach(radio) ? 1 : 2;
+        gState = attached < 2 ? -4 : !cell->start(radio) ? -5 : 1;
+    }
     if (gState != 1) {
-        if (attached) cell->detach(parent);
+        if (attached == 2) cell->detach(radio);
+        if (attached) radio->detach(root);
         OSSafeReleaseNULL(cell);
+        OSSafeReleaseNULL(radio);
         WUJI_LOG("cell: no interface (%d)\n", gState);
         return false;
     }
