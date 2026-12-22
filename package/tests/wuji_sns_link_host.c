@@ -467,13 +467,13 @@ static int smrFree(void) {for (unsigned i = 12; i < 122; ++i) if (REG(0x800 + 4 
 static void normal(void)
 {
     pack(); play(8000);
-    assert(step() == 12 && wuji_sensors_degrees() == 90 && wuji_sensors_accel[0] == 9800);
+    assert(step() == 12 && wuji_sensors_degrees() == 270 && wuji_sensors_accel[0] == 9800);
     assert(gDsp.attaches == 1 && gDsp.requests == 5 && gDsp.streams == 1 && gDsp.lookups == 1 && !gL->late && gL->early == gDsp.early && !gL->poisoned);
     assert(gMinIdle == 2 && gMaxIdle == 20 && !gDsp.listener1 && said("sns: smmu bank 78 slots 12 13 asid 2") == 1);
     /* every step has its line */
     const char *const lines[] = {"sns: channel IPCRTR up 1", "sns: channel fastrpcglink-apps-dsp up 1", "sns: qrtr node 5 hello", "sns: registry 2 files",
                                  "sns: attach to the sensors domain, try 1: rv 0", "sns: service 400 at 5:77", "sns: listener ready", "sns: fopen ok",
-                                 "sns: accel SUID", "sns: first accel sample", "sns: orientation 90 degrees"};
+                                 "sns: accel SUID", "sns: first accel sample", "sns: orientation 270 degrees"};
     for (unsigned i = 0; i < sizeof lines / sizeof lines[0]; ++i) if (said(lines[i]) != 1) {printf("missing: %s\n", lines[i]); abort();}
 }
 static void listener1(void)
@@ -494,7 +494,7 @@ static void deafThenRetry(void)
     gCommands[0].at = gNow + 30000; gCommands[0].command = 1;
     play(40000);
     assert(said("no answer from the DSP to handle 1 method 0") == 3 && gL->poisoned == 7 && said("sns: command 1 at step -7") == 1);
-    assert(step() == 12 && wuji_sensors_degrees() == 90);
+    assert(step() == 12 && wuji_sensors_degrees() == 270);
 }
 static void refusedAttach(void)
 {
@@ -523,7 +523,7 @@ static void skipRegistry(void)
     const uint32_t p[13] = {1, 4, 5, QCOM_QRTR_PORT_CTRL, 0, 20, 1, QCOM_QRTR_PORT_CTRL, 4, 400, 1, 5, 77};
     deliver(0, p, sizeof p, 500);
     play(8000);
-    assert(!gDsp.attaches && gDsp.streams == 1 && wuji_sensors_degrees() == 90);
+    assert(!gDsp.attaches && gDsp.streams == 1 && wuji_sensors_degrees() == 270);
 }
 static void smmuRefused(void)
 {
@@ -559,7 +559,7 @@ static void newsHook(void) {if (gNow == 45000 + 7000) REG(0x48) = 0x80000002;}
 static void globalFault(void)
 {
     gGfsr = 2; gHook = newsHook; pack(); play(14000);
-    assert(step() == 12 && wuji_sensors_degrees() == 90 && said("gfsr 0x80000002, was 0x2") == 1 && said("global fault status") == 1);
+    assert(step() == 12 && wuji_sensors_degrees() == 270 && said("gfsr 0x80000002, was 0x2") == 1 && said("global fault status") == 1);
 }
 /* The second stream cannot be attached; then the way back, whole or with one step that does not take. */
 static void takeBack(uint32_t at, uint32_t value)
@@ -655,7 +655,7 @@ static void silenceHook(void) {gDsp.silent = gNow > 45000 + 7000 && gNow < 45000
 static void samplesStop(void)
 {
     pack(); gHook = silenceHook; play(20000);
-    assert(step() == 12 && wuji_sensors_degrees() == 90 && said("sns: no samples for 5000 ms") >= 1 && gDsp.streams >= 2 && gDsp.attaches == 1);
+    assert(step() == 12 && wuji_sensors_degrees() == 270 && said("sns: no samples for 5000 ms") >= 1 && gDsp.streams >= 2 && gDsp.attaches == 1);
 }
 static void neverFound(void)
 {
@@ -680,7 +680,7 @@ static void off(void)
 int main(void)
 {
     static const struct {const char *name; void (*run)(void);} all[] = {
-        {"registry served, accelerometer found, orientation 90, a line for every step", normal},
+        {"registry served, accelerometer found, orientation 270, a line for every step", normal},
         {"old listener refused: adsp_listener1", listener1}, {"a 30 KB request fetched with get_in_bufs2", longRequest},
         {"attach unanswered 3 times, slots retired, kern.wuji_sns=1 goes on to the end", deafThenRetry},
         {"attach refused: stops at step 7", refusedAttach}, {"registry missing, then there: retried without a reboot", noRegistry},
