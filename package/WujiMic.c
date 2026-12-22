@@ -377,7 +377,9 @@ captured(struct mic *m, const WarAnswer *a)
 		native_audio_sync[3] = native_audio_sync[3] + (1 << 16);
 	}
 	if (!count) {
-		m->bad++;
+		if (++m->bad <= 3) {
+			WUJI_LOG("audio: mic: an empty buffer: status %#x, %u bytes from %u of %u\n", a->status, a->data_bytes, a->offset, m->bytes);
+		}
 		m->link.ctl->in_late = m->link.ctl->in_late + 1;
 		return;
 	}
@@ -622,7 +624,7 @@ begin(struct mic *m, unsigned test, uint32_t gen)
 	m->error = 0;
 	m->held = m->refused = 0;
 	m->regs = m->wrong = 0;
-	m->stale = 0;
+	m->stale = m->shorts = m->bad = 0;
 	m->blocks = m->samples = 0;
 	memset(m->said, 0, sizeof(m->said));
 	memset(m->took, 0, sizeof(m->took));
@@ -649,7 +651,7 @@ end(struct mic *m)
 	    "range %d..%d, short %u bad %u stale %u, lag %d resyncs %u, refused %u lost %u%s\n", m->test ? kTest : kRecording, m->test,
 	    m->how & PickMic, m->how & PickVa ? kVa : kTx3, m->how, m->error, m->wrong, m->blocks,
 	    ran ? MAX(m->high, -m->low) : 0, ran ? (uint32_t)(m->sum / m->samples) : 0, ran ? m->nonzero : 0, m->samples, ran ? m->low : 0,
-	    ran ? m->high : 0, ran ? m->shorts : 0, ran ? m->bad : 0, m->stale, ran ? (int)m->base : 0, ran ? m->resyncs : 0, m->refused, m->lost,
+	    ran ? m->high : 0, m->shorts, m->bad, m->stale, ran ? (int)m->base : 0, ran ? m->resyncs : 0, m->refused, m->lost,
 	    m->locked ? ", LOCKED for this boot" : "");
 	if (m->test) {
 		__atomic_store_n(&m->result, m->error, __ATOMIC_RELEASE);
