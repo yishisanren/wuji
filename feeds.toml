@@ -12,3 +12,12 @@ name = "Ath12kWifi"
 kind = "driver"
 git = "https://github.com/UniXNU/Ath12kWifi.git"
 commit = "1846d2db2bc0adba9ce5a3de7283a958544ef94c"
+
+# Adreno740 depends on this kit. On SM8850 boards it comes from git, and components.resolve() drops the catalog's
+# subdirectory, so the kit links to the repository root. Same commit as components.toml, with the path spelled out.
+[[source]]
+name = "Sm8550Platform"
+kind = "kit"
+git = "https://github.com/UniXNU/UniXNU-sm8550-common.git"
+commit = "a9f45dc60c035084b95463781538380f4c3606c9"
+path = "kits/Sm8550Platform"
