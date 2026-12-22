@@ -88,3 +88,4 @@ macos-0087-wuji-pager-peek-interrupted.patch
 macos-0088-wuji-early-panic-to-log-ring.patch
 macos-0089-wuji-necp-signing-identifier.patch
 macos-0090-wuji-awdl-wifip2pd.patch
+macos-0092-wuji-extdisp-windowserver.patch

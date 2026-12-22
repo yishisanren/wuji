@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// The front camera's service "WujiCamera" (boot-arg wuji-cam=1): methods and shared memory of WujiCameraProto.h, over the stream of
+// The front camera's service "WujiCamera" (boot-arg wuji-cam): methods and shared memory of WujiCameraProto.h, over the stream of
 // WujiCameraStream.c. Nothing here touches hardware, and closing never waits: the stream's thread does what is left.
 //
 // The memory is an IOBufferMemoryDescriptor, whose references are the count the stream needs: one is the camera's for as long as it may
