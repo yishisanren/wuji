@@ -646,13 +646,14 @@ inputs = [
   "Its three rails come from a regulator chip on TLMM GPIO 28/29, enabled by PMH0110 SID 6 GPIO 9: vio ldo_7 1.800 V, vdig ldo_2 1.284 V, vana ldo_3 2.880 V. Android identifies a WL2868C at 0x2f on this tablet; the devicetree says et5907.",
 ]
 configuration = ["Boot-arg wuji-cam=1 registers kern.wuji_cam; without it the camera code touches nothing."]
-procedure = ["Write kern.wuji_cam=1, then 2, then 3; each step needs the one before it. Write 0 to stop and restore."]
-findings = ["package/WujiCamera.c identifies the chip, writes the voltages with hard limits, powers the sensor to read its identity and restores everything: host tests only, not run on the tablet yet."]
+procedure = ["Write kern.wuji_cam=1, 2, 3, then 10, 11, 12 and 13; each step needs the one before it. Write 0 to stop and restore. The last picture is read from kern.wuji_cam_frame."]
+findings = ["package/WujiCamera.c identifies the chip, writes the voltages with hard limits, powers the sensor to read its identity and restores everything: host tests only, not run on the tablet yet.", "package/WujiCameraIsp.c takes color bars (=12) or one 3264x2448 RAW10 frame (=13) through CSIPHY2, CSID0 and the TFE0 write master into memory behind the SMMU: host tests only, not run on the tablet yet."]
 completion = ["The front camera delivers pictures to macOS applications."]
-limits = ["No picture path yet: no camera clock controller, CSIPHY, CSID or TFE."]
-next_action = ["Run kern.wuji_cam=1, 2 and 3 on the tablet."]
+limits = ["Single frames by hand only: no stream, no exposure control, no colour processing, nothing macOS applications can see."]
+next_action = ["Run kern.wuji_cam=1 to 3, then 10 to 13 on the tablet."]
 evidence = [
   { kind = "source", reference = "package/WujiCamera.c", result = "Regulator chip, power sequence and sensor identity." },
+  { kind = "source", reference = "package/WujiCameraIsp.c", result = "Clocks, power domains, receiver, write master, SMMU and the picture's export." },
 ]
 
 [[area]]
