@@ -4,9 +4,9 @@
  *
  * Ported from UniXNU-pudding scripts/pudding_adreno_uc.cpp (data-a-live wsl/PandoraAdrenoGpu.cpp, ABI v1) on top of WujiGpu.c's
  * pandora_gpu_* API: the 'NTNL' tunnel, open type 0x4147, the method table, BoCpuMap through clientMemoryForType and BoImport are
- * pudding's. v2 changes: Query reports abi_version 2 with NativeAdrenoParamsHostImport only; SetPriority (17) succeeds as a no-op; Note
- * (18) is checked as NativeAdrenoPublish.cpp checks it and logged a few times; SubmitManifest (19) and GetSurfaceGen (20) are
- * unsupported (their flags are not advertised).
+ * pudding's. v2 changes: Query reports abi_version 2 with HostImport and SubmitManifest; SetPriority (17) succeeds as a no-op; Note
+ * (18) is checked as NativeAdrenoPublish.cpp checks it and logged a few times; SubmitManifest (19) keeps the flush walk to the
+ * buffers a submission uses; GetSurfaceGen (20) is unsupported (its flag is not advertised).
  *
  * The entry points are the ones UniXNU's staged AGXAccelerator (drivers/Adreno740/NativeAdrenoAccelerator.cpp) calls:
  * native_adreno_new_user_client and native_adreno_note_property_read. The connection class is named AGXDeviceUserClient, as
@@ -18,6 +18,7 @@
 #include <IOKit/IOLib.h>
 #include <IOKit/IOMemoryDescriptor.h>
 #include <IOKit/IOBufferMemoryDescriptor.h>
+#include <pexpert/pexpert.h>
 #include <stdarg.h>
 #include <stddef.h>
 #include <string.h>
@@ -37,7 +38,8 @@ int pandora_gpu_bo_lease(int client, uint64_t handle, int delta, uint32_t *token
     uint32_t *leases);
 int pandora_gpu_token_phys(int client, uint32_t token, uint64_t *pa, uint64_t *bytes, void **ref);
 int pandora_gpu_bo_meta(int client, uint64_t handle, bool set, char *text, uint32_t *len);
-int pandora_gpu_submit(int client, const uint64_t *iova, const uint64_t *bytes, const uint64_t *handle, unsigned n, uint64_t *fence);
+int pandora_gpu_submit(int client, const uint64_t *iova, const uint64_t *bytes, const uint64_t *handle, unsigned n,
+    const uint8_t *access, unsigned accesses, uint64_t *fence);
 void *pandora_gpu_sys_alloc(uint64_t bytes, uint64_t *pages);
 void pandora_gpu_retain_ref(void *ref);
 void pandora_gpu_check_handles(int client, const uint64_t *handle, const uint64_t *iova, const uint64_t *bytes,
@@ -368,7 +370,7 @@ static const uint16_t pudding_gpu_sizes[PUDDING_GPU_METHODS][2] = {
 	{ sizeof(NativeAdrenoAbiBoImport), sizeof(NativeAdrenoAbiBoAllocReply) },
 	{ sizeof(NativeAdrenoAbiPriority), 0 },                 /* v2 SetPriority */
 	{ sizeof(NativeAdrenoAbiNote), 0 },                     /* v2 Note */
-	{ 0xffff, 0xffff },                                     /* v2 SubmitManifest: NativeAdrenoParamsSubmitManifest not set */
+	{ sizeof(NativeAdrenoAbiSubmitManifest), sizeof(NativeAdrenoAbiSubmitReply) },
 	{ 0xffff, 0xffff },                                     /* v2 GetSurfaceGen: NativeAdrenoParamsSubmitManifestSeed not set */
 };
 
@@ -389,8 +391,15 @@ AGXDeviceUserClient::method(uint32_t m, const uint8_t *in, uint32_t in_len, uint
 		 * offers the HOST_CACHED|HOST_COHERENT memory type the official runtime's floor requires (wuji apfs-56: "no bundled Vulkan
 		 * device meets the runtime contract ... HOST_CACHED_BIT") and maps the CPU view copy-back, as the official driver's
 		 * ownedCoherent(). */
+		static int manifest = -1;       /* Turnip then lists what each submission touches; off with wuji-gpu-manifest=0 */
+		if (manifest < 0) {
+			int on = 1;
+			(void)PE_parse_boot_argn("wuji-gpu-manifest", &on, sizeof(on));
+			manifest = on != 0;
+		}
 		NativeAdrenoAbiParams p = { NativeAdrenoAbiVersion, 32, 36,
-			NativeAdrenoParamsHostImport | (pandora_gpu_coherent() ? NativeAdrenoParamsOwnedCoherent : 0u),
+			NativeAdrenoParamsHostImport | (pandora_gpu_coherent() ? NativeAdrenoParamsOwnedCoherent : 0u) |
+			    (manifest ? NativeAdrenoParamsSubmitManifest : 0u),
 			1ull << PUDDING_GPU_MAX_BO_SHIFT };
 		memcpy(out, &p, sizeof(p));
 		return kIOReturnSuccess;
@@ -430,7 +439,23 @@ AGXDeviceUserClient::method(uint32_t m, const uint8_t *in, uint32_t in_len, uint
 		memcpy(&a, in, sizeof(a));
 		return pudding_gpu_ret(pandora_gpu_bo_free(client_, a.handle));
 	}
+	case NativeAdrenoMethodSubmitManifest:
 	case NativeAdrenoMethodSubmit: {
+		/* The manifest's list (after the plain submission; the 16-byte layout, as SubmitManifestSeed is not offered) counts only
+		 * when it is complete. */
+		const uint8_t *access = nullptr;
+		uint32_t accesses = 0;
+		if (m == NativeAdrenoMethodSubmitManifest) {
+			uint32_t flags;
+			memcpy(&flags, in + offsetof(NativeAdrenoAbiSubmitManifest, manifest_flags), sizeof(flags));
+			memcpy(&accesses, in + offsetof(NativeAdrenoAbiSubmitManifest, access_count), sizeof(accesses));
+			if (flags != (NativeAdrenoManifestFlagHasManifest | NativeAdrenoManifestFlagComplete) ||
+			    accesses > NativeAdrenoAbiMaxManifestLegacyAccesses) {
+				accesses = 0;
+			}
+			access = in + offsetof(NativeAdrenoAbiSubmitManifest, accesses);
+			in_len = sizeof(NativeAdrenoAbiSubmit);
+		}
 		NativeAdrenoAbiSubmit a;
 		const size_t head = offsetof(NativeAdrenoAbiSubmit, buffers);
 		memcpy(&a, in, head);
@@ -456,7 +481,7 @@ AGXDeviceUserClient::method(uint32_t m, const uint8_t *in, uint32_t in_len, uint
 				handle[i] = b.handle;
 			}
 			pandora_gpu_check_handles(client_, handle, iova, bytes, a.buffer_count);
-			err = pandora_gpu_submit(client_, iova, bytes, handle, a.buffer_count, &r.fence);
+			err = pandora_gpu_submit(client_, iova, bytes, handle, a.buffer_count, access, accesses, &r.fence);
 		}
 		if (iova != nullptr) {
 			IOFreeData(iova, list);

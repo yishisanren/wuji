@@ -3016,6 +3016,7 @@ struct gpu_bo {
 	uint32_t meta_len;
 	char meta[64];
 	uint32_t map_seq;               /* 0327: the last fence issued when it was mapped */
+	uint32_t scope, scope_from, scope_to;   /* the last submission whose list named it, and the 4K pages it named */
 };
 /* wuji: allocated by pandora_gpu_init (576 KiB): as a static array it outgrew the kernel's __DATA slot in the 24A446 fileset layout. */
 static struct gpu_bo *gpu_bos;
@@ -3815,7 +3816,8 @@ static uint64_t gpu_stat_submits, gpu_stat_ns, gpu_stat_max_ns, gpu_stat_flushed
 /* wuji B1 (P3): the SUBMIT time split, mach time summed over the 500: waiting for gpu_lock (fence-check traps, the IRQ path and
  * other clients hold it), the IB lookups, waiting for ring room, the flush walk; and how many BOs and 4 KiB entries the walk
  * looked at, and how many pmap_is_modified() calls it made. The rest (allocation, framing, ring writes) is avg minus these. */
-static uint64_t gpu_stat_lock, gpu_stat_lookup, gpu_stat_ring, gpu_stat_flush, gpu_stat_bos, gpu_stat_entries, gpu_stat_looks;
+static uint64_t gpu_stat_lock, gpu_stat_lookup, gpu_stat_ring, gpu_stat_flush, gpu_stat_bos, gpu_stat_entries, gpu_stat_looks,
+    gpu_stat_scoped;
 
 /* 0198: the frequency governor's wait channel; a submission after 50 ms without one sets the kick and
  * wakes it (gpu_dcvs_thread boosts, as msm_devfreq_active does). */
@@ -3930,9 +3932,14 @@ pandora_gpu_check_handles(int client, const uint64_t *handle, const uint64_t *io
 	lck_mtx_unlock(&gpu_lock);
 }
 
-int pandora_gpu_submit(int client, const uint64_t *iova, const uint64_t *bytes, const uint64_t *handle, unsigned n, uint64_t *fence);
+/* wuji: ACCESS is the submit manifest's list when it is complete, else NULL: 16 bytes each, handle, first 4 KiB page, page count with the
+ * read and write bits on top (NativeAdrenoAbiSubmitAccessLegacy). The flush walk then looks only at those pages. A page left out keeps
+ * its modified bit, so the submission that does use it flushes it. */
+int pandora_gpu_submit(int client, const uint64_t *iova, const uint64_t *bytes, const uint64_t *handle, unsigned n,
+    const uint8_t *access, unsigned accesses, uint64_t *fence);
 int
-pandora_gpu_submit(int client, const uint64_t *iova, const uint64_t *bytes, const uint64_t *handle, unsigned n, uint64_t *fence)
+pandora_gpu_submit(int client, const uint64_t *iova, const uint64_t *bytes, const uint64_t *handle, unsigned n,
+    const uint8_t *access, unsigned accesses, uint64_t *fence)
 {
 	if (!n || n > GPU_MAX_IBS) {
 		return EINVAL;
@@ -4004,13 +4011,33 @@ pandora_gpu_submit(int client, const uint64_t *iova, const uint64_t *bytes, cons
 		 * command buffer uses at commit and at completion (sys_dcache_flush, flushSurfaces); this
 		 * loop went over every surface backboardd ever imported on every submission (bb21: 83
 		 * surfaces, 27 ms from commit to completion for a 98-draw frame). */
+		static uint32_t scope;
+		bool scoped = accesses != 0;
+		scope++;
+		for (unsigned i = 0; i < accesses && scoped; i++) {
+			uint64_t named;
+			uint32_t at[2];
+			memcpy(&named, access + i * 16, sizeof(named));
+			memcpy(at, access + i * 16 + 8, sizeof(at));
+			const uint64_t from = at[0], to = from + (at[1] & 0x3fffffffu);
+			struct gpu_bo *b = gpu_bo_get(client, named);
+			if (!b || from == to || to > b->bytes >> 12) {
+				scoped = false;   /* not to be trusted: every import, as without a list */
+				break;
+			}
+			b->scope_from = b->scope == scope ? MIN(b->scope_from, (uint32_t)from) : (uint32_t)from;
+			b->scope_to = b->scope == scope ? MAX(b->scope_to, (uint32_t)to) : (uint32_t)to;
+			b->scope = scope;
+		}
+		gpu_stat_scoped += scoped;
 		for (unsigned j = 0; j < gpu_bo_limit; j++) {
 			struct gpu_bo *b = &gpu_bos[j];
-			if (b->used && b->client == client && b->pages && !b->sys && b->iova) {
+			if (b->used && b->client == client && b->pages && !b->sys && b->iova && (!scoped || b->scope == scope)) {
+				const uint64_t from = scoped ? b->scope_from : 0, to = scoped ? b->scope_to : b->bytes >> 12;
 				ppnum_t seen = 0;   /* the last kernel page looked at (dirty-only mode) */
 				gpu_stat_bos++;
-				gpu_stat_entries += b->bytes >> 12;
-				for (uint64_t k = 0; k < b->bytes >> 12; k++) {
+				gpu_stat_entries += to - from;
+				for (uint64_t k = from; k < to; k++) {
 					/* wuji: only RAM: the display's scanout (a no-map carve-out, gpu_nc_lo..hi) has no physmap
 					 * address, and flushing it stopped the system (apfs-63). */
 					const uint64_t pa = b->pages[k];
@@ -4106,13 +4133,13 @@ pandora_gpu_submit(int client, const uint64_t *iova, const uint64_t *bytes, cons
 			absolutetime_to_nanoseconds(gpu_stat_ring, &ring);
 			absolutetime_to_nanoseconds(gpu_stat_flush, &flush);
 			GPU_LOG("[PUGPU] SUBMIT: %llu submissions, avg %llu us (lock wait %llu, lookup %llu, ring wait %llu, flush %llu), max %llu us, "
-			    "%llu IBs each, flushed %llu KiB each; flush walk %llu BOs, %llu entries, %llu page looks each (flushall %d)\n",
+			    "%llu IBs each, flushed %llu KiB each; flush walk %llu BOs, %llu entries, %llu page looks each (flushall %d, scoped %llu of 500)\n",
 			    gpu_stat_submits, gpu_stat_ns / 500 / 1000, lock / 500 / 1000, lookup / 500 / 1000, ring / 500 / 1000,
 			    flush / 500 / 1000, gpu_stat_max_ns / 1000, gpu_stat_ibs / 500, gpu_stat_flushed / 500 >> 10, gpu_stat_bos / 500,
-			    gpu_stat_entries / 500, gpu_stat_looks / 500, gpu_flush_all());
+			    gpu_stat_entries / 500, gpu_stat_looks / 500, gpu_flush_all(), gpu_stat_scoped);
 			wuji_gpu_irq_report(gpu_stat_submits);
 			gpu_stat_ns = gpu_stat_max_ns = gpu_stat_flushed = gpu_stat_ibs = 0;
-			gpu_stat_lock = gpu_stat_lookup = gpu_stat_ring = gpu_stat_flush = gpu_stat_bos = gpu_stat_entries = gpu_stat_looks = 0;
+			gpu_stat_lock = gpu_stat_lookup = gpu_stat_ring = gpu_stat_flush = gpu_stat_bos = gpu_stat_entries = gpu_stat_looks = gpu_stat_scoped = 0;
 		}
 	}
 	lck_mtx_unlock(&gpu_lock);
@@ -4390,7 +4417,7 @@ gpu_level14(bool rest)
 		ib[3] = 0x14141414;
 		gpu_pool_sync(gpu_bos[(uint32_t)h - 1].off, 16, false);
 		const uint64_t ibva = ws, ibbytes = 16;
-		err = pandora_gpu_submit(c, &ibva, &ibbytes, NULL, 1, &fence);
+		err = pandora_gpu_submit(c, &ibva, &ibbytes, NULL, 1, NULL, 0, &fence);
 		int w = err ? err : pandora_gpu_wait(fence, 1000000000ull);
 		gpu_pool_sync(gpu_bos[(uint32_t)h - 1].off + 0x8000, 64, true);
 		uint32_t v = *(const volatile uint32_t *)(va + 0x8000);
