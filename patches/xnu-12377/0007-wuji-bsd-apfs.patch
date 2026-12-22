@@ -6522,12 +6522,12 @@ index 0000000..3fd26c4
 +static struct apfs_mount *
 +apfs_stats_mount(void)
 +{
-+	mount_t mp = rootvnode != NULLVP ? vnode_mount(rootvnode) : NULL;
++	void *root = rootvnode != NULLVP ? vfs_fsprivate(vnode_mount(rootvnode)) : NULL;
++	struct apfs_mount *m;
 +
-+	if (mp != NULL && strcmp(vfs_statfs(mp)->f_fstypename, "apfs") == 0 && vfs_fsprivate(mp) != NULL) {
-+		return vfs_fsprivate(mp);
-+	}
-+	return apfs_the_mount;
++	/* Apple's own driver is "apfs" too, with another structure: the root counts only when it is one of these mounts */
++	for (m = apfs_mounts; m != NULL && m != root; m = m->am_next) {}
++	return m != NULL ? m : apfs_the_mount;
 +}
 +
 +static uint64_t
@@ -7018,7 +7018,7 @@ index 0000000..3fd26c4
 +			return error;
 +		}
 +		if (vnode_vtype(tvp) != VDIR || vnode_mount(tvp) == NULL ||
-+		    strcmp(vfs_statfs(vnode_mount(tvp))->f_fstypename, "apfs") != 0) {
++		    tvp->v_op != wuji_apfs_vnodeop_p) {
 +			vnode_put(tvp);
 +			return ENOTDIR;
 +		}
@@ -7053,7 +7053,7 @@ index 0000000..3fd26c4
 +		goto out;
 +	}
 +	if (vnode_vtype(dvp) != VDIR || vnode_mount(dvp) == NULL ||
-+	    strcmp(vfs_statfs(vnode_mount(dvp))->f_fstypename, "apfs") != 0 ||
++	    dvp->v_op != wuji_apfs_vnodeop_p ||
 +	    (tvp != NULLVP && vnode_mount(tvp) != vnode_mount(dvp))) {
 +		vnode_put(dvp);
 +		error = ENOTSUP;
@@ -7151,7 +7151,7 @@ index 0000000..3fd26c4
 +		return error;
 +	}
 +	if (vnode_vtype(dvp) != VDIR || vnode_mount(dvp) == NULL ||
-+	    strcmp(vfs_statfs(vnode_mount(dvp))->f_fstypename, "apfs") != 0) {
++	    dvp->v_op != wuji_apfs_vnodeop_p) {
 +		vnode_put(dvp);
 +		return ENOTSUP;
 +	}
@@ -7222,7 +7222,7 @@ index 0000000..3fd26c4
 +		return error;
 +	}
 +	if (vnode_vtype(tvp) != VDIR || vnode_mount(tvp) == NULL ||
-+	    strcmp(vfs_statfs(vnode_mount(tvp))->f_fstypename, "apfs") != 0) {
++	    tvp->v_op != wuji_apfs_vnodeop_p) {
 +		vnode_put(tvp);
 +		return ENOTDIR;
 +	}
@@ -7255,7 +7255,7 @@ index 0000000..3fd26c4
 +		return error;
 +	}
 +	if (vnode_vtype(dvp) != VDIR || vnode_mount(dvp) == NULL ||
-+	    strcmp(vfs_statfs(vnode_mount(dvp))->f_fstypename, "apfs") != 0 ||
++	    dvp->v_op != wuji_apfs_vnodeop_p ||
 +	    vnode_mount(tvp) != vnode_mount(dvp)) {
 +		vnode_put(tvp);
 +		vnode_put(dvp);
