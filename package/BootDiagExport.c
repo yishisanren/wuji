@@ -186,6 +186,7 @@ static int wuji_rpmh SYSCTL_HANDLER_ARGS {
   char text[96] = {0}, name[16];
   int x = 0, y = 0;
   if (!PE_parse_boot_argn(key, &f, sizeof f) || !(f & 0x10000000u)) return ENOTSUP;
+  if (!kauth_cred_issuser(kauth_cred_get())) return EPERM;   // XNU gates only writes by itself
   if (!req->newptr) {
     if (req->oldptr && !stats && !(stats = ml_io_map(0xc3f0000, 0x1000))) return ENOMEM;
     for (unsigned i = 0; req->oldptr && i < 256; i++) words[i] = ((const volatile uint32_t *)stats)[i];
@@ -204,7 +205,7 @@ static int wuji_rpmh SYSCTL_HANDLER_ARGS {
   return wuji_rpmh_write(&r.address, &vote, 1, NULL);
 }
 SNS_TEXT(d_rpmh, "RPMh statistics; write a vote (tests)");
-SYSCTL_PROC(_kern, OID_AUTO, wuji_rpmh, CTLTYPE_OPAQUE | CTLFLAG_RW | CTLFLAG_ROOT | CTLFLAG_LOCKED, NULL, 0, wuji_rpmh, "S", d_rpmh);
+SYSCTL_PROC(_kern, OID_AUTO, wuji_rpmh, CTLTYPE_OPAQUE | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, wuji_rpmh, "S", d_rpmh);
 
 extern void native_wifi_logf(int, const char *, ...) __attribute__((weak_import));
 /* Opt-in capture of the cache loader's own error log. Runs on the log writer,
