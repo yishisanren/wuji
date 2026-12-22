@@ -712,16 +712,21 @@ queue_address(unsigned b)
 	wr(Csid, CSID_RUP_AUP, 1);
 }
 
-/* At once, the paths alone or everything: does it say that it is done? */
+/* what: 1 the paths, 0x11 everything, both at once. how: 1 the hardware, 2 "software", what Qualcomm's driver takes after the input is cut off, 5
+ * the hardware and the interrupt controller. Does it say that it is done? */
 static bool
-receiver_reset(bool whole)
+receiver_reset(uint32_t what, uint32_t how)
 {
 	wr(Csid, CSID_TOP + 8, TOP_RESET_DONE);
 	wr(Csid, CSID_TOP + 4, TOP_RESET_DONE);
 	wr(Csid, CSID_IRQ_CMD, 1);
-	wr(Csid, CSID_RST_CFG, whole ? 0x11 : 1);
-	wr(Csid, CSID_RST_CMD, whole ? 5 : 1);
-	return wait_for(Csid, CSID_TOP, TOP_RESET_DONE, TOP_RESET_DONE, 100000);
+	wr(Csid, CSID_RST_CFG, what);
+	wr(Csid, CSID_RST_CMD, how);
+	const bool done = wait_for(Csid, CSID_TOP, TOP_RESET_DONE, TOP_RESET_DONE, 100000);
+	if (!done) {
+		WUJI_LOG("wuji cam: CSID0 reset %#x/%u: no answer, status %#x\n", what, how, rd(Csid, CSID_TOP));
+	}
+	return done;
 }
 
 static int
@@ -736,8 +741,7 @@ receiver_start(const struct shape *s, uint32_t source)
 	};
 	NEXT("CSID0 reset");
 	isp.armed |= ArmReceiver;
-	if (!receiver_reset(true)) {
-		WUJI_LOG("wuji cam: CSID0 does not come out of its reset: %#x\n", rd(Csid, CSID_TOP));
+	if (!receiver_reset(0x11, 5)) {
 		return ETIMEDOUT;
 	}
 	wr(Csid, CSID_TOP + 8, TOP_RESET_DONE);
@@ -780,27 +784,30 @@ receiver_start(const struct shape *s, uint32_t source)
 	return 0;
 }
 
-/* Off, and known to be idle: the reset of the paths reports done once nothing moves behind them any more (Linux's stop relies on the
- * same), and the write master's addresses stand still. The paths' reset runs on the sensor's clock: with the sensor off it never reports
- * (boot 57), so the sensor goes last; if it is dead already, everything is reset, as at the start, which needs no such clock. */
+/* Off, and known to be idle, in the order of Qualcomm's driver (cam_ife_csid_ver2_stop): first the reset of the paths, with the paths and the
+ * write master still on. It cuts the frame off where it is and reports done once nothing moves any more. With the write master off before
+ * it, the rest of the frame had nowhere to go, and no reset reported done again (boots 57 and 58). If it does not answer all the same, the
+ * input is cut off and all of CSID0 reset. The write master's addresses have to stand still, too. */
 static int
 receiver_stop(void)
 {
 	uint32_t was[4];
-	wr(Tfe, WM_CFG, 0);
 	NEXT("receiver and write master off");
+	wr(Csid, CSID_RX + 4, 0);
+	wr(Csid, CSID_RDI0 + 4, 0);
+	wr(Csid, CSID_BUF_DONE + 4, 0);
+	bool idle = receiver_reset(1, 1);
+	if (!idle) {
+		NEXT("the paths do not answer: all of CSID0 reset");
+		wr(Csid, CSID_RX_CFG0, 0);
+		wr(Csid, CSID_RX_CFG1, 0);
+		idle = receiver_reset(0x11, 2) || receiver_reset(0x11, 5);
+	}
 	wr(Csid, RDI0_CTRL, 0);
 	bits(Csid, RDI0_CFG0, 1u << 31, 0);
 	wr(Csid, CSID_RUP, RDI0_BIT);
 	wr(Csid, CSID_RUP_AUP, 1);
-	wr(Csid, CSID_RX + 4, 0);
-	wr(Csid, CSID_RDI0 + 4, 0);
-	wr(Csid, CSID_BUF_DONE + 4, 0);
-	bool idle = receiver_reset(false);
-	if (!idle) {
-		NEXT("the paths do not answer: CSID0 reset");
-		idle = receiver_reset(true);
-	}
+	wr(Tfe, WM_CFG, 0);
 	idle = idle && !rd(Tfe, WM_CFG);
 	for (unsigned i = 0; i < 4; i++) {
 		was[i] = rd(Tfe, WM_STATUS + 4 * i);
