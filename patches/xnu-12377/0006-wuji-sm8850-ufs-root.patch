@@ -100,7 +100,7 @@ index 0000000..5dd06aa
 +/* One 4 KiB UFS logical block. */
 +#define WUJI_UFS_BLOCK       4096ULL
 +#define WUJI_USERDATA_EXPECTED_FIRST 5661992ULL
-+#define WUJI_USERDATA_EXPECTED_LAST 123871226ULL
++#define WUJI_USERDATA_EXPECTED_LAST 0ULL /* fail closed: extent tables are another tablet's; restore 123871226 only with our own */
 +
 +/* Android userdata's on-media GPT type GUID, in GPT byte order. */
 +static const uint8_t wuji_userdata_type_guid[16] = {
