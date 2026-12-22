@@ -14,6 +14,7 @@
 #include <sys/sysctl.h>
 #include <IOKit/IOLib.h>
 #include <pexpert/pexpert.h>
+#include "Sm8850Platform/Sm8850Rpmh.h"
 
 extern int boot_diag_request;
 extern volatile int boot_diag_status;
@@ -171,6 +172,39 @@ static int wuji_sns SYSCTL_HANDLER_ARGS {
 }
 SNS_TEXT(d_sns, "Sensor link: step reached; write 1 retry, 2 skip the registry, 3 log, 16-23 axes");
 SYSCTL_PROC(_kern, OID_AUTO, wuji_sns, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, wuji_sns, "I", d_sns);
+
+// kern.wuji_rpmh, only with wuji-f 0x10000000, root only: to find out what the boot loader left voted. Read: the AOP's sleep and DDR
+// statistics as they are (wuji DT ram@c3f0000 qcom,rpmh-stats-v4, laid out as in Linux drivers/soc/qcom/qcom_stats.c). Write: "{...}" is
+// sent to the AOP; "NAME LEVEL" votes an ARC rail, "NAME AVERAGE PEAK" a BCM, for the apps DRV until the next vote or boot.
+extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
+extern int wuji_aoss_send(const char *);   // WujiAudioPas.c
+static int wuji_rpmh SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+  SNS_TEXT(key, "wuji-f"); SNS_TEXT(format, "%15s %i %i");
+  static vm_offset_t stats;
+  uint32_t f = 0, words[256];
+  char text[96] = {0}, name[16];
+  int x = 0, y = 0;
+  if (!PE_parse_boot_argn(key, &f, sizeof f) || !(f & 0x10000000u)) return ENOTSUP;
+  if (!req->newptr) {
+    if (req->oldptr && !stats && !(stats = ml_io_map(0xc3f0000, 0x1000))) return ENOMEM;
+    for (unsigned i = 0; req->oldptr && i < 256; i++) words[i] = ((const volatile uint32_t *)stats)[i];
+    return SYSCTL_OUT(req, words, sizeof words);
+  }
+  if (req->newlen >= sizeof text) return EINVAL;
+  int result = SYSCTL_IN(req, text, req->newlen);
+  if (result || text[0] == '{') return result ? result : wuji_aoss_send(text);
+  const int n = sscanf(text, format, name, &x, &y);
+  if (n == 2) return wuji_rpmh_arc(name, (uint32_t)x, NULL);
+  QcomRpmhResource r = {0};
+  if (n != 3 || (x | y) & ~0x3fff) return EINVAL;
+  if ((result = wuji_rpmh_find(name, &r))) return result;
+  if (WUJI_RPMH_SLAVE(r.address) != WUJI_RPMH_BCM) return EINVAL;
+  const uint32_t vote = 1u << 30 | (x || y ? 1u << 29 : 0) | (uint32_t)x << 14 | (uint32_t)y;   // commit, valid
+  return wuji_rpmh_write(&r.address, &vote, 1, NULL);
+}
+SNS_TEXT(d_rpmh, "RPMh statistics; write a vote (tests)");
+SYSCTL_PROC(_kern, OID_AUTO, wuji_rpmh, CTLTYPE_OPAQUE | CTLFLAG_RW | CTLFLAG_ROOT | CTLFLAG_LOCKED, NULL, 0, wuji_rpmh, "S", d_rpmh);
 
 extern void native_wifi_logf(int, const char *, ...) __attribute__((weak_import));
 /* Opt-in capture of the cache loader's own error log. Runs on the log writer,

@@ -269,6 +269,13 @@ qmp_send(const char *msg)
 	return 0;
 }
 
+/* For kern.wuji_rpmh, by hand, once the DSP is up: nothing else sends then. */
+int
+wuji_aoss_send(const char *msg)
+{
+	return wa_qmp_open ? qmp_send(msg) : EAGAIN;
+}
+
 /* ---- files (WujiSoccpStart.c:268-299 fw_read: UniXNU-sheng WifiFirmware.c, with the directory as a parameter) ------------- */
 
 int
