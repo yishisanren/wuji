@@ -571,11 +571,15 @@ extern "C" void wuji_ui_probe_start(void);        // WujiUiProbe.c ("/" fsid che
 // New features start late and one at a time, each named first (WUJI_LOG): apfs-103 and apfs-105 hung within a second of the
 // late probe, before the disk log or the USB serial console (wuji-f 0x1) could show which one. By 40 s the console is live, so the
 // last name before a hang is the culprit.
+// On macOS the same steps in the same order run eight times closer together: airportd and bluetoothd look for their hardware at 37 s
+// and keep what they saw (macos-boot-08: Wi-Fi "Off", no Bluetooth). wuji-step-div=1 brings the iPadOS times back.
+static unsigned wujiStepDiv = 1;
+static void wujiFeatureWait(unsigned ms) {IOSleep(ms / wujiStepDiv);}
 static void wujiFeatureStep(const char *name, void (*start)(void)) {
     WUJI_LOG("wuji-f: starting %s\n", name);
-    IOSleep(1500);   // the disk log flushes about once a second
+    wujiFeatureWait(1500);   // the disk log flushes about once a second
     start();
-    IOSleep(4000);
+    wujiFeatureWait(4000);
 }
 static void wujiFeatureThread(void *, wait_result_t) {
     static const char kUi[] __attribute__((section("__DATA_CONST,__const"))) = "ui census";
@@ -585,19 +589,25 @@ static void wujiFeatureThread(void *, wait_result_t) {
     static const char kAudio[] __attribute__((section("__DATA_CONST,__const"))) = "audio";
     static const char kBt[] __attribute__((section("__DATA_CONST,__const"))) = "bluetooth";
     static const char kAudioService[] __attribute__((section("__DATA_CONST,__const"))) = "audio service";
+    static const char kDiv[] __attribute__((section("__DATA_CONST,__const"))) = "wuji-step-div";
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+    wujiStepDiv = 8;
+#endif
+    unsigned div = 0;
+    if (PE_parse_boot_argn(kDiv, &div, sizeof div) && div) wujiStepDiv = div;
     // b8e: ShengAudio published at ~52 s (no hardware), before launchd runs (~58 s) and audiomxd's plug-in Initialize (~64 s), which
     // connects only if the service exists (sheng's order). Keep the apfs-127 times for the other devices while moving Wi-Fi into the gap.
-    IOSleep(15000);
+    wujiFeatureWait(15000);
     wujiFeatureStep(kAudioService, wuji_audio_publish);
     // T+28 s: retain the 1.5 s disk log lead and 4 s isolation after starting the worker.
     // wifiThread still waits for touch SMR setup and the Data firmware before power-up.
-    IOSleep(28000 - 15000 - 5500);
+    wujiFeatureWait(28000 - 15000 - 5500);
     wujiFeatureStep(kWifi, wuji_wifi_probe);
-    IOSleep(40000 - 28000 - 5500);
+    wujiFeatureWait(40000 - 28000 - 5500);
     wujiFeatureStep(kUi, wuji_ui_probe_start);
     wujiFeatureStep(kSensors, wuji_sensors_start);
     if (&wuji_dpu_start) wujiFeatureStep(kDpu, wuji_dpu_start);
-    IOSleep(5500);   // preserve BT and audio timing, including the former Wi-Fi slot
+    wujiFeatureWait(5500);   // preserve BT and audio timing, including the former Wi-Fi slot
     wujiFeatureStep(kBt, wuji_bt_start);
     wujiFeatureStep(kAudio, wuji_audio_start);   // last: apfs-105/106 froze in its look path
     thread_terminate(current_thread());

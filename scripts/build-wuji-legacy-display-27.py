@@ -726,11 +726,12 @@ def data_const_strings(obj):
 
 qbt_flags = ['-I', str(bt_src / 'include'), '-I', str(bt_src / 'src'), '-I', str(bt_src / 'shim'), '-I', str(bt_src / 'out/linux'),
              '-Wno-sign-compare', '-Wno-unused-parameter', '-Wno-shadow']
-# src/qbt_transport.c is the iPadOS front end sheng's build-qca-bluetooth.py selects (UART.SK kernel control and pipe,
-# kern.qbt_boot / kern.qbt_power_on): WujiBt.cpp serves bluetoothd through it. qbt_geni.c stays out (WujiBt.cpp polls the FIFO).
+# The front end the OS's bluetoothd uses, as sheng's build-qca-bluetooth.py selects it: src/qbt_transport.c on iPadOS (UART.SK kernel
+# control and pipe), src/qbt_tty.c on macOS (the serial device /dev/cu.BLTH); both have kern.qbt_boot / kern.qbt_power_on. WujiBt.cpp
+# serves bluetoothd through it. qbt_geni.c stays out (WujiBt.cpp polls the FIFO).
 # It needs the bsd flags (skywalk, kern_control); its literals move to __DATA_CONST like the others, and its 16 KiB of FIFOs are
 # __DATA,__data (the native __DATA had 96 KiB of room before it: scratchpad sw-bt.md).
-for src in ('src/qbt_core.c', 'src/qbt_linux.c', 'src/qbt_transport.c', 'out/linux/btqca.c'):
+for src in ('src/qbt_core.c', 'src/qbt_linux.c', 'src/qbt_tty.c' if MACOS else 'src/qbt_transport.c', 'out/linux/btqca.c'):
     obj = BT_OUT / (Path(src).stem + '.o')
     compile_c(bt_src / src, obj, 'bsd/DEVELOPMENT/wuji_ufs.o.json', qbt_flags)
     data_const_strings(obj)
