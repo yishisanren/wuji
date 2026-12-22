@@ -183,7 +183,8 @@ _Static_assert(4 * MP_MAX_VMS <= MP_ARG_MEM && MP_ARG_MEM + 16 <= MP_ARG_TO && M
 #define MP_IPA_SCM_MS    1000u           /* a call for the IPA's firmware: the modem waits meanwhile */
 #define MP_LOOK_MS       100u
 #define MP_ALIVE_MS      2000u
-#define MP_SERVICE_MS    15000u          /* from our answer: the modem's IPA service and its SMEM item are there */
+#define MP_SERVICE_MS    15000u          /* from our answer, or from when the modem's IPA service went: it is there */
+#define MP_ITEM_MS       5000u           /* from the same: its SMEM item too, or INIT_DRIVER goes without */
 #define MP_INIT_MS       10000u          /* from INIT_DRIVER to its answer; from the modem's "driver up" to its microcontroller's */
 #define MP_CHANNELS_MS   1000u           /* the modem's GSI channels stopped, once it is off */
 /* =3 */
@@ -198,7 +199,6 @@ _Static_assert(4 * MP_MAX_VMS <= MP_ARG_MEM && MP_ARG_MEM + 16 <= MP_ARG_TO && M
 #define MP_QMI_PORT      4u              /* our two questions come from here; 1 to 3 are our services' */
 #define MP_IPA_PORT      5u              /* =5, =6: our IPA service, and from where we ask the modem's */
 #define MP_IPA_ASK_PORT  6u
-#define MP_INIT_NUMBER   0x31u           /* INIT_DRIVER's transaction: there is one */
 #define MP_FIRST_ASK_MS  2000u           /* =4 to =6: a service is asked so long after it came, and then again and again */
 #define MP_ASK_AGAIN_MS  5000u
 _Static_assert(16 + QCOM_QRTR_HEADER + 4 + QCOM_TFTP_MAX_BLOCK <= MP_GLINK_FIFO / 2, "GLINK takes no message over half its FIFO");
@@ -277,8 +277,9 @@ struct mp_run {
 		int entry;                      /* our SMP2P entry "ipa" */
 		uint32_t theirs;                /* the modem's, last seen */
 		bool asked, ready, answered, sent, accepted, registered, complete, up, late;
-		uint32_t stepped, looked, alive, answered_at, sent_at, up_at;
+		uint32_t stepped, looked, alive, answered_at, waits_from, sent_at, up_at;
 		uint32_t item, item_size;       /* SMEM item 497, once it is there */
+		uint16_t number;                /* INIT_DRIVER's transaction: another one each time */
 		uint32_t node, port;            /* the modem's IPA service; port 0: none */
 		uint32_t to_node, to_port;      /* who registered for our indication */
 		uint32_t loaded;                /* the microcontroller's word, last seen */
@@ -1309,7 +1310,7 @@ ipa_answered(struct mp_run *m, uint32_t node, uint32_t port, const uint8_t *data
 	uint32_t size = 0;
 	uint16_t result[2] = {1, 0};
 
-	if (qcom_qmi_parse(data, length, &msg) || msg.type != QCOM_QMI_RESPONSE || msg.transaction != MP_INIT_NUMBER ||
+	if (qcom_qmi_parse(data, length, &msg) || msg.type != QCOM_QMI_RESPONSE || msg.transaction != m->ipa.number ||
 	    msg.message != IpaInitDriver || !m->ipa.sent || m->ipa.accepted || node != m->ipa.node || port != m->ipa.port) {
 		return;
 	}
@@ -1322,6 +1323,16 @@ ipa_answered(struct mp_run *m, uint32_t node, uint32_t port, const uint8_t *data
 	m->ipa.sent = m->ipa.accepted;          /* refused: ipa_handshake() stops at this */
 }
 
+/* The modem's IPA service is gone, and what was agreed with it: the next one is told afresh. The IPA stays set up, our answer stands. */
+static void
+ipa_forget(struct mp_run *m)
+{
+	m->ipa.port = 0;
+	m->ipa.sent = m->ipa.accepted = m->ipa.registered = m->ipa.complete = false;
+	m->ipa.sent_at = 0;
+	m->ipa.waits_from = ms_since(m->started);
+}
+
 /* The modem's IPA service has come or gone. */
 static void
 ipa_service_moved(struct mp_run *m, uint32_t type, const uint32_t w[4])
@@ -1330,10 +1341,13 @@ ipa_service_moved(struct mp_run *m, uint32_t type, const uint32_t w[4])
 		return;
 	}
 	if (type == QCOM_QRTR_NEW_SERVER) {
+		if (m->ipa.port && (w[2] != m->ipa.node || w[3] != m->ipa.port)) {
+			ipa_forget(m);
+		}
 		m->ipa.node = w[2];
 		m->ipa.port = w[3];
 	} else if (w[2] == m->ipa.node && w[3] == m->ipa.port) {
-		m->ipa.port = 0;
+		ipa_forget(m);
 	}
 }
 
@@ -1360,28 +1374,33 @@ ipa_handshake(struct mp_run *m)
 		if (err) {
 			return err;
 		}
+		wuji_ipa_let_go();
 		m->ipa.answered = true;
-		m->ipa.answered_at = ms_since(m->started);
+		m->ipa.answered_at = m->ipa.waits_from = ms_since(m->started);
 		(void)qcom_smp2p_update(&m->p2p, m->ipa.entry, 3, 3);
 		ring(QCOM_IPCC_SIGNAL_SMP2P);
 		TELL("answered 3 after %u ms", m->ipa.answered_at);
 		return 0;
 	}
 	if (!m->ipa.sent_at) {
-		if (m->ipa.port && m->ipa.item) {
+		if (m->ipa.item && m->ipa.item_size != IPA_SMEM_ITEM_BYTES) {
+			TELL("INIT_DRIVER NOT SENT: SMEM item %u of %u bytes, not %u", IPA_SMEM_ITEM, m->ipa.item_size, IPA_SMEM_ITEM_BYTES);
+			return ERANGE;          /* both sides would use what is not of it */
+		}
+		if (m->ipa.port && (m->ipa.item || now - m->ipa.waits_from >= MP_ITEM_MS)) {
 			uint8_t init[IPA_INIT_BYTES];
-			ipa_init_driver(init, MP_INIT_NUMBER, wuji_ipa_offset(), m->ipa.item);
+			const uint32_t n = ipa_init_driver(init, ++m->ipa.number, wuji_ipa_offset(), m->ipa.item);
 			NEXT("INIT_DRIVER to the modem's IPA service");
+			TELL("INIT_DRIVER %u of %u bytes, SMEM item %u %s", m->ipa.number, n, IPA_SMEM_ITEM, m->ipa.item ? kThere : kMissing);
 			m->ipa.sent = true;
 			m->ipa.sent_at = ms_since(m->started);
-			return qcom_qrtr_send_data(&m->qrtr, MP_IPA_ASK_PORT, m->ipa.node, m->ipa.port, init, sizeof(init)) ? EIO : 0;
+			return qcom_qrtr_send_data(&m->qrtr, MP_IPA_ASK_PORT, m->ipa.node, m->ipa.port, init, n) ? EIO : 0;
 		}
-		if (now - m->ipa.answered_at < MP_SERVICE_MS) {
+		if (now - m->ipa.waits_from < MP_SERVICE_MS) {
 			return 0;
 		}
-		TELL("INIT_DRIVER NOT SENT: the modem's IPA service %s, SMEM item %u %s", m->ipa.port ? kThere : kMissing, IPA_SMEM_ITEM,
-		    m->ipa.item ? kThere : kMissing);
-		return m->ipa.port ? ENOENT : ETIMEDOUT;
+		TELL("INIT_DRIVER NOT SENT: the modem's IPA service %s, SMEM item %u %s", kMissing, IPA_SMEM_ITEM, m->ipa.item ? kThere : kMissing);
+		return ETIMEDOUT;
 	}
 	if (!m->ipa.accepted) {
 		if (m->ipa.sent && now - m->ipa.sent_at < MP_INIT_MS) {
@@ -1540,8 +1559,7 @@ router_reset(struct mp_run *m)
 		m->question[i].asked = m->question[i].answered;         /* what had no answer is asked again */
 		m->question[i].due = 0;
 	}
-	m->ipa.port = 0;
-	m->ipa.registered = false;
+	ipa_forget(m);
 }
 
 static void

@@ -18,9 +18,11 @@ enum ipa_stage {
  * group's "next:" line has to get to the disk before the group. 0 the stage is reached, EINPROGRESS, or the error it stopped at for
  * good. One caller at a time. */
 int wuji_ipa_advance(enum ipa_stage to, uint32_t pause_ms);
-/* From here on the caller has a modem running: a group waits only until its "next:" line is on the disk, pause_ms at most, and the
- * microcontroller, once the modem has started it, may do with the marker what it likes. */
+/* From here on the caller has a modem running: a group waits only until its "next:" line is on the disk, pause_ms at most. */
 void wuji_ipa_with_modem(void);
+/* The modem is about to be told that it may use the IPA: the microcontroller, once it has started it, may do with the marker what it
+ * likes. Not before: "loaded" may be a word from before this start, and a marker gone is a fault. */
+void wuji_ipa_let_go(void);
 /* 0, or EIO: a refused access of the IPA's, or something that was right is no more. Reads only; for every 100 ms or so. */
 int wuji_ipa_watch(void);
 /* Where the IPA's own memory begins, as its registers count (once IpaRead is reached). */

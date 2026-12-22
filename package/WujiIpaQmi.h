@@ -19,7 +19,7 @@ enum { IpaRegister = 0x20, IpaInitDriver = 0x21, IpaInitComplete = 0x22, IpaInst
 #define IPA_SMEM_ITEM_BYTES 0x19000u    /* DT qcom,ipa-q6-smem-size */
 #define IPA_SMEM_STATS      0x800u      /* of it, for statistics */
 
-#define IPA_INIT_BYTES    189u
+#define IPA_INIT_BYTES    189u          /* 11 fewer without the item */
 #define IPA_RESULT_BYTES  14u
 #define IPA_RULES         64u           /* the most in a request */
 #define IPA_RULE_BYTES    173u
@@ -74,9 +74,9 @@ ipa_put_header(uint8_t *out, uint8_t type, uint16_t transaction, uint16_t messag
 	memcpy(out, h, sizeof(h));
 }
 
-/* off: where the IPA's memory begins; item: the physical address of the SMEM item. TLV 0x18 (the microcontroller runs already) is left
- * out: this is the first start. */
-static inline void
+/* off: where the IPA's memory begins; item: the physical address of the SMEM item, 0: there is none, and TLV 0x25 is left out (ios-hyper
+ * never sends it). So is TLV 0x18 (the microcontroller runs already): this is the first start. Returns the length. */
+static inline uint32_t
 ipa_init_driver(uint8_t out[IPA_INIT_BYTES], uint16_t transaction, uint32_t off, uint32_t item)
 {
 	uint8_t *at = out + QCOM_QMI_HEADER;
@@ -96,10 +96,14 @@ ipa_init_driver(uint8_t out[IPA_INIT_BYTES], uint16_t transaction, uint32_t off,
 	at = ipa_put_tlv(at, 0x24, 8);
 	at = ipa_put32(at, 0);
 	at = ipa_put32(at, IPA_SMEM_ITEM_BYTES);
-	at = ipa_put_tlv(at, 0x25, 8);
-	at = ipa_put32(at, item);
-	at = ipa_put32(at, IPA_SMEM_STATS);
-	ipa_put_header(out, QCOM_QMI_REQUEST, transaction, IpaInitDriver, IPA_INIT_BYTES - QCOM_QMI_HEADER);
+	if (item) {
+		at = ipa_put_tlv(at, 0x25, 8);
+		at = ipa_put32(at, item);
+		at = ipa_put32(at, IPA_SMEM_STATS);
+	}
+	const uint32_t whole = (uint32_t)(at - out);
+	ipa_put_header(out, QCOM_QMI_REQUEST, transaction, IpaInitDriver, whole - QCOM_QMI_HEADER);
+	return whole;
 }
 
 /* A message of nothing but a result: error 0 is success. */

@@ -115,7 +115,7 @@ static struct {
 	bool voted;                             /* without that no register of the IPA or the GSI is touched */
 	bool look;                              /* the GSI's status may be read, and its bit 0 has to be `running` */
 	bool running, marked, ready;
-	bool with_modem;                        /* wuji_ipa_with_modem() */
+	bool with_modem, let_go;                /* wuji_ipa_with_modem(), wuji_ipa_let_go() */
 	uint32_t ticket;                        /* the log's, for the "next:" line */
 	uint32_t shared, off;
 	vm_offset_t va[Windows], smmu, tables, pool;    /* mapped or allocated once, for good */
@@ -663,8 +663,9 @@ act(unsigned what, unsigned arg)
 		const uint64_t pas[4] = {IPA_PAS, 0, 0, 0};
 		uint64_t out[2] = {0, 0};
 		ip.look = false;                /* before the call, whatever it answers */
+		const uint64_t t = mach_absolute_time();
 		err = wuji_audio_scm(QCOM_SCM_SVC_PIL, QCOM_SCM_PAS_AUTH_AND_RESET, 1, pas, out);
-		ILOG("pas %#x auth_and_reset -> a0 %#llx a1 %#llx", IPA_PAS, out[0], out[1]);
+		ILOG("pas %#x auth_and_reset -> a0 %#llx a1 %#llx, %u ms", IPA_PAS, out[0], out[1], ms_since(t));
 		return err;
 	}
 	case DoStarted:
@@ -729,6 +730,7 @@ act(unsigned what, unsigned arg)
 uint32_t wuji_ipa_offset(void) {return ip.off;}
 uint32_t wuji_ipa_loaded(void) {return mem_rd(IPA_MEM_LOADED) & 0xff;}
 void wuji_ipa_with_modem(void) {ip.with_modem = true;}
+void wuji_ipa_let_go(void) {ip.let_go = true;}
 
 int
 wuji_ipa_stop_modem(uint32_t limit_ms)
@@ -768,7 +770,7 @@ wuji_ipa_watch(void)
 	}
 	if (ip.marked && mem_rd(0) != IPA_MARKER) {
 		/* The marker is there for the microcontroller's start. Then the word is its own: told of once, no failure. */
-		const bool taken = ip.with_modem && wuji_ipa_loaded() == 1;
+		const bool taken = ip.let_go && wuji_ipa_loaded() == 1;
 		ILOG("%smarker %#x", taken ? kEmpty : kFailed, mem_rd(0));
 		ip.marked = !taken;
 		err = taken ? err : EIO;
