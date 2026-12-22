@@ -2,7 +2,7 @@
 #   0059  backboardd only; the profile hides the hypervisor from corebrightnessd itself (macos-corebrightness-physical-blcontrol)
 #   0070  removes a stale file of one iPadOS Data volume
 #   0073  the profile carries the same change (macos-droidvm-k27-parity)
-#   0079  the profile has its own zone budget (macos-4k-zone-va-budget)
+#   0079  the profile has its own zone budget (macos-4k-zone-va-budget); macos-0079 lowers it for 12 GiB of RAM
 #   0080  the profile checks shared cache pages in parallel (cshash-native4k-parallel)
 #   0081  the iPadOS block tables; macos-0081 has the tables of the macOS files
 arm64-sleep-hook.patch
@@ -76,6 +76,7 @@ arm64-sleep-hook.patch
 0076-sheng-appsync-user-trust.patch
 0077-wuji-cpu-thermal-cache.patch
 0078-wuji-48-pages.patch
+macos-0079-wuji-large-ram-kmem.patch
 macos-0081-wuji-extents.patch
 0082-wuji-no-unlocked-mirror-write.patch
 macos-0083-wuji-builtin-boot-args.patch
