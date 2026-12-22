@@ -32,7 +32,8 @@ extern "C" {
 #include "BootResetCore.h"
 }
 
-extern "C" {volatile int32_t native_buttons_stats[10];}
+extern "C" {volatile int32_t native_buttons_stats[10]; volatile int32_t wuji_power_lit;}
+extern "C" bool wuji_display_dark(void);   // WujiDisplayStandby.cpp
 
 namespace {
 constexpr uint64_t kCore = 0x0c400000, kChnlMap = 0x0c403000, kChnlOwner = 0x0c42a000, kObsrvr = 0x0c4c0000;
@@ -46,6 +47,7 @@ constexpr unsigned kBeatMs = 30000, kBeats = 20;
 constexpr uint32_t kReportPower = 1u << 1, kReportVolumeUp = 1u << 2, kReportVolumeDown = 1u << 3;
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
 constexpr unsigned kPowerMinMs = 420;   // loginwindow ignores a press under its 350 ms debounce (UniXNU-sheng)
+constexpr uint64_t kPowerBriefNs = 1000000000;
 #else
 constexpr unsigned kPowerMinMs = 300;
 #endif
@@ -82,6 +84,26 @@ int findApid(uint32_t ppid, uint32_t count) {
         if (found < 0 || (gOwner.va[i] & 7u) == gArb.ee) found = (int)i;
     }
     return found;
+}
+
+// Every report goes out here. macOS sleeps the whole system on a short press with the display lit, and system sleep is off on wuji, so
+// nothing would happen: such a press is counted in kern.wuji_power_lit, and wuji-rotated (the user's session) sleeps the display when
+// the count moves. After the release, or the release would wake it again. A longer hold stays loginwindow's.
+void sendReport(void (*sink)(void *, uint32_t), uint32_t mask) {
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+    static uint64_t since;   // when a press began with the display lit, 0 none
+    static uint32_t last;
+    const uint32_t changed = (mask ^ last) & kReportPower;
+    uint64_t now = 0;
+    absolutetime_to_nanoseconds(mach_absolute_time(), &now);
+    const bool brief = changed && !(mask & kReportPower) && since && now - since < kPowerBriefNs;
+    if (changed) since = (mask & kReportPower) && !wuji_display_dark() ? now : 0;
+    last = mask;
+    sink(gSinkContext, mask);
+    if (brief) wuji_power_lit = wuji_power_lit + 1;
+#else
+    sink(gSinkContext, mask);
+#endif
 }
 
 uint32_t pressed() {
@@ -143,7 +165,7 @@ void buttonsThread(void *, wait_result_t) {
             last = mask;
             native_buttons_stats[3] = (int32_t)mask;
             void (*sink)(void *, uint32_t) = __atomic_load_n(&gSink, __ATOMIC_ACQUIRE);
-            if (sink) {sink(gSinkContext, mask); native_buttons_stats[2] = native_buttons_stats[2] + 1;}
+            if (sink) {sendReport(sink, mask); native_buttons_stats[2] = native_buttons_stats[2] + 1;}
             IOLog("wuji buttons: pressed %#x (sink %s)\n", mask, sink ? "yes" : "none");
         }
         const unsigned period = quietMs >= kIdleAfterMs ? kIdlePollMs : kPollMs;
@@ -173,9 +195,9 @@ extern "C" bool sheng_buttons_press(uint32_t mask, uint32_t ms) {
     void (*sink)(void *, uint32_t) = __atomic_load_n(&gSink, __ATOMIC_ACQUIRE);
     if (!sink) return false;
     if ((mask & kReportPower) && ms < kPowerMinMs) ms = kPowerMinMs;
-    sink(gSinkContext, mask);
+    sendReport(sink, mask);
     IOSleep(ms);
-    sink(gSinkContext, 0);
+    sendReport(sink, 0);
     native_buttons_stats[2] = native_buttons_stats[2] + 2;
     return true;
 }

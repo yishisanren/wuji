@@ -143,6 +143,14 @@ static int wuji_orientation SYSCTL_HANDLER_ARGS {
 }
 SNS_TEXT(d_orientation, "Display rotation the tablet is held for, -1 unknown");
 SYSCTL_PROC(_kern, OID_AUTO, wuji_orientation, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, wuji_orientation, "I", d_orientation);
+extern volatile int32_t wuji_power_lit __attribute__((weak_import));   // ButtonProbe.cpp
+static int wuji_power_lit_read SYSCTL_HANDLER_ARGS {
+#pragma unused(arg1, arg2)
+  int value = &wuji_power_lit ? wuji_power_lit : 0;
+  return sysctl_handle_int(oidp, &value, 0, req);
+}
+SNS_TEXT(d_power_lit, "Short power presses with the display lit");
+SYSCTL_PROC(_kern, OID_AUTO, wuji_power_lit, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, wuji_power_lit_read, "I", d_power_lit);
 static int wuji_accel SYSCTL_HANDLER_ARGS {
 #pragma unused(oidp, arg1, arg2)
   SNS_TEXT(format, "%d %d %d %d");
