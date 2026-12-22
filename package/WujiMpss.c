@@ -2245,14 +2245,10 @@ cell_turn(struct mp_run *m)
 		m->cell.summed = ms_since(m->started);
 		cell_counts(m);
 	}
-	if (m->cell.step == CellStart && m->cell.settled && !m->cell.waiting) {
-		if (!m->cell.handle) {
-			m->cell.handle = m->cell.stale;
-			m->cell.stale = 0;
-		}
-		if (m->cell.handle) {
-			cell_step(m, CellStop, 0);
-		}
+	if (m->cell.stale && !m->cell.handle && !m->cell.waiting) {     /* at once: there may be no next dial for long, and it may roam */
+		m->cell.handle = m->cell.stale;
+		m->cell.stale = 0;
+		cell_step(m, CellStop, 0);
 	}
 	if (m->cell.step == CellStop && !m->cell.handle && !m->cell.waiting) {  /* the network was faster */
 		cell_step(m, CellServing, m->cell.pause);
@@ -2562,13 +2558,16 @@ cell_down(struct mp_run *m)
 {
 	(void)cell_over(m);
 	mp_quiet = false;
-	mp_run_ms = ms_since(m->started) + 2 * MP_CELL_DOWN_MS + MP_CELL_OFF_MS;        /* its files are still served */
+	const unsigned both = m->cell.stale != 0;
+	mp_run_ms = ms_since(m->started) + (2 + both) * MP_CELL_DOWN_MS + MP_CELL_OFF_MS;       /* its files are still served */
 	m->cell.leaving = true;
 	if (m->cell.open || m->cell.settled) {
 		wuji_ipa_data(false);
 	}
-	for (unsigned i = 0; i < 2; i++) {
+	for (unsigned n = 0; n < 2 + both; n++) {
+		const bool i = n == 1 + both;           /* the last: low power */
 		const unsigned ask = i ? CellLow : CellStop;
+		m->cell.handle = n && !i ? m->cell.stale : m->cell.handle;
 		uint64_t t = mach_absolute_time();
 		if (!(i ? m->cell.touched : m->cell.handle != 0) || !m->cell.at[cell_asks[ask].service].port ||
 		    (m->slave & (MP_READY | MP_FATAL)) != MP_READY || cell_ask(m, ask)) {
