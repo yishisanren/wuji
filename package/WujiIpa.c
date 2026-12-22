@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 /*
- * wuji cellular, experiment 4: the IPA (the packet engine between the modem and us) set up without a modem.
+ * wuji cellular, experiment 4: the IPA (the packet engine between the modem and us) set up without a modem; and the packets over it,
+ * once there is a modem with a data session (WujiMpss.c).
  *
  * Boot-arg wuji-mpss=1 registers the write-only, root-only sysctl kern.wuji_ipa; without it nothing here runs. From the computer:
  *   =1  the votes for its clock and its way to memory; its registers and the GSI's status read for 10 s, nothing written
@@ -34,7 +35,7 @@
 #include "WujiAudio.h"
 #include "WujiLog.h"
 #include "WujiIpa.h"
-#include "WujiIpaCore.h"
+#include "WujiIpaData.h"
 
 extern ppnum_t pmap_find_phys(pmap_t, addr64_t);
 extern void pmap_set_cache_attributes(ppnum_t, unsigned int);
@@ -50,6 +51,7 @@ IPA_STR(kOidName, "wuji_ipa");
 IPA_STR(kOidFmt, "I");
 IPA_STR(kEmpty, "");
 IPA_STR(kFailed, "FAILED: ");
+IPA_STR(kNot, " not");
 
 #define IP_SMMU_PA       0x15000000ull
 #define IP_SMMU_BYTES    0x100000u
@@ -104,6 +106,7 @@ static const struct {uint8_t what, arg, stage; uint16_t wait_ms; char name[62];}
 
 LCK_GRP_DECLARE(ip_grp, "wuji_ipa");
 LCK_MTX_DECLARE(ip_lock, &ip_grp);              /* gate only */
+LCK_MTX_DECLARE(ip_send_lock, &ip_grp);         /* the ring of ChOut and ip_out */
 
 /* All but the gate is written by the one caller of wuji_ipa_advance(). */
 static struct {
@@ -122,7 +125,13 @@ static struct {
 	uint64_t tables_pa, pool_pa;
 	uint32_t context, gfsr;                 /* context 0: no streams of ours in the SMMU */
 	uint32_t error_log;                     /* the GSI's, when it had started: what is new after that is an error */
+	struct ipa_ring rings[Channels];        /* the data's; ChOut's under ip_send_lock */
+	uint32_t received, foreign, commands, acks, malformed, unrouted;
 } ip;
+static struct {
+	bool open, full;                        /* full: somebody has been told ENOBUFS */
+	uint32_t sent, refused;
+} ip_out;
 
 /* ---- registers ---- */
 /* Gunyah emulates the SMMU's global registers and cannot decode a store of the zero register: "r" is always a general one. */
@@ -162,10 +171,10 @@ ms_since(uint64_t t)
 
 /* ---- memory (WujiVideo.c) ---- */
 static vm_offset_t
-contiguous(uint32_t bytes, uint64_t *pa)
+contiguous(uint32_t bytes, unsigned heap, uint64_t *pa)
 {
 	vm_offset_t va = 0;
-	if (kmem_alloc_contig(kernel_map, &va, bytes, PAGE_MASK, 0, 0, KMA_DATA | KMA_ZERO | KMA_PERMANENT, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
+	if (kmem_alloc_contig(kernel_map, &va, bytes, PAGE_MASK, 0, 0, heap | KMA_ZERO | KMA_PERMANENT, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
 		return 0;
 	}
 	*pa = ptoa_64(pmap_find_phys(kernel_pmap, va));
@@ -179,10 +188,10 @@ memory(void)
 		ip.smmu = ml_io_map((vm_offset_t)IP_SMMU_PA, IP_SMMU_BYTES);
 	}
 	if (!ip.tables) {
-		ip.tables = contiguous(IP_TABLE_BYTES, &ip.tables_pa);
+		ip.tables = contiguous(IP_TABLE_BYTES, KMA_DATA, &ip.tables_pa);
 	}
 	if (!ip.pool) {
-		const vm_offset_t va = contiguous(PoolBytes, &ip.pool_pa);
+		const vm_offset_t va = contiguous(PoolBytes, KMA_DATA_SHARED, &ip.pool_pa);
 		if (va) {
 			for (uint32_t at = 0; at < PoolBytes; at += PAGE_SIZE) {
 				pmap_set_cache_attributes((ppnum_t)atop_64(ip.pool_pa + at), VM_WIMG_WCOMB);
@@ -485,6 +494,7 @@ run_channel(const struct ipa_channel *c)
 	const int err = gsi_command(false, c->id, GsiStart, GsiStarted);
 	if (!err && !c->out) {
 		ipa_receive_fill((volatile uint32_t *)ip.pool, c);
+		ip.rings[c - ipa_channels] = (struct ipa_ring){c->slots - 1u, 0, false};
 		wr(WinGsi, GSI_CH_BELL(c->id), IPA_IOVA + c->ring_at + (c->slots - 1u) * IPA_ELEMENT);
 	}
 	return err;
@@ -727,6 +737,141 @@ act(unsigned what, unsigned arg)
 	return EINVAL;
 }
 
+/* ---- packets ---- */
+static int
+send(const uint8_t head[IPA_QMAP], const uint8_t *data, uint32_t length)
+{
+	const struct ipa_channel *c = &ipa_channels[ChOut];
+	struct ipa_ring *r = &ip.rings[ChOut];
+	int err = 0;
+	lck_mtx_lock(&ip_send_lock);
+	if (!ip_out.open || r->broken) {
+		err = ENETDOWN;
+	} else if (!ipa_send_put((volatile uint32_t *)ip.pool, c, r, head, data, length)) {
+		ip_out.full = true;
+		ip_out.refused++;
+		err = ENOBUFS;
+	} else {
+		wr(WinGsi, GSI_CH_BELL(c->id), ipa_ring_end(c, r));
+		ip_out.sent++;
+	}
+	lck_mtx_unlock(&ip_send_lock);
+	return err;
+}
+
+int
+wuji_ipa_transmit(const uint8_t *packet, size_t length)
+{
+	if (!length || length > IPA_OUT_BUFFER - IPA_QMAP) {
+		return EMSGSIZE;
+	}
+	const uint8_t head[IPA_QMAP] = {0, IPA_MUX, (uint8_t)(length >> 8), (uint8_t)length};
+	return send(head, packet, (uint32_t)length);
+}
+
+static void
+command_frame(const struct ipa_frame *f)
+{
+	uint8_t answer[IPA_COMMAND_MAX];
+	const uint8_t head[IPA_QMAP] = {IPA_QMAP_COMMAND, f->mux, (uint8_t)(f->length >> 8), (uint8_t)f->length};
+	ip.commands++;
+	if (ipa_command_ack(f, answer) && !send(head, answer, f->length)) {
+		ip.acks++;
+	}
+}
+
+/* What has arrived on a receiving channel: read, its buffers given back. */
+static void
+receive(unsigned which, wuji_ipa_packet *packet, void *ctx)
+{
+	volatile uint32_t *pool = (volatile uint32_t *)ip.pool;
+	const struct ipa_channel *c = &ipa_channels[which];
+	struct ipa_ring *r = &ip.rings[which];
+	const uint32_t wp = rd(WinGsi, GSI_EVENTS(c->ring) + 16), before = r->done;
+	uint32_t slot, length, code;
+
+	while (ipa_event(pool, c, r, wp, &slot, &length, &code)) {
+		const uint8_t *buffer = (const uint8_t *)ip.pool + c->buffers_at + slot * c->buffer_bytes;
+		struct ipa_frame f;
+		uint32_t at = 0;
+		int more = 0;
+		if (which == ChLan) {
+			ip.unrouted++;          /* what no rule took: nobody's; read only so that the ring does not fill up */
+		} else if (length > c->buffer_bytes || code == IPA_EVENT_OVERFLOW) {
+			ip.malformed++;
+		} else {
+			while ((more = ipa_frame_next(buffer, length, &at, &f)) > 0) {
+				if (f.command) {
+					command_frame(&f);
+				} else if (f.mux != IPA_MUX) {
+					ip.foreign++;
+				} else {
+					ip.received++;
+					packet(ctx, f.packet, f.length);
+				}
+			}
+			ip.malformed += more < 0;
+		}
+		ipa_receive_again(pool, c, r);
+	}
+	if (r->done != before) {
+		wr(WinGsi, GSI_EV_BELL(c->ring), ipa_ring_read(c, r));
+		wr(WinGsi, GSI_CH_BELL(c->id), ipa_ring_end(c, r));
+	}
+}
+
+bool
+wuji_ipa_poll(wuji_ipa_packet *packet, void *ctx)
+{
+	const struct ipa_channel *c = &ipa_channels[ChOut];
+	struct ipa_ring *r = &ip.rings[ChOut];
+	uint32_t slot, length, code;
+
+	if (!ip.ready) {
+		return false;
+	}
+	receive(ChIn, packet, ctx);
+	receive(ChLan, packet, ctx);
+	lck_mtx_lock(&ip_send_lock);
+	const uint32_t wp = rd(WinGsi, GSI_EVENTS(c->ring) + 16), before = r->done;
+	while (ipa_event((volatile uint32_t *)ip.pool, c, r, wp, &slot, &length, &code)) {
+	}
+	const bool room = r->done != before && ip_out.full;
+	if (r->done != before) {
+		wr(WinGsi, GSI_EV_BELL(c->ring), ipa_ring_read(c, r));
+		ip_out.full = false;
+	}
+	lck_mtx_unlock(&ip_send_lock);
+	return room;
+}
+
+void
+wuji_ipa_data(bool on)
+{
+	static const uint16_t tables[] IPA_CONST = {MemFilter4Hash, MemFilter4, MemFilter6Hash, MemFilter6};
+	if (on && !ip.ready) {
+		return;
+	}
+	for (unsigned i = 0; on && i < IPA_COUNT(tables); i++) {
+		const uint32_t was = mem_rd(tables[i]) | mem_rd(tables[i] + 4);
+		ILOG("the filter table at %#x was%s zero", tables[i], was ? kNot : kEmpty);
+		mem_wr(tables[i], IPA_FILTERING);
+		mem_wr(tables[i] + 4, 0);
+	}
+	if (on) {
+		wr(WinIpa, IPA_FLUSH, 0x11);
+	}
+	lck_mtx_lock(&ip_send_lock);
+	const uint32_t sent = ip_out.sent, refused = ip_out.refused, waiting = ip.rings[ChOut].next - ip.rings[ChOut].done;
+	ip_out.open = on;
+	lck_mtx_unlock(&ip_send_lock);
+	if (!on) {
+		ILOG("packets sent %u, refused for a full ring %u, not taken yet %u; received %u, of other muxes %u, commands %u, answered %u, "
+		    "malformed %u, without a rule %u", sent, refused, waiting, ip.received, ip.foreign, ip.commands, ip.acks, ip.malformed,
+		    ip.unrouted);
+	}
+}
+
 uint32_t wuji_ipa_offset(void) {return ip.off;}
 uint32_t wuji_ipa_loaded(void) {return mem_rd(IPA_MEM_LOADED) & 0xff;}
 void wuji_ipa_with_modem(void) {ip.with_modem = true;}
@@ -779,6 +924,10 @@ wuji_ipa_watch(void)
 		for (unsigned i = 0; i < Channels; i++) {
 			if (channel_state(&ipa_channels[i]) != GsiStarted) {
 				ILOG("FAILED: channel %u state %u", ipa_channels[i].id, channel_state(&ipa_channels[i]));
+				err = EIO;
+			}
+			if (ip.rings[i].broken) {
+				ILOG("FAILED: channel %u: event %u is none of its own", ipa_channels[i].id, ip.rings[i].done);
 				err = EIO;
 			}
 		}
