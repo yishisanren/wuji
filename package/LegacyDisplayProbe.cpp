@@ -520,7 +520,7 @@ __attribute__((noreturn,noinline)) void native_legacy_backend_guard(unsigned slo
       (unsigned)native_legacy_transfer_status,native_legacy_transfer_bytes,native_legacy_retirement_calls,
       native_legacy_prepare_reason,native_legacy_prepare_attempts);
 }
-extern "C" void wuji_rtc_init(void);             // WujiRtc.c: the calendar's clock, before IOKitInitializeTime; no hardware
+extern "C" void wuji_rtc_init(void);             // WujiRtc.c: the calendar, from the hardware clock
 void native_legacy_display_probe(void);
 void native_legacy_display_probe(void) {
     // The registration path and optional original-userclient inspection both

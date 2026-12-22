@@ -32,6 +32,8 @@ int PE_parse_boot_argn(const char *name, void *value, int size) {
     return boot_offset != 0;
 }
 void armdt_platform_clock_register(int (*r)(uint64_t *), void (*s)(uint64_t)) {reader = r; setter = s;}
+static uint64_t calendar;
+void clock_initialize_calendar(void) {if (reader(&calendar)) calendar = armdt_platform_clock_floor;}
 
 int main(void) {
     const uint64_t built = 1797800000, tenYears = WUJI_RTC_MAX_AHEAD;
@@ -64,11 +66,14 @@ int main(void) {
     boot_offset = (uint32_t)(built + 1000 - counter);
     armdt_platform_clock_floor = built;
     wuji_rtc_init();
+    assert(calendar == built);                                              // no arbiter: the build date stays
     core[0] = 0x70000000; core[1] = RTC_APIDS;
     assert(reader(&utc) == -1 && !rtc_channel);                             // another arbiter: nothing read
     core[0] = 0x80000001;
     ch[BR_STATUS / 4] = BR_STATUS_DONE; ch[BR_RDATA0 / 4] = counter;
     assert(reader(&utc) == 0 && utc == built + 1000);
+    wuji_rtc_init();
+    assert(calendar == built + 1000);                                       // the calendar set at once, not only from the next request on
     assert(ch[BR_CMD / 4] == ((1u << 27) | (0x48u << 4) | 3u));             // EXT_READL, 0x48, four bytes
     ch[BR_RDATA0 / 4] = counter & ~0x80u;
     assert(reader(&utc) == -1);                                             // stopped

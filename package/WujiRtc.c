@@ -20,6 +20,7 @@
 extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
 extern void armdt_platform_clock_register(int (*read)(uint64_t *seconds), void (*set)(uint64_t seconds));      /* ArmDTPlatform.cpp */
 extern volatile uint64_t armdt_platform_clock_floor;
+extern void clock_initialize_calendar(void);
 void wuji_rtc_init(void);
 
 #define RTC_CORE   0x0c400000ull
@@ -90,7 +91,7 @@ rtc_counter(uint32_t *seconds)
 	return -5;
 }
 
-/* bsd_init, IOKitInitializeTime: once, before any process. */
+/* From clock_initialize_calendar, before any process. */
 static int
 rtc_read(uint64_t *seconds)
 {
@@ -117,10 +118,15 @@ rtc_set(uint64_t seconds)
 	__atomic_store_n(&rtc_busy, 0, __ATOMIC_RELEASE);
 }
 
-/* From native_legacy_display_probe, which bsd_init calls before IOKitInitializeTime. No register access here. */
+/*
+ * From native_legacy_display_probe: bsd_init has set the calendar by then (IOKitInitializeTime), from the build date, but started no process
+ * yet. It is set once more, now with the counter. (Otherwise the first network time is a jump of hours, which the login session takes
+ * for hours without a touch, and locks the screen.)
+ */
 void
 wuji_rtc_init(void)
 {
 	PE_parse_boot_argn(kOffset, &rtc_offset, sizeof(rtc_offset));
 	armdt_platform_clock_register(rtc_read, rtc_set);
+	clock_initialize_calendar();
 }
