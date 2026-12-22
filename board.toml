@@ -294,6 +294,10 @@ archives = [
   "build-wuji-legacy-display-27.py",
 ]
 
+# The runtime step builds the Metal plugin from the AdrenoMetal component, as UniXNU-sheng's macOS override lists it.
+[os_overrides."macos-27.3-26C5035r".components]
+include = ["ArmDTPlatform", "ArmCpu", "XnuPrelink", "DarwinBoot", "GopFramebuffer", "AppleKeyStoreState", "SoftwareAES", "RamBlock", "VerifiedRoot", "VirtioMmioBlock", "Adreno740", "Ath12kWifi", "AdrenoMetal"]
+
 [os_overrides."macos-27.3-26C5035r".payload]
 # The ABL of this tablet takes a 192 MiB ramdisk and refuses 256.
 size_mib = 192
