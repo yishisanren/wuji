@@ -140,7 +140,7 @@ struct mpss_gate {
 static inline int
 mpss_gate_enter(struct mpss_gate *g, int value)
 {
-	if (value < 1 || value > 3) {
+	if (value < 1 || value > 6) {
 		return EINVAL;
 	}
 	if (g->busy) {

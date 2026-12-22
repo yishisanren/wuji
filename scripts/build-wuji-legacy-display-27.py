@@ -721,8 +721,8 @@ def data_const_strings(obj):
 
 
 # wuji sensors (kits/wuji/WujiSensors*.c, WujiSns*.c, QcomQrtr.c, wuji-f 0x40): the ADSP's IPC router and FastRPC file service on
-# WujiAudio.cpp's GLINK, and the SEE client on them. Cellular, experiments 1 to 3 (kits/wuji/WujiMpss.c, boot-arg wuji-mpss=1):
-# kern.wuji_mpss starts and stops the modem, =3 with its files served (QcomTftp.c: its configuration). The microphones (kits/wuji/WujiMic.c,
+# WujiAudio.cpp's GLINK, and the SEE client on them. Cellular, experiments 1 to 5 (kits/wuji/WujiMpss.c, boot-arg wuji-mpss=1):
+# kern.wuji_mpss starts and stops the modem, =3 with its files served (QcomTftp.c: its configuration), =4 to =6 with the IPA beside it. The microphones (kits/wuji/WujiMic.c,
 # wuji-mic=0 leaves them out), on WujiAudio.cpp's thread. The front camera, steps 1 and 2 (kits/wuji/WujiCamera.c and
 # WujiCameraIsp.c, boot-arg wuji-cam=1): kern.wuji_cam. QcomQrtr.c is UniXNU-sheng's with lookups, DEL_CLIENT and a control callback added. The hardware clock
 # (kits/wuji/WujiRtc.c). No jump tables, and every literal in __DATA_CONST: __TEXT is full.
@@ -731,7 +731,7 @@ for stem, recipe in (('WujiSensorsCore', 'osfmk/DEVELOPMENT/startup.o.json'), ('
                      ('QcomTftp', 'osfmk/DEVELOPMENT/startup.o.json'),
                      ('WujiSns', 'bsd/DEVELOPMENT/wuji_ufs.o.json'), ('WujiMpss', 'bsd/DEVELOPMENT/wuji_ufs.o.json'),
                      ('WujiCamera', 'bsd/DEVELOPMENT/wuji_ufs.o.json'), ('WujiCameraIsp', 'bsd/DEVELOPMENT/wuji_ufs.o.json'),
-                     ('WujiIpa', 'bsd/DEVELOPMENT/wuji_ufs.o.json'),     # kern.wuji_ipa: the modem's packet engine, without the modem yet
+                     ('WujiIpa', 'bsd/DEVELOPMENT/wuji_ufs.o.json'),     # kern.wuji_ipa: the modem's packet engine; kern.wuji_mpss=4 and up drive it too
                      ('WujiVideo', 'bsd/DEVELOPMENT/wuji_ufs.o.json'),   # kern.wuji_video: the video core's firmware, no decoding yet
                      ('WujiMic', 'bsd/DEVELOPMENT/wuji_ufs.o.json'), ('WujiRtc', 'osfmk/DEVELOPMENT/startup.o.json')):
     compile_c(ROOT / f'kits/wuji/{stem}.c', OUT / f'{stem}.o', recipe, ['-fno-jump-tables'])
@@ -1037,6 +1037,7 @@ sources = [
     ROOT / 'kits/wuji/WujiRtc.c', ROOT / 'kits/wuji/WujiRtcCore.h',
     ROOT / 'kits/wuji/WujiCamera.c', ROOT / 'kits/wuji/WujiCameraCore.h',
     ROOT / 'kits/wuji/WujiIpa.c', ROOT / 'kits/wuji/WujiIpa.h', ROOT / 'kits/wuji/WujiIpaCore.h',
+    ROOT / 'kits/wuji/WujiIpaQmi.h',
     ROOT / 'kits/wuji/WujiVideo.c', ROOT / 'kits/wuji/WujiVideoCore.h', ROOT / 'kits/wuji/WujiAudioPas.c', ROOT / 'kits/wuji/WujiAudio.h',
     ROOT / 'kits/wuji/WujiCameraIsp.c', ROOT / 'kits/wuji/WujiCameraIsp.h',
     ROOT / 'kits/wuji/QcomRpmh.c', ROOT / 'kits/wuji/Sm8850Platform/Sm8850Rpmh.c', ROOT / 'kits/wuji/WujiWcnPower.c',

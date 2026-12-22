@@ -41,6 +41,12 @@ static const struct {uint32_t pa, bytes;} ipa_windows[Windows] IPA_CONST = {
 #define GSI_CH_IRQ_CLEAR 0x25098u
 #define GSI_EV_IRQ_CLEAR 0x250a4u
 #define GSI_ERROR_LOG    0x25240u
+/* a command for another environment's channel; its result in bits 7:5 of the scratch register */
+#define GSI_GENERIC_CMD  0x25018u
+#define GSI_SCRATCH      0x25400u
+#define GSI_MODEM_STOP(c) (1u | (uint32_t)(c) << 5 | 1u << 13)
+#define GSI_MODEM_CHANNELS 9u           /* 0 to 8 */
+enum { GsiDone = 1, GsiNotRunning = 2, GsiRetry = 6 };
 enum { GsiAllocate = 0, GsiStart = 1 };
 enum { GsiAllocated = 1, GsiStarted = 2 };      /* context 0, bits 23:20 */
 
@@ -59,6 +65,7 @@ _Static_assert(IPA_FW_PA + IPA_FW_SIZE == 0x9959a000ull, "right behind it is the
 #define IPA_MEM_FIRST   0x400u          /* below: the microcontroller's, but for its marker at 0 */
 #define IPA_MEM_END     0x4518u
 #define IPA_MARKER      0xabcdef01u
+#define IPA_MEM_LOADED  0x30cu          /* its first byte: 1 once the microcontroller runs */
 #define IPA_CANARY      0xdeadbeefu
 enum { MemFilter4Hash = 0x408, MemFilter4 = 0x488, MemFilter6Hash = 0x508, MemFilter6 = 0x588, MemRoute4Hash = 0x608, MemRoute4 = 0x6a8,
 	MemRoute6Hash = 0x748, MemRoute6 = 0x7e8, MemHeaders = 0x888, MemContexts = 0xcc0 };

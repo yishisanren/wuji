@@ -1,16 +1,20 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 /*
- * wuji cellular, experiments 1 to 3: does TrustZone let the modem (MPSS) run under our UEFI, Gunyah and XNU, and which services does it
- * offer once it has its files? The modem is started, watched, and stopped again, 15 s (=2) or 16 s (=3) at most after its start. No IPA,
- * no radio, nothing written to the storage.
+ * wuji cellular, experiments 1 to 5: does TrustZone let the modem (MPSS) run under our UEFI, Gunyah and XNU, which services does it
+ * offer once it has its files, and does it get along with an IPA that we set up? The modem is started, watched, and stopped again. No
+ * radio, no call, nothing written to the storage.
  *
  * Boot-arg wuji-mpss=1 registers the write-only, root-only sysctl kern.wuji_mpss; without it nothing here runs. From the computer:
  *   =1  the checks: firmware files, PAS support, SMEM, DSM segment 2 to the modem and back, the rmtfs buffer shared and back
  *   =2  the modem started, its storage server (rmtfs) says "no", and stopped; once a boot, only after =1 has passed
  *   =3  the same with its four files served from copies in memory and its configuration over TFTP (QcomTftp.c), two read-only questions
- *       to its services, and its memory left to it until the restart; =2 and =3 together once a boot
+ *       to its services, and its memory left to it until the restart
+ *   =4  =3, and while the modem runs the IPA is set up (WujiIpa.c); that its clock is on is never said; stopped 12 s after the start
+ *   =5  =4, the modem told that the clock is on, the two IPA drivers' handshake over QMI, and then watched until 30 s after the start
+ *   =6  =5, until 150 s
+ * =2 to =6 together once a boot, =4 to =6 not after kern.wuji_ipa. What =4 to =6 do to the IPA stays until the restart.
  * All run in the caller's thread and return its errno: no thread is made here. Steps, parameters and the way back:
- * docs/2026-12-22-cellular-exp1.md, 2026-12-23-cellular-exp2.md and -exp3.md of the port's workspace.
+ * docs/2026-12-22-cellular-exp1.md, 2026-12-23-cellular-exp2.md, -exp3.md and -exp5.md of the port's workspace.
  *
  * Sources: Android's wuji.dts (remoteproc-mss@04080000, qcom,smp2p-modem, /reserved-memory); Linux qcom_q6v5_pas.c for the order;
  * scm_smc*, qmp_send, carve_store and the PAS calls are WujiAudioPas.c's (static there), proven on this tablet with the ADSP.
@@ -42,6 +46,7 @@
 #include "QcomTftp.h"
 #include "WujiMpssCore.h"
 #include "WujiIpa.h"
+#include "WujiIpaQmi.h"
 
 extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
 extern vm_offset_t ml_io_map_unmappable(vm_offset_t, vm_size_t, unsigned int);
@@ -71,6 +76,7 @@ MP_STR(kQmpOn, "{class: image, res: load_state, name: modem, val: on}");
 MP_STR(kQmpOff, "{class: image, res: load_state, name: modem, val: off}");
 MP_STR(kMasterKernel, "master-kernel");
 MP_STR(kSlaveKernel, "slave-kernel");
+MP_STR(kIpa, "ipa");
 MP_STR(kIpcrtr, "IPCRTR");
 MP_STR(kBootArg, "wuji-mpss");
 MP_STR(kFs1, "/boot/modem_fs1");
@@ -87,6 +93,8 @@ MP_STR(kBack, "back to us");
 MP_STR(kShared, "shared with the modem");
 MP_STR(kFsDir, "qcom/modem_fs");
 MP_STR(kNone, "told there is none");
+MP_STR(kThere, "there");
+MP_STR(kMissing, "MISSING");
 MP_STR(kGiven, "opened");
 MP_STR(kModemPd, "msm/modem/root_pd");
 MP_STR(kGps, "gps/gps_service");
@@ -160,12 +168,24 @@ _Static_assert(4 * MP_MAX_VMS <= MP_ARG_MEM && MP_ARG_MEM + 16 <= MP_ARG_TO && M
     MP_ARG_MORE + 32 <= MP_ARG_END && MP_LOW_ARGS + MP_ARG_END <= MP_LOW_SIZE, "the assignment's lists overlap");
 
 /* From auth_and_reset: watched up to 8 s, the stop acknowledged by 12 s, TrustZone's shutdown retried up to 15 s; =3 12, 14 and
- * 16 s: without our SMP2P "ipa" entry the modem's IPA driver waits, and asserts at about 19 s (ios-hyper, same SoC). */
-#define MP_RUN_MS        (mp_serving ? 12000u : 8000u)
-#define MP_STOP_MS       (mp_serving ? 14000u : 12000u)
-#define MP_OFF_MS        (mp_serving ? 16000u : 15000u)
+ * 16 s: without our SMP2P "ipa" entry the modem's IPA driver waits, and asserts at about 19 s (ios-hyper, same SoC). =4 to =6 the
+ * same 2 s and 2 s, but from the moment they stop it. */
+#define MP_RUN_MS        (mp_run_ms ? mp_run_ms : mp_serving ? 12000u : 8000u)
+#define MP_LAST_MS       (mp_began ? mp_began : MP_RUN_MS)
+#define MP_STOP_MS       (mp_serving ? MP_LAST_MS + 2000u : 12000u)
+#define MP_OFF_MS        (mp_serving ? MP_LAST_MS + 4000u : 15000u)
 #define MP_SCM_MS        10000u          /* one SCM call with its waits; on the way back from a start no longer than MP_OFF_MS leaves */
 #define MP_AFTER_OPEN_MS 1000u           /* once rmtfs has been asked and answered */
+/* =4 to =6; all but the last three from the modem's start */
+#define MP_IPA_MS        10000u          /* the IPA is all set up by then, or this ends */
+#define MP_ASK_MS        12000u          /* and the modem has asked for its clock */
+#define MP_LINE_MS       150u            /* a "next:" line of the IPA's gets so long to the disk when the log's writer does not say */
+#define MP_IPA_SCM_MS    1000u           /* a call for the IPA's firmware: the modem waits meanwhile */
+#define MP_LOOK_MS       100u
+#define MP_ALIVE_MS      2000u
+#define MP_SERVICE_MS    15000u          /* from our answer: the modem's IPA service and its SMEM item are there */
+#define MP_INIT_MS       10000u          /* from INIT_DRIVER to its answer; from the modem's "driver up" to its microcontroller's */
+#define MP_CHANNELS_MS   1000u           /* the modem's GSI channels stopped, once it is off */
 /* =3 */
 #define MP_FILE_MAX      0x1000000u
 #define MP_HANDLES       10u             /* as the rmtfs daemon */
@@ -176,6 +196,11 @@ _Static_assert(4 * MP_MAX_VMS <= MP_ARG_MEM && MP_ARG_MEM + 16 <= MP_ARG_TO && M
 #define MP_TFTP_LINES    60u
 #define MP_RMTFS_LINES   16u
 #define MP_QMI_PORT      4u              /* our two questions come from here; 1 to 3 are our services' */
+#define MP_IPA_PORT      5u              /* =5, =6: our IPA service, and from where we ask the modem's */
+#define MP_IPA_ASK_PORT  6u
+#define MP_INIT_NUMBER   0x31u           /* INIT_DRIVER's transaction: there is one */
+#define MP_FIRST_ASK_MS  2000u           /* =4 to =6: a service is asked so long after it came, and then again and again */
+#define MP_ASK_AGAIN_MS  5000u
 _Static_assert(16 + QCOM_QRTR_HEADER + 4 + QCOM_TFTP_MAX_BLOCK <= MP_GLINK_FIFO / 2, "GLINK takes no message over half its FIFO");
 /* What the services are asked, once each. A QRTR node and port are the QMI client: there is no client ID to get first. */
 enum { MP_DMS, MP_UIM, MP_QUESTIONS };
@@ -184,7 +209,10 @@ static const struct {uint8_t service, message;} kQuestions[MP_QUESTIONS] __attri
 	{11, 0x2f},                     /* UIM Get Card Status */
 };
 
-#define NEXT(format, ...) do { WUJI_LOG("mpss: next: " format "\n", ##__VA_ARGS__); IOSleep(50); } while (0)
+/* =4 to =6: the log to the disk now, not within 2 s. */
+#define LAND() do { if (mp_run_ms) (void)wuji_log_ask(); } while (0)
+#define TELL(format, ...) do { WUJI_LOG("mpss: " format "\n", ##__VA_ARGS__); LAND(); } while (0)
+#define NEXT(format, ...) do { TELL("next: " format, ##__VA_ARGS__); IOSleep(50); } while (0)
 
 enum { StFiles, StMemory, StPas, StSmem, StBus, StRails, StLoadState, StDsm1, StDsm2, StRmtfs, StSmp2p, StDtb, StLoad, StStart, StWatch };
 static const uint8_t kChecks[] = {StFiles, StMemory, StPas, StSmem, StDsm2, StRmtfs};
@@ -198,7 +226,7 @@ struct mp_packet {uint32_t length; uint8_t *big; uint8_t data[512];};
 _Static_assert(MP_TFTP_QUEUE + QCOM_TFTP_TICK_PACKETS <= MP_QUEUE - 16, "room for the other answers");
 
 struct mp_run {
-	int value;                      /* 1, 2 or 3 */
+	int value;                      /* 1 to 6 */
 	uint32_t held;                  /* 1 << step: something of that step has to be taken back */
 	bool auth_ok, ready, asked, sent;
 	bool may_run, dtb_may_run;      /* TrustZone did not say no to the start: it said yes, or never finished answering */
@@ -240,7 +268,22 @@ struct mp_run {
 	struct {
 		bool asked, answered;
 		uint32_t node, port;
+		/* =4 to =6: asked at `due`, in ms from the start (0: no service); what was told of its last answer */
+		uint32_t due, told;
 	} question[MP_QUESTIONS];
+	/* =4 to =6; times in ms from the start */
+	bool acknowledged;              /* the stop */
+	struct {
+		int entry;                      /* our SMP2P entry "ipa" */
+		uint32_t theirs;                /* the modem's, last seen */
+		bool asked, ready, answered, sent, accepted, registered, complete, up, late;
+		uint32_t stepped, looked, alive, answered_at, sent_at, up_at;
+		uint32_t item, item_size;       /* SMEM item 497, once it is there */
+		uint32_t node, port;            /* the modem's IPA service; port 0: none */
+		uint32_t to_node, to_port;      /* who registered for our indication */
+		uint32_t loaded;                /* the microcontroller's word, last seen */
+		unsigned requests, unknown, rules;
+	} ipa;
 };
 
 static vm_offset_t mp_smem, mp_mutex, mp_ipcc, mp_qmp, mp_low;   /* ml_io_map windows: mapped once, for good */
@@ -249,7 +292,10 @@ static QcomSmemPartition mp_part;
 static QcomQmp mp_q;
 static bool mp_qmp_open;
 static uint64_t mp_stopping;             /* mach time of the modem's start, once it is being stopped; else 0 */
-static bool mp_serving;                  /* =3 is running: its limits */
+static bool mp_serving;                  /* =3 and up is running: its limits */
+static uint32_t mp_run_ms;               /* =4 to =6: how long the modem is watched; else 0 */
+static uint32_t mp_began;                /* =4 to =6: ms from the modem's start, once it is being stopped */
+static bool mp_loading;                  /* the IPA's firmware is being loaded with a modem running */
 static struct mpss_gate mp_gate;
 LCK_GRP_DECLARE(mp_grp, "wuji_mpss");
 LCK_MTX_DECLARE(mp_lock, &mp_grp);       /* mp_gate only */
@@ -340,6 +386,9 @@ static uint32_t
 scm_limit(void)
 {
 	const uint32_t gone = mp_stopping ? ms_since(mp_stopping) : 0;
+	if (mp_loading) {
+		return MP_IPA_SCM_MS;
+	}
 	return gone >= MP_OFF_MS ? 0 : MIN(MP_SCM_MS, MP_OFF_MS - gone);
 }
 
@@ -971,13 +1020,13 @@ rmtfs_request(void *ctx, QcomQrtr *q, uint32_t port, uint32_t node, uint32_t fro
 	} else {
 		m->others++;
 	}
-	if (m->value == 3) {
+	if (m->value >= 3) {
 		error = rmtfs_serve(m, node, &msg, file, answer + MPSS_REFUSAL_BYTES, &extra);
 	}
 	if (msg.message == 1 && m->opens++ < 8) {
 		WUJI_LOG("mpss: RMTFS: the modem opens %s after %u ms: %s\n", file < 0 ? kOther : kPaths[file], ms_since(m->started),
 		    error ? kNone : kGiven);
-	} else if (m->value == 3 && error && m->refused++ < MP_RMTFS_LINES) {
+	} else if (m->value >= 3 && error && m->refused++ < MP_RMTFS_LINES) {
 		WUJI_LOG("mpss: RMTFS: request %u refused: %u\n", msg.message, error);
 	}
 	if (!m->asked) {
@@ -1086,7 +1135,7 @@ tftp_request(void *ctx, QcomQrtr *q, uint32_t port, uint32_t node, uint32_t from
 	qcom_tftp_request(&m->tftp, node, from, data, length, ms_since(m->started));
 }
 
-/* ---- =3: the two questions ---- */
+/* ---- =3 and up: the two questions ---- */
 
 static void
 question_ask(struct mp_run *m, uint32_t service, uint32_t node, uint32_t port)
@@ -1102,10 +1151,43 @@ question_ask(struct mp_run *m, uint32_t service, uint32_t node, uint32_t port)
 	}
 }
 
+/* =4 to =6: a service that has just come knows nothing yet: it is asked later. One that went is not asked. */
+static void
+question_service(struct mp_run *m, uint32_t type, const uint32_t w[4])
+{
+	for (unsigned i = 0; i < MP_QUESTIONS; i++) {
+		if (kQuestions[i].service != w[0]) {
+			continue;
+		}
+		if (type == QCOM_QRTR_NEW_SERVER && !m->question[i].due) {
+			m->question[i].node = w[2];
+			m->question[i].port = w[3];
+			m->question[i].due = ms_since(m->started) + MP_FIRST_ASK_MS;
+		} else if (type == QCOM_QRTR_DEL_SERVER && m->question[i].node == w[2] && m->question[i].port == w[3]) {
+			m->question[i].due = 0;
+		}
+	}
+}
+
+/* =4 to =6: each service asked when it is due; the answer to the one before is not waited for. */
+static void
+questions_due(struct mp_run *m)
+{
+	const uint32_t now = ms_since(m->started);
+	for (unsigned i = 0; i < MP_QUESTIONS; i++) {
+		if (m->question[i].due && now >= m->question[i].due) {
+			m->question[i].asked = m->question[i].answered = false;
+			question_ask(m, kQuestions[i].service, m->question[i].node, m->question[i].port);
+			m->question[i].due = now + MP_ASK_AGAIN_MS;
+		}
+	}
+}
+
 /* UIM's card status: four 16-bit indices, the slots' count; each slot: the card's state, 4 bytes, the applications' count; each
- * application: type, state, 4 bytes, an ID with its length, 7 bytes (libqmi; IH mpss.c uim_receive). Only the states are printed. */
+ * application: type, state, 4 bytes, an ID with its length, 7 bytes (libqmi; IH mpss.c uim_receive). Only the states are printed;
+ * *sum: another number for other lines. */
 static bool
-card_status(const uint8_t *v, uint32_t size)
+card_look(const uint8_t *v, uint32_t size, bool tell, uint32_t *sum)
 {
 	uint32_t at = 9;
 	if (size < at || v[8] > 8) {
@@ -1116,17 +1198,30 @@ card_status(const uint8_t *v, uint32_t size)
 			return false;
 		}
 		const unsigned apps = v[at + 5];
-		WUJI_LOG("mpss: UIM: slot %u: card state %u, %u applications\n", slot + 1, v[at], apps);
+		*sum = ((*sum ^ v[at]) * 16777619u ^ apps) * 16777619u;
+		if (tell) {
+			WUJI_LOG("mpss: UIM: slot %u: card state %u, %u applications\n", slot + 1, v[at], apps);
+		}
 		at += 6;
 		for (unsigned a = 0; a < apps; a++) {
 			if (at + 7 > size || at + 14 + v[at + 6] > size) {
 				return false;
 			}
-			WUJI_LOG("mpss: UIM: slot %u application %u: state %u\n", slot + 1, a + 1, v[at + 1]);
+			*sum = (*sum ^ v[at + 1]) * 16777619u;
+			if (tell) {
+				WUJI_LOG("mpss: UIM: slot %u application %u: state %u\n", slot + 1, a + 1, v[at + 1]);
+			}
 			at += 14u + v[at + 6];
 		}
 	}
 	return true;
+}
+
+static bool
+card_status(const uint8_t *v, uint32_t size)
+{
+	uint32_t sum = 0;
+	return card_look(v, size, true, &sum);
 }
 
 static void
@@ -1149,16 +1244,250 @@ question_answered(struct mp_run *m, uint32_t node, uint32_t port, const uint8_t 
 	if (value && size == 4) {
 		memcpy(result, value, 4);
 	}
+	value = qcom_qmi_tlv(&msg, i == MP_DMS ? 1 : 0x10, &size);
+	if (m->value > 3) {                     /* asked again and again: only news */
+		uint32_t sum = 2166136261u ^ (result[0] ? 0x10000u | result[1] : 0);
+		if (!result[0] && value && i == MP_UIM) {
+			(void)card_look(value, size, false, &sum);
+		} else if (!result[0] && value && size == 1) {
+			sum = (sum ^ value[0]) * 16777619u;
+		}
+		if (m->question[i].told == sum) {
+			return;
+		}
+		m->question[i].told = sum;
+	}
 	if (result[0]) {
 		WUJI_LOG("mpss: service %u does not say: error %u\n", kQuestions[i].service, result[1]);
 		return;
 	}
-	value = qcom_qmi_tlv(&msg, i == MP_DMS ? 1 : 0x10, &size);
 	if (value && i == MP_DMS && size == 1) {
 		WUJI_LOG("mpss: DMS: operating mode %u\n", value[0]);
 	} else if (!value || i == MP_DMS || !card_status(value, size)) {
 		WUJI_LOG("mpss: service %u: an answer we cannot read\n", kQuestions[i].service);
 	}
+}
+
+/* ---- =4 to =6: the IPA beside the modem ---- */
+
+/* What the modem's IPA driver asks of ours. */
+static void
+ipa_request(void *ctx, QcomQrtr *q, uint32_t port, uint32_t node, uint32_t from, const uint8_t *data, uint32_t length)
+{
+	struct mp_run *m = (struct mp_run *)ctx;
+	QcomQmiMessage msg;
+	uint8_t answer[IPA_ANSWER_BYTES];
+	unsigned rules = 0;
+
+	if (qcom_qmi_parse(data, length, &msg) || msg.type != QCOM_QMI_REQUEST) {
+		return;
+	}
+	const uint32_t n = ipa_answer(&msg, answer, &rules), now = ms_since(m->started);
+	const bool known = !answer[10], sent = !qcom_qrtr_send_data(q, port, node, from, answer, n);
+	m->ipa.rules += rules;
+	if (!known) {
+		m->ipa.unknown++;
+	}
+	if (m->ipa.requests++ < MP_RMTFS_LINES) {
+		TELL("IPA service: request %#x, %u rules, after %u ms: %s", msg.message, rules, now, known ? kTftpOk : kTftpRefused);
+	}
+	if (msg.message == IpaRegister && sent) {
+		m->ipa.registered = true;
+		m->ipa.to_node = node;
+		m->ipa.to_port = from;
+	} else if (msg.message == IpaDriverUp && !m->ipa.up) {
+		m->ipa.up = true;
+		m->ipa.up_at = now;
+	}
+}
+
+/* The answer to our INIT_DRIVER. */
+static void
+ipa_answered(struct mp_run *m, uint32_t node, uint32_t port, const uint8_t *data, uint32_t length)
+{
+	QcomQmiMessage msg;
+	uint32_t size = 0;
+	uint16_t result[2] = {1, 0};
+
+	if (qcom_qmi_parse(data, length, &msg) || msg.type != QCOM_QMI_RESPONSE || msg.transaction != MP_INIT_NUMBER ||
+	    msg.message != IpaInitDriver || !m->ipa.sent || m->ipa.accepted || node != m->ipa.node || port != m->ipa.port) {
+		return;
+	}
+	const uint8_t *value = qcom_qmi_tlv(&msg, 2, &size);
+	if (value && size == 4) {
+		memcpy(result, value, 4);
+	}
+	TELL("INIT_DRIVER result %u, error %u, after %u ms", result[0], result[1], ms_since(m->started));
+	m->ipa.accepted = !result[0];
+	m->ipa.sent = m->ipa.accepted;          /* refused: ipa_handshake() stops at this */
+}
+
+/* The modem's IPA service has come or gone. */
+static void
+ipa_service_moved(struct mp_run *m, uint32_t type, const uint32_t w[4])
+{
+	if (w[0] != IPA_QMI_SERVICE || w[1] != IPA_QMI_MODEMS) {
+		return;
+	}
+	if (type == QCOM_QRTR_NEW_SERVER) {
+		m->ipa.node = w[2];
+		m->ipa.port = w[3];
+	} else if (w[2] == m->ipa.node && w[3] == m->ipa.port) {
+		m->ipa.port = 0;
+	}
+}
+
+/* =5, =6, once the IPA is set up: plan C1 to C7. Each step once; 0, or why the modem is to be stopped. */
+static int
+ipa_handshake(struct mp_run *m)
+{
+	const uint32_t now = ms_since(m->started);
+
+	if (!m->ipa.answered) {
+		if (!(m->ipa.theirs & 1)) {
+			if (now < MP_ASK_MS) {
+				return 0;
+			}
+			TELL("THE MODEM NEVER ASKED FOR THE IPA'S CLOCK in %u ms: not answered", now);
+			return ETIMEDOUT;
+		}
+		if (m->q_count) {
+			return 0;               /* our service has to be announced first */
+		}
+		/* The one place where the modem is let loose on the IPA. */
+		NEXT("the modem's question answered with 3: the IPA's clock is on");
+		const int err = wuji_ipa_watch();
+		if (err) {
+			return err;
+		}
+		m->ipa.answered = true;
+		m->ipa.answered_at = ms_since(m->started);
+		(void)qcom_smp2p_update(&m->p2p, m->ipa.entry, 3, 3);
+		ring(QCOM_IPCC_SIGNAL_SMP2P);
+		TELL("answered 3 after %u ms", m->ipa.answered_at);
+		return 0;
+	}
+	if (!m->ipa.sent_at) {
+		if (m->ipa.port && m->ipa.item) {
+			uint8_t init[IPA_INIT_BYTES];
+			ipa_init_driver(init, MP_INIT_NUMBER, wuji_ipa_offset(), m->ipa.item);
+			NEXT("INIT_DRIVER to the modem's IPA service");
+			m->ipa.sent = true;
+			m->ipa.sent_at = ms_since(m->started);
+			return qcom_qrtr_send_data(&m->qrtr, MP_IPA_ASK_PORT, m->ipa.node, m->ipa.port, init, sizeof(init)) ? EIO : 0;
+		}
+		if (now - m->ipa.answered_at < MP_SERVICE_MS) {
+			return 0;
+		}
+		TELL("INIT_DRIVER NOT SENT: the modem's IPA service %s, SMEM item %u %s", m->ipa.port ? kThere : kMissing, IPA_SMEM_ITEM,
+		    m->ipa.item ? kThere : kMissing);
+		return m->ipa.port ? ENOENT : ETIMEDOUT;
+	}
+	if (!m->ipa.accepted) {
+		if (m->ipa.sent && now - m->ipa.sent_at < MP_INIT_MS) {
+			return 0;
+		}
+		TELL("INIT_DRIVER %s", m->ipa.sent ? kTftpNoAnswer : kTftpRefused);
+		return m->ipa.sent ? ETIMEDOUT : EIO;
+	}
+	if (m->ipa.registered && !m->ipa.complete) {
+		uint8_t done[IPA_RESULT_BYTES];
+		ipa_result(done, QCOM_QMI_INDICATION, 0, IpaInitComplete, 0);
+		m->ipa.complete = !qcom_qrtr_send_data(&m->qrtr, MP_IPA_PORT, m->ipa.to_node, m->ipa.to_port, done, sizeof(done));
+		TELL("INIT_COMPLETE sent %d, after %u ms", m->ipa.complete, now);
+		return m->ipa.complete ? 0 : EIO;
+	}
+	return 0;
+}
+
+/* Ten times a second. */
+static int
+ipa_look(struct mp_run *m)
+{
+	const uint32_t now = ms_since(m->started);
+
+	if (!m->ipa.item) {
+		volatile uint8_t *at = item(IPA_SMEM_ITEM, &m->ipa.item_size);
+		if (at) {
+			m->ipa.item = (uint32_t)(MP_SMEM_PA + (uint64_t)(at - mp_sm.base));
+			TELL("SMEM item %u: present, %u bytes, after %u ms", IPA_SMEM_ITEM, m->ipa.item_size, now);
+		}
+	}
+	if (now - m->ipa.alive >= MP_ALIVE_MS) {
+		m->ipa.alive = now;
+		TELL("alive after %u ms: slave-kernel %#x, ipa %#x, packets in %u out %u", now, m->slave, m->ipa.theirs, m->qrtr.rx_packets,
+		    m->qrtr.tx_packets);
+	}
+	if (!m->ipa.ready) {
+		return 0;                       /* wuji_ipa_advance() looks by itself */
+	}
+	const int err = wuji_ipa_watch();
+	if (err) {
+		return err;
+	}
+	const uint32_t loaded = wuji_ipa_loaded();
+	if (loaded != m->ipa.loaded) {
+		m->ipa.loaded = loaded;
+		TELL("uc loaded %u after %u ms", loaded, now);
+	}
+	if (m->ipa.up && loaded != 1 && !m->ipa.late && now - m->ipa.up_at >= MP_INIT_MS) {
+		m->ipa.late = true;             /* told of, no more */
+		TELL("uc loaded %u, %u ms after the modem's driver was up", loaded, now - m->ipa.up_at);
+	}
+	return 0;
+}
+
+/* One turn beside service(); never longer than wuji_ipa_advance() takes. 0, or why the modem is to be stopped. */
+static int
+ipa_turn(struct mp_run *m)
+{
+	const uint32_t now = ms_since(m->started);
+	int err = 0;
+
+	if (m->p2p.in) {
+		const int index = qcom_smp2p_find_in(&m->p2p, kIpa);
+		const uint32_t theirs = index < 0 ? 0 : qcom_smp2p_in_value(&m->p2p, index);
+		if (theirs != m->ipa.theirs) {
+			m->ipa.theirs = theirs;
+			m->ipa.asked |= theirs & 1;
+			TELL("modem ipa entry %#x after %u ms", theirs, now);
+		}
+	}
+	if (m->ready && !(m->slave & MP_READY)) {
+		TELL("THE MODEM IS NOT READY ANY MORE after %u ms", now);
+		return EIO;
+	}
+	if (now - m->ipa.looked >= MP_LOOK_MS) {
+		m->ipa.looked = now;
+		if ((err = ipa_look(m))) {
+			return err;
+		}
+	}
+	questions_due(m);
+	if (m->ipa.ready) {
+		return m->value == 4 ? 0 : ipa_handshake(m);
+	}
+	if (m->qrtr.hello_received && now - m->ipa.stepped >= 10) {
+		m->ipa.stepped = now;
+		err = wuji_ipa_advance(IpaReady, MP_LINE_MS);
+		if (err && err != EINPROGRESS) {
+			return err;
+		}
+	} else {
+		err = EINPROGRESS;
+	}
+	if (ms_since(m->started) >= MP_IPA_MS) {
+		TELL("THE IPA IS NOT SET UP in %u ms", MP_IPA_MS);
+		return ETIMEDOUT;
+	}
+	if (err) {
+		return 0;
+	}
+	m->ipa.ready = true;
+	m->ipa.loaded = wuji_ipa_loaded();      /* from before: only a change is news */
+	TELL("the IPA is set up after %u ms, uc loaded %u so far", ms_since(m->started), m->ipa.loaded);
+	/* Announced before the modem's question is answered: it looks for us right after. */
+	return m->value == 4 || !qcom_qrtr_add_service(&m->qrtr, IPA_QMI_SERVICE, IPA_QMI_OURS, MP_IPA_PORT, ipa_request, m) ? 0 : ENOSPC;
 }
 
 /* Data for a port of ours that is no service. */
@@ -1169,6 +1498,8 @@ other_port(void *ctx, QcomQrtr *q, uint32_t port, uint32_t node, uint32_t from, 
 	(void)q;
 	if (port == MP_QMI_PORT) {
 		question_answered(m, node, from, data, length);
+	} else if (port == MP_IPA_ASK_PORT) {
+		ipa_answered(m, node, from, data, length);
 	} else {
 		qcom_tftp_data(&m->tftp, port, node, from, data, length, ms_since(m->started));
 	}
@@ -1207,7 +1538,10 @@ router_reset(struct mp_run *m)
 	m->qrtr.hello_sent = m->qrtr.hello_received = 0;
 	for (unsigned i = 0; i < MP_QUESTIONS; i++) {
 		m->question[i].asked = m->question[i].answered;         /* what had no answer is asked again */
+		m->question[i].due = 0;
 	}
+	m->ipa.port = 0;
+	m->ipa.registered = false;
 }
 
 static void
@@ -1225,7 +1559,13 @@ router_control(void *ctx, QcomQrtr *q, uint32_t type, uint32_t node, uint32_t po
 		if (m->servers++ < MP_SERVER_LINES) {
 			WUJI_LOG("mpss: service %u v%u i%u\n", w[0], w[1] & 0xff, w[1] >> 8);
 		}
-		question_ask(m, w[0], w[2], w[3]);
+		if (m->value == 3) {
+			question_ask(m, w[0], w[2], w[3]);
+		}
+	}
+	if (m->value > 3 && (type == QCOM_QRTR_NEW_SERVER || type == QCOM_QRTR_DEL_SERVER)) {
+		question_service(m, type, w);
+		ipa_service_moved(m, type, w);
 	}
 }
 
@@ -1237,7 +1577,7 @@ channel_state(void *ctx, QcomGlinkChannel *c, int up)
 	WUJI_LOG("mpss: GLINK IPCRTR %d after %u ms\n", up, ms_since(m->started));
 	if (up) {
 		qcom_qrtr_start(&m->qrtr);
-	} else if (m->value == 3) {
+	} else if (m->value >= 3) {
 		router_reset(m);
 	}
 }
@@ -1282,7 +1622,7 @@ service(struct mp_run *m)
 		}
 	}
 	(void)qcom_glink_poll(&m->glink);
-	if (m->value == 3 && m->q_count <= MP_TFTP_QUEUE) {
+	if (m->value >= 3 && m->q_count <= MP_TFTP_QUEUE) {
 		qcom_tftp_tick(&m->tftp, ms_since(m->started));
 	}
 	while (m->q_count) {
@@ -1309,7 +1649,7 @@ link_start(struct mp_run *m)
 	qcom_glink_init(&m->glink, tx, rx, glink_kick, NULL);
 	qcom_qrtr_init(&m->qrtr, 1, qrtr_out, m);
 	(void)qcom_qrtr_add_service(&m->qrtr, 14, 1, 1, rmtfs_request, m);   /* rmtfs, version 1, instance 0; our port 1 */
-	if (m->value == 3) {
+	if (m->value >= 3) {
 		m->qrtr.control = router_control;
 		m->qrtr.other = other_port;
 		qcom_tftp_init(&m->tftp, &m->qrtr, &kTftpOwner, m);
@@ -1342,25 +1682,37 @@ watch(struct mp_run *m)
 				return err;
 			}
 		}
-		if (m->value == 3) {
+		if (m->value >= 3) {
 			if (m->q_lost || (m->q_count && ms_since(m->queued_at) > MP_SEND_MS)) {
 				WUJI_LOG("mpss: CANNOT SEND: %u packets wait, %u lost\n", m->q_count, m->q_lost);
 				return EIO;
 			}
-			if (told && !m->q_count && ms_since(m->moved_at) > MP_QUIET_MS) {
+			if (m->value == 3 && told && !m->q_count && ms_since(m->moved_at) > MP_QUIET_MS) {
 				WUJI_LOG("mpss: both questions answered and the modem quiet: enough after %u ms\n", ms_since(m->started));
 				return 0;
 			}
 		} else if (m->sent && ms_since(m->asked_at) > MP_AFTER_OPEN_MS) {
 			return 0;
 		}
-		IOSleep(m->value == 3 ? 1 : 5);
+		if (m->value > 3) {
+			const int err = ipa_turn(m);
+			if (err) {
+				if (!m->ready) {
+					crash_reason();
+				}
+				return err;
+			}
+		}
+		IOSleep(m->value >= 3 ? 1 : 5);
 	}
 	WUJI_LOG("mpss: %u ms are over: ready %d, rmtfs asked %d, answered %d\n", MP_RUN_MS, m->ready, m->asked, m->sent);
 	if (!m->ready) {
 		crash_reason();
 	}
-	return (m->value == 3 ? told : m->sent) ? 0 : ETIMEDOUT;
+	if (m->value > 3) {
+		told = m->ipa.ready && (m->value == 4 ? m->ipa.asked : m->ipa.complete);
+	}
+	return (m->value >= 3 ? told : m->sent) ? 0 : ETIMEDOUT;
 }
 
 /* qcom_q6v5_request_stop, then the PAS shutdown, both within the time left from the start. */
@@ -1368,6 +1720,11 @@ static int
 modem_stop(struct mp_run *m)
 {
 	int err = 0;
+	if (mp_run_ms) {
+		mp_began = ms_since(m->started);
+		TELL("stopping after %u ms: %u ms for its answer, %u ms for the shutdown, %u ms for its channels of the GSI", mp_began,
+		    MP_STOP_MS - mp_began, MP_OFF_MS - MP_STOP_MS, MP_CHANNELS_MS);
+	}
 	if (m->may_run) {
 		NEXT("stop bit to the modem, up to %u ms from its start", MP_STOP_MS);
 		(void)qcom_smp2p_update(&m->p2p, m->stop_entry, 1, 1);
@@ -1376,8 +1733,8 @@ modem_stop(struct mp_run *m)
 			service(m);
 			IOSleep(2);
 		}
-		WUJI_LOG("mpss: stop acknowledged %d (slave-kernel %#x) after %u ms\n", (m->slave & MP_STOP_ACK) != 0, m->slave,
-		    ms_since(m->started));
+		m->acknowledged = (m->slave & MP_STOP_ACK) != 0;
+		TELL("stop acknowledged %d (slave-kernel %#x) after %u ms", m->acknowledged, m->slave, ms_since(m->started));
 		(void)qcom_smp2p_update(&m->p2p, m->stop_entry, 1, 0);
 		ring(QCOM_IPCC_SIGNAL_SMP2P);
 	}
@@ -1393,10 +1750,30 @@ modem_stop(struct mp_run *m)
 		}
 	}
 	if (err) {
-		WUJI_LOG("mpss: THE MODEM IS NOT SHUT DOWN: power the tablet off now\n");
+		TELL("THE MODEM IS NOT SHUT DOWN: power the tablet off now");
+		if (mp_run_ms) {
+			TELL("POWER THE TABLET OFF: the votes, the SMMU and all memory stay as they are");
+		}
 	} else {
-		WUJI_LOG("mpss: the modem is off, %u ms after its start\n", ms_since(m->started));
+		TELL("the modem is off, %u ms after its start", ms_since(m->started));
 	}
+	return err;
+}
+
+/* =5, =6, the modem and its DTB image off: what it had running in the GSI. Not when it was not told of the clock, and not when it went
+ * without an answer: then nobody knows what the IPA is at, and it is left alone. */
+static int
+channels_stop(struct mp_run *m)
+{
+	if (!m->ipa.answered || !m->acknowledged) {
+		if (m->ipa.answered) {
+			TELL("the IPA is left alone: the modem ended without an answer to the stop");
+		}
+		return 0;
+	}
+	NEXT("the modem's channels 0 to 8 of the GSI stopped, %u ms at most", MP_CHANNELS_MS);
+	const int err = wuji_ipa_stop_modem(MP_CHANNELS_MS);
+	TELL("the modem's channels: %d", err);
 	return err;
 }
 
@@ -1454,12 +1831,14 @@ smp2p_start(struct mp_run *m)
 		return ENOMEM;
 	}
 	qcom_smp2p_init_out(&m->p2p, (volatile uint32_t *)(volatile void *)out, 0, MP_PID);
-	/* "ipa" is left out on purpose: the modem then waits with its IPA driver instead of touching an IPA nobody has set up. */
+	/* Up to =3 "ipa" is left out on purpose: the modem then waits with its IPA driver instead of touching an IPA nobody has set up.
+	 * Later it is there with 0: not answered yet. Were it 3 from the start, the modem would touch the IPA at once (ios-hyper). */
 	m->stop_entry = qcom_smp2p_add_entry(&m->p2p, kMasterKernel);
+	m->ipa.entry = m->value > 3 ? qcom_smp2p_add_entry(&m->p2p, kIpa) : 0;
 	m->held |= 1u << StSmp2p;
 	wr32(mp_ipcc, QCOM_IPCC_RECV_ENABLE, qcom_ipcc_id(MP_IPCC_CLIENT, QCOM_IPCC_SIGNAL_SMP2P));
 	wr32(mp_ipcc, QCOM_IPCC_RECV_ENABLE, qcom_ipcc_id(MP_IPCC_CLIENT, QCOM_IPCC_SIGNAL_GLINK_QMP));
-	return m->stop_entry < 0 ? ENOSPC : 0;
+	return m->stop_entry < 0 || m->ipa.entry < 0 ? ENOSPC : 0;
 }
 
 static int
@@ -1473,7 +1852,7 @@ rmtfs_share(struct mp_run *m)
 		}
 		carve_store((volatile uint32_t *)va, NULL, 0, (uint32_t)MP_RMTFS_SIZE);
 		settle();
-		if (m->value == 3) {
+		if (m->value >= 3) {
 			m->shared = va;         /* not touched any more once the modem is stopped */
 		} else {
 			ml_io_unmap(va, (vm_size_t)MP_RMTFS_SIZE);
@@ -1492,7 +1871,7 @@ step_up(void *ctx, unsigned step)
 	case StFiles:
 		err = image_open(kDtb, MP_DTB_PA, MP_DTB_SIZE, &m->dtb, &m->dtb_mdt, &m->dtb_bytes);
 		err = err ? err : image_open(kMain, MP_MAIN_PA, MP_MAIN_SIZE, &m->main, &m->main_mdt, &m->main_bytes);
-		return err || m->value != 3 ? err : fs_load(m);
+		return err || m->value < 3 ? err : fs_load(m);
 	case StMemory:
 		if (!unused_by_xnu(MP_DSM1_PA, MP_DSM1_SIZE) || !unused_by_xnu(MP_DSM2_PA, MP_DSM2_SIZE) ||
 		    !unused_by_xnu(MP_MAIN_PA, MP_MAIN_SIZE) || !unused_by_xnu(MP_DTB_PA, MP_DTB_SIZE) ||
@@ -1505,7 +1884,12 @@ step_up(void *ctx, unsigned step)
 		err = pas_supported(MP_PAS_MAIN);
 		return err ? err : pas_supported(MP_PAS_DTB);
 	case StSmem:
-		return smem_open();
+		err = smem_open();
+		if (!err && m->value > 3) {
+			uint32_t size = 0;
+			TELL("SMEM item %u: %s before the modem's start", IPA_SMEM_ITEM, item(IPA_SMEM_ITEM, &size) ? kThere : kMissing);
+		}
+		return err;
 	case StBus:
 		/* The modem's way to memory. Shared with everything, and what the boot stages voted is unknown: the largest vote never lowers
 		 * it, and it stays until the restart. SH1 is one enable bit (0x60000001 in NX patch 0342 too). */
@@ -1513,7 +1897,7 @@ step_up(void *ctx, unsigned step)
 		err = bcm_vote(kSh0, 0x3fff);
 		err = err ? err : bcm_vote(kMc0, 0x3fff);
 		err = err ? err : bcm_vote(kSh1, 1);
-		if (!err && m->value == 3) {
+		if (!err && m->value >= 3) {
 			/* Its IPA with a clock and a way to memory, though nobody uses it: so ran the modem that only waited for our "ipa" entry
 			 * (ios-hyper), and one that touches an IPA without a clock takes the machine with it (NX patch 0116). Until the restart. */
 			NEXT("RPMh votes SN3, IP0");
@@ -1563,6 +1947,9 @@ step_up(void *ctx, unsigned step)
 		m->may_run = err != EIO;
 		return err;
 	case StWatch:
+		if (m->value > 3) {
+			wuji_ipa_with_modem();
+		}
 		return watch(m);
 	}
 	if (!err || err == ETIMEDOUT) {         /* an assignment never finished may have been done all the same */
@@ -1586,7 +1973,7 @@ step_down(void *ctx, unsigned step)
 	}
 	/* =3, 2026-12-23: the tablet hung where the rmtfs buffer was taken back and zeroed after the modem had used it. Nothing else wants
 	 * the three ranges (unused_by_xnu), and Android starts the modem as well when they were not given back. */
-	if (m->value == 3 && m->may_run && (step == StDsm1 || step == StDsm2 || step == StRmtfs)) {
+	if (m->value >= 3 && m->may_run && (step == StDsm1 || step == StDsm2 || step == StRmtfs)) {
 		WUJI_LOG("mpss: step %u: its memory stays with the modem until the restart\n", step);
 		return 0;
 	}
@@ -1621,11 +2008,20 @@ step_down(void *ctx, unsigned step)
 			WUJI_LOG("mpss: the DTB image was never let run: nothing to shut down\n");
 			err = 0;
 		}
+		if (err && mp_run_ms) {
+			TELL("POWER THE TABLET OFF: the modem's DTB image is not shut down");
+		} else if (!err && (err = channels_stop(m))) {
+			TELL("POWER THE TABLET OFF: the IPA still works for a modem that is off");
+		}
 		m->stuck = err != 0;
 		break;
 	case StStart:
 		err = modem_stop(m);
 		m->stuck = err != 0;
+		if (!err && m->value > 3 && m->ready && !(m->slave & (MP_STOP_ACK | MP_FATAL))) {
+			TELL("THE MODEM NEVER ANSWERED THE STOP: restart the tablet, the IPA is left alone");
+			err = ETIMEDOUT;
+		}
 		break;
 	}
 	if (err) {
@@ -1652,7 +2048,9 @@ run(int value)
 	}
 	m->value = value;
 	mp_stopping = 0;
-	mp_serving = value == 3;
+	mp_serving = value >= 3;
+	mp_run_ms = value == 4 ? 12000 : value == 5 ? 30000 : value == 6 ? 150000 : 0;
+	mp_began = 0;
 	WUJI_LOG("mpss: BEGIN %d\n", value);
 	err = value == 1 ? mpss_run(kChecks, sizeof(kChecks), step_up, step_down, m, &undo) :
 	    mpss_run(kStart, sizeof(kStart), step_up, step_down, m, &undo);
@@ -1660,11 +2058,17 @@ run(int value)
 		WUJI_LOG("mpss: authenticated %d, ready %d, IPCRTR packets in %u out %u lost %u, rmtfs opens %u others %u, answered %d\n",
 		    m->auth_ok, m->ready, m->qrtr.rx_packets, m->qrtr.tx_packets, m->q_lost, m->opens, m->others, m->sent);
 	}
-	if (value == 3) {
+	if (value >= 3) {
 		qcom_tftp_free(&m->tftp);
 		WUJI_LOG("mpss: services %u, lookups %u, locator %u, refused %u, bad packets %u\n", m->servers, m->lookups, m->locator,
 		    m->refused, m->qrtr.rx_bad);
 		WUJI_LOG("mpss: TFTP requests %u, the same again %u, without a line %u\n", m->tftp_requests, m->tftp_again, m->tftp_hidden);
+	}
+	if (value > 3) {
+		WUJI_LOG("mpss: IPA set up %d, clock asked for %d, answered %d, SMEM item %d, INIT_DRIVER sent %d accepted %d, registered %d, "
+		    "INIT_COMPLETE %d, uc loaded %u, requests %u, not supported %u, rules %u\n", m->ipa.ready, m->ipa.asked, m->ipa.answered,
+		    m->ipa.item != 0, m->ipa.sent_at != 0, m->ipa.accepted, m->ipa.registered, m->ipa.complete, m->ipa.loaded, m->ipa.requests,
+		    m->ipa.unknown, m->ipa.rules);
 	}
 	while (m->q_count) {
 		queue_pop(m);
@@ -1677,7 +2081,7 @@ run(int value)
 			wuji_audio_file_free(m->file[i].data, m->file[i].size);
 		}
 	}
-	if (m->shared) {
+	if (m->shared && !(value > 3 && m->stuck)) {
 		ml_io_unmap(m->shared, (vm_size_t)MP_RMTFS_SIZE);
 	}
 	wuji_audio_file_free(m->main_mdt, m->main_bytes);
@@ -1689,7 +2093,7 @@ run(int value)
 	lck_mtx_lock(&mp_lock);
 	mpss_gate_leave(&mp_gate, value, err, undo);
 	lck_mtx_unlock(&mp_lock);
-	WUJI_LOG("mpss: END %d: result %d, taken back %d\n", value, err, undo);
+	TELL("END %d: result %d, taken back %d", value, err, undo);
 	return err ? err : undo;
 }
 
@@ -1726,7 +2130,9 @@ wuji_mpss_image(const char *base, uint32_t pas, uint64_t pa, uint64_t size, bool
 		if (!unused_by_xnu(pa, size) || !unused_by_xnu(MP_LOW_PA, MP_LOW_SIZE)) {
 			err = EPERM;
 		} else {
+			mp_loading = mp_run_ms != 0;
 			err = mp_window(&mp_low, MP_LOW_PA, MP_LOW_SIZE) ? image_load(base, pas, pa, m, mdt, bytes, MP_LOW_IPA) : ENOMEM;
+			mp_loading = false;
 		}
 	}
 	wuji_audio_file_free(mdt, bytes);
@@ -1755,6 +2161,7 @@ wuji_mpss_init(void)
 	uint32_t on = 0;
 	if (PE_parse_boot_argn(kBootArg, &on, sizeof(on)) && on == 1) {
 		sysctl_register_oid(&mpss_oid);
-		WUJI_LOG("mpss: kern.wuji_mpss is there: 1 checks, 2 starts and stops the modem, 3 serves its files\n");
+		WUJI_LOG("mpss: kern.wuji_mpss is there: 1 checks, 2 starts and stops the modem, 3 serves its files, "
+		    "4 sets the IPA up beside it, 5 and 6 let it have the IPA, 30 s and 150 s\n");
 	}
 }
