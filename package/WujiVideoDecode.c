@@ -20,6 +20,7 @@
 #include <mach/mach_time.h>
 #include <libkern/crc.h>
 #undef ALIGN                                    /* of the BSD headers; the shim below them has Linux's */
+#include <IOKit/IOLib.h>   // before the iris headers: their linux/types.h defines min and max only if nobody has
 #include "QcomIrisSession.h"
 #include "WujiAudio.h"
 #include "WujiVideo.h"
