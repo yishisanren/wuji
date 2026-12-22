@@ -174,6 +174,7 @@ static const char *const kPaths[] __attribute__((section("__DATA_CONST,__const")
 #define MP_READY         (1u << 1)
 #define MP_HANDOVER      (1u << 2)
 #define MP_STOP_ACK      (1u << 3)
+#define MP_BUS_TRIES     3u
 /* VMIDs: HLOS, MSS_MSA, NAV. Our DT's rmtfs node has no qcom,vm-nav-path: NAV is never given the buffer, only taken as an owner that an
  * earlier boot may have left (IH mpss.c rmtfs_share, 2026-11-14). */
 #define MP_HLOS          3u
@@ -282,6 +283,7 @@ _Static_assert(MP_TFTP_QUEUE + QCOM_TFTP_TICK_PACKETS <= MP_QUEUE - 16, "room fo
 struct mp_run {
 	int value;                      /* 1 to 8 */
 	uint32_t held;                  /* 1 << step: something of that step has to be taken back */
+	unsigned bus_tries;             /* at the handover; once more at the end */
 	bool auth_ok, ready, asked, sent;
 	bool may_run, dtb_may_run;      /* TrustZone did not say no to the start: it said yes, or never finished answering */
 	bool stuck;                     /* it or its DTB image could not be shut down: nothing is taken from under it any more */
@@ -629,15 +631,18 @@ bcm_vote(const char *name, uint32_t peak)
 
 /* The modem's way to memory while it has no votes of its own: the top, which never lowers anybody's. Given up at its handover, as Linux
  * qcom_q6v5.c does (icc_set_bw to 0 in q6v5_handover_interrupt): kept until the restart it held the memory at 5333 MHz, 0.4 W more with
- * the display off. A vote that cannot be taken back costs that and nothing else: said (Sm8850Rpmh.c), not a failure. */
+ * the display off. A vote that cannot be taken back costs that and nothing else: said (Sm8850Rpmh.c), tried again, not a failure. */
 static int
 bus_vote(struct mp_run *m, bool on)
 {
 	const uint32_t level = on ? UINT32_MAX : 0;
-	m->held = on ? m->held | 1u << StBus : m->held & ~(1u << StBus);
+	m->held |= 1u << StBus;
 	const int err = wuji_rpmh_vote(RpmhModem, kSh0, level);
 	const int other = on && err ? 0 : wuji_rpmh_vote(RpmhModem, kMc0, level);
-	return !on ? 0 : err ? err : other;
+	if (!on && !err && !other) {
+		m->held &= ~(1u << StBus);
+	}
+	return err ? err : other;
 }
 
 static void
@@ -2475,7 +2480,8 @@ watch(struct mp_run *m)
 		}
 		service(m);
 		told = m->question[MP_DMS].answered && m->question[MP_UIM].answered;
-		if ((m->slave & MP_HANDOVER) && (m->held & 1u << StBus)) {
+		if ((m->slave & MP_HANDOVER) && (m->held & 1u << StBus) && m->bus_tries < MP_BUS_TRIES) {
+			m->bus_tries++;
 			(void)bus_vote(m, false);
 		}
 		if (m->slave & MP_FATAL) {
@@ -2837,7 +2843,7 @@ step_down(void *ctx, unsigned step)
 	mp_stopping = m->started;               /* from here on the SCM calls keep to the time left */
 	switch (step) {
 	case StBus:
-		err = bus_vote(m, false);
+		(void)bus_vote(m, false);
 		break;
 	case StRails:                       /* cx.lvl is everybody's and stays, as in WujiSoccpStart.c; mss.lvl is the modem's own */
 		NEXT("RPMh vote mss.lvl off");
