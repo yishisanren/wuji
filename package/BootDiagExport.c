@@ -210,6 +210,20 @@ static int wuji_rpmh SYSCTL_HANDLER_ARGS {
 SNS_TEXT(d_rpmh, "RPMh statistics; write a vote (tests)");
 SYSCTL_PROC(_kern, OID_AUTO, wuji_rpmh, CTLTYPE_OPAQUE | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, wuji_rpmh, "S", d_rpmh);
 
+// kern.wuji_guard: write N and the tablet resets itself N seconds later unless 0 is written before; read the seconds left. For a script to
+// arm before a step that may cost it the console.
+extern int boot_reset_guard(unsigned, uint32_t) __attribute__((weak_import));
+extern uint32_t boot_reset_guard_left(unsigned) __attribute__((weak_import));
+static int wuji_guard SYSCTL_HANDLER_ARGS {
+#pragma unused(arg1, arg2)
+  if (!&boot_reset_guard) return ENOTSUP;
+  int value = (int)boot_reset_guard_left(0);
+  const int result = sysctl_handle_int(oidp, &value, 0, req);
+  return result || !req->newptr ? result : value < 0 ? EINVAL : boot_reset_guard(0, (uint32_t)value);
+}
+SNS_TEXT(d_guard, "Seconds until the tablet resets itself, 0: not armed");
+SYSCTL_PROC(_kern, OID_AUTO, wuji_guard, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, wuji_guard, "I", d_guard);
+
 extern void native_wifi_logf(int, const char *, ...) __attribute__((weak_import));
 /* Opt-in capture of the cache loader's own error log. Runs on the log writer,
  * reads one fixed file and stops after two minutes; ordinary boots do no I/O. */

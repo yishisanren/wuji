@@ -27,6 +27,25 @@ enum {
   BR_WDT_PING = 0x86000007u, BR_WDT_SET_TIME = 0x86000008u,
   BR_WDT_ENABLE = 3, BR_WDT_DISABLE = 2, BR_WDT_TIMEOUT_MS = 30000
 };
+// Step guards, counter ticks at which each runs out, 0 for none: a step that may leave the tablet without a console, or stuck in one thread,
+// arms its own; once one has run out the watchdog is not pinged any more. The user's is kern.wuji_guard.
+enum {BR_GUARD_USER, BR_GUARD_USB, BR_GUARD_DISPLAY, BR_GUARD_SLEEP, BR_GUARDS};
+static inline uint64_t br_guard_first(const uint64_t at[BR_GUARDS]) {
+  uint64_t first = 0;
+  for (unsigned i = 0; i < BR_GUARDS; i++) {
+    const uint64_t t = __atomic_load_n(&at[i], __ATOMIC_ACQUIRE);
+    if (t && (!first || t < first)) first = t;
+  }
+  return first;
+}
+// How long the pinging thread may sleep: to the first guard, 10 s at most, 0 once a guard has run out.
+static inline unsigned br_guard_sleep_ms(const uint64_t at[BR_GUARDS], uint64_t now, uint64_t hz) {
+  const uint64_t first = br_guard_first(at);
+  if (!first) return 10000;
+  if (first <= now) return 0;
+  const uint64_t ms = (first - now) * 1000 / hz + 1;
+  return ms < 10000 ? (unsigned)ms : 10000;
+}
 struct br_arbiter {
   volatile uint32_t *core;   // 0x3000 bytes
   volatile uint32_t *cnfg;   // 0x4000 bytes
