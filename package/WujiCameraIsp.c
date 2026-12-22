@@ -74,6 +74,7 @@ static const struct {
 #define CSID_RDI0         0x224u
 #define CSID_RX_CFG0      0x880u
 #define CSID_RX_CFG1      0x884u
+#define CSID_RX_LOOK      0x888u    /* which packets' headers to keep: +8 of a type nobody takes, +0x10 short, +0x18 long, +0x28 four lanes */
 #define CSID_RX_PACKETS   0x8c0u    /* +4 corrected by ECC, +8 wrong checksums */
 #define RDI0_CFG0         0x5480u
 #define RDI0_CTRL         0x5488u
@@ -704,6 +705,7 @@ receiver_start(const struct shape *s, uint32_t source)
 	NEXT("CSID0 for %u x %u, source %#x", s->width, s->height, source);
 	wr(Csid, CSID_RX_CFG0, 3 | 0x3210u << 4 | source);      /* four lanes, in order */
 	wr(Csid, CSID_RX_CFG1, 1);                              /* ECC */
+	wr(Csid, CSID_RX_LOOK, 0x2bu << 20 | 0x2bu << 4 | 3);   /* for receiver_tell() alone */
 	/* Type 0x2b, RAW10, as it comes (0xf: not unpacked), time stamps as Android. */
 	const uint32_t cfg = 0x2bu << 16 | 0xfu << 12 | 1u << 9 | 1u << 6 | 1u << 5;
 	wr(Csid, RDI0_CFG0, cfg);
@@ -902,6 +904,19 @@ us_since(uint64_t t)
 	return (uint32_t)(ns / 1000);
 }
 
+/* How far the data came, for the log: read while the clocks run and before anything is reset. */
+static void
+receiver_tell(void)
+{
+	const uint32_t at = CSID_RX_LOOK;
+	WUJI_LOG("wuji cam: headers: short %#x %#x, long %#x, of no use %#x; lanes %#x %#x %#x %#x\n", rd(Csid, at + 0x10), rd(Csid, at + 0x14),
+	    rd(Csid, at + 0x18), rd(Csid, at + 8), rd(Csid, at + 0x28), rd(Csid, at + 0x2c), rd(Csid, at + 0x30), rd(Csid, at + 0x34));
+	if (isp.armed & ArmPhy) {
+		WUJI_LOG("wuji cam: CSIPHY2 lanes %#x %#x %#x %#x clock %#x; status %#x %#x %#x %#x\n", rd(Phy, 0xc0), rd(Phy, 0x4c0), rd(Phy, 0x8c0),
+		    rd(Phy, 0xcc0), rd(Phy, 0xec0), rd(Phy, PHY_STATUS), rd(Phy, PHY_STATUS + 4), rd(Phy, PHY_STATUS + 8), rd(Phy, PHY_STATUS + 12));
+	}
+}
+
 static int
 capture(void)
 {
@@ -927,6 +942,9 @@ capture(void)
 		if (written < 2) {
 			IODelay(100);
 		}
+	}
+	if (written < 2) {
+		receiver_tell();
 	}
 	/* At once: the next frame starts 0.7 ms after this one, and there is no third address. */
 	const int stop = receiver_stop();

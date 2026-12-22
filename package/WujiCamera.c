@@ -75,7 +75,9 @@ static struct {
 	bool ldo_saved, clock_on;
 	bool cut;                          /* its enable pin was pulled low to get the power off: only a restart brings it back */
 	unsigned chip;                     /* the one =1 found, for the rest of this boot */
-	int passed;                        /* the highest step that passed with every one below it: 1 to 3, then 4 to 7 for =10 to =13 */
+	/* the highest step that passed with every one below it: 1 to 3, then 4 to 7 for =10 to =13. =13 does without =12: the test
+	 * generator sends no packet on the tablet, nor on another SM8850, where the sensor alone then worked. */
+	int passed;
 	int result;                        /* what kern.wuji_cam reads as */
 	uint64_t power_at;                 /* when the first rail went on, 0: off */
 } cam;
@@ -716,7 +718,7 @@ run(int value)
 		__atomic_store_n(&cam_stop, 0, __ATOMIC_RELEASE);
 	} else if (!lck_mtx_try_lock(&cam_lock)) {
 		return EBUSY;
-	} else if (cam.cut || step > cam.passed + 1 || !all_back()) {
+	} else if (cam.cut || step > cam.passed + 1 + (value == 13) || !all_back()) {
 		err = cam.cut || !all_back() ? EPERM : EAGAIN;
 		WUJI_LOG("wuji cam: =%d refused: %d (steps passed so far: %d)%s\n", value, err, cam.passed, cam.cut ? ": RESTART FIRST" : "");
 		lck_mtx_unlock(&cam_lock);
