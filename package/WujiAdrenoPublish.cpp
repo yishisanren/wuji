@@ -51,6 +51,15 @@ publish_log(const char *fmt, ...)
 /* Stages as UniXNU-sheng's: 1 kext load attempted, 2 parent metaclass found, 3 own class registered, 4 object created and
  * initialised, 5 published. */
 static volatile uint32_t wuji_metal_stage;
+/* macOS: Metal finds accelerators by IOServiceMatching("IOAccelerator"), IOGraphicsFamily's class of the same 136 bytes
+ * (drivers/AdrenoMetal/OriginalAcceleratorABI.h), as UniXNU-sheng's publishMetal has it. */
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+#define WUJI_ACCEL_FAMILY "IOGraphicsFamily"
+#define WUJI_ACCEL_BASE   "IOAccelerator"
+#else
+#define WUJI_ACCEL_FAMILY "IOGPUFamily"
+#define WUJI_ACCEL_BASE   "IOAcceleratorES"
+#endif
 static volatile int wuji_metal_status, wuji_metal_kext = -99;
 
 /* UniXNU-sheng package/GpuPowerProbe.cpp publishMetal (iOS branch), with the parent and the grant list noted above. */
@@ -62,12 +71,12 @@ publish_metal(void)
 		wuji_metal_status = kIOReturnUnsupported;
 		return;
 	}
-	wuji_metal_kext = OSKextLoadKextWithIdentifier("com.apple.iokit.IOGPUFamily");
+	wuji_metal_kext = OSKextLoadKextWithIdentifier("com.apple.iokit." WUJI_ACCEL_FAMILY);
 	if (wuji_metal_kext) {
 		wuji_metal_status = wuji_metal_kext;
 		return;
 	}
-	const OSSymbol *name = OSSymbol::withCString("IOAcceleratorES");
+	const OSSymbol *name = OSSymbol::withCString(WUJI_ACCEL_BASE);
 	const OSMetaClass *parent = name ? OSMetaClass::getMetaClassWithName(name) : nullptr;
 	OSSafeReleaseNULL(name);
 	if (!parent || parent->getClassSize() != 136) {
@@ -136,7 +145,7 @@ publish_thread(void *arg, wait_result_t result)
 		publish_log("[PUGPU-UC] AGXAccelerator not published: the GPU did not reach its user interface (level 14) in %u s", wait_s);
 	} else {
 		publish_metal();
-		publish_log("[PUGPU-UC] AGXAccelerator (24A446 IOAcceleratorES) stage %u status 0x%x IOGPUFamily 0x%x after %u ms",
+		publish_log("[PUGPU-UC] AGXAccelerator (" WUJI_ACCEL_BASE ") stage %u status 0x%x " WUJI_ACCEL_FAMILY " 0x%x after %u ms",
 		    wuji_metal_stage, (unsigned)wuji_metal_status, (unsigned)wuji_metal_kext, waited * 100u);
 	}
 	(void)thread_terminate(current_thread());
