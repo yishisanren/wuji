@@ -817,7 +817,11 @@ int step2() {
 }
 
 void touchThread(void *, wait_result_t) {
-    unsigned delay = 20; PE_parse_boot_argn("wuji-touch-delay", &delay, sizeof(delay));
+    unsigned delay = 20;
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+    delay = 1;   // Wi-Fi waits for this thread's stream mapping, and airportd looks for Wi-Fi 4 s after launchd starts
+#endif
+    PE_parse_boot_argn("wuji-touch-delay", &delay, sizeof(delay));
     IOSleep(delay * 1000);
     wuji_touch_stats[0] = 1;
     if (!mapWindow(gGcc, kGcc, 0x1f0000) || !mapWindow(gSe, kSe, 0x4000) || !mapWindow(gSmmu, kSmmu, 0x1000)) {fail(1); return;}

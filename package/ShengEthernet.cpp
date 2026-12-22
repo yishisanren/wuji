@@ -101,6 +101,7 @@ static_assert(sizeof(sheng_awdl_iouc_event_meta) == 0x30u, "IO80211 event pipe m
 static_assert(sizeof(sheng_awdl_iouc_ring_state) == 8u, "IO80211 event pipe ring state size");
 
 extern "C" void sheng_wifi_net_client_opened(void);   // WifiNet.cpp
+extern "C" uint32_t wuji_wifi_board_flags(void);         // WujiWifi.c: wuji-f
 class ShengWifiUserClient;
 static IOLock *gAwdlEventPipeLock = nullptr;
 static ShengWifiUserClient *gAwdlEventPipeClients = nullptr;
@@ -483,6 +484,11 @@ public:
     // Type 0 is the wireless framework's connection; the family's own types stay the family's.
     IOReturn newUserClient(task_t owningTask, void *securityID, UInt32 type, IOUserClient **handler) override {
         if (type != 0) return IOEthernetInterface::newUserClient(owningTask, securityID, type, handler);
+        // airportd looks for its hardware once, at launch, and never again on a Data volume that already has a network configuration
+        // (macos-boot-13: Wi-Fi "Off", no auto-join). While the module comes up (wuji-f 0x20002, about 2 s) its first connection waits;
+        // 10 s in all, so that a module that never comes up holds nobody for longer.
+        static unsigned waited;
+        while (!isAwdl && !gWifiKernelRequest && (wuji_wifi_board_flags() & 0x20002u) == 0x20002u && waited < 10000) { waited += 50; IOSleep(50); }
         if (!(isAwdl ? gAwdlKernelRequest : gWifiKernelRequest)) return kIOReturnNotReady;
         ShengWifiUserClient *client = OSTypeAlloc(ShengWifiUserClient);
         if (!client || !client->initWithTask(owningTask, securityID, type)) { OSSafeReleaseNULL(client); return kIOReturnNoMemory; }
