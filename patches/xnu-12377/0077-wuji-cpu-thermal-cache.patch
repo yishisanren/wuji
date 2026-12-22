@@ -5,12 +5,13 @@ wuji_cpu_thermal_now[] now holds what that look used: [0] the hottest core of cp
 GPU sensor (tenths of a degree, INT32_MIN without a reading) and [3] the number of looks, written last with release
 order. package/WujiThermalLevel.cpp (wuji-f 0x800000, the iPadOS thermal pressure level for thermalmonitord) reads only
 this cache, so the user client's thread never touches the tsens MMIO (pandora_cpu_tsens reads it directly, unlocked).
-A count that does not move means the readings are old (sheng ThermalLevel.h's stale rule). No other change.
+A count that does not move means the readings are old (sheng ThermalLevel.h's stale rule). wuji_cpu_thermal_at is the
+mach_absolute_time of the look, for a reader that sleeps longer than that (package/WujiGpu.c gpu_guard_top). No other change.
 
 diff --git a/bsd/dev/wuji_cpu.c b/bsd/dev/wuji_cpu.c
 --- a/bsd/dev/wuji_cpu.c
 +++ b/bsd/dev/wuji_cpu.c
-@@ -553,6 +553,13 @@
+@@ -553,6 +553,15 @@
  static int32_t cpu_t_test;                           /* tenths added to readings (pandora_thermal_test) */
  static uint32_t cpu_t_logged;
  static uint32_t cpu_t_changes;                       /* wuji B1: cap or core changes since the last governor line */
@@ -21,16 +22,19 @@ diff --git a/bsd/dev/wuji_cpu.c b/bsd/dev/wuji_cpu.c
 + */
 +extern volatile int32_t wuji_cpu_thermal_now[4];
 +volatile int32_t wuji_cpu_thermal_now[4] = { INT32_MIN, INT32_MIN, INT32_MIN, 0 };
++extern volatile uint64_t wuji_cpu_thermal_at;
++volatile uint64_t wuji_cpu_thermal_at;               /* mach_absolute_time of the last look, 0 before the first */
  
  /* The highest valid reading of sensors FIRST .. FIRST + COUNT - 1 of group G, or INT32_MIN. */
  static int32_t
-@@ -658,6 +665,10 @@
+@@ -658,6 +667,11 @@
  			changed = true;
  		}
  	}
 +	wuji_cpu_thermal_now[0] = hot[0];
 +	wuji_cpu_thermal_now[1] = hot[1];
 +	wuji_cpu_thermal_now[2] = g;
++	__atomic_store_n(&wuji_cpu_thermal_at, mach_absolute_time(), __ATOMIC_RELEASE);
 +	__atomic_store_n(&wuji_cpu_thermal_now[3], wuji_cpu_thermal_now[3] + 1, __ATOMIC_RELEASE);
  	/* wuji B1: at 95 C the caps move every 100 ms through the launch storm; a line at most every 10th look (about 1 s), and
  	 * at once when a core leaves or rejoins the scheduler; a change held back is shown once the second is up, so the last line

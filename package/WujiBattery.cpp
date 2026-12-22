@@ -57,6 +57,9 @@ extern "C" void wuji_soccp_probe(unsigned mode);  // WujiSoccp.cpp
 // enabled), [6] refresh cycles, [7] answers, [8] timeouts | errors << 16, [9] notifications, [10] USB type (raw), [11] full mAh, [12]
 // design mAh, [13] cycles, [14] messages dropped (ring full) | ignored << 16, [15] send refusals
 extern "C" {volatile int32_t native_battery_stats[16];}
+// mach_absolute_time of the last refresh cycle that read the capacity and the temperature; 0: none since the channel came up. The words
+// above keep their last values when the channel goes or the firmware stops answering.
+extern "C" {volatile uint64_t native_battery_at;}
 // The raw readings behind the values: [0] capacity property (hundredths of a percent), [1] gauge 1 remaining, [2] gauge 1 full, [3] gauge 2
 // remaining, [4] gauge 2 full, [5] temperature property, [6] current property (uA, discharge positive), [7] valid field bits, [8] the field
 // the last timeout skipped (-1 none)
@@ -169,11 +172,19 @@ class WujiBattery : public IOPMPowerSource {
         sheng_battmgr_init(&bm);
         bm.sdp_limit_ua = sdpLimit;
         bm.qti_ids = qtiIds;
+        __atomic_store_n(&native_battery_at, 0ull, __ATOMIC_RELEASE);
+    }
+    // At the end of a cycle, whose unanswered fields are not valid any more, and after the statistics words.
+    static void stamp(const ShengBatterySnapshot &s) {
+        if (s.temperature_valid && s.charge_known) __atomic_store_n(&native_battery_at, mach_absolute_time(), __ATOMIC_RELEASE);
     }
 
     static void dspState(void *context, int up) {
         WujiBattery *self = static_cast<WujiBattery *>(context);
-        if (!up) __atomic_store_n(&self->channelLost, 1u, __ATOMIC_RELEASE);
+        if (!up) {
+            __atomic_store_n(&self->channelLost, 1u, __ATOMIC_RELEASE);
+            __atomic_store_n(&native_battery_at, 0ull, __ATOMIC_RELEASE);   // at once; resetCodec again, after a cycle ending just now
+        }
         __atomic_store_n(&self->channelUp, up ? 1u : 0u, __ATOMIC_RELEASE);
         __atomic_store_n(&self->channelChanged, 1u, __ATOMIC_RELEASE);
         self->inbox->interruptOccurred(nullptr, nullptr, 0);
@@ -373,6 +384,7 @@ class WujiBattery : public IOPMPowerSource {
         native_battery_stats[5] = s.present | s.external << 1 | s.charging << 2 | s.fully_charged << 3 | bm.enabled << 4;
         native_battery_stats[10] = (bm.valid >> BmUsbType) & 1 ? bm.value[BmUsbType] : -1;
         native_battery_stats[11] = s.full_mah; native_battery_stats[12] = s.design_mah; native_battery_stats[13] = s.cycles;
+        stamp(s);
         recordRaw();
         logCycle();
         powerRow();
