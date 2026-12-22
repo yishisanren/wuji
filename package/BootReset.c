@@ -163,11 +163,13 @@ static uint64_t wdt_frequency(void) {
 static uint64_t guards[BR_GUARDS];
 // Arms one of the guards for so many seconds from now, 0 disarms it; the other guards stay as they are. Any context. The reset comes at most
 // 15 s after the guard has run out (the thread below looks every 10 s, then asks for an orderly one), 40 s if only the watchdog is left.
+// What it returns: BootResetCore.h.
 int boot_reset_guard(unsigned which, uint32_t seconds) {
-  if (which >= BR_GUARDS || seconds > 86400) return 22;   // EINVAL
-  if (seconds && !__atomic_load_n(&wdt_pinging, __ATOMIC_ACQUIRE)) return 6;   // ENXIO: nobody would act on it
-  __atomic_store_n(&guards[which], seconds ? watchdog_ticks() + seconds * wdt_frequency() : 0, __ATOMIC_RELEASE);
-  return 0;
+  if (which >= BR_GUARDS || seconds > 86400) return BR_GUARD_INVALID;
+  if (__atomic_load_n(&wdt_stopped, __ATOMIC_ACQUIRE)) return BR_GUARD_OVER;
+  if (seconds && !__atomic_load_n(&wdt_pinging, __ATOMIC_ACQUIRE)) return BR_GUARD_NOBODY;
+  const uint64_t now = watchdog_ticks();
+  return br_guard_set(guards, which, now, seconds ? now + seconds * wdt_frequency() : 0);
 }
 // Seconds left of that guard, 0 for none.
 uint32_t boot_reset_guard_left(unsigned which) {
@@ -180,14 +182,21 @@ static void wdt_thread(void *arg, wait_result_t wr) {
   thread_set_thread_name(current_thread(), "boot_watchdog");
   const uint64_t f = wdt_frequency(), start = watchdog_ticks();
   __atomic_store_n(&wdt_pinging, 1, __ATOMIC_RELEASE);
+  int out = 0;
   while (!__atomic_load_n(&wdt_stopped, __ATOMIC_ACQUIRE) &&
          (!wdt_deadline || (watchdog_ticks() - start) / f < wdt_deadline)) {
+    // The guards before the ping: one that has run out gets no further 30 s.
+    const unsigned ms = br_guard_sleep_ms(guards, watchdog_ticks(), f);
+    if (!ms) {
+      if ((out = br_guard_out(guards, watchdog_ticks()))) break;
+      continue;   // disarmed just now
+    }
     smc2(BR_WDT_PING, 0, 0, NULL);
     boot_reset_wdt_stats[3] = boot_reset_wdt_stats[3] + 1;
-    const unsigned ms = br_guard_sleep_ms(guards, watchdog_ticks(), f);
-    if (!ms) {boot_reset_watchdog_stop(); if (&wuji_autoreset_note_reboot) wuji_autoreset_note_reboot(); break;}
     IOSleep(ms);
   }
+  boot_reset_watchdog_stop();   // no ping from here on, whatever the reason: no guard is armed or disarmed any more
+  if (out && &wuji_autoreset_note_reboot) wuji_autoreset_note_reboot();
   __atomic_store_n(&wdt_pinging, 0, __ATOMIC_RELEASE);
 }
 // Platform sleep (ShengSleep.cpp, through ArmCpu's board tick every 10 s): the ping wdt_thread cannot send while the system sleeps, sent

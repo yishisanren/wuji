@@ -42,7 +42,36 @@ static bool bankPut(const ArmSmmu4KIo &io, UsbBank &b, unsigned i, uint32_t v, u
     return !((b.seen ^ v) & ~ignore);
 }
 
-// Reads only. The one stream match of sid, without a mask, and its bank, which nobody else translates with and which is not translating.
+// Reads only. The one stream match of sid, without a mask, and its bank, which no other entry leads to.
+static bool bankRoute(const ArmSmmu4KIo &io, uint32_t sid, UsbBankRoute &r) {
+    const uint32_t slots = bankRead(io, 0x20) & 255;
+    unsigned matches = 0;
+    r = {};
+    for (uint32_t i = 0; i < slots; i++) {
+        const uint32_t smr = bankRead(io, 0x800 + 4 * i);
+        if (!(smr >> 31) || ((smr ^ sid) & 0x7fff & ~(smr >> 16))) continue;
+        matches++;
+        r = {i, 0, smr, bankRead(io, 0xc00 + 4 * i)};
+        r.bank = r.s2cr & 255;
+    }
+    if (matches != 1 || (r.smr >> 16 & 0x7fff) || (r.s2cr >> 16 & 3)) return false;
+    for (uint32_t i = 0; i < slots; i++) {
+        const uint32_t s2cr = bankRead(io, 0xc00 + 4 * i);
+        if (i != r.slot && bankRead(io, 0x800 + 4 * i) >> 31 && !(s2cr >> 16 & 3) && (s2cr & 255) == r.bank) return false;
+    }
+    return true;
+}
+static bool sameRoute(const UsbBankRoute &a, const UsbBankRoute &b) {return a.slot == b.slot && a.bank == b.bank && a.smr == b.smr && a.s2cr == b.s2cr;}
+// The bank's registers against a list of them.
+static bool bankIs(const ArmSmmu4KIo &io, UsbBank &b, const uint32_t (&list)[11]) {
+    for (unsigned i = 0; i < 11; i++) {
+        b.at = bankAt(b, i); b.wanted = list[i];
+        if ((b.seen = bankRead(io, b.at)) != b.wanted) return false;
+    }
+    return true;
+}
+
+// Reads only. The route, and a bank that is not translating and has no fault waiting.
 static UsbBankResult bankPlan(const ArmSmmu4KIo &io, uint32_t sid, UsbBank &b) {
     b = {};
     const uint32_t cr0 = bankRead(io, 0), id0 = bankRead(io, 0x20), id1 = bankRead(io, 0x24), id2 = bankRead(io, 0x28);
@@ -51,37 +80,29 @@ static UsbBankResult bankPlan(const ArmSmmu4KIo &io, uint32_t sid, UsbBank &b) {
     // On, stage 1 there, AArch64 tables of 4 KiB, pages of 4 KiB, all of it inside the mapping.
     if ((cr0 & 1) || !(id0 >> 30 & 1) || !(id2 >> 12 & 1) || id1 >> 31 || !slots || slots > 128 || banks < 2 || banks > 128 ||
         b.pages > 128 || (b.pages + banks) * 4096u > io.register_bytes) return UsbBankClean;
-    unsigned matches = 0;
-    for (uint32_t i = 0; i < slots; i++) {
-        const uint32_t smr = bankRead(io, 0x800 + 4 * i);
-        if (!(smr >> 31) || ((smr ^ sid) & 0x7fff & ~(smr >> 16))) continue;
-        matches++;
-        b.route = {i, 0, smr, bankRead(io, 0xc00 + 4 * i)};
-    }
-    if (matches != 1 || (b.route.smr >> 16 & 0x7fff) || (b.route.s2cr >> 16 & 3)) return UsbBankClean;
-    b.route.bank = b.route.s2cr & 255;
-    if (b.route.bank >= banks || b.route.bank < s2banks) return UsbBankClean;
+    if (!bankRoute(io, sid, b.route) || b.route.bank >= banks || b.route.bank < s2banks) return UsbBankClean;
     b.cb = (b.pages + b.route.bank) * 4096;
-    uint64_t used[2] = {0, 0}, asids[4] = {1, 0, 0, 0};   // ASID 0 is what banks without one have
-    for (uint32_t i = 0; i < slots; i++) {
-        const uint32_t s2cr = bankRead(io, 0xc00 + 4 * i);
-        if (i == b.route.slot || !(bankRead(io, 0x800 + 4 * i) >> 31) || (s2cr >> 16 & 3)) continue;
-        if ((s2cr & 255) == b.route.bank) return UsbBankClean;
-        used[(s2cr & 127) / 64] |= 1ull << (s2cr & 63);
-    }
-    for (uint32_t n = s2banks; n < banks; n++) {
+    // An ASID of no bank that translates, whether a stream leads to it now or not (WujiDpu.c wuji_dpu_scanout_init). One that cannot be
+    // an 8-bit ASID was not understood, and might be ours.
+    uint64_t asids[4] = {1, 0, 0, 0};   // ASID 0 is what banks without one have
+    for (uint32_t n = 0; n < banks; n++) {
         const uint32_t cb = (b.pages + n) * 4096;
-        if (!(used[n / 64] >> n % 64 & 1) || !(bankRead(io, cb) & 1)) continue;
-        const uint32_t id = bankRead(io, cb + 0x24) >> 16 & 255;
+        if (n == b.route.bank || !(bankRead(io, cb) & 1)) continue;
+        b.at = cb + 0x24; b.seen = bankRead(io, b.at);
+        const uint32_t id = b.seen >> 16;
+        if (id > 255) return UsbBankClean;
         asids[id / 64] |= 1ull << id % 64;
     }
     while (b.asid < 256 && asids[b.asid / 64] >> b.asid % 64 & 1) b.asid++;
     for (unsigned i = 0; i < 11; i++) b.saved[i] = bankRead(io, bankAt(b, i));
-    // What the boot loader leaves: stage 1 with stage 2 bypassed, translation off.
-    return b.asid < 256 && !(b.saved[10] & 1) && (b.saved[1] >> 16 & 3) == 1 ? UsbBankOk : UsbBankClean;
+    b.at = b.cb + 0x58; b.oldFsr = b.seen = bankRead(io, b.at);
+    b.oldFar[0] = bankRead(io, b.cb + 0x60); b.oldFar[1] = bankRead(io, b.cb + 0x64);
+    // What the boot loader leaves: stage 1 with stage 2 bypassed, 64-bit, translation off. A fault that waits there is not ours to clear.
+    return b.asid < 256 && !(b.saved[10] & 1) && (b.saved[1] >> 16 & 3) == 1 && b.saved[0] == 1 && !(b.oldFsr & USB_BANK_FAULT) ? UsbBankOk : UsbBankClean;
 }
 
-// Everything back as bankPlan found it. Held unless translation is off, the TLB says that it is done and every register reads back.
+// Everything back as bankPlan found it. Held, and nothing further written, unless translation is off, the TLB says that it is done and
+// every register reads back.
 static UsbBankResult bankOff(const ArmSmmu4KIo &io, UsbBank &b) {
     ArmSmmu4KProgramResult sync;
     const uint32_t sctlr = bankRead(io, b.cb);
@@ -90,20 +111,23 @@ static UsbBankResult bankOff(const ArmSmmu4KIo &io, UsbBank &b) {
     if (ArmSmmu4KSyncContextTlb(&io, b.cb, b.asid, 0, 10000, &sync) != ArmSmmu4KSuccess) return UsbBankHeld;
     b.fsr = bankRead(io, b.cb + 0x58);
     b.far[0] = bankRead(io, b.cb + 0x60); b.far[1] = bankRead(io, b.cb + 0x64);
-    if (b.fsr) {io.write32(io.cookie, b.cb + 0x58, b.fsr); io.barrier(io.cookie);}
+    if (const uint32_t ours = b.fsr & USB_BANK_FAULT) {       // written ones clear; none was there before
+        b.at = b.cb + 0x58; b.wanted = 0;
+        io.write32(io.cookie, b.at, ours);
+        io.barrier(io.cookie);
+        if ((b.seen = bankRead(io, b.at)) & USB_BANK_FAULT) return UsbBankHeld;
+    }
     for (unsigned i = 0; i < 11; i++) if (!bankPut(io, b, i, b.saved[i], 0)) return UsbBankHeld;
     // And once more as a whole: a later write may have changed an earlier register; the stream's entries were never written.
-    for (unsigned i = 0; i < 11; i++) {
-        b.at = bankAt(b, i); b.wanted = b.saved[i];
-        if ((b.seen = bankRead(io, b.at)) != b.wanted) return UsbBankHeld;
-    }
+    if (!bankIs(io, b, b.saved)) return UsbBankHeld;
     b.at = 0x800 + 4 * b.route.slot; b.wanted = b.route.smr;
     if ((b.seen = bankRead(io, b.at)) != b.wanted) return UsbBankHeld;
     b.at = 0xc00 + 4 * b.route.slot; b.wanted = b.route.s2cr;
     return (b.seen = bankRead(io, b.at)) == b.wanted ? UsbBankOk : UsbBankHeld;
 }
 
-// After bankPlan. table: 64 descriptors of 1 GiB (WujiQcomDwc3.cpp). What goes wrong is taken back at once: Clean then, or Held.
+// After bankPlan. table: 64 descriptors of 1 GiB (WujiQcomDwc3.cpp). What does not read back is taken back at once: Clean then, or Held.
+// A TLB that does not say that it is done: Held at once.
 static UsbBankResult bankOn(const ArmSmmu4KIo &io, UsbBank &b, uint64_t table) {
     ArmSmmu4KProgramResult sync;
     const uint32_t want[11] = {
@@ -114,17 +138,14 @@ static UsbBankResult bankOn(const ArmSmmu4KIo &io, UsbBank &b, uint64_t table) {
         (uint32_t)table, (uint32_t)(table >> 32) | b.asid << 16, 0, 0,
         0xff, 0,                                                // MAIR: attribute 0 is Normal write-back
         1u | 1u << 1 | 1u << 2 | 1u << 5 | 1u << 12};           // SCTLR: M, TRE, AFE, CFRE, ASIDPNE
-    b.oldFsr = bankRead(io, b.cb + 0x58);
     bool ok = true;
     // TCR2.TBI and SCTLR.ASIDPNE may read otherwise than written: ArmSmmu4KValidateContextReadback.
-    for (unsigned i = 0; ok && i < 10; i++) ok = bankPut(io, b, i, want[i], i == 2 ? 0x60 : 0);
+    for (unsigned i = 0; ok && i < 10; i++) {ok = bankPut(io, b, i, want[i], i == 2 ? 0x60 : 0); b.on[i] = b.seen;}
     if (ok) {
         b.at = b.cb + 0x7f4;
-        ok = ArmSmmu4KSyncContextTlb(&io, b.cb, b.asid, 0, 10000, &sync) == ArmSmmu4KSuccess;
-    }
-    if (ok) {
-        if (b.oldFsr) {io.write32(io.cookie, b.cb + 0x58, b.oldFsr); io.barrier(io.cookie);}
+        if (ArmSmmu4KSyncContextTlb(&io, b.cb, b.asid, 0, 10000, &sync) != ArmSmmu4KSuccess) return UsbBankHeld;
         ok = bankPut(io, b, 10, want[10], 0x1000);
+        b.on[10] = b.seen;
     }
     if (ok) return UsbBankOk;
     const uint32_t at = b.at, seen = b.seen, wanted = b.wanted;
@@ -134,7 +155,7 @@ static UsbBankResult bankOn(const ArmSmmu4KIo &io, UsbBank &b, uint64_t table) {
     return UsbBankClean;
 }
 
-UsbBank gBank;
+UsbBank gBank, gFirst;              // gFirst: as the first plan that was Ok found it
 ArmSmmu4KIo gIo;
 bool gOn, gHeld;
 
@@ -147,11 +168,11 @@ uint64_t identityTable() {
     if (!memory || memory->prepare() != kIOReturnSuccess) return 0;
     uint64_t *table = static_cast<uint64_t *>(memory->getBytesNoCopy());
     bzero(table, 4096);
-    // T0SZ 28: 64 GiB, the walk starts at level 1. Blocks: AF, inner shareable, AP unprivileged read/write, attribute 0. Below 2 GiB
-    // there is no DRAM, and a stray access should fault.
+    // T0SZ 28: 64 GiB, the walk starts at level 1. Blocks: AF, inner shareable, AP unprivileged read/write, attribute 0, and not global:
+    // the invalidation at both ends goes by our ASID. Below 2 GiB there is no DRAM, and a stray access should fault.
     // Not unrolled, or clang keeps the 62 descriptors as __TEXT,__literal16 constants (496 bytes of the full __TEXT).
 #pragma clang loop unroll(disable) vectorize(disable)
-    for (uint64_t i = 2; i < 64; ++i) table[i] = i << 30 | 1ull << 10 | 3ull << 8 | 1ull << 6 | 1ull;
+    for (uint64_t i = 2; i < 64; ++i) table[i] = i << 30 | 1ull << 11 | 1ull << 10 | 3ull << 8 | 1ull << 6 | 1ull;
     for (uintptr_t at = reinterpret_cast<uintptr_t>(table); at < reinterpret_cast<uintptr_t>(table) + 4096; at += 64)
         __asm__ volatile("dc cvac, %0" :: "r"(at) : "memory");
     barrier();
@@ -172,9 +193,10 @@ UsbBankResult wuji_usb_bank_on(volatile uint32_t *smmu, const UsbBankRoute *expe
     if (!lock.ready()) return UsbBankClean;
     gIo = {const_cast<uint32_t *>(smmu), kSmmuBytes, ioRead32, nullptr, ioWrite32, nullptr, ioBarrier};
     UsbBankResult r = bankPlan(gIo, kSid, gBank);
-    if (r == UsbBankOk && expected && (gBank.route.slot != expected->slot || gBank.route.bank != expected->bank ||
-                                       gBank.route.smr != expected->smr || gBank.route.s2cr != expected->s2cr)) r = UsbBankClean;
-    if (r != UsbBankOk || dry) return r;
+    if (r != UsbBankOk || (expected && !sameRoute(gBank.route, *expected))) return UsbBankClean;
+    if (!gFirst.pages) gFirst = gBank;
+    if (!sameRoute(gBank.route, gFirst.route) || !bankIs(gIo, gBank, gFirst.saved)) return UsbBankClean;
+    if (dry) return UsbBankOk;
     if (!idle()) return UsbBankClean;
     r = bankOn(gIo, gBank, table);
     gOn = r == UsbBankOk;
@@ -185,7 +207,9 @@ UsbBankResult wuji_usb_bank_on(volatile uint32_t *smmu, const UsbBankRoute *expe
 UsbBankResult wuji_usb_bank_off(bool (*idle)(void)) {
     if (gHeld || !gOn) return gHeld ? UsbBankHeld : UsbBankClean;
     AppsSmmuLock lock;
-    const UsbBankResult r = lock.ready() && idle() ? bankOff(gIo, gBank) : UsbBankHeld;
+    UsbBankRoute now;
+    const UsbBankResult r = lock.ready() && idle() && bankRoute(gIo, kSid, now) && sameRoute(now, gBank.route) && bankIs(gIo, gBank, gBank.on) ?
+                            bankOff(gIo, gBank) : UsbBankHeld;
     gOn = false;
     gHeld = r != UsbBankOk;
     return r;
