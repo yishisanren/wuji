@@ -176,14 +176,13 @@ _Static_assert(4 * MP_MAX_VMS <= MP_ARG_MEM && MP_ARG_MEM + 16 <= MP_ARG_TO && M
 #define MP_OFF_MS        (mp_serving ? MP_LAST_MS + 4000u : 15000u)
 #define MP_SCM_MS        10000u          /* one SCM call with its waits; on the way back from a start no longer than MP_OFF_MS leaves */
 #define MP_AFTER_OPEN_MS 1000u           /* once rmtfs has been asked and answered */
-/* =4 to =6; all but the last three from the modem's start */
+/* =4 to =6; all but the last four from the modem's start */
 #define MP_IPA_MS        10000u          /* the IPA is all set up by then, or this ends */
-#define MP_ASK_MS        12000u          /* and the modem has asked for its clock */
 #define MP_LINE_MS       150u            /* a "next:" line of the IPA's gets so long to the disk when the log's writer does not say */
 #define MP_IPA_SCM_MS    1000u           /* a call for the IPA's firmware: the modem waits meanwhile */
 #define MP_LOOK_MS       100u
 #define MP_ALIVE_MS      2000u
-#define MP_SERVICE_MS    15000u          /* from our answer, or from when the modem's IPA service went: it is there */
+#define MP_SERVICE_MS    15000u          /* from the IPA set up, our answer, or when the modem's IPA service went: it is there */
 #define MP_ITEM_MS       5000u           /* from the same: its SMEM item too, or INIT_DRIVER goes without */
 #define MP_INIT_MS       10000u          /* from INIT_DRIVER to its answer; from the modem's "driver up" to its microcontroller's */
 #define MP_CHANNELS_MS   1000u           /* the modem's GSI channels stopped, once it is off */
@@ -276,8 +275,8 @@ struct mp_run {
 	struct {
 		int entry;                      /* our SMP2P entry "ipa" */
 		uint32_t theirs;                /* the modem's, last seen */
-		bool asked, ready, answered, sent, accepted, registered, complete, up, late;
-		uint32_t stepped, looked, alive, answered_at, waits_from, sent_at, up_at;
+		bool entered, asked, ready, loose, answered, sent, accepted, registered, complete, up, late;
+		uint32_t stepped, looked, alive, waits_from, sent_at, up_at;
 		uint32_t item, item_size;       /* SMEM item 497, once it is there */
 		uint16_t number;                /* INIT_DRIVER's transaction: another one each time */
 		uint32_t node, port;            /* the modem's IPA service; port 0: none */
@@ -1351,35 +1350,41 @@ ipa_service_moved(struct mp_run *m, uint32_t type, const uint32_t w[4])
 	}
 }
 
-/* =5, =6, once the IPA is set up: plan C1 to C7. Each step once; 0, or why the modem is to be stopped. */
+/* Our answer or INIT_DRIVER, whichever is first, lets the modem loose on the IPA: is it still as it was set up? */
+static int
+ipa_loosen(struct mp_run *m)
+{
+	const int err = m->ipa.loose ? 0 : wuji_ipa_watch();
+
+	if (!err) {
+		wuji_ipa_let_go();
+		m->ipa.loose = true;
+	}
+	return err;
+}
+
+/* =5, =6, once the IPA is set up: plan C1 to C7, except that nothing waits for C1. In experiment 4 the modem did not ask for the clock
+ * in 12 s, and ios-hyper sends INIT_DRIVER as soon as the modem's service is there; the question is answered when it comes, if it does.
+ * Each step once; 0, or why the modem is to be stopped. */
 static int
 ipa_handshake(struct mp_run *m)
 {
 	const uint32_t now = ms_since(m->started);
+	int err;
 
-	if (!m->ipa.answered) {
-		if (!(m->ipa.theirs & 1)) {
-			if (now < MP_ASK_MS) {
-				return 0;
-			}
-			TELL("THE MODEM NEVER ASKED FOR THE IPA'S CLOCK in %u ms: not answered", now);
-			return ETIMEDOUT;
-		}
-		if (m->q_count) {
-			return 0;               /* our service has to be announced first */
-		}
-		/* The one place where the modem is let loose on the IPA. */
+	if (!m->ipa.loose && m->q_count) {
+		return 0;                       /* our service has to be announced first */
+	}
+	if ((m->ipa.theirs & 1) && !m->ipa.answered) {
 		NEXT("the modem's question answered with 3: the IPA's clock is on");
-		const int err = wuji_ipa_watch();
-		if (err) {
+		if ((err = ipa_loosen(m))) {
 			return err;
 		}
-		wuji_ipa_let_go();
 		m->ipa.answered = true;
-		m->ipa.answered_at = m->ipa.waits_from = ms_since(m->started);
+		m->ipa.waits_from = ms_since(m->started);
 		(void)qcom_smp2p_update(&m->p2p, m->ipa.entry, 3, 3);
 		ring(QCOM_IPCC_SIGNAL_SMP2P);
-		TELL("answered 3 after %u ms", m->ipa.answered_at);
+		TELL("answered 3 after %u ms", m->ipa.waits_from);
 		return 0;
 	}
 	if (!m->ipa.sent_at) {
@@ -1391,6 +1396,9 @@ ipa_handshake(struct mp_run *m)
 			uint8_t init[IPA_INIT_BYTES];
 			const uint32_t n = ipa_init_driver(init, ++m->ipa.number, wuji_ipa_offset(), m->ipa.item);
 			NEXT("INIT_DRIVER to the modem's IPA service");
+			if ((err = ipa_loosen(m))) {
+				return err;
+			}
 			TELL("INIT_DRIVER %u of %u bytes, SMEM item %u %s", m->ipa.number, n, IPA_SMEM_ITEM, m->ipa.item ? kThere : kMissing);
 			m->ipa.sent = true;
 			m->ipa.sent_at = ms_since(m->started);
@@ -1466,6 +1474,10 @@ ipa_turn(struct mp_run *m)
 	if (m->p2p.in) {
 		const int index = qcom_smp2p_find_in(&m->p2p, kIpa);
 		const uint32_t theirs = index < 0 ? 0 : qcom_smp2p_in_value(&m->p2p, index);
+		if (index >= 0 && !m->ipa.entered) {
+			m->ipa.entered = true;
+			TELL("modem ipa entry there after %u ms", now);
+		}
 		if (theirs != m->ipa.theirs) {
 			m->ipa.theirs = theirs;
 			m->ipa.asked |= theirs & 1;
@@ -1503,6 +1515,7 @@ ipa_turn(struct mp_run *m)
 		return 0;
 	}
 	m->ipa.ready = true;
+	m->ipa.waits_from = ms_since(m->started);
 	m->ipa.loaded = wuji_ipa_loaded();      /* from before: only a change is news */
 	TELL("the IPA is set up after %u ms, uc loaded %u so far", ms_since(m->started), m->ipa.loaded);
 	/* Announced before the modem's question is answered: it looks for us right after. */
@@ -1728,7 +1741,7 @@ watch(struct mp_run *m)
 		crash_reason();
 	}
 	if (m->value > 3) {
-		told = m->ipa.ready && (m->value == 4 ? m->ipa.asked : m->ipa.complete);
+		told = m->value == 4 || m->ipa.complete;        /* without the IPA it has ended before */
 	}
 	return (m->value >= 3 ? told : m->sent) ? 0 : ETIMEDOUT;
 }
@@ -1778,13 +1791,13 @@ modem_stop(struct mp_run *m)
 	return err;
 }
 
-/* =5, =6, the modem and its DTB image off: what it had running in the GSI. Not when it was not told of the clock, and not when it went
+/* =5, =6, the modem and its DTB image off: what it had running in the GSI. Not when it was never let loose on the IPA, and not when it went
  * without an answer: then nobody knows what the IPA is at, and it is left alone. */
 static int
 channels_stop(struct mp_run *m)
 {
-	if (!m->ipa.answered || !m->acknowledged) {
-		if (m->ipa.answered) {
+	if (!m->ipa.loose || !m->acknowledged) {
+		if (m->ipa.loose) {
 			TELL("the IPA is left alone: the modem ended without an answer to the stop");
 		}
 		return 0;
