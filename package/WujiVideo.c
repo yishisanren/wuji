@@ -1069,6 +1069,14 @@ static struct sysctl_oid paravirt_oid = {
 };
 #endif
 
+/* For the whole machine's sleep (WujiSleep.cpp): starting, stopping, or a program's session. */
+bool wuji_video_busy(void);
+bool
+wuji_video_busy(void)
+{
+	return __atomic_load_n(&vi.busy, __ATOMIC_ACQUIRE);
+}
+
 /* LegacyDisplayProbe.cpp, once. */
 void
 wuji_video_init(void)

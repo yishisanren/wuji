@@ -1,0 +1,199 @@
+wuji: one timed system sleep passes sleep-disabled, by a permit that carries its number
+
+The board's kern.wuji_sleep submits it. Every other source, low battery and heat included, is refused while the board has timed sleep;
+a cancel, a veto and the drop itself end the permit. The board may still decline right before the cores stop, and its timer wake is a
+full wake.
+
+diff --git a/iokit/IOKit/pwr_mgt/RootDomain.h b/iokit/IOKit/pwr_mgt/RootDomain.h
+index cd58273..c864c24 100644
+--- a/iokit/IOKit/pwr_mgt/RootDomain.h
++++ b/iokit/IOKit/pwr_mgt/RootDomain.h
+@@ -924,6 +924,11 @@ private:
+ 
+ // IOPMrootDomain internal sleep call
+ 	IOReturn    privateSleepSystem( uint32_t sleepReason );
++#if defined(__arm64__)
++public:
++	IOReturn    wujiSleepSystem( uint32_t reason );  // wuji: IOPMrootDomain.cpp, wuji_sleep_submit
++private:
++#endif
+ 	void        reportUserInput( void );
+ 	void        updateUserActivity( void );
+ 	void        setDisableClamShellSleep( bool );
+diff --git a/iokit/Kernel/IOPMrootDomain.cpp b/iokit/Kernel/IOPMrootDomain.cpp
+index 4b42199..bd5f3b6 100644
+--- a/iokit/Kernel/IOPMrootDomain.cpp
++++ b/iokit/Kernel/IOPMrootDomain.cpp
+@@ -565,6 +565,22 @@ static uint32_t         gDarkWakeFlags = kDarkWakeFlagPromotionEarly;
+ 
+ static uint32_t         gNoIdleFlag = 0;
+ static uint32_t         gSleepDisabledFlag = 0;
++#if defined(__arm64__)
++/*
++ * wuji: one timed system sleep, asked for by the board driver (kern.wuji_sleep, boot-arg wuji-sleep=1). sleep-disabled stays in
++ * force; a request passes it only with the sleep reason this round's permit holds. The reason carries the round's number, travels in
++ * the power request's tag from the event queue to the last check before the drop, and no other source can have it.
++ */
++#define WUJI_SLEEP_REASON       0x8000u
++extern "C" {
++uint32_t wuji_sleep_permit;     /* 0, or WUJI_SLEEP_REASON | round */
++/* Board driver's side; called on the PM work loop. Answers: ENTER: 0 = do not stop the cores; WOKE: nonzero = full wake. */
++enum { kWujiPMCancelled = 1, kWujiPMEnter = 2, kWujiPMWoke = 3 };
++int (*wuji_sleep_pm_hook)(int event, uint32_t round);
++IOReturn wuji_sleep_submit(uint32_t round);
++void wuji_sleep_revoke(uint32_t round);
++}
++#endif
+ static uint32_t         gSwdPanic = 1;
+ static uint32_t         gSwdSleepTimeout = 0;
+ static uint32_t         gSwdWakeTimeout = 0;
+@@ -3026,7 +3042,7 @@ IOPMrootDomain::privateSleepSystem( uint32_t sleepReason )
+ {
+ 	/* Called from both gated and non-gated context */
+ 
+-	if (!checkSystemSleepEnabled() || !pmPowerStateQueue) {
++	if (!checkSystemSleepAllowed(0, sleepReason) || !pmPowerStateQueue) {
+ 		return kIOReturnNotPermitted;
+ 	}
+ 
+@@ -3038,6 +3054,48 @@ IOPMrootDomain::privateSleepSystem( uint32_t sleepReason )
+ 	return kIOReturnSuccess;
+ }
+ 
++#if defined(__arm64__)
++/* wuji: one round's permit and its request; success only means queued. ROUND is 1 to 0x7fff. */
++extern "C" IOReturn
++wuji_sleep_submit(uint32_t round)
++{
++	const uint32_t reason = WUJI_SLEEP_REASON | round;
++
++	if (!gRootDomain || !round || round > 0x7fff) {
++		return kIOReturnNotReady;
++	}
++	if (!os_atomic_cmpxchg(&wuji_sleep_permit, 0, reason, acq_rel)) {
++		return kIOReturnBusy;
++	}
++	const IOReturn ret = gRootDomain->wujiSleepSystem(reason);
++	if (ret != kIOReturnSuccess) {
++		os_atomic_cmpxchg(&wuji_sleep_permit, reason, 0, acq_rel);
++	}
++	return ret;
++}
++
++/* Takes the permit back (cancelled, vetoed, timed out) and asks for a full wake, in case the display is already down. */
++extern "C" void
++wuji_sleep_revoke(uint32_t round)
++{
++	if (gRootDomain && os_atomic_cmpxchg(&wuji_sleep_permit, WUJI_SLEEP_REASON | round, 0, acq_rel)) {
++		gRootDomain->wujiSleepSystem(0);
++	}
++}
++
++IOReturn
++IOPMrootDomain::wujiSleepSystem( uint32_t reason )
++{
++	if (reason) {
++		return privateSleepSystem(reason);
++	}
++	if (pmPowerStateQueue) {
++		pmPowerStateQueue->submitPowerEvent(kPowerEventPolicyStimulus, (void *) kStimulusDarkWakeActivityTickle, true);
++	}
++	return kIOReturnSuccess;
++}
++#endif
++
+ //******************************************************************************
+ // powerChangeDone
+ //
+@@ -3214,7 +3272,17 @@ IOPMrootDomain::powerChangeDone( unsigned long previousPowerState )
+ 		}
+ #endif
+ 
++#if defined(__arm64__)
++		// wuji: the permit ends here. A round the board has given up skips the cores and takes the wake path below as it is.
++		{
++			const uint32_t permit = os_atomic_xchg(&wuji_sleep_permit, 0, acq_rel);
++			if (wuji_sleep_pm_hook == NULL || wuji_sleep_pm_hook(kWujiPMEnter, permit & 0x7fff)) {
++				getPlatform()->sleepKernel();
++			}
++		}
++#else
+ 		getPlatform()->sleepKernel();
++#endif
+ 
+ 		// The CPU(s) are off at this point,
+ 		// Code will resume execution here upon wake.
+@@ -3393,6 +3461,14 @@ IOPMrootDomain::powerChangeDone( unsigned long previousPowerState )
+ 		timeSinceReset = ml_get_time_since_reset();
+ 		kdebugTrace(kPMLogSystemWake, 0, (uintptr_t)(timeSinceReset >> 32), (uintptr_t) timeSinceReset);
+ 
++#if defined(__arm64__)
++		// wuji: the round's own timer woke it, not an RTC alarm the root domain knows about.
++		if (wuji_sleep_pm_hook != NULL && wuji_sleep_pm_hook(kWujiPMWoke, 0)) {
++			isRTCAlarmWake = true;
++			fullWakeReason = kFullWakeReasonLocalUser;
++			requestUserActive(this, "wuji timed wake");
++		} else
++#endif
+ 		if ((gDarkWakeFlags & kDarkWakeFlagPromotionMask) == kDarkWakeFlagPromotionEarly) {
+ 			wranglerTickled = true;
+ 			fullWakeReason = kFullWakeReasonLocalUser;
+@@ -6735,6 +6811,11 @@ IOPMrootDomain::handleOurPowerChangeStart(
+ 
+ 		// Record sleep cause in IORegistry
+ 		uint32_t reasonIndex = sleepReason - kIOPMSleepReasonClamshell;
++#if defined(__arm64__)
++		if (sleepReason >= WUJI_SLEEP_REASON) {
++			reasonIndex = kIOPMSleepReasonSoftware - kIOPMSleepReasonClamshell;
++		}
++#endif
+ 		if (reasonIndex < sizeof(IOPMSleepReasons) / sizeof(IOPMSleepReasons[0])) {
+ 			DLOG("sleep reason %s\n", IOPMSleepReasons[reasonIndex]);
+ #if DEVELOPMENT || DEBUG
+@@ -6839,6 +6920,18 @@ IOPMrootDomain::handleOurPowerChangeDone(
+ 		if (changeFlags & kIOPMNotDone) {
+ 			// Power down was cancelled or vetoed.
+ 			_pendingCapability = _currentCapability;
++#if defined(__arm64__)
++			{
++				// wuji: also when low battery or heat has taken over the reason on the way.
++				const uint32_t permit = os_atomic_load(&wuji_sleep_permit, acquire);
++				if (permit && (lastSleepReason == permit || kSystemTransitionSleep == _systemTransitionType)) {
++					wuji_sleep_revoke(permit & 0x7fff);
++					if (wuji_sleep_pm_hook != NULL) {
++						wuji_sleep_pm_hook(kWujiPMCancelled, permit & 0x7fff);
++					}
++				}
++			}
++#endif
+ 			lastSleepReason = 0;
+ 
+ 			// When sleep is cancelled or reverted, don't report
+@@ -7809,6 +7902,15 @@ IOPMrootDomain::checkSystemSleepAllowed( IOOptionBits options,
+ 	// Conditions that prevent idle and demand system sleep.
+ 
+ 	do {
++#if defined(__arm64__)
++		// wuji: while the board has timed sleep, its rounds are the only sleeps, low battery and a missing sleep-disabled included.
++		if (sleepReason >= WUJI_SLEEP_REASON || wuji_sleep_pm_hook != NULL) {
++			if (sleepReason < WUJI_SLEEP_REASON || sleepReason != os_atomic_load(&wuji_sleep_permit, acquire)) {
++				err = kPMConfigPreventSystemSleep;
++				break;
++			}
++		} else
++#endif
+ 		if (gSleepDisabledFlag) {
+ 			err = kPMConfigPreventSystemSleep;
+ 			break;
+@@ -9231,6 +9333,11 @@ IOPMrootDomain::evaluatePolicy( int stimulus, uint32_t arg )
+ 
+ 	case kStimulusDemandSystemSleep:
+ 		DLOG("evaluatePolicy( %d, 0x%x )\n", stimulus, arg);
++#if defined(__arm64__)
++		if (arg >= WUJI_SLEEP_REASON && !checkSystemSleepAllowed(0, arg)) {
++			break;  // wuji: revoked while queued
++		}
++#endif
+ 		displayIdleForDemandSleep = true;
+ 		if (wrangler && wranglerIdleSettings) {
+ 			// Request wrangler idle only when demand sleep is triggered

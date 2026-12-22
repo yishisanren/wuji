@@ -242,6 +242,7 @@ struct State {
 };
 State *g;
 volatile uint32_t gPending;
+volatile uint32_t gAsleep;   // the machine goes to sleep: requests are kept, none is served
 
 bool mapWindow(Window &w, uint64_t base, uint64_t size) {
     IODeviceMemory *memory = IODeviceMemory::withRange(base, size);
@@ -424,10 +425,11 @@ void service() {serviceSmp2p(); serviceGlink();}
 void serviceSns() {
     if (g->sns && !g->sending) wuji_sns_service(&g->glink, (g->slave & kFatal) || g->glink.broken);
 }
+uint32_t wanted() {return __atomic_load_n(&gAsleep, __ATOMIC_ACQUIRE) ? 0u : __atomic_load_n(&g->want, __ATOMIC_ACQUIRE);}
 // The microphone's next step, in the same places; no command of its own while the speaker starts, stops or waits for one.
 void serviceMic() {
     if (g->mic && g->serving && !g->sending)
-        wuji_mic_turn((__atomic_load_n(&g->want, __ATOMIC_ACQUIRE) & ShengAudioInputRunning) != 0, __atomic_load_n(&g->micGen, __ATOMIC_ACQUIRE),
+        wuji_mic_turn((wanted() & ShengAudioInputRunning) != 0, __atomic_load_n(&g->micGen, __ATOMIC_ACQUIRE),
                       g->warm || g->commanding, (g->slave & kFatal) || g->glink.broken);
 }
 uint32_t idleMs() {
@@ -1214,14 +1216,14 @@ bool startOutput() {
 void serve() {
     if (g->sns) wuji_sns_serving();
     for (;;) {
-        const uint32_t want = __atomic_load_n(&g->want, __ATOMIC_ACQUIRE);
+        const uint32_t want = wanted();
         if (want & ShengAudioOutputRunning) {
             g->stopAsked = 0;
             const uint32_t gen = __atomic_load_n(&g->startGen, __ATOMIC_ACQUIRE);
             if (!g->running && gen != g->failedGen && !startOutput()) g->failedGen = gen;
         } else if (g->running && !g->stopAsked) {
             g->stopAsked = nowMs();
-        } else if (g->running && nowMs() - g->stopAsked >= kKeepMs) {
+        } else if (g->running && (nowMs() - g->stopAsked >= kKeepMs || __atomic_load_n(&gAsleep, __ATOMIC_ACQUIRE))) {
             g->stopAsked = 0;
             stopOutput();
         }
@@ -1550,4 +1552,25 @@ extern "C" void wuji_audio_quiesce(void) {
         }
     }
     __atomic_store_n(&s->quiescing, 0u, __ATOMIC_RELEASE);
+}
+
+// ---- the whole machine's sleep (WujiSleep.cpp) ----
+// Whether a program plays or records now.
+extern "C" bool wuji_audio_busy(void) {
+    return g && (__atomic_load_n(&g->want, __ATOMIC_ACQUIRE) & (ShengAudioOutputRunning | ShengAudioInputRunning));
+}
+// The amplifiers off and the graphs stopped at once instead of 5 s after the last sound. 0 or ETIMEDOUT.
+extern "C" int wuji_audio_sleep(uint32_t limit) {
+    if (!g || !g->serving) return 0;
+    __atomic_store_n(&gAsleep, 1u, __ATOMIC_RELEASE);
+    for (uint32_t ms = 0;; ms += 20) {
+        wuji_audio_wake();
+        IOSleep(20);
+        if (!__atomic_load_n(&g->running, __ATOMIC_ACQUIRE) && (!g->mic || wuji_mic_idle())) return 0;
+        if (ms >= limit) return ETIMEDOUT;
+    }
+}
+extern "C" void wuji_audio_resume(void) {
+    __atomic_store_n(&gAsleep, 0u, __ATOMIC_RELEASE);
+    if (g) wuji_audio_wake();
 }

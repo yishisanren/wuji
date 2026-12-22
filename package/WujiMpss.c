@@ -3191,3 +3191,14 @@ wuji_mpss_init(void)
 		    "7 dials and pings, 8 stays connected, 0 ends that\n");
 	}
 }
+
+/* For the whole machine's sleep (WujiSleep.cpp): the modem runs, or could not be stopped. */
+bool wuji_mpss_busy(void);
+bool
+wuji_mpss_busy(void)
+{
+	lck_mtx_lock(&mp_lock);
+	const bool busy = mp_gate.busy || mp_gate.locked;
+	lck_mtx_unlock(&mp_lock);
+	return busy;
+}

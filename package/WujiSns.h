@@ -30,6 +30,12 @@ int wuji_sns_step(int *step);
  * (WUJI_AXES_* + 16). Taken by the sensor thread. 0, EINVAL, ENOTSUP (off), EAGAIN (no ADSP yet), ENXIO (stopped for this boot). */
 int wuji_sns_command(int command);
 
+/* ---- the whole machine's sleep (WujiSleep.cpp) ---- */
+/* The streams off, then no sample for 300 ms. 0 (also with the sensors off or dead: nothing streams), ETIMEDOUT. */
+int wuji_sns_sleep(uint32_t limit_ms);
+/* The sensors are looked up anew. */
+void wuji_sns_wake(void);
+
 #ifdef __cplusplus
 }
 #endif

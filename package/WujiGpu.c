@@ -345,6 +345,7 @@ sweet_gic_counts(uint64_t *fired, uint64_t *unregistered, uint64_t *hard_disable
 
 static int gpu_chan;
 static bool gpu_ready;
+static bool gpu_slept;              /* the machine slept: the next DCVS window is none */
 
 static void
 gpu_sleep(unsigned ms)
@@ -5199,7 +5200,7 @@ gpu_dcvs_thread(void *arg, wait_result_t result)
 		const uint64_t busy_ns = MIN(ns, (busy - last_busy) * 625 / 12);   /* 52.083 ns per XO tick */
 		last_busy = busy;
 		last_t = t;
-		if (!ns) {
+		if (!ns || __atomic_exchange_n(&gpu_slept, false, __ATOMIC_RELAXED)) {
 			continue;
 		}
 		win_busy += busy_ns;
@@ -5805,4 +5806,22 @@ void
 pudding_gpu_init(void)
 {
 	pandora_gpu_init();
+}
+
+/* ---- the whole machine's sleep (WujiSleep.cpp) ---- */
+/* Everything submitted is done. Nothing holds submissions back: the last look comes when every program is suspended. */
+bool wuji_gpu_quiet(void);
+bool
+wuji_gpu_quiet(void)
+{
+	return !gpu_ready || (int32_t)(gpu_seqno - gpu_retired()) <= 0;
+}
+
+/* After the wake. false: the GPU, its GMU or its SMMU reports a fault. */
+bool wuji_gpu_woke(void);
+bool
+wuji_gpu_woke(void)
+{
+	__atomic_store_n(&gpu_slept, true, __ATOMIC_RELAXED);
+	return !gpu_ready || !gpu_fault_seen();
 }

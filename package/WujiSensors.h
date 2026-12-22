@@ -28,6 +28,9 @@ void wuji_sensors_receive(const uint8_t *data, uint32_t length);
 void wuji_sensors_lookup(void);
 /* Whether the accelerometer has been told to stream. */
 int wuji_sensors_streaming(void);
+/* Tells the DSP to stop every stream (the owner's thread, before the machine sleeps); wuji_sensors_detach and the next attach start them
+ * again. 0: queued, or nothing streams. */
+int wuji_sensors_quiet(void);
 /* The display rotation the tablet is held for: 0/90/180/270, -1 unknown (off, no samples, flat since the start). */
 int32_t wuji_sensors_degrees(void);
 /* The sensor -> display frame (WUJI_AXES_*), and the orientation decided anew. */

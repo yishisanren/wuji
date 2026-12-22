@@ -241,6 +241,30 @@ static int wuji_usbhost SYSCTL_HANDLER_ARGS {
 SNS_TEXT(d_usbhost, "USB host mode steps: stop N, bank N, lane, load, 0 ends one; read the last round");
 SYSCTL_PROC(_kern, OID_AUTO, wuji_usbhost, CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, wuji_usbhost, "A", d_usbhost);
 
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+// kern.wuji_sleep (WujiSleep.cpp), only with wuji-sleep=1: "N" puts the whole machine to sleep for N seconds, "ok ROUND" from the computer
+// takes back the reset that is armed meanwhile. Read: the last round, a line for each part of it.
+#include "WujiSleep.h"
+static int wuji_sleep SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+  if (req->newptr) {
+    char word[16] = {0};
+    if (req->newlen >= sizeof word) return EINVAL;
+    const int error = SYSCTL_IN(req, word, req->newlen);
+    return error ? error : wuji_sleep_command(word);
+  }
+  char *text = IOMallocData(WUJI_SLEEP_TEXT);
+  if (!text) return ENOMEM;
+  size_t length = 0;
+  int error = wuji_sleep_text(text, WUJI_SLEEP_TEXT, &length);
+  if (!error) error = SYSCTL_OUT(req, text, length + 1);
+  IOFreeData(text, WUJI_SLEEP_TEXT);
+  return error;
+}
+SNS_TEXT(d_sleep, "Timed sleep: write seconds, or ok ROUND; read the last round");
+SYSCTL_PROC(_kern, OID_AUTO, wuji_sleep, CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, wuji_sleep, "A", d_sleep);
+#endif
+
 extern void native_wifi_logf(int, const char *, ...) __attribute__((weak_import));
 /* Opt-in capture of the cache loader's own error log. Runs on the log writer,
  * reads one fixed file and stops after two minutes; ordinary boots do no I/O. */
