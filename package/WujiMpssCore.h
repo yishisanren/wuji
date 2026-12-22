@@ -131,7 +131,7 @@ mpss_run(const uint8_t *plan, unsigned count, mpss_step_fn up, mpss_step_fn down
 	return err;
 }
 
-/* ---- who may start what: 1 = the checks, 2 = the modem, once a boot and only after 1 has passed ---- */
+/* ---- who may start what: 1 = the checks, 2 and 3 = the modem, one of them once a boot and only after 1 has passed ---- */
 struct mpss_gate {
 	bool busy, passed, started, locked;
 };
@@ -139,7 +139,7 @@ struct mpss_gate {
 static inline int
 mpss_gate_enter(struct mpss_gate *g, int value)
 {
-	if (value != 1 && value != 2) {
+	if (value < 1 || value > 3) {
 		return EINVAL;
 	}
 	if (g->busy) {
@@ -151,12 +151,12 @@ mpss_gate_enter(struct mpss_gate *g, int value)
 	if (g->started) {
 		return EALREADY;
 	}
-	if (value == 2 && !g->passed) {
+	if (value != 1 && !g->passed) {
 		return EAGAIN;
 	}
 	g->busy = true;
 	g->passed = false;
-	g->started = value == 2;
+	g->started = value != 1;
 	return 0;
 }
 
@@ -168,9 +168,9 @@ mpss_gate_leave(struct mpss_gate *g, int value, int err, int undo)
 	g->busy = false;
 }
 
-/* ---- rmtfs: every request is told "no" ---- */
-/* The names worth printing; anything else the modem asks for is only counted. */
-static inline const char *
+/* ---- rmtfs ---- */
+/* The index of a name worth printing, or -1: anything else the modem asks for is only counted. */
+static inline int
 mpss_known_path(const uint8_t *path, uint32_t size, const char *const *known, unsigned count)
 {
 	while (path && size && !path[size - 1]) {
@@ -178,10 +178,10 @@ mpss_known_path(const uint8_t *path, uint32_t size, const char *const *known, un
 	}
 	for (unsigned i = 0; path && i < count; i++) {
 		if (strlen(known[i]) == size && !memcmp(known[i], path, size)) {
-			return known[i];
+			return (int)i;
 		}
 	}
-	return NULL;
+	return -1;
 }
 
 /* The answer to a request (QMI header type, transaction, message): result TLV 2 = failure 1, error 1, as the rmtfs daemon refuses. */

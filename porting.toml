@@ -541,7 +541,10 @@ paths = ["package/*Modem*", "package/*Qmi*"]
 inputs = ["The 5G SKU has a modem; its firmware and interfaces are not yet recorded."]
 configuration = ["No cellular component is selected."]
 procedure = ["Identify the modem firmware partitions and QRTR services."]
-findings = ["No cellular work has started."]
+findings = [
+  "kern.wuji_mpss=2 (package/WujiMpss.c, boot-arg wuji-mpss=1), 2026-12-23: TrustZone accepts and starts the modem, it is ready after 336 ms, IPCRTR is up after 404 ms, it asks for /boot/modem_fs1 after 468 ms and stops when told there is none; all memory comes back.",
+  "kern.wuji_mpss=3 serves the four rmtfs files from copies in memory and lists the modem's QRTR services: host tests only, not run on the tablet yet.",
+]
 completion = ["The modem boots, registers on a network and carries a data session."]
 limits = ["Outside the current bring-up scope."]
 next_action = ["Record the modem firmware partitions of TB324ZC."]

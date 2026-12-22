@@ -37,18 +37,25 @@ static int emit(QcomQrtr *q, uint32_t type, uint32_t from_port, uint32_t node, u
     return 0;
 }
 
-static int control(QcomQrtr *q, uint32_t command, const uint32_t words[4])
+static int control(QcomQrtr *q, uint32_t command, uint32_t node, uint32_t port, const uint32_t words[4])
 {
     uint8_t pkt[CTRL_BYTES] = {0};
     put32(pkt, command);
     for (unsigned i = 0; words && i < 4; ++i) put32(pkt + 4 + 4 * i, words[i]);
-    return emit(q, command, QCOM_QRTR_PORT_CTRL, q->remote_node, QCOM_QRTR_PORT_CTRL, pkt, sizeof pkt);
+    return emit(q, command, QCOM_QRTR_PORT_CTRL, node, port, pkt, sizeof pkt);
 }
 
-static void announce(QcomQrtr *q, unsigned i)
+static void announce(QcomQrtr *q, unsigned i, uint32_t node, uint32_t port)
 {
     const uint32_t words[4] = {q->local[i].service, q->local[i].instance, q->local_node, q->local[i].port};
-    control(q, QCOM_QRTR_NEW_SERVER, words);
+    control(q, QCOM_QRTR_NEW_SERVER, node, port, words);
+}
+
+void qcom_qrtr_answer_lookup(QcomQrtr *q, uint32_t node, uint32_t port, uint32_t service, uint32_t instance)
+{
+    for (unsigned i = 0; i < q->local_count; ++i)
+        if ((!service || q->local[i].service == service) && (!instance || q->local[i].instance == instance)) announce(q, i, node, port);
+    control(q, QCOM_QRTR_NEW_SERVER, node, port, 0);
 }
 
 int qcom_qrtr_add_service(QcomQrtr *q, uint32_t service, uint32_t instance, uint32_t port, QcomQrtrReceive receive, void *context)
@@ -57,13 +64,13 @@ int qcom_qrtr_add_service(QcomQrtr *q, uint32_t service, uint32_t instance, uint
     const unsigned i = q->local_count++;
     q->local[i].service = service; q->local[i].instance = instance; q->local[i].port = port;
     q->local[i].receive = receive; q->local[i].context = context;
-    if (q->hello_received) announce(q, i);
+    if (q->hello_received) announce(q, i, q->remote_node, QCOM_QRTR_PORT_CTRL);
     return 0;
 }
 
 void qcom_qrtr_start(QcomQrtr *q)
 {
-    if (!control(q, QCOM_QRTR_HELLO, 0)) q->hello_sent = 1;
+    if (!control(q, QCOM_QRTR_HELLO, q->remote_node, QCOM_QRTR_PORT_CTRL, 0)) q->hello_sent = 1;
 }
 
 int qcom_qrtr_find_remote(const QcomQrtr *q, uint32_t service)
@@ -72,9 +79,8 @@ int qcom_qrtr_find_remote(const QcomQrtr *q, uint32_t service)
     return -1;
 }
 
-static void remote_server(QcomQrtr *q, const uint8_t *w, int add)
+static void remote_server(QcomQrtr *q, uint32_t service, uint32_t instance, uint32_t node, uint32_t port, int add)
 {
-    const uint32_t service = le32(w), instance = le32(w + 4), node = le32(w + 8), port = le32(w + 12);
     if (!service && !instance && !node && !port) return;  /* the end of a listing */
     for (uint32_t i = 0; i < q->remote_count; ++i) {
         if (q->remote[i].node != node || q->remote[i].port != port) continue;
@@ -113,24 +119,31 @@ int qcom_qrtr_receive(QcomQrtr *q, const uint8_t *packet, uint32_t length)
     }
     /* control packets carry their command again in the payload */
     if (size < 4) {q->rx_bad++; return -1;}
+    uint32_t w[4] = {0};
+    for (unsigned i = 0; i < 4 && size >= 8 + 4 * i; ++i) w[i] = le32(data + 4 + 4 * i);
     switch (type) {
     case QCOM_QRTR_HELLO:
         q->remote_node = src_node;
         if (!q->hello_sent) qcom_qrtr_start(q);
         q->hello_received = 1;
-        for (unsigned i = 0; i < q->local_count; ++i) announce(q, i);
+        /* a service told of before our hello is dropped */
+        for (unsigned i = 0; q->hello_sent && i < q->local_count; ++i) announce(q, i, src_node, QCOM_QRTR_PORT_CTRL);
         break;
     case QCOM_QRTR_NEW_SERVER:
     case QCOM_QRTR_DEL_SERVER:
-        if (size >= CTRL_BYTES) remote_server(q, data + 4, type == QCOM_QRTR_NEW_SERVER);
+        if (size >= CTRL_BYTES) remote_server(q, w[0], w[1], w[2], w[3], type == QCOM_QRTR_NEW_SERVER);
+        break;
+    case QCOM_QRTR_DEL_CLIENT:  /* a service on that port has gone with it; nobody speaks for another node */
+        if (w[0] == src_node) remote_server(q, 0, 0, w[0], w[1], 0);
         break;
     case QCOM_QRTR_BYE:
         q->remote_count = 0;
         q->hello_received = 0;
         break;
-    default:  /* DEL_CLIENT, RESUME_TX (we never ask), PING, lookups (the remote keeps its own name service) */
+    default:  /* RESUME_TX (we never ask), PING, lookups (the remote keeps its own name service, or the owner's control answers) */
         break;
     }
+    if (q->control) q->control(q->send_context, q, type, src_node, src_port, w);
     return 0;
 }
 

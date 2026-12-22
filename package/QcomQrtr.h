@@ -28,12 +28,16 @@ typedef int (*QcomQrtrSend)(void *context, const uint8_t *packet, uint32_t lengt
 /* A data packet for one of our ports from node:port. */
 typedef void (*QcomQrtrReceive)(void *context, QcomQrtr *q, uint32_t port, uint32_t node, uint32_t from_port, const uint8_t *data,
                                 uint32_t length);
+/* A control packet from node:port, after the router's own handling of it; words: a server's service, instance, node, port, or a client's
+ * node, port. */
+typedef void (*QcomQrtrControl)(void *context, QcomQrtr *q, uint32_t type, uint32_t node, uint32_t port, const uint32_t words[4]);
 
 struct QcomQrtr {
     uint32_t local_node, remote_node;  /* remote_node: QCOM_QRTR_NODE_BROADCAST until the remote's hello */
     uint8_t hello_sent, hello_received;
     QcomQrtrSend send;
     void *send_context;
+    QcomQrtrControl control;           /* optional, set after init; called with send_context */
     struct {uint32_t service, instance, port; QcomQrtrReceive receive; void *context;} local[QCOM_QRTR_MAX_LOCAL];
     uint32_t local_count;
     struct {uint32_t service, instance, node, port;} remote[QCOM_QRTR_MAX_REMOTE];
@@ -52,6 +56,8 @@ void qcom_qrtr_start(QcomQrtr *q);
 int qcom_qrtr_receive(QcomQrtr *q, const uint8_t *packet, uint32_t length);
 /* A data packet from our port to the remote's node:port. capacity bounds the packet built on the stack. Returns 0 when queued. */
 int qcom_qrtr_send_data(QcomQrtr *q, uint32_t from_port, uint32_t node, uint32_t port, const uint8_t *data, uint32_t length);
+/* The answer to a NEW_LOOKUP from node:port: those of our services that match (0: any), then the empty one that ends the listing. */
+void qcom_qrtr_answer_lookup(QcomQrtr *q, uint32_t node, uint32_t port, uint32_t service, uint32_t instance);
 /* Index of a remote service in the list, -1 when not announced. */
 int qcom_qrtr_find_remote(const QcomQrtr *q, uint32_t service);
 
@@ -65,7 +71,7 @@ const uint8_t *qcom_qmi_tlv(const QcomQmiMessage *m, uint8_t type, uint32_t *siz
 
 /* ---- the service locator (service 64): which protection domains provide a service ---- */
 #define QCOM_SERVLOC_SERVICE 0x40u
-#define QCOM_SERVLOC_INSTANCE 0x101u  /* as announced: version 0x101, instance 0 */
+#define QCOM_SERVLOC_INSTANCE 0x101u  /* as announced: version 1 | instance 1 << 8 */
 #define QCOM_SERVLOC_GET_DOMAIN_LIST 0x21u
 typedef struct {const char *domain; uint32_t instance; const char *const *services;} QcomPdDomain;
 /* Answers a locator request (a whole QMI message) into out; returns the answer's length, 0 when the request is not one to answer. Every
