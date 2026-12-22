@@ -451,6 +451,9 @@ static void testRouter(void)
     gSentCount = 0;
     assert(wsn_qrtr_peek(p, size, 400, 0x4002, &node, &port, &d, &n) == WSN_QRTR_DATA && n == 5 && !memcmp(d, "abcde", 5) && port == 77);
     assert(!qcom_qrtr_receive(&q, p, size) && gSentCount == 1 && rd32(gSent[0] + 4) == QCOM_QRTR_RESUME_TX);
+    /* what resumes is the sender's count for our end (1:0x4002), told port to port */
+    assert(rd32(gSent[0] + 12) == 0x4002 && rd32(gSent[0] + 24) == 5 && rd32(gSent[0] + 28) == 77);
+    assert(rd32(gSent[0] + 32) == QCOM_QRTR_RESUME_TX && rd32(gSent[0] + 36) == 1 && rd32(gSent[0] + 40) == 0x4002);
     PASS("router: hello, service 400 announced and withdrawn, locator answers sensor_pd, flow control");
 }
 
