@@ -327,12 +327,14 @@ uint8_t wsn_orientation_update(WsnOrientState *state, int32_t x, int32_t y, int3
     return candidate;
 }
 
+/* The display rotation that stands upright in it. macOS's 90 has the picture's top at the panel's left edge (seen on the tablet: the touch
+ * of a key drawn at the right was near the panel's top), so it belongs to the left edge up, x < 0. */
 int32_t wsn_orientation_degrees(uint32_t orientation)
 {
     if (orientation == WSN_ORIENT_PORTRAIT) return 0;
-    if (orientation == WSN_ORIENT_LANDSCAPE_LEFT) return 90;
+    if (orientation == WSN_ORIENT_LANDSCAPE_RIGHT) return 90;
     if (orientation == WSN_ORIENT_PORTRAIT_UPSIDE_DOWN) return 180;
-    if (orientation == WSN_ORIENT_LANDSCAPE_RIGHT) return 270;
+    if (orientation == WSN_ORIENT_LANDSCAPE_LEFT) return 270;
     return -1;
 }
 

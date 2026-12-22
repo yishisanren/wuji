@@ -635,7 +635,7 @@ void thpFrame(const uint8_t *d, unsigned rows, unsigned cols) {
     const int n = nvt_touch_process(gCore, gDelta, out, (int)kMax);
     uint32_t mask = 0; int px[kMax], py[kMax];
     // wuji: each id's last position (panel px) and frames down, for the 'up' log.
-    static int lastX[kMax], lastY[kMax]; static unsigned age[kMax];
+    static unsigned age[kMax];
     for (int k = 0; k < n; k++) {
         const int id = out[k].tracking_id - 1;
         if (id < 0 || id >= (int)kMax) continue;
@@ -646,11 +646,12 @@ void thpFrame(const uint8_t *d, unsigned rows, unsigned cols) {
         if (gThp.flip & 2u) hy = (int)kYUnits - 1 - hy;
         px[id] = hx; py[id] = hy; mask |= 1u << id;
         if (!(gActive & (1u << id))) age[id] = 0;
-        age[id]++; lastX[id] = out[k].y / 10; lastY[id] = out[k].x / 10;
+        age[id]++;
         // wuji: up to kLogBudget down/up lines every 2 s (touchLoop resets gThp.logs), not 40 for the whole boot (spent by ~63 s).
+        // Never where: a password is typed on the screen.
         if (!(gActive & (1u << id)) && gThp.logs < kLogBudget) {
             gThp.logs++;
-            WUJI_LOG("wuji touch: down %d at %d,%d px (peak %d, %d nodes)\n", id, out[k].y / 10, out[k].x / 10, out[k].peak, out[k].area);
+            WUJI_LOG("wuji touch: down %d (peak %d, %d nodes)\n", id, out[k].peak, out[k].area);
         }
     }
     // wuji: contacts that have not moved 30 px for 8 s (about 1000 frames) are taken for a stale baseline, not fingers: they are
@@ -674,7 +675,7 @@ void thpFrame(const uint8_t *d, unsigned rows, unsigned cols) {
     for (unsigned id = 0, lifted = rebased ? 0u : gActive & ~mask; id < kMax && lifted; id++) {
         if (!(lifted & (1u << id)) || gThp.logs >= kLogBudget) continue;
         gThp.logs++;
-        WUJI_LOG("wuji touch: up %u at %d,%d px after %u frames (reason %u)\n", id, lastX[id], lastY[id], age[id],
+        WUJI_LOG("wuji touch: up %u after %u frames (reason %u)\n", id, age[id],
                  (unsigned)gCore->end_reason[id + 1]);
     }
     gActive = mask;
