@@ -36,8 +36,11 @@ static uint32_t rtc_offset, rtc_said, rtc_busy;
 static int
 rtc_reg(uint8_t reg, uint8_t bytes, uint32_t *value)
 {
-	rtc_channel[BR_CMD / 4] = br_cmd(BR_OP_EXT_READL, reg, (uint8_t)(bytes - 1));
-	const int err = br_wait(rtc_channel);
+	int err = 1;
+	for (unsigned n = 0; err && n < 3; n++) {       /* the bus fails one now and then (ButtonProbe.cpp, wuji_spmi_read8) */
+		rtc_channel[BR_CMD / 4] = br_cmd(BR_OP_EXT_READL, reg, (uint8_t)(bytes - 1));
+		err = br_wait(rtc_channel);
+	}
 	*value = err ? 0 : rtc_channel[BR_RDATA0 / 4];
 	return err;
 }

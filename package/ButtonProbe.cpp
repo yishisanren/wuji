@@ -28,6 +28,7 @@
 #include <IOKit/IODeviceMemory.h>
 #include <kern/thread.h>
 #include <pexpert/pexpert.h>
+#include "WujiLog.h"
 extern "C" {
 #include "BootResetCore.h"
 }
@@ -40,6 +41,7 @@ constexpr uint64_t kCore = 0x0c400000, kChnlMap = 0x0c403000, kChnlOwner = 0x0c4
 constexpr uint64_t kTlmmGpio101 = 0x0f100000 + 0x1000 * 101;
 constexpr uint32_t kV8Min = 0x80000000u, kMaxApids = 8192, kPonPpid = 0x013;
 constexpr uint8_t kRtSts = 0x10, kPowerBit = 1u << 7, kResinBit = 1u << 6;
+constexpr unsigned kSpmiTries = 3;
 constexpr unsigned kPollMs = 20, kIdlePollMs = 50, kIdleAfterMs = 10000;
 // The "still polling" line: every 30 s, the first 20 times only.
 constexpr unsigned kBeatMs = 30000, kBeats = 20;
@@ -217,7 +219,15 @@ extern "C" int wuji_spmi_read8(uint32_t ppid, uint8_t reg, uint8_t *value) {
     if (native_buttons_stats[0] < 2 || !gObs.va || !gMap.va) return -1;
     const int apid = findApid(ppid, (uint32_t)native_buttons_stats[7]);
     if (apid < 0) return -2;
-    return br_read8(gObs.va, &gArb, apid, reg, value);
+    // Now and then the bus fails a command (wuji: the first look at a pin after boot, status "failed"); the same one again goes through.
+    int rc = 0;
+    for (unsigned n = 0; n < kSpmiTries; ++n) {
+        rc = br_read8(gObs.va, &gArb, apid, reg, value);
+        if (!rc) break;
+        WUJI_LOG("wuji spmi: read %#x of %#x: %d, status %#x\n", reg, ppid, rc,
+                 gObs.va[(BR_OBS_APID_STRIDE * (uint32_t)apid + BR_STATUS) / 4]);
+    }
+    return rc;
 }
 
 // One PMIC register written, as data-a-live's pandora_spmi_write (xnu/patches/0252) does on this SoC: Linux spmi-pmic-arb
@@ -234,16 +244,22 @@ extern "C" int wuji_spmi_write8(uint32_t ppid, uint8_t reg, uint8_t value) {
     Window page{};
     if (!mapWindow(page, pa & ~0xfffull, 0x1000)) return -4;
     volatile uint32_t *ch = page.va + (pa & 0xfffu) / 4;
-    ch[0x10 / 4] = value;
-    __asm__ volatile("dmb oshst" ::: "memory");
-    ch[0] = ((uint32_t)reg << 4) | 0u;
-    __asm__ volatile("dsb osh" ::: "memory");
-    IODelay(BR_SETTLE_US);
-    int rc = -6;
-    for (unsigned i = 0; i < 1000; ++i) {
-        const uint32_t st = ch[0x08 / 4];
-        if (st & 1u) {rc = (st & 0x7eu) ? -5 : 0; break;}
-        IODelay(1);
+    int rc = 0;
+    for (unsigned n = 0; n < kSpmiTries; ++n) {     // as wuji_spmi_read8: the same byte to the same register again
+        ch[0x10 / 4] = value;
+        __asm__ volatile("dmb oshst" ::: "memory");
+        ch[0] = ((uint32_t)reg << 4) | 0u;
+        __asm__ volatile("dsb osh" ::: "memory");
+        IODelay(BR_SETTLE_US);
+        rc = -6;
+        uint32_t st = 0;
+        for (unsigned i = 0; rc == -6 && i < 1000; ++i) {
+            st = ch[0x08 / 4];
+            if (st & 1u) rc = (st & 0x7eu) ? -5 : 0;
+            else IODelay(1);
+        }
+        if (rc != -5) break;                        // done, or no answer at all
+        WUJI_LOG("wuji spmi: write %#x of %#x: status %#x\n", reg, ppid, st);
     }
     page.map->release();
     return rc;

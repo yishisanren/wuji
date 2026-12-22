@@ -486,11 +486,14 @@ int spmiRead8(uint8_t reg, uint8_t *value) {
     const Window &w = gBt->spmiObs;
     const uint32_t off = gBt->spmiObsOff;
     if (!w.va) return -1;
+    unsigned tries = 3;                             // the bus fails one now and then: ButtonProbe.cpp, wuji_spmi_read8
+again:
     wr(w, off, (1u << 27) | ((uint32_t)reg << 4));
     IODelay(5);                                     // BootResetCore.h's BR_SETTLE_US: the status before is the last command's
     for (unsigned i = 0; i < 1000; i++) {
         const uint32_t st = rd(w, off + 0x08);
         if (st & 1u) {
+            if (st & 0x0eu && --tries) goto again;
             if (st & 0x0eu) return -4;
             *value = (uint8_t)rd(w, off + 0x18);
             return 0;
@@ -505,11 +508,14 @@ int spmiWrite8(uint8_t reg, uint8_t value) {
     const Window &w = gBt->spmiChnl;
     const uint32_t off = gBt->spmiChnlOff;
     if (!w.va) return -3;
+    unsigned tries = 3;
+again:
     wr(w, off + 0x10, value);
     wr(w, off, (uint32_t)reg << 4);
     IODelay(5);
     for (unsigned i = 0; i < 1000; i++) {
         const uint32_t st = rd(w, off + 0x08);
+        if (st & 1u && st & 0x7eu && --tries) goto again;
         if (st & 1u) return (st & 0x7eu) ? -5 : 0;
         IODelay(1);
     }
