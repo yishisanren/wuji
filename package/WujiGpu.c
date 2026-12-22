@@ -3868,6 +3868,10 @@ static uint64_t gpu_stat_lock, gpu_stat_lookup, gpu_stat_ring, gpu_stat_flush, g
  * wakes it (gpu_dcvs_thread boosts, as msm_devfreq_active does). */
 static int gpu_dcvs_chan;
 static uint32_t gpu_dcvs_kick;
+/* wuji: 32 ms (two windows), not KGSL's 80 with a kick after 50. Something drawn about 11 times a second (Launchpad's clock) left no
+ * 80 ms gap, each kick doubled the frequency, and the GPU stayed at 1050 MHz while 8 % busy: 5.9 W against 3.8 W. A drop to the
+ * initial level is always followed by a kick, since submissions are at least as far apart as the work between them. */
+#define DCVS_IDLE_NS        (32ull * NSEC_PER_MSEC)
 static uint64_t gpu_last_submit_abs;
 
 /*
@@ -4207,7 +4211,7 @@ pandora_gpu_submit(int client, const uint64_t *iova, const uint64_t *bytes, cons
 		uint64_t gap;
 		/* (another client may have submitted while this one waited for the lock or in gpu_pace) */
 		absolutetime_to_nanoseconds(t0 > gpu_last_submit_abs ? t0 - gpu_last_submit_abs : 0, &gap);
-		if (gpu_last_submit_abs && gap >= 50ull * NSEC_PER_MSEC) {
+		if (gpu_last_submit_abs && gap >= DCVS_IDLE_NS) {
 			__atomic_store_n(&gpu_dcvs_kick, 1, __ATOMIC_RELAXED);
 			thread_wakeup(&gpu_dcvs_chan);
 		}
@@ -4857,15 +4861,15 @@ gpu_watch(void)
  * 0197's simple_ondemand at 90/5 every 50 ms swung 160 <-> 1200 MHz (bb25: up to 109 changes in 10 s; a
  * frame that keeps 160 MHz 95 % busy keeps 1200 MHz 13 % busy, and 13 % at 85 % asked for 180 MHz).
  * Now, after Linux msm_gpu_devfreq (upthreshold 50, downdifferential 10, boost on activity after
- * idle) and KGSL (10 ms windows, a 50 ms busy ceiling, 80 ms idle timeout, the phone DT's per-level
+ * idle) and KGSL (10 ms windows, a 50 ms busy ceiling, the phone DT's per-level
  * bus-freq of bin qcom,gpu-pwrlevels-1, initial level 222 MHz):
  *   - every 16 ms (one frame), the frequency that would have kept the window 50 % busy;
  *   - up at once to the lowest level at or above 1.1 x that; to the top after a window over 85 %
  *     busy or 50 ms busy without a break;
  *   - down one level only after 4 windows in a row (one more right after a step up) that would
  *     have needed at most 0.8 x the next lower level; windows without work do not count;
- *   - 80 ms without work: back to the initial level 222 MHz;
- *   - work after 50 ms or more without a submission (pandora_gpu_submit wakes this thread): a floor
+ *   - 32 ms without work: back to the initial level 222 MHz;
+ *   - work after 32 ms or more without a submission (pandora_gpu_submit wakes this thread): a floor
  *     of max(2 x the current frequency, 578 MHz) for 50 ms (msm_devfreq_active's boost);
  *   - bandwidth: the level's DT bus-freq index, in the same HFI_H2F_MSG_GX_BW_PERF_VOTE.
  * Off with pandora_gpu_perf (a fixed level, 0196); pandora_gpu_perf_max caps it (default 18). A line
@@ -4887,7 +4891,6 @@ const uint32_t pandora_gpu_level_count = (WUJI_GPU_VARIANT & GPU_VAR_GX15) ? GPU
 #define DCVS_INITIAL_HZ     222000000u  /* qcom,initial-pwrlevel 15 of 18 (descending) = 222 MHz */
 #define DCVS_BOOST_MIN_HZ   578000000u
 #define DCVS_BOOST_NS       (50ull * NSEC_PER_MSEC)
-#define DCVS_IDLE_NS        (80ull * NSEC_PER_MSEC)
 #define DCVS_CEILING_NS     (50ull * NSEC_PER_MSEC)
 
 
