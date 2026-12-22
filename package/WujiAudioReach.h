@@ -62,8 +62,6 @@ extern "C" {
 #define WAR_WS_INTERNAL 1u
 /* Codec DMA endpoint (PARAM_ID_CODEC_DMA_INTF_CFG): LPAIF type and interface index. */
 #define WAR_LPAIF_RXTX 1u
-#define WAR_LPAIF_VA 3u
-#define WAR_CODEC_TX0 1u
 #define WAR_CODEC_TX3 4u
 
 typedef struct {
@@ -83,13 +81,12 @@ uint32_t wuji_ar_open_playback_stream(uint8_t *out, uint32_t capacity, uint32_t 
 /* in: the stream's format (shared memory, decoder); out: what the converter hands the device (the I2S sample width). */
 uint32_t wuji_ar_config_playback_stream(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token, const WarFormat *in, const WarFormat *dev);
 uint32_t wuji_ar_config_playback_shmem(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token, const WarFormat *f);
-/* The microphone (sheng's capture graphs): the codec DMA source on an LPAIF interface, and converter, encoder, shared memory read end; mfc:
- * a media format converter before them, as the OPPO Pad mini port (SM8845) records. */
+/* The microphone (sheng's capture graphs): the codec DMA source on an LPAIF interface, and converter, encoder, shared memory read end. */
 uint32_t wuji_ar_open_mic_device(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token);
 uint32_t wuji_ar_config_mic_device(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token, const WarFormat *f, uint32_t lpaif, uint32_t intf,
                                    uint32_t channel_mask);
-uint32_t wuji_ar_open_capture_stream(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token, int mfc);
-uint32_t wuji_ar_config_capture_stream(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token, const WarFormat *f, int mfc);
+uint32_t wuji_ar_open_capture_stream(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token);
+uint32_t wuji_ar_config_capture_stream(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token, const WarFormat *f);
 uint32_t wuji_ar_graph_command(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token, uint32_t opcode, uint32_t sg);
 uint32_t wuji_ar_map(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token, uint64_t address, uint32_t bytes);
 uint32_t wuji_ar_write(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token, uint64_t address, uint32_t handle, uint32_t bytes);

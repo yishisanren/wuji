@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 /*
- * wuji's built-in microphones: digital (PDM) ones on the SoC's low power audio pins, clocked by the VA macro, decimated by the TX macro
- * (or by the VA macro itself, the spare way), taken to memory by a capture graph of the audio DSP. No codec, no SoundWire.
+ * wuji's built-in microphones: digital (PDM) ones on the SoC's low power audio pins, clocked by the VA macro, decimated by the TX macro,
+ * taken to memory by a capture graph of the audio DSP. No codec, no SoundWire.
  *
  * Boot-arg wuji-mic=1; without it wuji_mic_init says 0 and nothing else here runs. The recording is a list of steps, up and then down
  * again, that WujiAudio.cpp's thread moves on by one command at a time and never waits for: the speaker's queue is 40 ms long. Every
@@ -10,11 +10,8 @@
  * kern.wuji_mic, write-only, root only; each value logs its result and returns it as an errno:
  *   1       the DSP's votes and clocks only, then back
  *   2       also the pins and macros, read back, then back
- *   16..21  records for 2 s and logs figures, never samples: 16 + microphone 0 or 1 (Android uses no other), + 4 through the VA macro's
- *           decimator and interface instead of TX3
- *   32..37  the same choice for the recordings of macOS from now on (and for 2); touches nothing
- *           Both take + 0x100, a media format converter first in the stream's graph, + 0x200, the stream started, then given its buffers, before the device.
- *           16..21 also + 0x400, buffers of 80 ms (40 with both), + 0x800, both microphones as two channels.
+ *   16, 17  records for 2 s from microphone 0 or 1 (Android uses no other) and logs figures, never samples
+ *   32, 33  the recordings of macOS take microphone 0 or 1 from now on (and 2 does); touches nothing
  *
  * Sources: docs/2026-12-22-mic-plan.md of the port's workspace; UniXNU-sheng package/AudioProbe.cpp (graphs, clocks, startInput,
  * syncCapture, captured); Linux lpass-va-macro.c, lpass-tx-macro.c, pinctrl-lpass-lpi.c; Android's wuji.dts, and the registers of this
@@ -42,8 +39,6 @@ MIC_STR(kOidFmt, "I");
 MIC_STR(kEmpty, "");
 MIC_STR(kAvdd, "L10B_E0");               /* DT dmic-avdd-supply, 1.8 V */
 MIC_STR(kDvdd, "L11B_E0");               /* DT dmic-dvdd-supply, 1.2 V */
-MIC_STR(kTx3, "TX3");
-MIC_STR(kVa, "VA");
 MIC_STR(kTest, "test");
 MIC_STR(kRecording, "recording");
 
@@ -59,8 +54,6 @@ MIC_STR(kRecording, "recording");
 /* 80 ms asked ahead: the thread is away for about 44 ms while the amplifiers unmute. Two sets of buffers, used in turn from one
  * recording to the next: a buffer that comes back late from the last one is not one of this one's. */
 #define MIC_READS       8u
-#define MIC_BIG_BYTES   7680u            /* a test's buffers of 80 ms, two in a set: what the OPPO port records with */
-#define MIC_BIG_READS   2u
 #define MIC_ANSWER_MS   2000u            /* an unanswered command; MIC_LOST of them in a boot end it for that boot */
 #define MIC_LOST        3u
 #define MIC_DRAIN_MS    100u
@@ -69,11 +62,9 @@ MIC_STR(kRecording, "recording");
 #define MIC_SETTLE_MS   100u             /* after that, before a test counts samples */
 #define MIC_TEST_BLOCKS 200u
 #define MIC_DRIFT       (3 * (int64_t)MIC_PERIOD)
-_Static_assert(MIC_OFFSET + 2 * MIC_READS * MIC_BYTES <= 0x10000 && MIC_OFFSET + 2 * MIC_BIG_READS * MIC_BIG_BYTES <= 0x10000,
-    "our half of the DSP's buffer");
+#define MIC_GAIN        24u              /* dB: speech at arm's length is near -60 dBFS from these microphones */
+_Static_assert(MIC_OFFSET + 2 * MIC_READS * MIC_BYTES <= 0x10000, "our half of the DSP's buffer");
 
-enum { PickMic = 1, PickVa = 4, PickMfc = 0x100, PickLast = 0x200, PickBig = 0x400, PickTwo = 0x800 };
-enum { PickAlways = PickMic | PickVa | PickMfc | PickLast, PickTest = PickAlways | PickBig | PickTwo };
 enum { TestVotes = 1, TestRegs = 2, TestRecord = 16, Pick = 32 };
 
 /* The steps in order. The ones that send a command are needed or not; a failure at or before StRun goes on at StStopStream. */
@@ -96,10 +87,10 @@ struct mic {
 	uint32_t attached;
 	vm_offset_t va, tx, lpi;
 	int power;                      /* wuji_mic_prepare: -1 not tried, else its errno */
-	uint32_t ask, pick;             /* kern.wuji_mic: the test asked for; the choice for macOS's recordings */
+	uint32_t ask, pick;             /* kern.wuji_mic: the test asked for; the microphone of macOS's recordings */
 	int result;                     /* of that test, -1 not yet */
 	/* The audio thread's only, from here on. */
-	unsigned step, test, how;       /* test: 0 a recording for the plug-in */
+	unsigned step, test, which;     /* test: 0 a recording for the plug-in; which: microphone 0 or 1 */
 	int error;
 	bool locked, failed, leak;      /* leak: the DSP did not let go of something on the way down */
 	uint32_t failed_gen, gen;
@@ -114,7 +105,6 @@ struct mic {
 	bool running, unmuted, settled, done;
 	uint32_t round, next, out;      /* buffers: which set, asked so far, a bit for each one the DSP has */
 	uint32_t slot_token[2 * MIC_READS];     /* the READ each one went out with */
-	uint32_t bytes, reads;          /* of a buffer; buffers in a set */
 	uint32_t read_refused;
 	uint64_t pos;                   /* the frame of the timeline the next sample goes to */
 	int64_t base;
@@ -177,38 +167,18 @@ set(struct mic *m, vm_offset_t window, uint32_t offset, uint32_t mask, uint32_t 
 	wr32(window, offset, (was & ~mask) | value);
 }
 
-static vm_offset_t
-decimator(const struct mic *m)
-{
-	return m->how & PickVa ? m->va : m->tx;
-}
-
-/* The same bits in each decimator in use. */
-static void
-set_dec(struct mic *m, uint32_t offset, uint32_t mask, uint32_t value)
-{
-	set(m, decimator(m), offset, mask, value);
-	if (m->how & PickTwo) {
-		set(m, decimator(m), offset + 0x80, mask, value);
-	}
-}
-
-/* What Android has in both decimators of the TX macro while they record, and we did not find there (logs/mic-android/regs.txt): 0x800 is 0x51
+/* What Android has in the TX macro while it records, and we did not find there (logs/mic-android/regs.txt): 0x800 is 0x51
  * when idle; 0x810 to 0x828 are DT adapt-tuning-reg-values. */
 static const struct {uint16_t offset; uint8_t value;} kTune[] __attribute__((section("__DATA_CONST,__const"))) = {
 	{0x430, 0x03}, {0x800, 0x41}, {0x810, 0x4c}, {0x814, 0x1d}, {0x818, 0x7c}, {0x81c, 0x3c}, {0x820, 0x67}, {0x824, 0x16}, {0x828, 0x03}, {0x834, 0x59},
 	{0x838, 0x06},
 };
 
-/*
- * Bits: Linux pinctrl-lpass-lpi.h; lpass-va-macro.c lines 24-120; lpass-tx-macro.c lines 20-110. Both macros' decimator 0 has the same
- * registers at the same offsets.
- */
+/* Bits: Linux pinctrl-lpass-lpi.h; lpass-va-macro.c lines 24-120; lpass-tx-macro.c lines 20-110. */
 static void
 regs_on(struct mic *m)
 {
 	const uint32_t clock = 0, data = 0x1000;        /* gpio6 and gpio7; both microphones share them, one on each clock edge */
-	const vm_offset_t dec = decimator(m);
 
 	m->regs = m->wrong = 0;
 	/* Pin +4: bit 1 the output level. Pin +0: 1:0 pull (0 none), 5:2 function 1, 8:6 drive (mA / 2 - 1: 3 is 8 mA), 9 output. */
@@ -221,35 +191,28 @@ regs_on(struct mic *m)
 	set(m, m->va, 0x4, 3, 3);
 	set(m, m->va, 0x4, 3, 1);
 	set(m, m->va, 0x80, 2, 2);
-	if (!(m->how & PickVa)) {
-		/* TX macro. 0x0 bit 0: master clock on. 0x4 bit 0: frame counter on. (0x90, Linux's clock rate select, takes no write here.) */
-		set(m, m->tx, 0x0, 1, 1);
-		set(m, m->tx, 0x4, 1, 1);
-	}
+	/* TX macro. 0x0 bit 0: master clock on. 0x4 bit 0: frame counter on. (0x90, Linux's clock rate select, takes no write here.) */
+	set(m, m->tx, 0x0, 1, 1);
+	set(m, m->tx, 0x4, 1, 1);
 	/* VA macro. 0x94 bit 7: all digital microphones in reset. 0x84 (0x88 is the same for microphones 2 and 3): 3:1 divider (0 /2, 1 /3,
 	 * 2 /4, 3 /6, 4 /8, 5 /16), bit 0 clock on; 19.2 MHz / 4 is DT qcom,tx-dmic-clk-div-factor. */
 	set(m, m->va, 0x94, 1u << 7, 0);
 	set(m, m->va, 0x84, 7u << 1, 2u << 1);
 	set(m, m->va, 0x84, 1, 1);
-	/* Decimator 0. 0x100: 7:4 the digital microphone from 1 (0 none), 3:0 the SoundWire one. 0x104 bit 0: 0 digital, 1 SoundWire.
+	/* Its decimator 0. 0x100: 7:4 the digital microphone from 1 (0 none), 3:0 the SoundWire one. 0x104 bit 0: 0 digital, 1 SoundWire.
 	 * 0x404: 6:5 high-pass (0 4 Hz, 1 75 Hz, 2 150 Hz), 2:1 mode (0 normal), bit 0 phase, bit 7 in Linux a digital input. Android records from
-	 * these microphones with 0 in all of it, so bit 7 stays clear; 150 Hz only to begin with, as both do: run() takes it back.
-	 * 0x400: 3:0 rate (4 is 48 kHz), bit 4 mute, bit 5 clock on. */
-	set(m, dec, 0x100, 0xf0, ((m->how & PickMic) + 1) << 4);
-	set(m, dec, 0x104, 1, 0);
-	if (m->how & PickTwo) {         /* the second one: the other microphone */
-		set(m, dec, 0x108, 0xf0, (((m->how & PickMic) ^ 1) + 1) << 4);
-		set(m, dec, 0x10c, 1, 0);
+	 * these microphones with 0 in all of it, so bit 7 stays clear; 150 Hz only to begin with, as both do: run() takes it down.
+	 * 0x40c: 7:0 the gain in dB, signed. 0x400: 3:0 rate (4 is 48 kHz), bit 4 mute, bit 5 clock on. */
+	set(m, m->tx, 0x100, 0xf0, (m->which + 1) << 4);
+	set(m, m->tx, 0x104, 1, 0);
+	set(m, m->tx, 0x42c, 0x3f, 0x0a);
+	for (unsigned i = 0; i < COUNT(kTune); i++) {
+		set(m, m->tx, kTune[i].offset, 0xff, kTune[i].value);
 	}
-	if (dec == m->tx) {
-		set(m, dec, 0x42c, 0x3f, 0x0a);
-		for (unsigned i = 0; i < COUNT(kTune); i++) {
-			set_dec(m, kTune[i].offset, 0xff, kTune[i].value);
-		}
-	}
-	set_dec(m, 0x404, 0xff, 2u << 5);
-	set_dec(m, 0x400, 0x1f, 1u << 4 | 4);
-	set_dec(m, 0x400, 1u << 5, 1u << 5);
+	set(m, m->tx, 0x404, 0xff, 2u << 5);
+	set(m, m->tx, 0x40c, 0xff, MIC_GAIN);
+	set(m, m->tx, 0x400, 0x1f, 1u << 4 | 4);
+	set(m, m->tx, 0x400, 1u << 5, 1u << 5);
 	for (unsigned i = 0; i < m->regs; i++) {
 		const struct mic_reg *r = &m->reg[i];
 		const uint32_t v = rd32(r->window, r->offset);
@@ -260,10 +223,6 @@ regs_on(struct mic *m)
 			    r->window == m->tx ? MIC_TX_PA : MIC_LPI_PA) + r->offset, r->was, v, r->value, r->mask);
 		}
 	}
-	if (m->test == TestRegs && dec == m->tx) {      /* not written; Android had 0x1b 0 1 0x3c 0x20 0xa 3 */
-		WUJI_LOG("audio: mic TX 0x408 %#x 0x40c %#x 0x418 %#x 0x41c %#x 0x420 %#x 0x42c %#x 0x430 %#x\n", rd32(dec, 0x408), rd32(dec, 0x40c),
-		    rd32(dec, 0x418), rd32(dec, 0x41c), rd32(dec, 0x420), rd32(dec, 0x42c), rd32(dec, 0x430));
-	}
 }
 
 /* Mute, then everything back as it was, last change first: decimator, microphone clock, macro clocks, pins. */
@@ -271,7 +230,7 @@ static void
 regs_off(struct mic *m)
 {
 	if (m->regs) {
-		set_dec(m, 0x400, 1u << 4, 1u << 4);
+		set(m, m->tx, 0x400, 1u << 4, 1u << 4);
 	}
 	while (m->regs) {
 		const struct mic_reg *r = &m->reg[--m->regs];
@@ -285,8 +244,6 @@ static void
 run_begin(struct mic *m, uint64_t now)
 {
 	m->running = true;
-	m->bytes = m->how & PickBig ? MIC_BIG_BYTES : MIC_BYTES;
-	m->reads = m->how & PickBig ? MIC_BIG_READS : MIC_READS;
 	m->unmuted = m->settled = m->done = false;
 	m->hpf_at = 0;
 	m->round++;
@@ -356,11 +313,11 @@ sync_capture(struct mic *m, uint32_t count)
 static void
 captured(struct mic *m, const WarAnswer *a)
 {
-	const uint32_t at = (uint32_t)a->address - (uint32_t)(m->link.dsp + MIC_OFFSET), slot = at / m->bytes;
+	const uint32_t at = (uint32_t)a->address - (uint32_t)(m->link.dsp + MIC_OFFSET), slot = at / MIC_BYTES;
 	const uint64_t now = now_ms();
 	uint32_t count = 0;
 
-	if (at % m->bytes || slot >= 2 * m->reads || !(m->out & 1u << slot) ||
+	if (at % MIC_BYTES || slot >= 2 * MIC_READS || !(m->out & 1u << slot) ||
 	    ((a->token & MIC_TOKEN) && a->token != m->slot_token[slot])) {      /* (a DSP that gives no token back: the two sets only) */
 		m->stale++;
 		return;
@@ -370,15 +327,15 @@ captured(struct mic *m, const WarAnswer *a)
 		return;
 	}
 	if (!a->status) {
-		count = MIN(a->data_bytes, m->bytes) / 2;
+		count = MIN(a->data_bytes, MIC_BYTES) / 2;
 	}
-	if (count < m->bytes / 2) {
+	if (count < MIC_PERIOD) {
 		m->shorts++;
 		native_audio_sync[3] = native_audio_sync[3] + (1 << 16);
 	}
 	if (!count) {
 		if (++m->bad <= 3) {
-			WUJI_LOG("audio: mic: an empty buffer: status %#x, %u bytes of %u\n", a->status, a->data_bytes, m->bytes);
+			WUJI_LOG("audio: mic: an empty buffer: status %#x, %u bytes of %u\n", a->status, a->data_bytes, MIC_BYTES);
 		}
 		m->link.ctl->in_late = m->link.ctl->in_late + 1;
 		return;
@@ -388,7 +345,7 @@ captured(struct mic *m, const WarAnswer *a)
 		sync_capture(m, count);
 	}
 	__atomic_thread_fence(__ATOMIC_ACQUIRE);        /* the samples after the message that says they are there */
-	const volatile int16_t *from = (const volatile int16_t *)(m->link.buffer + MIC_OFFSET + slot * m->bytes);
+	const volatile int16_t *from = (const volatile int16_t *)(m->link.buffer + MIC_OFFSET + slot * MIC_BYTES);
 	const bool counts = !m->test || (m->settled && now - m->hpf_at >= MIC_SETTLE_MS);
 	for (uint32_t i = 0; i < count; i++) {
 		const int16_t v = from[i];
@@ -410,7 +367,7 @@ captured(struct mic *m, const WarAnswer *a)
 	if (counts) {
 		m->samples += count;
 		m->blocks++;
-		m->done = m->test && m->samples >= (m->how & PickTwo ? 2 : 1) * MIC_TEST_BLOCKS * MIC_PERIOD;
+		m->done = m->test && m->samples >= MIC_TEST_BLOCKS * MIC_PERIOD;
 	}
 }
 
@@ -424,14 +381,11 @@ no_data(struct mic *m)
 		clock += rd32(m->lpi, 0x4) & 1;
 		data += rd32(m->lpi, 0x1004) & 1;
 	}
-	WUJI_LOG("audio: mic: no data; pins high of 64: clock %u, data %u; buffers out %#x; VA 0x0 %#x 0x4 %#x 0x80 %#x 0x84 %#x 0x94 %#x 0x100 %#x 0x400 %#x\n",
-	    clock, data, m->out, rd32(m->va, 0x0), rd32(m->va, 0x4), rd32(m->va, 0x80), rd32(m->va, 0x84), rd32(m->va, 0x94), rd32(m->va, 0x100),
-	    rd32(m->va, 0x400));
-	if (decimator(m) == m->tx) {
-		WUJI_LOG("audio: mic: TX 0x0 %#x 0x4 %#x 0x100 %#x 0x104 %#x 0x400 %#x 0x404 %#x 0x418 %#x 0x42c %#x 0x430 %#x 0x800 %#x\n", rd32(m->tx, 0x0),
-		    rd32(m->tx, 0x4), rd32(m->tx, 0x100), rd32(m->tx, 0x104), rd32(m->tx, 0x400), rd32(m->tx, 0x404), rd32(m->tx, 0x418), rd32(m->tx, 0x42c),
-		    rd32(m->tx, 0x430), rd32(m->tx, 0x800));
-	}
+	WUJI_LOG("audio: mic: no data; pins high of 64: clock %u, data %u; buffers out %#x; VA 0x0 %#x 0x4 %#x 0x80 %#x 0x84 %#x 0x94 %#x\n",
+	    clock, data, m->out, rd32(m->va, 0x0), rd32(m->va, 0x4), rd32(m->va, 0x80), rd32(m->va, 0x84), rd32(m->va, 0x94));
+	WUJI_LOG("audio: mic: TX 0x0 %#x 0x4 %#x 0x100 %#x 0x104 %#x 0x400 %#x 0x404 %#x 0x40c %#x 0x418 %#x 0x42c %#x 0x430 %#x 0x800 %#x\n",
+	    rd32(m->tx, 0x0), rd32(m->tx, 0x4), rd32(m->tx, 0x100), rd32(m->tx, 0x104), rd32(m->tx, 0x400), rd32(m->tx, 0x404), rd32(m->tx, 0x40c),
+	    rd32(m->tx, 0x418), rd32(m->tx, 0x42c), rd32(m->tx, 0x430), rd32(m->tx, 0x800));
 }
 
 /* Every buffer that is not out goes out. */
@@ -444,13 +398,13 @@ give(struct mic *m)
 		m->error = EIO;
 	}
 	for (unsigned n = 0; n < 4 && !m->error && !m->done; n++) {
-		const uint32_t slot = (m->round & 1) * m->reads + m->next % m->reads;
+		const uint32_t slot = (m->round & 1) * MIC_READS + m->next % MIC_READS;
 		if (m->out & 1u << slot) {
 			break;
 		}
 		const uint32_t token = MIC_TOKEN | (++m->serial & ~MIC_TOKEN);
 		const int sent = wuji_audio_try_send(b, wuji_ar_read(b, sizeof(b), MIC_PORT, token,
-		    m->link.dsp + MIC_OFFSET + slot * m->bytes, m->link.handle, m->bytes));
+		    m->link.dsp + MIC_OFFSET + slot * MIC_BYTES, m->link.handle, MIC_BYTES));
 		if (sent < 0) {
 			m->error = EIO;
 		}
@@ -471,17 +425,17 @@ run(struct mic *m, uint64_t now)
 		run_begin(m, now);
 	}
 	if (!m->unmuted && now - m->regs_at >= MIC_UNMUTE_MS) {
-		set_dec(m, 0x400, 1u << 4, 0);
+		set(m, m->tx, 0x400, 1u << 4, 0);
 		m->unmuted = true;
 	}
-	/* The high-pass from 150 Hz to Android's 4 Hz, Linux tx_macro_tx_hpf_corner_freq_callback: 0x418 bit 1 up for 1 ms or more takes the
-	 * change over (its bit 0, as it was: no zero gate). */
+	/* The high-pass from 150 Hz to 75 Hz, Linux tx_macro_tx_hpf_corner_freq_callback: 0x418 bit 1 up for 1 ms or more takes the change
+	 * over (its bit 0, as it was: no zero gate). Android goes down to 4 Hz and filters later; here the room's rumble would drown speech. */
 	if (!m->hpf_at && now - m->regs_at >= MIC_HPF_MS) {
-		set_dec(m, 0x404, 0xff, 0);
-		set_dec(m, 0x418, 2, 2);
+		set(m, m->tx, 0x404, 0xff, 1u << 5);
+		set(m, m->tx, 0x418, 2, 2);
 		m->hpf_at = now;
 	} else if (m->hpf_at && !m->settled && now - m->hpf_at >= 2) {
-		set_dec(m, 0x418, 2, 0);
+		set(m, m->tx, 0x418, 2, 0);
 		m->settled = true;
 	}
 	if (!m->read_refused && now - m->data_at >= MIC_ANSWER_MS) {
@@ -513,8 +467,7 @@ held_bit(unsigned step)
 static uint32_t
 build(const struct mic *m, uint8_t *b, uint32_t token)
 {
-	const bool va = m->how & PickVa, two = m->how & PickTwo, mfc = m->how & PickMfc, last = m->how & PickLast;
-	const WarFormat f = {SHENG_AUDIO_RATE, 16, two ? 2 : 1};
+	const WarFormat f = {SHENG_AUDIO_RATE, 16, 1};
 	const uint32_t n = WGPR_MAX_PACKET, bit = held_bit(m->step);
 	uint32_t op = 0, sg = WAR_SG_MIC;
 
@@ -531,15 +484,13 @@ build(const struct mic *m, uint8_t *b, uint32_t token)
 		return wuji_ar_prm_clock(b, n, WAR_PRM_IID, token, kClk[m->step - StClkTx], kRate[m->attempt].hz, kRate[m->attempt].attribute);
 	case StOpenDev: return wuji_ar_open_mic_device(b, n, MIC_PORT, token);
 	case StCfgDev:
-		return wuji_ar_config_mic_device(b, n, MIC_PORT, token, &f, va ? WAR_LPAIF_VA : WAR_LPAIF_RXTX, va ? WAR_CODEC_TX0 : WAR_CODEC_TX3, two ? 3 : 1);
-	case StOpenStream: return wuji_ar_open_capture_stream(b, n, MIC_PORT, token, mfc);
-	case StCfgStream: return wuji_ar_config_capture_stream(b, n, MIC_PORT, token, &f, mfc);
+		return wuji_ar_config_mic_device(b, n, MIC_PORT, token, &f, WAR_LPAIF_RXTX, WAR_CODEC_TX3, 1);
+	case StOpenStream: return wuji_ar_open_capture_stream(b, n, MIC_PORT, token);
+	case StCfgStream: return wuji_ar_config_capture_stream(b, n, MIC_PORT, token, &f);
 	case StPrepStream: sg = WAR_SG_CAPTURE; __attribute__((fallthrough));
 	case StPrepDev: op = WAR_OP_GRAPH_PREPARE; break;
-	case StStartDev: case StStartStream:            /* or the other way round */
-		sg = (m->step == StStartStream) != last ? WAR_SG_CAPTURE : WAR_SG_MIC;
-		op = WAR_OP_GRAPH_START;
-		break;
+	case StStartStream: sg = WAR_SG_CAPTURE; __attribute__((fallthrough));
+	case StStartDev: op = WAR_OP_GRAPH_START; break;
 	case StStopStream: sg = WAR_SG_CAPTURE; __attribute__((fallthrough));
 	case StStopDev: op = m->held & HasGraph ? WAR_OP_GRAPH_STOP : 0; break;
 	case StCloseStream: sg = WAR_SG_CAPTURE; __attribute__((fallthrough));
@@ -619,7 +570,7 @@ static void
 begin(struct mic *m, unsigned test, uint32_t gen)
 {
 	m->test = test;
-	m->how = test >= TestRecord ? test - TestRecord : __atomic_load_n(&m->pick, __ATOMIC_ACQUIRE);
+	m->which = test >= TestRecord ? test - TestRecord : __atomic_load_n(&m->pick, __ATOMIC_ACQUIRE);
 	m->gen = gen;
 	m->error = 0;
 	m->held = m->refused = 0;
@@ -647,9 +598,9 @@ end(struct mic *m)
 		m->locked = true;
 		m->error = m->error ? m->error : EIO;
 	}
-	WUJI_LOG("audio: mic %s %u: microphone %u through %s, how %#x: result %d, registers wrong %u, blocks %u, peak %d, mean %u, nonzero %u of %u, "
+	WUJI_LOG("audio: mic %s %u: microphone %u: result %d, registers wrong %u, blocks %u, peak %d, mean %u, nonzero %u of %u, "
 	    "range %d..%d, short %u bad %u stale %u, lag %d resyncs %u, refused %u lost %u%s\n", m->test ? kTest : kRecording, m->test,
-	    m->how & PickMic, m->how & PickVa ? kVa : kTx3, m->how, m->error, m->wrong, m->blocks,
+	    m->which, m->error, m->wrong, m->blocks,
 	    ran ? MAX(m->high, -m->low) : 0, ran ? (uint32_t)(m->sum / m->samples) : 0, ran ? m->nonzero : 0, m->samples, ran ? m->low : 0,
 	    ran ? m->high : 0, m->shorts, m->bad, m->stale, ran ? (int)m->base : 0, ran ? m->resyncs : 0, m->refused, m->lost,
 	    m->locked ? ", LOCKED for this boot" : "");
@@ -711,22 +662,6 @@ wuji_mic_turn(int want, uint32_t gen, int quiet, int gone)
 			m->regs_at = now;
 			go(m, m->step + 1);
 			continue;
-		case StStartStream:             /* PickLast: the stream has started; the device does once the DSP has the buffers */
-			if (!(m->how & PickLast) || m->sent) {
-				break;
-			}
-			if (!m->running) {
-				run_begin(m, now);
-			}
-			const uint32_t given = m->next;
-			give(m);
-			if (m->error) {
-				continue;
-			}
-			if (m->next != given || (m->next < m->reads && now - m->data_at < MIC_ANSWER_MS)) {
-				return;
-			}
-			break;
 		case StRun:
 			run(m, now);
 			if (m->error) {
@@ -854,14 +789,14 @@ static int
 mic_command(int value)
 {
 	struct mic *m = mic;
-	const int how = value & PickTest, what = value & ~PickTest;
+	const int which = value & 1, what = value & ~1;
 
-	if (value != TestVotes && value != TestRegs && what != TestRecord && (what != Pick || (how & ~PickAlways))) {
+	if (value != TestVotes && value != TestRegs && what != TestRecord && what != Pick) {
 		return EINVAL;
 	}
 	if (what == Pick) {
-		__atomic_store_n(&m->pick, (uint32_t)how, __ATOMIC_RELEASE);
-		WUJI_LOG("audio: mic: recordings take microphone %d through %s, how %#x\n", how & PickMic, how & PickVa ? kVa : kTx3, how);
+		__atomic_store_n(&m->pick, (uint32_t)which, __ATOMIC_RELEASE);
+		WUJI_LOG("audio: mic: recordings take microphone %d\n", which);
 		return 0;
 	}
 	if (!__atomic_load_n(&m->attached, __ATOMIC_ACQUIRE)) {
@@ -923,8 +858,6 @@ wuji_mic_init(void)
 		return 0;
 	}
 	m->power = -1;
-	m->bytes = MIC_BYTES;
-	m->reads = MIC_READS;
 	mic = m;
 	sysctl_register_oid(&mic_oid);
 	WUJI_LOG("audio: kern.wuji_mic is there\n");
