@@ -57,7 +57,7 @@ def check_iomem(dt, denied, text):
     system = []
     for line in text.splitlines():
         # Indented lines are what this Linux put into its RAM (its memmap, from the top of the bank); the firmware's own
-        # reservations are top-level lines or in denied, from the device tree.
+        # reservations are top-level lines or in denied, from the device tree's nodes and its memory reservation block.
         if not line.strip() or line[0] == ' ':
             continue
         m = re.fullmatch(r'\s*([0-9a-fA-F]+)-([0-9a-fA-F]+)\s*:\s*(.+)', line)
@@ -68,6 +68,19 @@ def check_iomem(dt, denied, text):
             raise ValueError('invalid iomem range')
         (system if m[3] == 'System RAM' else denied).append((a, b))
     return limit(dt, system, denied)
+
+
+def memreserve(fdt):
+    """What the bootloader itself reserved: the FDT's memory reservation block, which no reserved-memory node shows."""
+    if len(fdt) < 40 or fdt[:4] != b'\xd0\x0d\xfe\xed':
+        raise ValueError('not an FDT')
+    entries, at = [], struct.unpack_from('>I', fdt, 16)[0]
+    while True:
+        start, size = struct.unpack_from('>QQ', fdt, at)
+        if not (start or size):
+            return entries
+        entries.append((start, start + size))
+        at += 16
 
 
 def check_boot(image, serial):
@@ -99,6 +112,7 @@ def check_boot(image, serial):
     if not fixed or len(fixed) % 16:
         raise SystemExit('REJECT: cannot read the reserved-memory nodes')
     denied = [(a, a + n) for a, n in struct.iter_unpack('>QQ', fixed)]
+    denied += memreserve(read('/sys/firmware/fdt'))
     if check_iomem(dt, denied, read('/proc/iomem').decode()) < BASE + owned + MARGIN:
         raise SystemExit('REJECT: Android RAM does not cover the expanded high bank')
     print(f'Wuji 16 GB map and {owned >> 20} MiB plus loader headroom checked')
