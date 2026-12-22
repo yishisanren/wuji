@@ -471,7 +471,7 @@ memory_up(uint32_t bytes)
 	isp.bytes = bytes;
 	NEXT("memory: twice %u bytes", bytes);
 	for (unsigned b = 0; b < 2; b++) {
-		if (kmem_alloc(kernel_map, &isp.buf[b], round_page(bytes), KMA_DATA | KMA_ZERO, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
+		if (kmem_alloc(kernel_map, &isp.buf[b], round_page(bytes), KMA_DATA_SHARED | KMA_ZERO, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
 			isp.buf[b] = 0;
 			return ENOMEM;
 		}

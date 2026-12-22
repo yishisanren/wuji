@@ -348,9 +348,13 @@ pmic_look(unsigned pin, uint8_t reg[PmicRegs])
 {
 	uint8_t type = 0, subtype = 0;
 	const uint32_t ppid = pmic_ppid[pin];
-	if (wuji_spmi_read8(ppid, 0x04, &type) || wuji_spmi_read8(ppid, 0x05, &subtype) || type != 0x10 || subtype < 0x10 || subtype > 0x15) {
+	for (unsigned n = 1; wuji_spmi_read8(ppid, 0x04, &type) || wuji_spmi_read8(ppid, 0x05, &subtype) || type != 0x10 || subtype < 0x10 ||
+	    subtype > 0x15; n++) {
 		WUJI_LOG("wuji cam: PMIC pin %#x: type %#x/%#x is not a pin we know\n", ppid, type, subtype);
-		return ENXIO;
+		if (n == 3) {                   /* boot 53: 0x10/0 once, and right a minute later */
+			return ENXIO;
+		}
+		IOSleep(1);
 	}
 	const int err = pmic_read(pin, reg);
 	if (!err) {

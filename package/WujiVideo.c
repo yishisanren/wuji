@@ -643,9 +643,10 @@ wuji_video_allocate(uint32_t bytes, uint32_t kind, struct wuji_video_buffer **ou
 		n++;
 	}
 	const uint32_t iova = n < VID_BUFFERS ? vid_window_find(vi.span, bytes) : 0;
-	/* Wired memory waits for pages: only while the system can find twice as many without paging out the working ones. */
+	/* The kernel's addresses for private data are all but used up, 25 MB in one piece are not to be had (boot 53); those for what is shared
+	 * with hardware are not. Wired memory waits for pages: only while the system can find twice as many without paging out the working ones. */
 	if (!iova || bytes / PAGE_SIZE * 2 > (uint64_t)vm_page_free_count + vm_page_inactive_count ||
-	    kmem_alloc(kernel_map, &va, bytes, KMA_DATA | KMA_ZERO, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
+	    kmem_alloc(kernel_map, &va, bytes, KMA_DATA_SHARED | KMA_ZERO, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
 		VLOG("no memory for %u bytes (address %#x, %u free pages)", bytes, iova, vm_page_free_count);
 		return ENOMEM;
 	}

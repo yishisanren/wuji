@@ -51,6 +51,7 @@ static inline int br_find(const struct br_arbiter *a, struct br_found *f) {
   return f->apid < 0 ? 3 : 0;
 }
 static inline int br_wait(volatile uint32_t *base) {
+  (void)base[BR_STATUS / 4];   // the first look can still show the command before (wuji: a second read in a row gave 0 for its byte)
   for (unsigned n = 0; n < BR_POLLS; ++n) {
     uint32_t s = base[BR_STATUS / 4];
     if (s & BR_STATUS_DONE) return (s & BR_STATUS_ERRORS) ? 2 : 0;
