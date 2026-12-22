@@ -281,8 +281,8 @@ void native_legacy_swap_validation_observed(bool accepted,unsigned reason,const 
     if(accepted)native_legacy_swap_stage(0);
     if(accepted)native_legacy_swap_accepted_count=native_legacy_swap_accepted_count+1;
     else {native_legacy_swap_rejected_count=native_legacy_swap_rejected_count+1;recordRejectedSwap(reason,request,surface);}
-    if(accepted)wuji_display_standby_hint(1,false);
-    else if(reason==2 && !surface && !(native_legacy_rej_state[0]|native_legacy_rej_state[1]|native_legacy_rej_state[2]))wuji_display_standby_hint(1,true);
+    if(accepted && surface)wuji_display_standby_hint(1,false);
+    else if(!accepted && reason==2 && !surface && !(native_legacy_rej_state[0]|native_legacy_rej_state[1]|native_legacy_rej_state[2]))wuji_display_standby_hint(1,true);
     native_legacy_swap_validation_calls=native_legacy_swap_validation_calls+1;
     native_legacy_swap_validation_result=accepted;native_legacy_swap_validation_reason=reason;
     native_legacy_swap_request=(uintptr_t)request;native_legacy_swap_surface=(uintptr_t)surface;

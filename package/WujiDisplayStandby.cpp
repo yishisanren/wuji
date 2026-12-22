@@ -552,11 +552,12 @@ extern "C" void sheng_display_standby_notify(bool off) {
 // (1 the frame, 2 the backlight) and on when either ends. LegacyDisplayProbe.cpp calls this for every frame, WujiBacklight.cpp for every level.
 extern "C" void wuji_display_standby_hint(uint32_t hint, bool on) {
     StandbyState *st = __atomic_load_n(&gState, __ATOMIC_ACQUIRE);
-    if (!st || !st->lock || !st->workerStarted || !(__atomic_load_n(&st->hints, __ATOMIC_RELAXED) & hint) == !on) return;
+    if (!st || !st->lock || !st->workerStarted || (!on && !(__atomic_load_n(&st->hints, __ATOMIC_RELAXED) & hint))) return;
     IOLockLock(st->lock);
     const bool was = st->hints == 3u;
     __atomic_store_n(&st->hints, on ? st->hints | hint : st->hints & ~hint, __ATOMIC_RELAXED);
-    const bool off = st->hints == 3u, changed = off != was && wantLocked(st, off);
+    // Both again although they held already: an older frame's flip woke the panel meanwhile (wait_awake), so it is asked once more.
+    const bool off = st->hints == 3u, changed = (off || was) && wantLocked(st, off);
     IOLockUnlock(st->lock);
     if (changed) WUJI_LOG("wuji disp standby: display %s (macOS)\n", off ? DC("off") : DC("on"));
 }
