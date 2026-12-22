@@ -143,6 +143,7 @@ struct Dsp {
     uint32_t noRoomFor = 0;                                      // ms in which the link takes nothing of the microphone's
     bool silentMic = false, returnReadsLate = false, noToken = false, shortOnce = false, refuseReads = false;
     uint32_t latency = 2, startDelay = 0, readBytes = 960;       // readBytes: what the scenario expects to be asked for
+    unsigned ahead = 0;                                          // buffers it had before the microphones started
     unsigned modules = 0, channels = 0;                          // of the capture stream's graph and format
     uint64_t noRoomUntil = 0;
 } dsp;
@@ -165,7 +166,8 @@ static void dspTake(const uint8_t *p, uint32_t n) {
     if (op == 0x0400100B) {
         ++dsp.readsSeen;
         assert(token & 0x80000000u);
-        assert(dsp.graph[1].started && dsp.graph[3].started && "a buffer for a graph that does not run");
+        assert(dsp.graph[1].started && "a buffer for a stream that does not run");
+        dsp.ahead += !dsp.graph[3].started;
         const uint32_t from = le(p + 24) - 0xaf000000;
         assert(le(p + 28) == 1 && le(p + 32) == 77 && from >= 0x8000 && from + le(p + 36) <= 0x10000 && le(p + 36) == dsp.readBytes);
         if (dsp.refuseReads) {reply(0x02001005, token, {op, 7}, at); return;}
@@ -794,6 +796,7 @@ static void scenarios() {
         const int v = base | flags << 8;
         dsp.readBytes = v & 0x400 ? 7680 : 960;
         ++tests;
+        dsp.ahead = 0;
         gStores.clear();
         size_t from = dsp.all.size();
         CHECK(control(v) == 0 && upAgain() && regsBack());
@@ -813,9 +816,11 @@ static void scenarios() {
         CHECK(interface == (v & 4 ? 0x301u : 0x104u));
         CHECK(pin && select && clock && second == !!(v & 0x800) && unmuted == second && !other && dsp.modules == (v & 0x100 ? 4 : 3) && dsp.channels == (v & 0x800 ? 3 : 1));
         CHECK(commands(from) == (v & 0x200 ? UP OPENED "start4003 start4007 " DOWN : UP RUN DOWN));
+        CHECK(dsp.ahead == (!(v & 0x200) ? 0u : v & 0x400 ? 2u : 8u));
     }
     dsp.readBytes = 960;
-    CHECK(count("blocks 200, peak 2000") == 32 && count("blocks 25, peak 2000") == 32 && count("audio: mic test") == tests + 2);
+    for (const char *k : {"blocks 200, peak 2000", "blocks 400, peak 2000", "blocks 25, peak 2000", "blocks 50, peak 2000"}) CHECK(count(k) == 16);   // 2 s each
+    CHECK(count("audio: mic test") == tests + 2);
     gStuck = 1u << 16 | 0x400;
     CHECK(control(2) == EIO && count("registers wrong 1") == 1);
     gStuck = ~0u;

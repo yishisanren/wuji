@@ -55,6 +55,7 @@ mutant $M '|| (how & ~PickAlways)' ''
 mutant $M 'what != TestRecord && ' ''
 # the ways to record
 mutant $M '(m->step == StStartStream) != last' 'm->step == StStartStream'
+mutant $M 'if (!(m->how & PickLast) || m->sent) {' 'if (1) {'
 mutant $M 'token, &f, mfc)' 'token, &f, 0)'
 mutant $M 'MIC_PORT, token, mfc)' 'MIC_PORT, token, 0)'
 mutant $M 'two ? 3 : 1' '1'

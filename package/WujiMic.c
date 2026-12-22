@@ -13,8 +13,8 @@
  *   16..21  records for 2 s and logs figures, never samples: 16 + microphone 0 or 1 (Android uses no other), + 4 through the VA macro's
  *           decimator and interface instead of TX3
  *   32..37  the same choice for the recordings of macOS from now on (and for 2); touches nothing
- *           Both take + 0x100, a media format converter first in the stream's graph, + 0x200, the stream started before the device.
- *           16..21 also + 0x400, buffers of 80 ms, + 0x800, both microphones as two channels.
+ *           Both take + 0x100, a media format converter first in the stream's graph, + 0x200, the stream started, then given its buffers, before the device.
+ *           16..21 also + 0x400, buffers of 80 ms (40 with both), + 0x800, both microphones as two channels.
  *
  * Sources: docs/2026-12-22-mic-plan.md of the port's workspace; UniXNU-sheng package/AudioProbe.cpp (graphs, clocks, startInput,
  * syncCapture, captured); Linux lpass-va-macro.c, lpass-tx-macro.c, pinctrl-lpass-lpi.c; Android's wuji.dts, and the registers of this
@@ -366,7 +366,7 @@ captured(struct mic *m, const WarAnswer *a)
 		return;
 	}
 	m->out &= ~(1u << slot);
-	if (m->step != StRun) {
+	if (!m->running) {
 		return;
 	}
 	if (!a->status && !(a->offset & 1) && a->offset < m->bytes) {
@@ -408,7 +408,7 @@ captured(struct mic *m, const WarAnswer *a)
 	if (counts) {
 		m->samples += count;
 		m->blocks++;
-		m->done = m->test && m->samples >= MIC_TEST_BLOCKS * MIC_PERIOD;
+		m->done = m->test && m->samples >= (m->how & PickTwo ? 2 : 1) * MIC_TEST_BLOCKS * MIC_PERIOD;
 	}
 }
 
@@ -432,34 +432,14 @@ no_data(struct mic *m)
 	}
 }
 
-/* The graph runs: buffers go out as they come back. */
+/* Every buffer that is not out goes out. */
 static void
-run(struct mic *m, uint64_t now)
+give(struct mic *m)
 {
 	uint8_t b[WGPR_MAX_PACKET];
 
-	if (!m->running) {
-		run_begin(m, now);
-	}
-	if (!m->unmuted && now - m->regs_at >= MIC_UNMUTE_MS) {
-		set_dec(m, 0x400, 1u << 4, 0);
-		m->unmuted = true;
-	}
-	/* The high-pass from 150 Hz to Android's 4 Hz, Linux tx_macro_tx_hpf_corner_freq_callback: 0x418 bit 1 up for 1 ms or more takes the
-	 * change over (its bit 0, as it was: no zero gate). */
-	if (!m->hpf_at && now - m->regs_at >= MIC_HPF_MS) {
-		set_dec(m, 0x404, 0xff, 0);
-		set_dec(m, 0x418, 2, 2);
-		m->hpf_at = now;
-	} else if (m->hpf_at && !m->settled && now - m->hpf_at >= 2) {
-		set_dec(m, 0x418, 2, 0);
-		m->settled = true;
-	}
 	if (m->read_refused) {
 		m->error = EIO;
-	} else if (now - m->data_at >= MIC_ANSWER_MS) {
-		no_data(m);
-		m->error = ENODATA;             /* the DSP may be fine and only the clock or the interface wrong: not counted as lost */
 	}
 	for (unsigned n = 0; n < 4 && !m->error && !m->done; n++) {
 		const uint32_t slot = (m->round & 1) * m->reads + m->next % m->reads;
@@ -479,6 +459,34 @@ run(struct mic *m, uint64_t now)
 		m->slot_token[slot] = token;
 		m->next++;
 	}
+}
+
+/* The graph runs: buffers go out as they come back. */
+static void
+run(struct mic *m, uint64_t now)
+{
+	if (!m->running) {
+		run_begin(m, now);
+	}
+	if (!m->unmuted && now - m->regs_at >= MIC_UNMUTE_MS) {
+		set_dec(m, 0x400, 1u << 4, 0);
+		m->unmuted = true;
+	}
+	/* The high-pass from 150 Hz to Android's 4 Hz, Linux tx_macro_tx_hpf_corner_freq_callback: 0x418 bit 1 up for 1 ms or more takes the
+	 * change over (its bit 0, as it was: no zero gate). */
+	if (!m->hpf_at && now - m->regs_at >= MIC_HPF_MS) {
+		set_dec(m, 0x404, 0xff, 0);
+		set_dec(m, 0x418, 2, 2);
+		m->hpf_at = now;
+	} else if (m->hpf_at && !m->settled && now - m->hpf_at >= 2) {
+		set_dec(m, 0x418, 2, 0);
+		m->settled = true;
+	}
+	if (!m->read_refused && now - m->data_at >= MIC_ANSWER_MS) {
+		no_data(m);
+		m->error = ENODATA;             /* the DSP may be fine and only the clock or the interface wrong: not counted as lost */
+	}
+	give(m);
 }
 
 /* ---- the commands ---- */
@@ -701,6 +709,22 @@ wuji_mic_turn(int want, uint32_t gen, int quiet, int gone)
 			m->regs_at = now;
 			go(m, m->step + 1);
 			continue;
+		case StStartStream:             /* PickLast: the stream has started; the device does once the DSP has the buffers */
+			if (!(m->how & PickLast) || m->sent) {
+				break;
+			}
+			if (!m->running) {
+				run_begin(m, now);
+			}
+			const uint32_t given = m->next;
+			give(m);
+			if (m->error) {
+				continue;
+			}
+			if (m->next != given || (m->next < m->reads && now - m->data_at < MIC_ANSWER_MS)) {
+				return;
+			}
+			break;
 		case StRun:
 			run(m, now);
 			if (m->error) {
@@ -772,7 +796,7 @@ wuji_mic_answer(const WarAnswer *a)
 		return 1;
 	}
 	if (op == WAR_OP_READ) {
-		if (a->status && m->step == StRun) {
+		if (a->status && m->running) {
 			m->read_refused = a->status;
 			WUJI_LOG("audio: mic buffer refused, status %#x\n", a->status);
 		}
