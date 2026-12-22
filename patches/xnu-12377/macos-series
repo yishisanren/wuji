@@ -79,6 +79,7 @@ arm64-sleep-hook.patch
 macos-0079-wuji-large-ram-kmem.patch
 macos-0081-wuji-extents.patch
 0082-wuji-no-unlocked-mirror-write.patch
+0091-wuji-cell-reset.patch
 macos-0083-wuji-builtin-boot-args.patch
 macos-0084-wuji-console-after-handoff.patch
 macos-0085-wuji-watchdog-from-arm-init.patch

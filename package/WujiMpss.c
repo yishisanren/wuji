@@ -1,8 +1,9 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 /*
  * wuji cellular, experiments 1 to 5 and 7: does TrustZone let the modem (MPSS) run under our UEFI, Gunyah and XNU, which services does it
- * offer once it has its files, does it get along with an IPA that we set up, and does a packet get out and back? The modem is
- * started, watched, and stopped again. The radio only in =7; no voice, no messages, no PIN, nothing written to the storage or the card.
+ * offer once it has its files, does it get along with an IPA that we set up, and does a packet get out and back? And =8, macOS on the
+ * mobile network. The modem is started, watched, and stopped again. The radio only in =7 and =8; no voice, no messages, no PIN, nothing
+ * written to the storage or the card.
  *
  * Boot-arg wuji-mpss=1 registers the write-only, root-only sysctl kern.wuji_mpss; without it nothing here runs. From the computer:
  *   =1  the checks: firmware files, PAS support, SMEM, DSM segment 2 to the modem and back, the rmtfs buffer shared and back
@@ -15,10 +16,12 @@
  *   =7  =5, and once the handshake is through: the card, the network, an IPv4 session, five pings and one DNS question (WujiCellQmi.h,
  *       WujiCellPing.h), hung up, low power; 150 s at most. The modem's own profile is dialled, and should that be refused the APN in
  *       kern.wuji_cell_apn (root, write-only)
- * =2 to =7 together once a boot, =4 to =7 not after kern.wuji_ipa. What =4 to =7 do to the IPA stays until the restart.
- * All run in the caller's thread and return its errno: no thread is made here. Steps, parameters and the way back:
- * docs/2026-12-22-cellular-exp1.md, 2026-12-23-cellular-exp2.md, -exp3.md, -exp5.md
- * and 2026-12-23-cellular-dial.md of the port's workspace.
+ *   =8  =7, and the session stays, for the interface of WujiCell.cpp; a session that ends is dialled again. Returns once there is a session
+ *   =0  ends =8 the way =7 ends, and returns when it is over
+ * =2 to =8 together once a boot, =4 to =8 not after kern.wuji_ipa. What =4 to =8 do to the IPA stays until the restart.
+ * All but =8 run in the caller's thread and return its errno; =8 runs whole, from the files to the modem's stop, in a thread of its own.
+ * Steps, parameters and the way back: docs/2026-12-22-cellular-exp1.md, 2026-12-23-cellular-exp2.md, -exp3.md, -exp5.md, -dial.md and
+ * -live.md of the port's workspace.
  *
  * Sources: Android's wuji.dts (remoteproc-mss@04080000, qcom,smp2p-modem, /reserved-memory); Linux qcom_q6v5_pas.c for the order;
  * scm_smc*, qmp_send, carve_store and the PAS calls are WujiAudioPas.c's (static there), proven on this tablet with the ADSP.
@@ -36,6 +39,8 @@
 #include <kern/clock.h>
 #include <kern/locks.h>
 #include <kern/kalloc.h>
+#include <kern/thread.h>
+#include <kern/sched_prim.h>
 #include <pexpert/pexpert.h>
 #include <vm/pmap.h>
 #include "WujiLog.h"
@@ -53,6 +58,7 @@
 #include "WujiIpaQmi.h"
 #include "WujiCellQmi.h"
 #include "WujiCellPing.h"
+#include "WujiCell.h"
 
 extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
 extern vm_offset_t ml_io_map_unmappable(vm_offset_t, vm_size_t, unsigned int);
@@ -61,6 +67,17 @@ extern boolean_t pmap_valid_address(uint64_t addr);
 extern lck_mtx_t pg_scm_lock __attribute__((weak_import));  /* WujiGpu.c */
 extern lck_mtx_t so_scm_lock __attribute__((weak_import));  /* WujiSoccpStart.c */
 void wuji_mpss_init(void);
+void wuji_cell_reset(void);
+/* The interface: macOS only, WujiCell.cpp is not in the iPadOS kernel. None of our locks is held at any of these calls. */
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+extern void wuji_cell_session(const struct wuji_cell_session *s) __attribute__((weak_import));
+extern void wuji_cell_receive(const uint8_t *packet, size_t length) __attribute__((weak_import));
+extern void wuji_cell_receive_flush(void) __attribute__((weak_import));
+extern void wuji_cell_room(void) __attribute__((weak_import));
+#define NET(call, ...) do { if (&call) call(__VA_ARGS__); } while (0)
+#else
+#define NET(call, ...) do { } while (0)
+#endif
 
 /* Constants outside __TEXT, as WujiAudioPas.c's WA_STR. */
 #define MP_STR(id, text) static const char id[] __attribute__((section("__DATA_CONST,__const"))) = text
@@ -111,6 +128,9 @@ MP_STR(kApnOidName, "wuji_cell_apn");
 MP_STR(kApnOidFmt, "A");
 MP_STR(kInit, "the IPA's handshake");
 MP_STR(kNotAsked, "not asked");
+MP_STR(kNetworkEnd, "the network has ended it");
+MP_STR(kServiceGone, "a service has gone");
+MP_STR(kRoaming, "roaming");
 MP_STR(kAnswered, "answered");
 MP_STR(kTftpOk, "ok");
 MP_STR(kTftpNotFound, "not found");
@@ -208,6 +228,15 @@ _Static_assert(4 * MP_MAX_VMS <= MP_ARG_MEM && MP_ARG_MEM + 16 <= MP_ARG_TO && M
 #define MP_CELL_AGAIN_MS 6000u           /* the packet domain was not there yet: dialled again */
 #define MP_CELL_PING_MS  1000u
 #define MP_CELL_LATE_MS  3000u           /* after the last ping */
+/* =8: the limits above until its first session, then these */
+/* shortcut: ms_since() counts 49 days in 32 bits, the modem is stopped before that; 64-bit times once a tablet stays up so long */
+#define MP_NO_LIMIT      (UINT32_MAX - 60000u)
+#define MP_CELL_LONG_MS  60000u          /* a session that lasted so long: the pauses begin anew; and between two looks for roaming */
+#define MP_CELL_PINGS_MS 15000u          /* the pings are given up */
+#define MP_CELL_SUM_MS   600000u         /* a line with the counts */
+#define MP_BUSY_MS       100u            /* after a packet: a look every 1 ms */
+#define MP_CALM_MS       5000u           /* then every 10 ms, and after this every 50 */
+#define MP_RESET_MS      10000u          /* a restart waits so long for the modem's stop: 2 s to leave the network, up to 5 s and 2 s */
 _Static_assert(MP_CELL_MS + 2 * MP_CELL_DOWN_MS + MP_CELL_OFF_MS + 7000 + MP_CHANNELS_MS <= 150000, "=7 is over in 150 s");
 /* =3 */
 #define MP_FILE_MAX      0x1000000u
@@ -232,10 +261,11 @@ static const struct {uint8_t service, message;} kQuestions[MP_QUESTIONS] __attri
 	{11, 0x2f},                     /* UIM Get Card Status */
 };
 
-/* =4 and up: the log to the disk now, not within 2 s. */
-#define LAND() do { if (mp_run_ms) (void)wuji_log_ask(); } while (0)
+/* =4 and up: the log to the disk now, not within 2 s. Not while =8 only runs. */
+#define LAND() do { if (mp_run_ms && !mp_quiet) (void)wuji_log_ask(); } while (0)
 #define TELL(format, ...) do { WUJI_LOG("mpss: " format "\n", ##__VA_ARGS__); LAND(); } while (0)
 #define NEXT(format, ...) do { TELL("next: " format, ##__VA_ARGS__); IOSleep(50); } while (0)
+#define STEP(format, ...) do { if (!mp_quiet) TELL(format, ##__VA_ARGS__); } while (0)       /* not in =8 once it has had a session */
 
 enum { StFiles, StMemory, StPas, StSmem, StBus, StRails, StLoadState, StDsm1, StDsm2, StRmtfs, StSmp2p, StDtb, StLoad, StStart, StWatch };
 static const uint8_t kChecks[] = {StFiles, StMemory, StPas, StSmem, StDsm2, StRmtfs};
@@ -249,7 +279,7 @@ struct mp_packet {uint32_t length; uint8_t *big; uint8_t data[512];};
 _Static_assert(MP_TFTP_QUEUE + QCOM_TFTP_TICK_PACKETS <= MP_QUEUE - 16, "room for the other answers");
 
 struct mp_run {
-	int value;                      /* 1 to 7 */
+	int value;                      /* 1 to 8 */
 	uint32_t held;                  /* 1 << step: something of that step has to be taken back */
 	bool auth_ok, ready, asked, sent;
 	bool may_run, dtb_may_run;      /* TrustZone did not say no to the start: it said yes, or never finished answering */
@@ -325,6 +355,18 @@ struct mp_run {
 		uint64_t sent_at[CELL_NAME + 1];        /* mach time */
 		unsigned pings, others;
 		char apn[CELL_APN_MAX + 1];
+		/* =8 */
+		bool settled;                   /* it has had a session: what ends one, or keeps the next from coming, is no end any more */
+		bool pinged;                    /* the pings are over */
+		const char *lost;               /* why the session, or the way to it, has to begin anew: at the next cell_turn() */
+		unsigned resume;                /* of the steps behind the registration the first that is not done yet */
+		unsigned tries, redials;
+		int refusal;                    /* the last QMI error, and the call end reason with it */
+		uint32_t reason, pause, up_at, summed;  /* up_at 0: no session, and the interface knows */
+		uint8_t radio;
+		uint32_t received;
+		uint64_t received_bytes;
+		uint32_t moved, moved_at, sent_seen;    /* cell_pace() */
 	} cell;
 };
 
@@ -340,7 +382,16 @@ static uint32_t mp_began;                /* =4 and up: ms from the modem's start
 static bool mp_loading;                  /* the IPA's firmware is being loaded with a modem running */
 static struct mpss_gate mp_gate;
 LCK_GRP_DECLARE(mp_grp, "wuji_mpss");
-LCK_MTX_DECLARE(mp_lock, &mp_grp);       /* mp_gate and mp_apn */
+static bool mp_quiet;                    /* =8 only runs: few lines, none of them asked to the disk */
+/* =8, =0 and wuji_cell_reset(). Once a boot, so each only ever becomes true. */
+static bool mp_live;                     /* =8 has been let in */
+static bool mp_stop, mp_up, mp_over;     /* atomic: it is to end; its first session is there; its thread is done */
+static int mp_result, mp_undo;           /* what it ended with, before mp_over */
+/* wuji_cell_transmit(), any thread, atomic: calls that found a session; of them those that found the ring full; bytes */
+static uint32_t mp_sent, mp_full;
+static uint64_t mp_sent_bytes;
+static bool mp_dozing;                   /* the thread sleeps longer than 1 ms; also what it waits on */
+LCK_MTX_DECLARE(mp_lock, &mp_grp);       /* mp_gate, mp_apn and mp_live */
 static char mp_apn[CELL_APN_MAX + 1] = {'3', 'g', 'n', 'e', 't'};
 LCK_MTX_DECLARE(mp_scm_lock, &mp_grp);
 
@@ -1366,7 +1417,7 @@ ipa_answered(struct mp_run *m, uint32_t node, uint32_t port, const uint8_t *data
 }
 
 static void cell_back(struct mp_run *m, unsigned step);
-static int cell_turn(struct mp_run *m);
+static int cell_turn(struct mp_run *m), cell_trouble(struct mp_run *m, int err);
 
 /* The modem's IPA service is gone, and what was agreed with it: the next one is told afresh. The IPA stays set up, our answer stands. */
 static void
@@ -1487,7 +1538,7 @@ ipa_look(struct mp_run *m)
 			TELL("SMEM item %u: present, %u bytes, after %u ms", IPA_SMEM_ITEM, m->ipa.item_size, now);
 		}
 	}
-	if (now - m->ipa.alive >= MP_ALIVE_MS) {
+	if (!mp_quiet && now - m->ipa.alive >= MP_ALIVE_MS) {
 		m->ipa.alive = now;
 		TELL("alive after %u ms: slave-kernel %#x, ipa %#x, packets in %u out %u", now, m->slave, m->ipa.theirs, m->qrtr.rx_packets,
 		    m->qrtr.tx_packets);
@@ -1528,7 +1579,7 @@ ipa_turn(struct mp_run *m)
 		if (theirs != m->ipa.theirs) {
 			m->ipa.theirs = theirs;
 			m->ipa.asked |= theirs & 1;
-			TELL("modem ipa entry %#x after %u ms", theirs, now);
+			STEP("modem ipa entry %#x after %u ms", theirs, now);
 		}
 	}
 	if (m->ready && !(m->slave & MP_READY)) {
@@ -1541,10 +1592,12 @@ ipa_turn(struct mp_run *m)
 			return err;
 		}
 	}
-	questions_due(m);
+	if (!mp_quiet) {
+		questions_due(m);
+	}
 	if (m->ipa.ready) {
 		err = m->value == 4 ? 0 : m->cell.err ? m->cell.err : ipa_handshake(m);
-		return err || m->value != 7 || !m->ipa.complete ? err : cell_turn(m);
+		return err || m->value < 7 || !m->ipa.complete ? err : cell_trouble(m, cell_turn(m));
 	}
 	if (m->qrtr.hello_received && now - m->ipa.stepped >= 10) {
 		m->ipa.stepped = now;
@@ -1570,9 +1623,13 @@ ipa_turn(struct mp_run *m)
 	return m->value == 4 || !qcom_qrtr_add_service(&m->qrtr, IPA_QMI_SERVICE, IPA_QMI_OURS, MP_IPA_PORT, ipa_request, m) ? 0 : ENOSPC;
 }
 
-/* ---- =7: the card, the network, a data session, five pings ----
+/* ---- =7 and =8: the card, the network, a data session, five pings ----
  * One request at a time to one of six services, all from one port of ours; what each says and what comes next is in WujiCellQmi.h's
- * order. A service that comes back has forgotten us: on again from its first step. */
+ * order. A service that comes back has forgotten us: on again from its first step.
+ *
+ * =8 is =7 up to its first session. From then on only a modem or an IPA in trouble is an end. Everything else sets cell.lost: the
+ * interface is told, what is left of the session is hung up, and after a pause it goes on with the registration and the first step
+ * behind it that is not done. */
 
 static void
 cell_step(struct mp_run *m, unsigned step, uint32_t pause_ms)
@@ -1584,11 +1641,72 @@ cell_step(struct mp_run *m, unsigned step, uint32_t pause_ms)
 	m->cell.due = now + pause_ms;
 }
 
-/* What an earlier step has agreed on is gone: back to it. With a session there is no way back. */
+/* What went wrong: an end, or with cell.settled another beginning. */
+static int
+cell_trouble(struct mp_run *m, int err)
+{
+	if (!err || !m->cell.settled) {
+		return err;
+	}
+	if (!m->cell.lost) {
+		m->cell.lost = m->cell.up_at ? kRoaming : cell_asks[m->cell.step].name;
+	}
+	return 0;
+}
+
+/* How long until the next try. */
+static uint32_t
+cell_pause(struct mp_run *m)
+{
+	static const uint8_t seconds[] __attribute__((section("__DATA_CONST,__const"))) = {5, 10, 30, 60};
+	const unsigned n = MIN(m->cell.tries, 3u);
+	m->cell.tries++;
+	return seconds[n] * 1000u;
+}
+
+/* The session is over, for the interface too. By the time this returns nothing of it is on its way to wuji_cell_transmit(). */
+static uint32_t
+cell_over(struct mp_run *m)
+{
+	const uint32_t lasted = m->cell.up_at ? ms_since(m->started) - m->cell.up_at : 0;
+	if (m->cell.up_at) {
+		NET(wuji_cell_session, NULL);
+		m->cell.up_at = 0;
+	}
+	return lasted;
+}
+
+/* cell.lost: the one line of it, and the next try. */
+static void
+cell_redial(struct mp_run *m)
+{
+	const bool up = m->cell.up_at != 0;
+	const uint32_t lasted = cell_over(m);
+
+	mp_quiet = m->cell.pinged = true;
+	m->cell.tries = lasted >= MP_CELL_LONG_MS ? 0 : m->cell.tries;
+	m->cell.pause = cell_pause(m);
+	if (up) {
+		WUJI_LOG("mpss: cell: THE SESSION IS OVER after %u s: %s; again in %u s\n", lasted / 1000, m->cell.lost, m->cell.pause / 1000);
+	} else {
+		WUJI_LOG("mpss: cell: NO SESSION: %s (error %d, call end reason %u; 0: none); again in %u s\n", m->cell.lost, m->cell.refusal,
+		    m->cell.reason, m->cell.pause / 1000);
+	}
+	m->cell.lost = NULL;
+	m->cell.open = false;
+	m->cell.refusal = 0;
+	m->cell.reason = 0;
+	m->cell.redials++;
+	/* The modem still has it: hung up first. */
+	cell_step(m, m->cell.handle ? CellStop : CellServing, m->cell.handle ? 0 : m->cell.pause);
+}
+
+/* What an earlier step has agreed on is gone: back to it. With a session there is no way back, nor in =8 after its first one: then only
+ * ipa_forget() comes here. */
 static void
 cell_back(struct mp_run *m, unsigned step)
 {
-	if (m->cell.step >= CellSettings) {
+	if (m->cell.settled || m->cell.step >= CellSettings) {
 		m->cell.err = ENETDOWN;
 	} else if (step <= m->cell.step) {
 		m->cell.began &= step != CellCard;      /* the card gets its time again */
@@ -1604,7 +1722,13 @@ cell_service_moved(struct mp_run *m, uint32_t type, const uint32_t w[4])
 		if (cell_services[s].number != w[0] || (m->cell.at[s].port ? gone != same || (!gone && m->cell.at[s].instance != w[1]) : gone)) {
 			continue;               /* another one of its kind: the first is ours */
 		}
-		if (m->cell.at[s].port && (m->cell.step < CellSettings || s == CellWds)) {
+		if (m->cell.at[s].port && m->cell.settled) {
+			const unsigned first = cell_services[s].first, at = m->cell.step;
+			m->cell.resume = first >= CellPort ? MIN(m->cell.resume, first) : m->cell.resume;
+			if (at > CellServing && (s == CellWds || (at < CellSettings && first <= at)) && !m->cell.lost) {
+				m->cell.lost = kServiceGone;
+			}
+		} else if (m->cell.at[s].port && (m->cell.step < CellSettings || s == CellWds)) {
 			TELL("cell: service %u has gone", w[0]);
 			cell_back(m, cell_services[s].first);
 		}
@@ -1632,10 +1756,11 @@ cell_ask(struct mp_run *m, unsigned ask)
 	} else if (ask == CellStop) {
 		ipa_put32(ipa_put_tlv(more, 1, 4), m->cell.handle);
 		bytes = 7;
+		m->cell.handle = m->cell.settled ? 0 : m->cell.handle;  /* asked once, whatever it says */
 	}
 	m->cell.switched |= ask == CellSlot;
 	m->cell.touched |= ask == CellOnline;
-	if (cell_asks[ask].changes) {
+	if (cell_asks[ask].changes && !mp_quiet) {
 		NEXT("cell: %s", cell_asks[ask].name);
 	}
 	m->cell.number += m->cell.number == 0xffff ? 2 : 1;
@@ -1683,27 +1808,34 @@ cell_serving_told(struct mp_run *m, const QcomQmiMessage *msg)
 {
 	struct cell_serving s = {0, 0, 0, 0};
 	if (!cell_serving_read(msg, &s)) {
-		TELL("cell: the serving system: an answer we cannot read");
-		return EIO;
+		STEP("cell: the serving system: an answer we cannot read");
+		return m->cell.up_at ? 0 : EIO;
 	}
 	const uint32_t told = (uint32_t)s.registration << 24 | (uint32_t)s.attached << 16 | (uint32_t)s.roaming << 8 | s.radio;
-	if (told != m->cell.told) {
+	const bool news = ((told ^ m->cell.told) & (mp_quiet ? 0xff00ff00u : ~0u)) != 0, ends = m->value == 7;
+	m->cell.radio = s.radio;
+	if (news) {
 		m->cell.told = told;
 		TELL("cell: registration %u (1 yes, 3 denied), packet domain %u (1 attached), roaming %u (0 roaming, 1 at home, 255 not told), "
 		    "radio %u, %u ms after online", s.registration, s.attached, s.roaming, s.radio, ms_since(m->started) - m->cell.online_at);
 	}
-	if (s.registration == 3) {
+	const bool denied = s.registration == 3, roams = s.registration == 1 && s.roaming != 1 && s.roaming != CELL_NOT_TOLD;
+	if (denied && (ends || news)) {
 		TELL("cell: THE NETWORK HAS DENIED US");
-		return EACCES;
 	}
-	if (s.registration == 1 && s.roaming != 1 && s.roaming != CELL_NOT_TOLD) {
+	if (roams && (ends || news)) {
 		TELL("cell: ROAMING: no session");
-		return EPERM;
+	}
+	if (m->cell.up_at) {                    /* =8, once a minute: a session does not go abroad */
+		return roams ? EPERM : 0;
+	}
+	if (ends && (denied || roams)) {
+		return denied ? EACCES : EPERM;
 	}
 	if (s.registration == 1 && s.attached == 1 && s.roaming == 1) {
-		cell_step(m, CellPort, 0);
+		cell_step(m, m->cell.settled ? m->cell.resume : CellPort, 0);
 	} else {
-		m->cell.due = ms_since(m->started) + MP_CELL_LOOK_MS;
+		m->cell.due = ms_since(m->started) + (!m->cell.settled ? MP_CELL_LOOK_MS : denied || roams ? MP_CELL_LONG_MS : cell_pause(m));
 	}
 	return 0;
 }
@@ -1718,12 +1850,15 @@ cell_refused(struct mp_run *m, const QcomQmiMessage *msg, int error)
 	if (ask == CellCard || ask == CellServing) {
 		if (m->cell.told != (uint32_t)error) {
 			m->cell.told = (uint32_t)error;
-			TELL("cell: %s: error %d", cell_asks[ask].name, error);
+			STEP("cell: %s: error %d", cell_asks[ask].name, error);
 		}
-		m->cell.due = now + MP_CELL_LOOK_MS;    /* asked again until its time is over */
+		if (!m->cell.up_at) {                   /* asked again until its time is over */
+			m->cell.due = now + (m->cell.settled ? cell_pause(m) : MP_CELL_LOOK_MS);
+		}
 		return 0;
 	}
-	TELL("cell: %s: REFUSED, error %d, after %u ms", cell_asks[ask].name, error, now - m->cell.asked_at);
+	m->cell.refusal = error;
+	STEP("cell: %s: REFUSED, error %d, after %u ms", cell_asks[ask].name, error, now - m->cell.asked_at);
 	if (ask == CellMode) {
 		cell_step(m, CellOnline, 0);            /* only told of */
 		return 0;
@@ -1736,8 +1871,12 @@ cell_refused(struct mp_run *m, const QcomQmiMessage *msg, int error)
 	if (ask == CellStart) {
 		uint32_t size = 0, more = 0;
 		const uint8_t *why = qcom_qmi_tlv(msg, 0x10, &size), *detail = qcom_qmi_tlv(msg, 0x11, &more);
-		TELL("cell: call end reason %u, type %u, reason %u (0: not told)", why && size == 2 ? why[0] | why[1] << 8 : 0,
+		m->cell.reason = why && size == 2 ? (uint32_t)why[0] | (uint32_t)why[1] << 8 : 0;
+		STEP("cell: call end reason %u, type %u, reason %u (0: not told)", m->cell.reason,
 		    detail && more == 4 ? detail[0] | detail[1] << 8 : 0, detail && more == 4 ? detail[2] | detail[3] << 8 : 0);
+		if (m->cell.settled) {
+			return EIO;                     /* the way that has worked before is dialled again, later */
+		}
 		if (error == (int)CELL_NOT_YET) {
 			cell_step(m, CellStart, MP_CELL_AGAIN_MS);
 			return 0;
@@ -1772,7 +1911,7 @@ cell_done(struct mp_run *m, const QcomQmiMessage *msg)
 		return 0;
 	}
 	}
-	TELL("cell: %s: done in %u ms", cell_asks[ask].name, now - m->cell.asked_at);
+	STEP("cell: %s: done in %u ms", cell_asks[ask].name, now - m->cell.asked_at);
 	switch (ask) {
 	case CellProvision:
 		m->cell.chosen = true;
@@ -1811,13 +1950,14 @@ cell_done(struct mp_run *m, const QcomQmiMessage *msg)
 		m->cell.to = s.dns1 ? s.dns1 : s.dns2 ? s.dns2 : s.gateway;
 		TELL("cell: THE SESSION IS UP: address %d, gateway %d, mask %d, DNS %d %d (1: told), MTU %u, %u ms after the start", s.address != 0,
 		    s.gateway != 0, s.mask != 0, s.dns1 != 0, s.dns2 != 0, s.mtu, now);
-		if (!s.address || !m->cell.to) {
+		if (!s.address || (!m->cell.to && m->value == 7)) {
 			TELL("cell: no address, or nobody to ping");
 			return EADDRNOTAVAIL;
 		}
 		break;
 	}
 	}
+	m->cell.resume = MIN(ask + 1u, (unsigned)CellStart);
 	cell_step(m, ask + 1, 0);
 	return 0;
 }
@@ -1835,15 +1975,25 @@ cell_answered(struct mp_run *m, uint32_t node, uint32_t port, const uint8_t *dat
 		const uint8_t *v = qcom_qmi_tlv(&msg, 1, &size);
 		if (msg.message == CELL_DISCONNECT && v && size && v[0] == 1 && m->cell.step >= CellSettings && !m->cell.leaving &&
 		    node == m->cell.at[CellWds].node && port == m->cell.at[CellWds].port) {
-			TELL("cell: THE NETWORK HAS ENDED THE SESSION");
-			m->cell.err = ENETDOWN;
+			if (!m->cell.settled) {
+				TELL("cell: THE NETWORK HAS ENDED THE SESSION");
+				m->cell.err = ENETDOWN;
+			} else if (m->cell.handle) {            /* else we are hanging it up */
+				m->cell.handle = 0;
+				m->cell.lost = m->cell.lost ? m->cell.lost : kNetworkEnd;
+			}
 		}
 		return;
 	}
 	const unsigned ask = m->cell.asking, s = cell_asks[ask].service;
 	if (msg.type != QCOM_QMI_RESPONSE || !m->cell.waiting || msg.transaction != m->cell.number || msg.message != cell_asks[ask].message ||
 	    node != m->cell.at[s].node || port != m->cell.at[s].port) {
-		return;                                 /* late, twice, or not ours */
+		/* Late, twice, or not ours. But a dial given up that has worked after all is hung up before the next one. */
+		if (m->cell.settled && !m->cell.up_at && msg.type == QCOM_QMI_RESPONSE && msg.message == cell_asks[CellStart].message &&
+		    node == m->cell.at[CellWds].node && port == m->cell.at[CellWds].port && !cell_result(&msg)) {
+			m->cell.handle = cell_number(&msg, 1);
+		}
+		return;
 	}
 	m->cell.waiting = false;
 	const int error = cell_result(&msg);
@@ -1851,16 +2001,30 @@ cell_answered(struct mp_run *m, uint32_t node, uint32_t port, const uint8_t *dat
 		TELL("cell: %s: error %d (0: done), after %u ms", cell_asks[ask].name, error, ms_since(m->started) - m->cell.asked_at);
 		return;
 	}
+	if (ask == CellStop) {
+		cell_step(m, CellServing, m->cell.pause);
+		return;
+	}
 	const bool good = !error || (error == (int)CELL_NO_EFFECT && cell_asks[ask].changes && ask != CellStart);
 	const int err = good ? cell_done(m, &msg) : cell_refused(m, &msg, error);
-	m->cell.err = m->cell.err ? m->cell.err : err;
+	m->cell.err = m->cell.err ? m->cell.err : cell_trouble(m, err);
 }
 
-/* A packet for us. The answers are matched against what was sent; everything else is only counted. */
+/* A packet: in =8 for the interface. The answers to our own are matched against what was sent; everything else is only counted. */
 static void
 cell_packet(void *ctx, const uint8_t *packet, uint32_t length)
 {
 	struct mp_run *m = (struct mp_run *)ctx;
+	if (m->value == 8) {
+		m->cell.received++;
+		m->cell.received_bytes += length;
+		if (m->cell.up_at) {            /* a late one is of no use to the next session */
+			NET(wuji_cell_receive, packet, length);
+		}
+		if (m->cell.pinged) {
+			return;
+		}
+	}
 	const int n = cell_reply(packet, length, m->cell.net.address, m->cell.to);
 	if (n < 0 || !(m->cell.sent & 1u << n) || m->cell.back & 1u << n) {
 		m->cell.others++;
@@ -1876,6 +2040,53 @@ cell_packet(void *ctx, const uint8_t *packet, uint32_t length)
 	}
 }
 
+/* What has come in, and what the IPA has taken. */
+static void
+cell_poll(struct mp_run *m)
+{
+	const uint32_t before = m->cell.received;
+	const bool room = wuji_ipa_poll(cell_packet, m);
+	if (m->cell.received != before && m->cell.up_at) {      /* =8 only */
+		NET(wuji_cell_receive_flush);
+	}
+	if (room && m->cell.up_at) {
+		NET(wuji_cell_room);
+	}
+}
+
+/* =8: the session is there, for the interface and for whoever wrote the 8. */
+static void
+cell_up(struct mp_run *m)
+{
+	const struct wuji_cell_session s = {m->cell.net.address, m->cell.net.dns1, m->cell.net.dns2, m->cell.net.mtu};
+	mp_run_ms = MP_NO_LIMIT;
+	m->cell.up_at = ms_since(m->started);
+	m->cell.due = m->cell.up_at + MP_CELL_LONG_MS;
+	if (!m->cell.settled) {
+		m->cell.settled = true;
+		m->cell.moved_at = m->cell.summed = m->cell.up_at;
+	}
+	NET(wuji_cell_session, &s);
+	(void)s;
+	__atomic_store_n(&mp_up, true, __ATOMIC_RELEASE);
+}
+
+/* =8 with a session: once a minute, do we roam? No answer is none. */
+static void
+cell_look(struct mp_run *m)
+{
+	const uint32_t now = ms_since(m->started);
+	if (m->cell.waiting && now - m->cell.asked_at >= cell_asks[CellServing].seconds * 1000u) {
+		m->cell.waiting = false;
+	}
+	if (!m->cell.waiting && now >= m->cell.due) {
+		m->cell.due = now + MP_CELL_LONG_MS;
+		if (m->cell.at[CellNas].port) {
+			(void)cell_ask(m, CellServing);
+		}
+	}
+}
+
 static int
 cell_ping(struct mp_run *m)
 {
@@ -1883,13 +2094,24 @@ cell_ping(struct mp_run *m)
 	const uint32_t all = name | ((1u << CELL_PINGS) - 1);
 
 	if (!m->cell.open) {
-		NEXT("cell: the IPA's filter tables written again and their caches flushed, then the first packets");
+		if (!mp_quiet) {
+			NEXT("cell: the IPA's filter tables written again and their caches flushed, then the first packets");
+		}
 		m->cell.open = true;
 		wuji_ipa_data(true);
 		m->cell.since = ms_since(m->started);
+		if (m->value == 8) {
+			cell_up(m);
+		}
 		return 0;
 	}
-	(void)wuji_ipa_poll(cell_packet, m);
+	if (m->value == 8) {
+		cell_look(m);
+		if (m->cell.pinged || !m->cell.to) {
+			mp_quiet = m->cell.pinged = true;
+			return 0;
+		}
+	}
 	for (unsigned n = 0; n <= CELL_NAME; n++) {
 		uint8_t packet[CELL_PING_BYTES];
 		/* the question once more with every ping until it is answered */
@@ -1901,12 +2123,13 @@ cell_ping(struct mp_run *m)
 		    cell_echo(packet, m->cell.net.address, m->cell.to, n);
 		const uint64_t t = mach_absolute_time();
 		if (wuji_ipa_transmit(packet, bytes)) {
-			return 0;               /* the next look; what is wrong with the ring wuji_ipa_watch() tells */
+			break;                  /* the next look; what is wrong with the ring wuji_ipa_watch() tells */
 		}
 		m->cell.sent |= 1u << n;
 		m->cell.sent_at[n] = t;
 	}
-	if (m->cell.back != all && (m->cell.sent != all || ms_since(m->cell.sent_at[CELL_PINGS - 1]) < MP_CELL_LATE_MS)) {
+	if (m->cell.back != all && (m->cell.sent != all || ms_since(m->cell.sent_at[CELL_PINGS - 1]) < MP_CELL_LATE_MS) &&
+	    (m->value == 7 || now - m->cell.since < MP_CELL_PINGS_MS)) {
 		return 0;
 	}
 	TELL("cell: pings answered %u of %u, the DNS question %s, %u other packets", m->cell.pings, CELL_PINGS,
@@ -1914,14 +2137,93 @@ cell_ping(struct mp_run *m)
 	if (!m->cell.pings) {
 		TELL("cell: NOT ONE PING WAS ANSWERED");
 	}
+	if (m->value == 8) {                    /* only told of */
+		mp_quiet = m->cell.pinged = true;
+		return 0;
+	}
 	m->cell.done = m->cell.back != 0;
 	return m->cell.done ? 0 : EHOSTUNREACH;
+}
+
+/* =8: all of it so far, every ten minutes and at the end. */
+static void
+cell_counts(struct mp_run *m)
+{
+	const uint32_t full = __atomic_load_n(&mp_full, __ATOMIC_RELAXED), sent = __atomic_load_n(&mp_sent, __ATOMIC_RELAXED) - full;
+	WUJI_LOG("mpss: cell: %u min, session %d, radio %u: sent %u packets, %llu bytes, the ring full %u times; received %u packets, %llu bytes; "
+	    "begun again %u times\n", ms_since(m->started) / 60000, m->cell.up_at != 0, m->cell.radio, sent,
+	    (unsigned long long)__atomic_load_n(&mp_sent_bytes, __ATOMIC_RELAXED), full, m->cell.received,
+	    (unsigned long long)m->cell.received_bytes, m->cell.redials);
+}
+
+/* =8: how long until the next look at everything. A packet in either direction, the modem's requests for files among them, makes it 1 ms. */
+static uint32_t
+cell_pace(struct mp_run *m)
+{
+	const uint32_t now = ms_since(m->started), sent = __atomic_load_n(&mp_sent, __ATOMIC_SEQ_CST);
+	const uint32_t moved = sent + m->cell.received + m->qrtr.rx_packets + m->qrtr.tx_packets;
+	if (moved != m->cell.moved) {
+		m->cell.moved = moved;
+		m->cell.moved_at = now;
+	}
+	m->cell.sent_seen = sent;
+	return m->q_count || now - m->cell.moved_at < MP_BUSY_MS ? 1 : now - m->cell.moved_at < MP_CALM_MS ? 10 : 50;
+}
+
+/* A longer sleep is cut short by wuji_cell_transmit(): whichever of the two comes second sees what the first has written. */
+static void
+doze(struct mp_run *m, uint32_t ms)
+{
+	if (ms == 1) {
+		IOSleep(1);
+		return;
+	}
+	assert_wait_timeout((event_t)&mp_dozing, THREAD_UNINT, ms, NSEC_PER_MSEC);
+	__atomic_store_n(&mp_dozing, true, __ATOMIC_SEQ_CST);
+	if (__atomic_load_n(&mp_sent, __ATOMIC_SEQ_CST) != m->cell.sent_seen) {
+		thread_wakeup((event_t)&mp_dozing);
+	}
+	thread_block(THREAD_CONTINUE_NULL);
+	__atomic_store_n(&mp_dozing, false, __ATOMIC_SEQ_CST);
+}
+
+/* WujiCell.h. The network stack's threads, several at once. */
+int
+wuji_cell_transmit(const uint8_t *packet, size_t length)
+{
+	const int err = wuji_ipa_transmit(packet, length);
+	if (!err) {
+		__atomic_fetch_add(&mp_sent_bytes, length, __ATOMIC_RELAXED);
+	} else if (err == ENOBUFS) {
+		__atomic_fetch_add(&mp_full, 1, __ATOMIC_RELAXED);
+	} else {
+		return err;
+	}
+	__atomic_fetch_add(&mp_sent, 1, __ATOMIC_SEQ_CST);
+	if (__atomic_load_n(&mp_dozing, __ATOMIC_SEQ_CST) && __atomic_exchange_n(&mp_dozing, false, __ATOMIC_SEQ_CST)) {
+		thread_wakeup((event_t)&mp_dozing);
+	}
+	return err;
 }
 
 /* One look, once the two IPA drivers have agreed. 0, or why the modem is to be stopped. */
 static int
 cell_turn(struct mp_run *m)
 {
+	if (m->cell.open || m->cell.settled) {
+		cell_poll(m);
+	}
+	if (m->cell.lost) {
+		cell_redial(m);
+		return 0;
+	}
+	if (m->cell.settled && ms_since(m->started) - m->cell.summed >= MP_CELL_SUM_MS) {
+		m->cell.summed = ms_since(m->started);
+		cell_counts(m);
+	}
+	if (m->cell.step == CellStart && m->cell.settled && m->cell.handle) {
+		cell_step(m, CellStop, 0);
+	}
 	const uint32_t now = ms_since(m->started);
 	const unsigned step = m->cell.step, s = cell_asks[step].service;
 
@@ -1933,11 +2235,12 @@ cell_turn(struct mp_run *m)
 	if (step == CellPing) {
 		return cell_ping(m);
 	}
+	/* Once settled the step is never one before CellServing. */
 	if (step <= CellProvision && now - m->cell.card_from >= MP_CELL_CARD_MS) {
 		TELL("cell: NO CARD READY in %u ms", MP_CELL_CARD_MS);
 		return ETIMEDOUT;
 	}
-	if ((step == CellServing || step == CellRegister) && now - m->cell.online_at >= MP_CELL_NETWORK_MS) {
+	if (!m->cell.settled && (step == CellServing || step == CellRegister) && now - m->cell.online_at >= MP_CELL_NETWORK_MS) {
 		TELL("cell: NOT REGISTERED in %u ms", MP_CELL_NETWORK_MS);
 		return ETIMEDOUT;
 	}
@@ -1945,7 +2248,7 @@ cell_turn(struct mp_run *m)
 		if (now - m->cell.asked_at < cell_asks[step].seconds * 1000u) {
 			return 0;
 		}
-		TELL("cell: %s: NO ANSWER in %u s", cell_asks[step].name, cell_asks[step].seconds);
+		STEP("cell: %s: NO ANSWER in %u s", cell_asks[step].name, cell_asks[step].seconds);
 		return ETIMEDOUT;
 	}
 	if (now < m->cell.due) {
@@ -1955,10 +2258,10 @@ cell_turn(struct mp_run *m)
 		if (now - m->cell.since < MP_SERVICE_MS) {
 			return 0;
 		}
-		TELL("cell: %s: SERVICE %u IS NOT THERE", cell_asks[step].name, cell_services[s].number);
+		STEP("cell: %s: SERVICE %u IS NOT THERE", cell_asks[step].name, cell_services[s].number);
 		return ETIMEDOUT;
 	}
-	if (step == CellServing && !m->cell.again && now - m->cell.online_at >= MP_CELL_REGISTER_MS) {
+	if (step == CellServing && !m->cell.again && !m->cell.settled && now - m->cell.online_at >= MP_CELL_REGISTER_MS) {
 		m->cell.again = true;
 		cell_step(m, CellRegister, 0);
 	}
@@ -2043,7 +2346,7 @@ router_control(void *ctx, QcomQrtr *q, uint32_t type, uint32_t node, uint32_t po
 	if (m->value > 3 && (type == QCOM_QRTR_NEW_SERVER || type == QCOM_QRTR_DEL_SERVER)) {
 		question_service(m, type, w);
 		ipa_service_moved(m, type, w);
-		if (m->value == 7) {
+		if (m->value >= 7) {
 			cell_service_moved(m, type, w);
 		}
 	}
@@ -2141,11 +2444,21 @@ link_start(struct mp_run *m)
 	return 0;
 }
 
+static bool
+told_to_stop(const struct mp_run *m)
+{
+	return m->value == 8 && __atomic_load_n(&mp_stop, __ATOMIC_ACQUIRE);
+}
+
 static int
 watch(struct mp_run *m)
 {
 	bool told = false;                      /* =3: both questions answered */
 	while (ms_since(m->started) < MP_RUN_MS) {
+		if (told_to_stop(m)) {
+			WUJI_LOG("mpss: told to stop after %u ms\n", ms_since(m->started));
+			return m->cell.settled ? 0 : ECANCELED;
+		}
 		service(m);
 		told = m->question[MP_DMS].answered && m->question[MP_UIM].answered;
 		if (m->slave & MP_FATAL) {
@@ -2186,29 +2499,35 @@ watch(struct mp_run *m)
 				return 0;
 			}
 		}
-		IOSleep(m->value >= 3 ? 1 : 5);
+		if (m->cell.settled) {
+			doze(m, cell_pace(m));
+		} else {
+			IOSleep(m->value >= 3 ? 1 : 5);
+		}
 	}
 	WUJI_LOG("mpss: %u ms are over: ready %d, rmtfs asked %d, answered %d\n", MP_RUN_MS, m->ready, m->asked, m->sent);
 	if (!m->ready) {
 		crash_reason();
 	}
-	if (m->value == 7) {
+	if (m->value >= 7) {
 		TELL("cell: NOT DONE: it was at \"%s\"", m->ipa.complete ? cell_asks[m->cell.step].name : kInit);
 	}
 	if (m->value > 3) {
-		told = m->value == 4 || (m->value != 7 && m->ipa.complete);     /* without the IPA it has ended before */
+		told = m->value == 4 || (m->value < 7 && m->ipa.complete);      /* without the IPA it has ended before */
 	}
 	return (m->value >= 3 ? told : m->sent) ? 0 : ETIMEDOUT;
 }
 
-/* The way back, the modem still running: nothing more is sent or read, the session stopped, low power; each asked once. Without an answer
- * the modem is stopped all the same. */
+/* The way back, the modem still running, or gone: the interface first; nothing more is sent or read, the session stopped, low power; each
+ * asked once. Without an answer the modem is stopped all the same. */
 static void
 cell_down(struct mp_run *m)
 {
+	(void)cell_over(m);
+	mp_quiet = false;
 	mp_run_ms = ms_since(m->started) + 2 * MP_CELL_DOWN_MS + MP_CELL_OFF_MS;        /* its files are still served */
 	m->cell.leaving = true;
-	if (m->cell.open) {
+	if (m->cell.open || m->cell.settled) {
 		wuji_ipa_data(false);
 	}
 	for (unsigned i = 0; i < 2; i++) {
@@ -2237,7 +2556,7 @@ static int
 modem_stop(struct mp_run *m)
 {
 	int err = 0;
-	if (m->value == 7) {
+	if (m->value >= 7) {
 		cell_down(m);
 	}
 	if (mp_run_ms) {
@@ -2387,6 +2706,9 @@ step_up(void *ctx, unsigned step)
 	struct mp_run *m = (struct mp_run *)ctx;
 	int err = 0;
 
+	if (told_to_stop(m)) {
+		return ECANCELED;
+	}
 	switch (step) {
 	case StFiles:
 		err = image_open(kDtb, MP_DTB_PA, MP_DTB_SIZE, &m->dtb, &m->dtb_mdt, &m->dtb_bytes);
@@ -2550,16 +2872,18 @@ step_down(void *ctx, unsigned step)
 	return err;
 }
 
+/* May it run? Then *run is its own until run_through(). */
 static int
-run(int value)
+run_enter(int value, struct mp_run **run)
 {
-	struct mp_run *m = (struct mp_run *)IOMallocZero(sizeof(*m));
-	int undo = 0;
+	struct mp_run *m = *run = (struct mp_run *)IOMallocZero(sizeof(*m));
 
 	lck_mtx_lock(&mp_lock);
-	int err = m ? mpss_gate_enter(&mp_gate, value) : ENOMEM;
+	const int err = m ? mpss_gate_enter(&mp_gate, value) : ENOMEM;
 	if (!err) {
 		memcpy(m->cell.apn, mp_apn, sizeof(mp_apn));
+		m->value = value;
+		mp_live |= value == 8;
 	}
 	lck_mtx_unlock(&mp_lock);
 	if (err) {
@@ -2567,15 +2891,24 @@ run(int value)
 		if (m) {
 			IOFree(m, sizeof(*m));
 		}
-		return err;
 	}
-	m->value = value;
+	return err;
+}
+
+/* All of it, and m is gone. *back: 0, or the first thing that could not be taken back. */
+static int
+run_through(struct mp_run *m, int *back)
+{
+	const int value = m->value;
+	int undo = 0;
+
 	mp_stopping = 0;
 	mp_serving = value >= 3;
-	mp_run_ms = value == 4 ? 12000 : value == 5 ? 30000 : value == 6 ? 150000 : value == 7 ? MP_CELL_MS : 0;
+	mp_run_ms = value == 4 ? 12000 : value == 5 ? 30000 : value == 6 ? 150000 : value >= 7 ? MP_CELL_MS : 0;
 	mp_began = 0;
+	mp_quiet = false;
 	WUJI_LOG("mpss: BEGIN %d\n", value);
-	err = value == 1 ? mpss_run(kChecks, sizeof(kChecks), step_up, step_down, m, &undo) :
+	const int err = value == 1 ? mpss_run(kChecks, sizeof(kChecks), step_up, step_down, m, &undo) :
 	    mpss_run(kStart, sizeof(kStart), step_up, step_down, m, &undo);
 	if (value != 1) {
 		WUJI_LOG("mpss: authenticated %d, ready %d, IPCRTR packets in %u out %u lost %u, rmtfs opens %u others %u, answered %d\n",
@@ -2593,7 +2926,10 @@ run(int value)
 		    m->ipa.item != 0, m->ipa.sent_at != 0, m->ipa.accepted, m->ipa.registered, m->ipa.complete, m->ipa.loaded, m->ipa.requests,
 		    m->ipa.unknown, m->ipa.rules);
 	}
-	if (value == 7) {
+	if (value == 8) {
+		cell_counts(m);
+	}
+	if (value >= 7) {
 		WUJI_LOG("mpss: cell: slot switched %d, application chosen %d, by way of low power %d, told to register %d, with an APN %d, session "
 		    "%d, pings %u, DNS %d\n", m->cell.switched, m->cell.provisioned, m->cell.lowered, m->cell.again, m->cell.with_apn,
 		    m->cell.handle != 0, m->cell.pings, m->cell.back >> CELL_NAME & 1);
@@ -2622,7 +2958,86 @@ run(int value)
 	mpss_gate_leave(&mp_gate, value, err, undo);
 	lck_mtx_unlock(&mp_lock);
 	TELL("END %d: result %d, taken back %d", value, err, undo);
+	*back = undo;
 	return err ? err : undo;
+}
+
+static int
+run(int value)
+{
+	struct mp_run *m;
+	int undo;
+	const int err = run_enter(value, &m);
+	return err ? err : run_through(m, &undo);
+}
+
+/* ---- =8 and =0 ---- */
+
+static void
+live_thread(void *arg, __unused wait_result_t why)
+{
+	mp_result = run_through((struct mp_run *)arg, &mp_undo);
+	__atomic_store_n(&mp_over, true, __ATOMIC_RELEASE);
+}
+
+/* 0 with the first session, or what the thread has ended with before one. */
+static int
+live_start(void)
+{
+	struct mp_run *m;
+	thread_t thread = NULL;
+	const int err = run_enter(8, &m);
+	if (err) {
+		return err;
+	}
+	if (kernel_thread_start(live_thread, m, &thread) != KERN_SUCCESS) {
+		WUJI_LOG("mpss: no thread for =8: restart the tablet for another try\n");
+		IOFree(m, sizeof(*m));
+		lck_mtx_lock(&mp_lock);
+		mpss_gate_leave(&mp_gate, 8, ENOMEM, 0);
+		lck_mtx_unlock(&mp_lock);
+		__atomic_store_n(&mp_over, true, __ATOMIC_RELEASE);
+		return ENOMEM;
+	}
+	thread_deallocate(thread);
+	while (!__atomic_load_n(&mp_up, __ATOMIC_ACQUIRE)) {
+		if (__atomic_load_n(&mp_over, __ATOMIC_ACQUIRE)) {
+			return mp_result;
+		}
+		IOSleep(20);
+	}
+	return 0;
+}
+
+/* =8 ended, its thread done: 0, or what could not be taken back; ETIMEDOUT: not within limit_ms, it goes on ending. 0 too without a =8;
+ * EBUSY: another value is running. */
+static int
+live_stop(uint32_t limit_ms)
+{
+	const uint64_t t = mach_absolute_time();
+	lck_mtx_lock(&mp_lock);
+	const bool live = mp_live, busy = mp_gate.busy;
+	lck_mtx_unlock(&mp_lock);
+	if (!live || __atomic_load_n(&mp_over, __ATOMIC_ACQUIRE)) {
+		return busy ? EBUSY : 0;
+	}
+	__atomic_store_n(&mp_stop, true, __ATOMIC_RELEASE);
+	while (!__atomic_load_n(&mp_over, __ATOMIC_ACQUIRE)) {
+		if (ms_since(t) >= limit_ms) {
+			return ETIMEDOUT;
+		}
+		IOSleep(20);
+	}
+	return mp_undo;
+}
+
+/* Before a restart, where it may sleep (patch 0091): the modem does not outlive the kernel. */
+void
+wuji_cell_reset(void)
+{
+	if (live_stop(MP_RESET_MS) == ETIMEDOUT) {
+		WUJI_LOG("mpss: STILL STOPPING after %u ms: restarted all the same\n", MP_RESET_MS);
+	}
 }
 
 static int
@@ -2633,10 +3048,10 @@ mpss_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int 
 		return EPERM;
 	}
 	const int err = SYSCTL_IN(req, &value, sizeof(value));
-	return err ? err : run(value);
+	return err ? err : value == 0 ? live_stop(UINT32_MAX) : value == 8 ? live_start() : run(value);
 }
 
-/* kern.wuji_cell_apn: what =7 dials with should the network refuse the modem's own profile. Kept until the restart, never printed. */
+/* kern.wuji_cell_apn: what =7 and =8 dial with should the network refuse the modem's own profile. Kept until the restart, never printed. */
 static int
 apn_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
 {
@@ -2655,7 +3070,7 @@ apn_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int a
 	lck_mtx_lock(&mp_lock);
 	memcpy(mp_apn, apn, sizeof(mp_apn));
 	lck_mtx_unlock(&mp_lock);
-	WUJI_LOG("mpss: an APN of %u characters is kept for kern.wuji_mpss=7\n", n);
+	WUJI_LOG("mpss: an APN of %u characters is kept for kern.wuji_mpss=7 and 8\n", n);
 	return 0;
 }
 
@@ -2726,6 +3141,6 @@ wuji_mpss_init(void)
 		sysctl_register_oid(&apn_oid);
 		WUJI_LOG("mpss: kern.wuji_mpss is there: 1 checks, 2 starts and stops the modem, 3 serves its files, "
 		    "4 sets the IPA up beside it, 5 and 6 let it have the IPA, 30 s and 150 s, "
-		    "7 dials and pings\n");
+		    "7 dials and pings, 8 stays connected, 0 ends that\n");
 	}
 }

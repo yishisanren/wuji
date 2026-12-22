@@ -1,0 +1,37 @@
+wuji cellular: kern.wuji_mpss=8 (kits/wuji/WujiMpss.c) keeps the modem running for as long as the system does. wuji_cell_reset() hangs up and
+stops it before a restart, on two of the paths of 0069: every reboot(2) call but RB_PANIC, and wuji-autoreset's reset. Both are threads that
+may sleep: it waits up to 10 s for the modem's thread, then the restart goes on all the same. It returns at once when =8 does not run. Not in
+panic_trap_to_debugger, nor before a watchdog bite: there nobody may wait. Weak: nothing when WujiMpss.c is not linked.
+
+diff --git a/bsd/kern/kern_xxx.c b/bsd/kern/kern_xxx.c
+--- a/bsd/kern/kern_xxx.c
++++ b/bsd/kern/kern_xxx.c
+@@ -515,6 +515,8 @@
+ /* wuji audio (kits/wuji/WujiAudio.cpp, wuji-f 0x4): the speaker amplifiers' reset pins low before any reset or hold. No lock,
+  * mapping or I2C; absent (weak) when the audio objects are not linked. */
+ extern void wuji_audio_quiesce(void) __attribute__((weak_import));
++/* wuji cellular (kits/wuji/WujiMpss.c, kern.wuji_mpss=8): the modem stopped before a restart. Waits up to 10 s: threads that may sleep. */
++extern void wuji_cell_reset(void) __attribute__((weak_import));
+ 
+ static void __attribute__((noreturn))
+ wuji_autoreset_now(const char *why)
+@@ -522,6 +524,9 @@
+ 	if (&wuji_audio_quiesce) {
+ 		wuji_audio_quiesce();
+ 	}
++	if (&wuji_cell_reset) {
++		wuji_cell_reset();
++	}
+ 	const int64_t reset2 = (int64_t)wuji_psci(0x8400000aULL, 0xc4000012ULL, 0);
+ 	printf("wuji-autoreset: %s at %llu s; PSCI %s (features %lld)\n", why,
+ 	    (unsigned long long)(wuji_uptime_ns() / NSEC_PER_SEC), reset2 >= 0 ? "SYSTEM_RESET2 warm" : "SYSTEM_RESET",
+@@ -672,6 +677,9 @@
+ 		if (&wuji_audio_quiesce) {
+ 			wuji_audio_quiesce();
+ 		}
++		if (&wuji_cell_reset && !(uap->opt & RB_PANIC)) {
++			wuji_cell_reset();
++		}
+ 		if (hold) {
+ 			if (first_call) {
+ 				wuji_reboot_replay();
