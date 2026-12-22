@@ -169,6 +169,18 @@ static void recordRejectedSwap(unsigned reason,const void *request,const void *s
         const OSMetaClass *meta=object->getMetaClass();const char *cls=meta?meta->getClassName():nullptr;
         if(cls)strlcpy(name,cls,sizeof(name));}
     memcpy(native_legacy_rej_class,name,sizeof(name));
+    // One line for every new shape of refused frame: a display mode the driver cannot show has them at the refresh rate.
+    static uint32_t shown[16];static unsigned lines;
+    const uint32_t shape[16]={reason,w,h,native_legacy_rej_rects[0][0],native_legacy_rej_rects[0][1],native_legacy_rej_rects[0][2],
+        native_legacy_rej_rects[0][3],native_legacy_rej_rects[1][0],native_legacy_rej_rects[1][1],native_legacy_rej_rects[1][2],
+        native_legacy_rej_rects[1][3],native_legacy_rej_state[0],native_legacy_rej_state[1],native_legacy_rej_state[2],
+        native_legacy_rej_options[0],(uint32_t)(surfaces[1]!=0)};
+    if(lines<64 && memcmp(shown,shape,sizeof(shape))) {
+        memcpy(shown,shape,sizeof(shape));++lines;
+        WUJI_LOG("wuji display: frame refused, reason %u: display %ux%u rect0 %u,%u %ux%u rect1 %u,%u %ux%u layers %x/%x/%x options %x/%x/%x "
+            "second surface %u\n",shape[0],shape[1],shape[2],shape[3],shape[4],shape[5],shape[6],shape[7],shape[8],shape[9],shape[10],
+            shape[11],shape[12],shape[13],shape[14],(unsigned)native_legacy_rej_options[1],(unsigned)native_legacy_rej_options[2],shape[15]);
+    }
 }
 // Content statistics of presented frames (copy = kind 0, blank fill = kind 1): the first 32 are kept, with the time
 // in seconds since the first frame. A per-frame record shows the animation cadence and when the OS blanks the panel.
@@ -328,6 +340,17 @@ extern "C" unsigned native_legacy_properties_now(char *out,unsigned cap) {
 }
 void native_legacy_registration_observed(IOService *display) {
     native_legacy_registration_calls=native_legacy_registration_calls+1;
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+    // The pipes and the GPU copy show frames of the panel's size only, and a mode of another size stopped the picture for good. macOS makes
+    // such modes from these limits: no scaling here (wuji-fb-scale=N: up to N times, as the framework publishes 4).
+    unsigned scale=1;PE_parse_boot_argn("wuji-fb-scale",&scale,sizeof(scale));
+    if(OSDictionary *limits=OSDictionary::withCapacity(2)) {
+        OSNumber *n=OSNumber::withNumber(scale,32);
+        if(n && limits->setObject("RGBLayer_MinScaleFraction",n) && limits->setObject("RGBLayer_MaxScale",n))
+            display->setProperty("IOMFBScalingLimits",limits);
+        OSSafeReleaseNULL(n);limits->release();
+    }
+#endif
     OSSerialize *xml=OSSerialize::withCapacity(2048);
     if(xml && display->serializeProperties(xml)) {
         unsigned size=xml->getLength();if(size>=sizeof(native_legacy_properties))size=sizeof(native_legacy_properties)-1;

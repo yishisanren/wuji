@@ -744,8 +744,13 @@ gpu_level3(void)
 #define GMU_ASID          1u
 #define GMU_SLOT          2u
 #define GMU_TABLE_PAGES   64u
+#if XNU_TARGET_OS_OSX
+#define GPU_TABLE_PAGES   8192u     /* 32 MiB: up to 16 GiB mapped at a time, a desktop's processes each in a window of their own */
+#define GPU_INPUT_BITS    39u       /* one start table of 512 entries: 127 windows of 4 GiB */
+#else
 #define GPU_TABLE_PAGES   2048u     /* 8 MiB: the level-9 tables plus room for ~4 GiB of later 4K maps (0332: more clients) */
 #define GPU_INPUT_BITS    36u       /* 0219: the GPU context's addresses; room for the clients' 4 GiB windows */
+#endif
 
 struct gmu_buf {
 	const char *name;
@@ -2989,8 +2994,14 @@ gpu_level13(void)
 LCK_GRP_DECLARE(gpu_lck_grp, "pandora_gpu");
 LCK_MTX_DECLARE(gpu_lock, &gpu_lck_grp);
 
+#if XNU_TARGET_OS_OSX
+/* The macOS desktop had 15 processes with a Metal device before the first application was opened, and refused the rest. */
+#define GPU_MAX_BOS       16384u    /* PUDDING_GPU_TOKENS (WujiAdrenoUserClient.cpp) is the same number */
+#define GPU_MAX_CLIENTS   127u      /* the 4 GiB windows at 4..512 GiB of the 39-bit space */
+#else
 #define GPU_MAX_BOS       4096u
 #define GPU_MAX_CLIENTS   15u       /* 0332: the 4 GiB windows at 4..64 GiB of the 36-bit space (4 with the 32-bit layout) */
+#endif
 #define GPU_MAX_IBS       128u      /* NativeAdrenoAbiMaxBuffers (tools/turnip/abi_128.py, 0194) */
 struct gpu_bo {
 	bool used;
@@ -2999,6 +3010,7 @@ struct gpu_bo {
 	uint64_t off, bytes, iova;      /* iova 0 = not mapped */
 	uint64_t *pages;                /* an imported buffer's 4K pages (BoImport, patch 0187), else NULL */
 	void *ref;                      /* its pinning descriptor, given back by pandora_gpu_release_ref */
+	bool sys;                       /* the driver's own buffer in system memory (pages, ref), taken when the pool is full */
 	bool readonly;                  /* imported pages the caller may only read: the GPU maps them read-only */
 	uint32_t meta_len;
 	char meta[64];
@@ -3006,9 +3018,15 @@ struct gpu_bo {
 };
 /* wuji: allocated by pandora_gpu_init (576 KiB): as a static array it outgrew the kernel's __DATA slot in the 24A446 fileset layout. */
 static struct gpu_bo *gpu_bos;
+static unsigned gpu_bo_limit = 1024;    /* slots from here on were never used (gpu_bo_free_slot) */
 
 /* iokit/Kernel/arm/PandoraAdrenoGpu.cpp: unpin an imported buffer's pages. */
 extern void pandora_gpu_release_ref(void *ref);
+/* Its counterpart for buffers outside the pool: wired, zeroed system memory with no kernel mapping, every CPU view write-combined.
+ * Fills PAGES[bytes >> 12] and returns the descriptor, NULL when there is no memory. Not under the lock: it can page. */
+extern void *pandora_gpu_sys_alloc(uint64_t bytes, uint64_t *pages);
+extern void pandora_gpu_retain_ref(void *ref);
+static uint64_t gpu_sys_bytes, gpu_sys_limit;   /* taken now (gpu_lock) and at most (pandora_gpu_init) */
 
 /* Under the lock: take a buffer's GPU mapping away; false when the TLB invalidate did not finish. */
 static bool
@@ -3031,6 +3049,7 @@ gpu_bo_drop(struct gpu_bo *b, bool give_back)
 		kfree_data(b->pages, (vm_size_t)(b->bytes >> 12) * sizeof(uint64_t));
 		if (give_back) {
 			pandora_gpu_release_ref(b->ref);
+			gpu_sys_bytes -= b->sys ? b->bytes : 0;
 		}
 	} else if (give_back) {
 		gpu_pool_free(b->off, b->bytes);
@@ -3060,7 +3079,7 @@ static bool gpu_fence_done(uint32_t seq);
 static void
 gpu_bo_reap(void)
 {
-	for (unsigned i = 0; gpu_zombies && i < GPU_MAX_BOS; i++) {
+	for (unsigned i = 0; gpu_zombies && i < gpu_bo_limit; i++) {
 		struct gpu_bo *b = &gpu_bos[i];
 		if (b->used && b->client == GPU_BO_ZOMBIE && gpu_fence_done(b->map_seq)) {
 			gpu_bo_drop(b, true);
@@ -3084,7 +3103,7 @@ static struct {
  * CoreAnimation's frame buffers were refused (OutOfMemory) and those frames went to the screen undrawn. The 32-bit
  * layout (NativeAdrenoPublish's) stays for an SMMU that cannot take 36 bits.
  */
-static const uint64_t gpu_window32[GPU_MAX_CLIENTS][2] = {
+static const uint64_t gpu_window32[4][2] = {
 	{ 0x20000000ull, 0x40000000ull }, { 0x60000000ull, 0xaaa9000ull },
 	{ 0x6aaa9000ull, 0xaaa9000ull }, { 0x75552000ull, 0xaaa9000ull },
 };
@@ -3444,7 +3463,7 @@ pandora_gpu_close(int client)
 	const bool idle = gpu_fence_done(fence);
 	gpu_bo_reap();
 	unsigned n = 0, kept = 0;
-	for (unsigned i = 0; i < GPU_MAX_BOS; i++) {
+	for (unsigned i = 0; i < gpu_bo_limit; i++) {
 		struct gpu_bo *b = &gpu_bos[i];
 		if (b->used && b->client == client) {
 			if (idle) {
@@ -3481,19 +3500,26 @@ static unsigned gpu_bo_cursor;
 static unsigned
 gpu_bo_free_slot(void)
 {
-	for (unsigned t = 0; t < GPU_MAX_BOS; t++) {
-		const unsigned i = (gpu_bo_cursor + t) % GPU_MAX_BOS;
+	/* wuji: among the first gpu_bo_limit slots, which every submission walks; more of them once those are mostly taken. */
+	for (unsigned t = 0; t < gpu_bo_limit && (t < 256u || gpu_bo_limit == GPU_MAX_BOS); t++) {
+		const unsigned i = (gpu_bo_cursor + t) % gpu_bo_limit;
 		if (!gpu_bos[i].used) {
-			gpu_bo_cursor = (i + 1) % GPU_MAX_BOS;
+			gpu_bo_cursor = (i + 1) % gpu_bo_limit;
 			return i;
 		}
 	}
-	return GPU_MAX_BOS;
+	if (gpu_bo_limit == GPU_MAX_BOS) {
+		return GPU_MAX_BOS;
+	}
+	const unsigned i = gpu_bo_limit;
+	gpu_bo_limit = MIN(gpu_bo_limit + 1024u, GPU_MAX_BOS);
+	gpu_bo_cursor = i + 1;
+	return i;
 }
 
-int pandora_gpu_bo_alloc(int client, uint64_t bytes, uint32_t align_log2, uint64_t *handle);
+int pandora_gpu_bo_alloc(int client, uint64_t bytes, uint32_t align_log2, bool contiguous, uint64_t *handle);
 int
-pandora_gpu_bo_alloc(int client, uint64_t bytes, uint32_t align_log2, uint64_t *handle)
+pandora_gpu_bo_alloc(int client, uint64_t bytes, uint32_t align_log2, bool contiguous, uint64_t *handle)
 {
 	if (!bytes || (bytes & 0xfff) || bytes > (256ull << 20) || align_log2 < 12 || align_log2 > 24) {
 		return EINVAL;
@@ -3503,7 +3529,34 @@ pandora_gpu_bo_alloc(int client, uint64_t bytes, uint32_t align_log2, uint64_t *
 	gpu_bo_reap();
 	const unsigned i = gpu_bo_free_slot();   /* 0331 */
 	const uint64_t off = i < GPU_MAX_BOS ? gpu_pool_alloc(bytes, 1ull << align_log2) : ~0ull;
-	if (off != ~0ull) {
+	if (off == ~0ull && i < GPU_MAX_BOS && !contiguous && bytes <= gpu_sys_limit - gpu_sys_bytes) {
+		/* The pool is full: pages of the system, given back to it when the buffer goes. The slot is taken but no one's meanwhile, as
+		 * below, and has no pages yet, so nothing may drop it. */
+		struct gpu_bo *b = &gpu_bos[i];
+		*b = (struct gpu_bo){ .used = true, .sys = true, .client = GPU_BO_PENDING, .bytes = bytes };
+		gpu_sys_bytes += bytes;
+		lck_mtx_unlock(&gpu_lock);
+		uint64_t *pages = kalloc_data((vm_size_t)(bytes >> 12) * sizeof(uint64_t), Z_WAITOK);
+		void *ref = pages ? pandora_gpu_sys_alloc(bytes, pages) : NULL;
+		lck_mtx_lock(&gpu_lock);
+		if (!ref) {
+			kfree_data(pages, (vm_size_t)(bytes >> 12) * sizeof(uint64_t));
+			gpu_sys_bytes -= bytes;
+			b->used = false;
+		} else {
+			b->pages = pages;
+			b->ref = ref;
+			if (!gpu_clients[client].used) {     /* closed meanwhile */
+				gpu_bo_drop(b, true);
+			} else {
+				b->client = client;
+				b->gen = ++gpu_bo_gen;
+				*handle = ((uint64_t)b->gen << 32) | (i + 1);
+				err = 0;
+				gpu_clients[client].allocs++;
+			}
+		}
+	} else if (off != ~0ull) {
 		struct gpu_bo *b = &gpu_bos[i];
 		/* Zeroed, and out of the CPU caches when the kernel's view is cacheable: the
 		 * client maps it write-combined and the GPU reads it non-cacheably. wuji: zeroed without the lock (up to
@@ -3551,7 +3604,7 @@ gpu_map_coherent(const struct gpu_bo *b, uint32_t perm)
 	if (!gpu_coherent || !gpu_hw_coherent) {
 		return false;
 	}
-	if (b->pages == NULL || !(perm & 2)) {
+	if (b->pages == NULL || b->sys || !(perm & 2)) {
 		return true;
 	}
 	const uint64_t pa = b->pages[0];
@@ -3636,7 +3689,7 @@ pandora_gpu_bo_lease(int client, uint64_t handle, int delta, uint32_t *token, ui
 	int err = 0;
 	lck_mtx_lock(&gpu_lock);
 	struct gpu_bo *b = gpu_bo_get(client, handle);
-	if (!b || b->pages || (delta < 0 && !b->leases)) {     /* an imported buffer has no CPU view token */
+	if (!b || (b->pages && !b->sys) || (delta < 0 && !b->leases)) {     /* an imported buffer has no CPU view token */
 		err = EINVAL;
 	} else {
 		b->leases += delta;
@@ -3689,9 +3742,10 @@ pandora_gpu_bo_import(int client, const uint64_t *pages, uint32_t n, void *ref, 
 	return err;
 }
 
-int pandora_gpu_token_phys(int client, uint32_t token, uint64_t *pa, uint64_t *bytes);
+/* The memory of a CPU view: *REF, retained for the caller, for a buffer in system memory, else the pool range PA, BYTES. */
+int pandora_gpu_token_phys(int client, uint32_t token, uint64_t *pa, uint64_t *bytes, void **ref);
 int
-pandora_gpu_token_phys(int client, uint32_t token, uint64_t *pa, uint64_t *bytes)
+pandora_gpu_token_phys(int client, uint32_t token, uint64_t *pa, uint64_t *bytes, void **ref)
 {
 	int err = EINVAL;
 	lck_mtx_lock(&gpu_lock);
@@ -3700,6 +3754,10 @@ pandora_gpu_token_phys(int client, uint32_t token, uint64_t *pa, uint64_t *bytes
 		if (b->used && b->client == client && b->leases) {
 			*pa = gpu_pool_pa + b->off;
 			*bytes = b->bytes;
+			*ref = b->sys ? b->ref : NULL;
+			if (*ref) {
+				pandora_gpu_retain_ref(*ref);
+			}
 			err = 0;
 		}
 	}
@@ -3843,7 +3901,7 @@ pandora_gpu_check_handles(int client, const uint64_t *handle, const uint64_t *io
 		if (at) {
 			snprintf(now, sizeof(now), "handle %llx (%s) %llx+%llx of client %d, mapped at fence %u",
 			    (unsigned long long)(((uint64_t)at->gen << 32) | (uint64_t)(at - gpu_bos + 1)),
-			    at->pages ? "import" : "pool", (unsigned long long)at->iova, (unsigned long long)at->bytes,
+			    at->sys ? "system" : at->pages ? "import" : "pool", (unsigned long long)at->iova, (unsigned long long)at->bytes,
 			    at->client, at->map_seq);
 		} else {
 			snprintf(now, sizeof(now), "no buffer");
@@ -3867,9 +3925,9 @@ pandora_gpu_check_handles(int client, const uint64_t *handle, const uint64_t *io
 	lck_mtx_unlock(&gpu_lock);
 }
 
-int pandora_gpu_submit(int client, const uint64_t *iova, const uint64_t *bytes, unsigned n, uint64_t *fence);
+int pandora_gpu_submit(int client, const uint64_t *iova, const uint64_t *bytes, const uint64_t *handle, unsigned n, uint64_t *fence);
 int
-pandora_gpu_submit(int client, const uint64_t *iova, const uint64_t *bytes, unsigned n, uint64_t *fence)
+pandora_gpu_submit(int client, const uint64_t *iova, const uint64_t *bytes, const uint64_t *handle, unsigned n, uint64_t *fence)
 {
 	if (!n || n > GPU_MAX_IBS) {
 		return EINVAL;
@@ -3887,14 +3945,18 @@ pandora_gpu_submit(int client, const uint64_t *iova, const uint64_t *bytes, unsi
 	const uint64_t t_alloc = mach_absolute_time();
 	lck_mtx_lock(&gpu_lock);
 	const uint64_t t_locked = mach_absolute_time();
-	unsigned hint = 0;   /* wuji: the previous IB's buffer, looked at first (IBs mostly share one) */
+	unsigned hint = 0;   /* wuji: the buffer the IB's handle names, else the previous IB's, looked at first */
 	for (unsigned i = 0; i < n && !err; i++) {
 		err = EINVAL;
 		if ((iova[i] & 3) || !bytes[i] || (bytes[i] & 3) || bytes[i] / 4 > 0xfffff) {
 			break;
 		}
-		for (unsigned t = 0; t < GPU_MAX_BOS; t++) {
-			const unsigned j = (hint + t) % GPU_MAX_BOS;
+		const struct gpu_bo *named = handle ? gpu_bo_get(client, handle[i]) : NULL;
+		if (named) {
+			hint = (unsigned)(named - gpu_bos);
+		}
+		for (unsigned t = 0; t < gpu_bo_limit; t++) {
+			const unsigned j = (hint + t) % gpu_bo_limit;
 			struct gpu_bo *b = &gpu_bos[j];
 			if (b->used && b->client == client && b->iova && (b->perm & 1) && gpu_bo_holds(b, iova[i], bytes[i])) {
 				hint = j;
@@ -3904,6 +3966,10 @@ pandora_gpu_submit(int client, const uint64_t *iova, const uint64_t *bytes, unsi
 					vm_offset_t fv = gpu_pool_map(pa - gpu_pool_pa, 4);
 					first = fv ? *(const volatile uint32_t *)fv : 0;
 					gpu_pool_unmap(fv, pa - gpu_pool_pa, 4);
+				} else if (i == 0 && b->sys) {
+					const uint64_t at = iova[i] - b->iova, pa = b->pages[at >> 12] + (at & 0xfff);
+					flush_dcache64((addr64_t)pa, 4, TRUE);
+					first = ml_phys_read_word((vm_offset_t)pa);
 				}
 				ib[i] = iova[i];
 				dw[i] = (uint32_t)(bytes[i] / 4);
@@ -3933,9 +3999,9 @@ pandora_gpu_submit(int client, const uint64_t *iova, const uint64_t *bytes, unsi
 		 * command buffer uses at commit and at completion (sys_dcache_flush, flushSurfaces); this
 		 * loop went over every surface backboardd ever imported on every submission (bb21: 83
 		 * surfaces, 27 ms from commit to completion for a 98-draw frame). */
-		for (unsigned j = 0; j < GPU_MAX_BOS; j++) {
+		for (unsigned j = 0; j < gpu_bo_limit; j++) {
 			struct gpu_bo *b = &gpu_bos[j];
-			if (b->used && b->client == client && b->pages && b->iova) {
+			if (b->used && b->client == client && b->pages && !b->sys && b->iova) {
 				ppnum_t seen = 0;   /* the last kernel page looked at (dirty-only mode) */
 				gpu_stat_bos++;
 				gpu_stat_entries += b->bytes >> 12;
@@ -4302,7 +4368,7 @@ gpu_level14(bool rest)
 	gpu_step("user interface: kernel self-test through it");
 	int c = pandora_gpu_open();
 	uint64_t h = 0, ws = 0, wsz = 0, fence = 0;
-	int err = c < 0 ? ENXIO : pandora_gpu_bo_alloc(c, 0x10000, 12, &h);
+	int err = c < 0 ? ENXIO : pandora_gpu_bo_alloc(c, 0x10000, 12, true, &h);
 	if (!err) {
 		pandora_gpu_window(c, &ws, &wsz);
 		err = pandora_gpu_bo_map(c, h, ws, 3);
@@ -4319,7 +4385,7 @@ gpu_level14(bool rest)
 		ib[3] = 0x14141414;
 		gpu_pool_sync(gpu_bos[(uint32_t)h - 1].off, 16, false);
 		const uint64_t ibva = ws, ibbytes = 16;
-		err = pandora_gpu_submit(c, &ibva, &ibbytes, 1, &fence);
+		err = pandora_gpu_submit(c, &ibva, &ibbytes, NULL, 1, &fence);
 		int w = err ? err : pandora_gpu_wait(fence, 1000000000ull);
 		gpu_pool_sync(gpu_bos[(uint32_t)h - 1].off + 0x8000, 64, true);
 		uint32_t v = *(const volatile uint32_t *)(va + 0x8000);
@@ -4351,7 +4417,7 @@ gpu_hang_ib(const char *tag, uint64_t base, uint32_t init, uint32_t rem)
 		return;
 	}
 	const uint32_t at = init - rem, from = at > 40 ? at - 40 : 0, to = MIN(init, at + 8);
-	for (unsigned j = 0; j < GPU_MAX_BOS; j++) {
+	for (unsigned j = 0; j < gpu_bo_limit; j++) {
 		const struct gpu_bo *b = &gpu_bos[j];
 		if (!b->used || !b->iova || b->pages || base < b->iova || base + (uint64_t)to * 4 > b->iova + b->bytes) {
 			continue;
@@ -4399,7 +4465,7 @@ smmu_leaf(struct smmu_ctx *c, uint64_t va)
 static const struct gpu_bo *
 gpu_bo_at(uint64_t va, uint64_t len)
 {
-	for (unsigned j = 0; j < GPU_MAX_BOS; j++) {
+	for (unsigned j = 0; j < gpu_bo_limit; j++) {
 		const struct gpu_bo *b = &gpu_bos[j];
 		if (b->used && b->iova && gpu_bo_holds(b, va, len)) {
 			return b;
@@ -4596,7 +4662,7 @@ gpu_hang_dump(uint32_t ring)
 static void
 gpu_watch(void)
 {
-	char last[GPU_MAX_CLIENTS][160] = {};
+	char (*last)[160] = kalloc_data(GPU_MAX_CLIENTS * sizeof(*last), Z_WAITOK_ZERO_NOFAIL);   /* 20 KiB on macOS: not on the stack */
 	uint32_t last_ring = ~0u, last_fsr = 0, dumped = ~0u, last_issued = 0;
 	for (unsigned t = 0; ; t++) {   /* 0193: as long as the system runs (lines only on change) */
 		gpu_sleep(5000);
@@ -4604,7 +4670,7 @@ gpu_watch(void)
 		gpu_bo_reap();   /* wuji: buffers of closed clients whose work has retired since */
 		/* 0219: how much of each window is mapped, and of the pool taken (allocations; imports are the caller's pages). */
 		uint64_t mapped[GPU_MAX_CLIENTS] = {}, pooled = 0;
-		for (unsigned j = 0; j < GPU_MAX_BOS; j++) {
+		for (unsigned j = 0; j < gpu_bo_limit; j++) {
 			const struct gpu_bo *b = &gpu_bos[j];
 			if (b->used && b->client >= 0 && b->client < (int)GPU_MAX_CLIENTS) {
 				mapped[b->client] += b->iova ? b->bytes : 0;
@@ -4617,10 +4683,10 @@ gpu_watch(void)
 				snprintf(now, sizeof(now), "-");
 			} else {
 				snprintf(now, sizeof(now), "%s alloc %u import %u map %u free %u submit %u fence %u; "
-				    "mapped %llu of %llu MiB, pool %llu of %llu MiB",
+				    "mapped %llu of %llu MiB, pool %llu of %llu MiB, system %llu MiB",
 				    gpu_clients[i].name, gpu_clients[i].allocs, gpu_clients[i].imports, gpu_clients[i].maps,
 				    gpu_clients[i].frees, gpu_clients[i].submits, gpu_clients[i].fence, mapped[i] >> 20,
-				    gpu_clients[i].va_size >> 20, pooled >> 20, gpu_pool_bytes >> 20);
+				    gpu_clients[i].va_size >> 20, pooled >> 20, gpu_pool_bytes >> 20, gpu_sys_bytes >> 20);
 			}
 			if (strcmp(now, last[i]) != 0) {
 				printf("[PUGPU] WATCH: %u s client %u: %s\n", (t + 1) * 5, i, now);
@@ -5425,6 +5491,9 @@ pandora_gpu_init(void)
 	wuji_gpu_irq_init();   /* the GPU interrupt's attach, run by gpu_irq_start once level 14 is up (pandora_gpu_irq=0: polling) */
 	/* Reserve contiguous GPU buffer pool before launchd starts and fragments physical memory. */
 	if (level >= 13) {
+#if XNU_TARGET_OS_OSX
+		gpu_sys_limit = max_mem / 3;
+#endif
 		(void)gpu_pool_reserve();
 	}
 	if (kernel_thread_start(gpu_thread, NULL, &thread) == KERN_SUCCESS) {

@@ -17,6 +17,7 @@
 #include <IOKit/IOUserClient.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IOMemoryDescriptor.h>
+#include <IOKit/IOBufferMemoryDescriptor.h>
 #include <stdarg.h>
 #include <stddef.h>
 #include <string.h>
@@ -29,14 +30,16 @@ void pudding_fbcon_mark(const char *);   /* WujiGpuShim.c: the kernel log */
 int pandora_gpu_open(void);
 void pandora_gpu_close(int client);
 void pandora_gpu_window(int client, uint64_t *start, uint64_t *size);
-int pandora_gpu_bo_alloc(int client, uint64_t bytes, uint32_t align_log2, uint64_t *handle);
+int pandora_gpu_bo_alloc(int client, uint64_t bytes, uint32_t align_log2, bool contiguous, uint64_t *handle);
 int pandora_gpu_bo_map(int client, uint64_t handle, uint64_t iova, uint32_t perm);
 int pandora_gpu_bo_free(int client, uint64_t handle);
 int pandora_gpu_bo_lease(int client, uint64_t handle, int delta, uint32_t *token, uint64_t *bytes,
     uint32_t *leases);
-int pandora_gpu_token_phys(int client, uint32_t token, uint64_t *pa, uint64_t *bytes);
+int pandora_gpu_token_phys(int client, uint32_t token, uint64_t *pa, uint64_t *bytes, void **ref);
 int pandora_gpu_bo_meta(int client, uint64_t handle, bool set, char *text, uint32_t *len);
-int pandora_gpu_submit(int client, const uint64_t *iova, const uint64_t *bytes, unsigned n, uint64_t *fence);
+int pandora_gpu_submit(int client, const uint64_t *iova, const uint64_t *bytes, const uint64_t *handle, unsigned n, uint64_t *fence);
+void *pandora_gpu_sys_alloc(uint64_t bytes, uint64_t *pages);
+void pandora_gpu_retain_ref(void *ref);
 void pandora_gpu_check_handles(int client, const uint64_t *handle, const uint64_t *iova, const uint64_t *bytes,
     unsigned n);
 int pandora_gpu_wait(uint64_t fence, uint64_t timeout_ns);
@@ -62,6 +65,7 @@ void native_adreno_note_property_read(const char *key);
 extern "C" IOReturn native_gop_handoff_call(uint32_t op, task_t task, const void *in, size_t inSize, void *out, size_t outSize);
 extern "C" IOMemoryDescriptor *native_gop_handoff_memory(void);
 extern "C" unsigned int ml_phys_read_word(vm_offset_t paddr);
+extern "C" void flush_dcache64(addr64_t addr, unsigned count, int phys);
 /* wuji apfs-61: what the GPU's frames leave in the scanout. After completed swaps 1, 30, 300, 3000: words of the scanout
  * (rows 0..399, which the plugin's check compares) and of the newest large import's first page, read by physical address. */
 static volatile uint64_t wuji_scanout_pa, wuji_last_import_pa;
@@ -151,7 +155,11 @@ wuji_sample_scanout(void)
 }
 #define PUDDING_GPU_PROBE       0xffffffffu
 #define PUDDING_GPU_SUBMIT16_BYTES (offsetof(NativeAdrenoAbiSubmit, buffers) + 16 * sizeof(NativeAdrenoAbiSubmitBuffer))
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+#define PUDDING_GPU_TOKENS      16384u          /* GPU_MAX_BOS (WujiGpu.c) */
+#else
 #define PUDDING_GPU_TOKENS      4096u
+#endif
 #define PUDDING_GPU_MAX_BO_SHIFT 28u            /* v1's NativeAdrenoAbiMaxBoBytesShift (256 MiB), gone from v2 */
 #define PUDDING_GPU_METHODS     (NativeAdrenoMethodGetSurfaceGen + 1)
 
@@ -180,7 +188,7 @@ uc_log(const char *fmt, ...)
  * [1] for all clients and printed every 1000th (about one line a second while animating). Now a line per client at most every 30 s, with
  * the counts since its last line. Outside the class: its kalloc_type signature is __TEXT.
  */
-#define UC_FENCE_CLIENTS 16u
+#define UC_FENCE_CLIENTS 128u
 static uint32_t uc_fence_calls[UC_FENCE_CLIENTS][3], uc_fence_timeouts[UC_FENCE_CLIENTS][3];
 static uint64_t uc_fence_since[UC_FENCE_CLIENTS], uc_fence_span;
 
@@ -308,9 +316,17 @@ AGXDeviceUserClient::clientMemoryForType(UInt32 type, IOOptionBits *options,
 		return kIOReturnSuccess;
 	}
 	uint64_t pa = 0, bytes = 0;
+	void *ref = nullptr;                        /* retained: a buffer in system memory (pandora_gpu_sys_alloc) */
 	if (client_ < 0 || type < 1 || type > PUDDING_GPU_TOKENS ||
-	    pandora_gpu_token_phys(client_, type, &pa, &bytes)) {
+	    pandora_gpu_token_phys(client_, type, &pa, &bytes, &ref)) {
 		return kIOReturnBadArgument;
+	}
+	if (ref != nullptr) {
+		*memory = (IOMemoryDescriptor *)ref;
+		if (options != nullptr) {
+			*options = (*options & ~kIOMapCacheMask) | kIOMapWriteCombineCache;
+		}
+		return kIOReturnSuccess;
 	}
 	IOMemoryDescriptor *md = views_[type - 1];
 	if (md == nullptr) {
@@ -386,7 +402,7 @@ AGXDeviceUserClient::method(uint32_t m, const uint8_t *in, uint32_t in_len, uint
 		if (a.contiguous > 1) {
 			return kIOReturnBadArgument;
 		}
-		int err = pandora_gpu_bo_alloc(client_, a.bytes, a.align_log2, &r.handle);
+		int err = pandora_gpu_bo_alloc(client_, a.bytes, a.align_log2, a.contiguous != 0, &r.handle);
 		memcpy(out, &r, sizeof(r));
 		return pudding_gpu_ret(err);
 	}
@@ -440,7 +456,7 @@ AGXDeviceUserClient::method(uint32_t m, const uint8_t *in, uint32_t in_len, uint
 				handle[i] = b.handle;
 			}
 			pandora_gpu_check_handles(client_, handle, iova, bytes, a.buffer_count);
-			err = pandora_gpu_submit(client_, iova, bytes, a.buffer_count, &r.fence);
+			err = pandora_gpu_submit(client_, iova, bytes, handle, a.buffer_count, &r.fence);
 		}
 		if (iova != nullptr) {
 			IOFreeData(iova, list);
@@ -865,6 +881,44 @@ native_adreno_note_property_read(const char *key)
 		proc_selfname(name, sizeof(name));
 		uc_log("[PUGPU-UC] MetalPluginName read by %s", name);
 	}
+}
+
+/* WujiGpu.c: a buffer outside the pool. Pageable memory of no task: pages without a kernel mapping (the kernel's address space has no
+ * room for gigabytes of them), wired by prepare(). Write-combined from the start, as every CPU view of it is, so that no cached
+ * alias stays; what zeroing left in the caches is flushed. */
+extern "C" void *
+pandora_gpu_sys_alloc(uint64_t bytes, uint64_t *pages)
+{
+	IOBufferMemoryDescriptor *md = IOBufferMemoryDescriptor::inTaskWithOptions(TASK_NULL,
+	    kIODirectionInOut | kIOMemoryPageable | kIOMapWriteCombineCache, (vm_size_t)bytes, PAGE_SIZE);
+	IOReturn ret = md != nullptr ? md->prepare() : kIOReturnNoMemory;
+	bool whole = ret == kIOReturnSuccess;
+	for (uint64_t at = 0; whole && at < bytes; at += 0x1000) {
+		IOByteCount len = 0;
+		const uint64_t pa = md->getPhysicalSegment((IOByteCount)at, &len, kIOMemoryMapperNone);
+		whole = pa && !(pa & 0xfff) && len >= 0x1000;
+		pages[at >> 12] = pa;
+		if (whole) {
+			flush_dcache64((addr64_t)pa, 0x1000, TRUE);
+		}
+	}
+	if (!whole) {
+		static uint32_t logs;
+		if (__atomic_add_fetch(&logs, 1, __ATOMIC_RELAXED) <= 8u) {
+			UC_LOG("[PUGPU-UC] no system memory for a buffer of %llu bytes (%x)", (unsigned long long)bytes, ret);
+		}
+		if (ret == kIOReturnSuccess) {
+			md->complete();
+		}
+		OSSafeReleaseNULL(md);
+	}
+	return md;
+}
+
+extern "C" void
+pandora_gpu_retain_ref(void *ref)
+{
+	((IOMemoryDescriptor *)ref)->retain();
 }
 
 /* WujiGpu.c: unpin an imported buffer's pages (the descriptor BoImport prepared). */
