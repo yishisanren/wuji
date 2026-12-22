@@ -1,12 +1,20 @@
 // Host test of WujiThermalLevel.h (UniXNU-sheng tests/thermallevel_host.c adapted): wuji's trips with their hysteresis, iOS units and
 // the first-boot cap, unreadable and stale readings, battery and charger inputs, the service's answers and the boot log row.
 // cc -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined -o /tmp/wtl package/tests/wuji_thermallevel_host.c && /tmp/wtl
+// and once more with -DXNU_TARGET_OS_OSX=1 -DMACOS_UNITS=1 (macOS's units)
 #include <assert.h>
 #include <stdio.h>
 #include <string.h>
 #include "../WujiThermalLevel.h"
 
 #define N WUJI_THERMAL_NONE
+#ifdef MACOS_UNITS
+enum {MODERATE = 1, TRAPPING = 3};
+#define MODERATE_TEXT "1"
+#else
+enum {MODERATE = 20, TRAPPING = 30};   // capped
+#define MODERATE_TEXT "20"
+#endif
 
 static uint32_t looks;
 // One step with wuji_cpu's look count moving, as the governor thread's does.
@@ -16,12 +24,17 @@ static unsigned step(struct wuji_thermal_state *s, int32_t cpu0, int32_t cpu6, i
 }
 
 static void test_units(void) {
-  assert(wuji_thermal_ios_value(THERMAL_LEVEL_NOMINAL) == 0);
-  assert(wuji_thermal_ios_value(THERMAL_LEVEL_MODERATE) == 20);
-  assert(wuji_thermal_ios_value(THERMAL_LEVEL_HEAVY) == 30);
-  assert(wuji_thermal_ios_value(THERMAL_LEVEL_TRAPPING) == (WUJI_THERMAL_IOS_CAP < 40 ? WUJI_THERMAL_IOS_CAP : 40));
+  assert(wuji_thermal_value(THERMAL_LEVEL_NOMINAL) == 0);
+#ifdef MACOS_UNITS
+  assert(wuji_thermal_value(THERMAL_LEVEL_MODERATE) == 1 && wuji_thermal_value(THERMAL_LEVEL_HEAVY) == 2);
+  for (unsigned l = THERMAL_LEVEL_TRAPPING; l < 8; ++l) assert(wuji_thermal_value(l) == 3);   // never 4, sleeping
+#else
+  assert(wuji_thermal_value(THERMAL_LEVEL_MODERATE) == 20);
+  assert(wuji_thermal_value(THERMAL_LEVEL_HEAVY) == 30);
+  assert(wuji_thermal_value(THERMAL_LEVEL_TRAPPING) == (WUJI_THERMAL_IOS_CAP < 40 ? WUJI_THERMAL_IOS_CAP : 40));
   assert(WUJI_THERMAL_IOS_CAP == 30);                      // b11 first boot: never 40, never 50
-  for (unsigned l = 0; l < 8; ++l) assert(wuji_thermal_ios_value(l) <= 30 && wuji_thermal_ios_value(l) != 50);
+  for (unsigned l = 0; l < 8; ++l) assert(wuji_thermal_value(l) <= 30 && wuji_thermal_value(l) != 50);
+#endif
   assert(wuji_thermal_mc_from_tenths(INT32_MIN) == N && wuji_thermal_mc_from_tenths(953) == 95300);
   assert(wuji_thermal_mc_from_tenths(-401) == N && wuji_thermal_mc_from_tenths(2048) == N);
   assert(wuji_thermal_batt_mc(4, 1, 2570) == 25700 && wuji_thermal_batt_mc(2, 1, 2570) == N && wuji_thermal_batt_mc(4, 0, 2570) == N);
@@ -96,9 +109,9 @@ static void test_answers(void) {
   thermal_level_fill_keys(out);
   assert(out[0] == 0x6d54504cu && out[1] == 0 && out[14] == 0);
   thermal_level_fill_values(out, THERMAL_LEVEL_TRAPPING);
-  assert(out[0] == 30 && out[1] == 0);
+  assert(out[0] == TRAPPING && out[1] == 0);
   thermal_level_fill_values(out, THERMAL_LEVEL_MODERATE);
-  assert(out[0] == 20);
+  assert(out[0] == MODERATE);
   struct thermal_level_use u;
   memset(&u, 0, sizeof u);
   thermal_level_use_read(&u, 140);
@@ -124,7 +137,7 @@ static void test_row(void) {
   const unsigned n = thermal_level_row(row, sizeof row, 1, &s, &u);
   assert(n == strlen(row));
   printf("%s\n", row);
-  assert(!strcmp(row, "[thermal level] st=1 level=1 moderate mTPL 20 from cpu0-5 96.4 cpu6-7 88.0 gpu 71.2 batt 25.7 chg 0 | n=1 "
+  assert(!strcmp(row, "[thermal level] st=1 level=1 moderate mTPL " MODERATE_TEXT " from cpu0-5 96.4 cpu6-7 88.0 gpu 71.2 batt 25.7 chg 0 | n=1 "
                       "high=1 chg=1 stale=0 | open 1/0/0 | reads 141:1 +0 | count 0 list 0 | write 0/0/0 | other 0/0"));
   char small[16];
   assert(thermal_level_row(small, sizeof small, 1, &s, &u) == sizeof small - 1 && strlen(small) == sizeof small - 1);

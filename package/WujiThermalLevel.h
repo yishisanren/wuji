@@ -61,16 +61,21 @@ enum {
 #define THERMAL_LEVEL_KEY_MTPL 0x6d54504cu      /* 'mTPL' */
 #define THERMAL_LEVEL_ENTITLEMENT "com.apple.private.smcsensor.user-access"
 
-/* sheng's level ladder; the published value is wuji_thermal_ios_value(level). */
+/* sheng's level ladder; the published value is wuji_thermal_value(level). */
 enum {THERMAL_LEVEL_NOMINAL = 0, THERMAL_LEVEL_MODERATE = 1, THERMAL_LEVEL_HEAVY = 2, THERMAL_LEVEL_TRAPPING = 3};
 static const char *const wuji_thermal_level_name[4] = {"nominal", "moderate", "heavy", "trapping"};
 
-/* iOS units (OSThermalNotification.h, non-macOS): moderate 20, heavy 30, trapping 40 (Light 10 is unused, as sheng's macOS mapping has
- * no equivalent), capped at WUJI_THERMAL_IOS_CAP. */
-static inline unsigned wuji_thermal_ios_value(unsigned level)
+/* The system's own units (OSThermalNotification.h). macOS: moderate 1, heavy 2, trapping 3, the ladder itself; with iOS's numbers it
+ * kept NSProcessInfo.thermalState at nominal with the cores at 100 C (macos-boot-68). iOS: moderate 20, heavy 30, trapping 40 (Light 10
+ * is unused, as sheng's macOS mapping has no equivalent), capped at WUJI_THERMAL_IOS_CAP. */
+static inline unsigned wuji_thermal_value(unsigned level)
 {
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+    return level > THERMAL_LEVEL_TRAPPING ? (unsigned)THERMAL_LEVEL_TRAPPING : level;
+#else
     const unsigned value = level ? 10u * (level + 1u) : 0u;
     return value > WUJI_THERMAL_IOS_CAP ? WUJI_THERMAL_IOS_CAP : value;
+#endif
 }
 
 /* Inputs. The first three come from wuji_cpu_thermal_now (tenths of a degree there, millidegrees here). */
@@ -170,7 +175,7 @@ static inline void thermal_level_fill_keys(uint32_t out[THERMAL_LEVEL_SLOTS])
 static inline void thermal_level_fill_values(uint32_t out[THERMAL_LEVEL_SLOTS], unsigned level)
 {
     for (unsigned i = 0; i < THERMAL_LEVEL_SLOTS; ++i) out[i] = 0;
-    out[0] = wuji_thermal_ios_value(level);
+    out[0] = wuji_thermal_value(level);
 }
 
 /* What the clients did, for the row (sheng's, verbatim). */
@@ -277,7 +282,7 @@ static inline unsigned thermal_level_row(char *row, unsigned size, int state, co
     static const char fmt_counts[] WUJI_THERMAL_RO_CONST = " +%u | count %u list %u | write %u/%u/%u";
     static const char fmt_other[] WUJI_THERMAL_RO_CONST = " | other %u/%u";
     unsigned n = wuji_thermal_put(row, 0, size, fmt_head, state, s->level, s->level < 4 ? wuji_thermal_level_name[s->level] : "?",
-                                  wuji_thermal_ios_value(s->level));
+                                  wuji_thermal_value(s->level));
     n = wuji_thermal_put_inputs(row, n, size, s);
     n = wuji_thermal_put(row, n, size, fmt_stats, s->rounds, s->highest, s->changes, s->stale, u->opens, u->refused, u->closes);
     for (unsigned i = 0; i < THERMAL_LEVEL_CLIENTS; ++i)

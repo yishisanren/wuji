@@ -4,7 +4,8 @@
 // changes (WujiThermalLevel.h has the protocol, the inputs and the trips):
 //   - no ThermalProbe: the CPU and GPU temperatures are the ones bsd/dev/wuji_cpu.c's thermal look last read (patch 0077,
 //     wuji_cpu_thermal_now, every ~100 ms on the governor thread). This file never touches the tsens registers.
-//   - iOS units (OSThermalNotification.h: 20 moderate, 30 heavy, 40 trapping), capped at 30 for the first boot; never 50.
+//   - on iPadOS its units (OSThermalNotification.h: 20 moderate, 30 heavy, 40 trapping), capped at 30 for the first boot; never 50.
+//     macOS gets sheng's 1 to 3.
 //   - iPadOS has no IOPMrootDomain thermal warning path to feed and no platform sleep, so sheng's notifyThermalRootDomain and the
 //     sustained-critical "sleeping" admission (both macOS-only there) are left out.
 //   - gate wuji-f 0x800000 instead of thermal-level=1 (the command line is full); log lines through WUJI_LOG.
@@ -71,7 +72,7 @@ unsigned currentLevel(bool *changed) {
     const uint8_t before = gLevel.level;
     const unsigned level = wuji_thermal_step(&gLevel, soc, looks, batt, charger);
     *changed = level != before;
-    __atomic_store_n(&wuji_thermal_pressure_value, wuji_thermal_ios_value(level), __ATOMIC_RELEASE);
+    __atomic_store_n(&wuji_thermal_pressure_value, wuji_thermal_value(level), __ATOMIC_RELEASE);
     return level;
 }
 
@@ -85,7 +86,7 @@ void logChange(unsigned level) {
     const uint32_t reads = thermal_level_use_reads(&gUse), opens = gUse.opens, refused = gUse.refused;
     IOLockUnlock(gLock);
     WUJI_LOG("wuji thermal: level %u (%s), mTPL %u;%s; reads %u opens %u refused %u\n", level,
-             level < 4 ? wuji_thermal_level_name[level] : "?", wuji_thermal_ios_value(level), inputs, reads, opens, refused);
+             level < 4 ? wuji_thermal_level_name[level] : "?", wuji_thermal_value(level), inputs, reads, opens, refused);
 }
 }  // namespace
 
@@ -256,7 +257,7 @@ extern "C" void wuji_thermal_level_publish(void) {
     native_thermal_level_state = 1;
     service->release();   // the platform's attachment keeps it
     WUJI_LOG("wuji thermal: level service published (cpu0-5, cpu6-7, gpu from wuji_cpu's looks; battery; charger shown only), mTPL only, "
-             "iOS units, cap %u; now %u (%s), thermal looks so far %d\n", WUJI_THERMAL_IOS_CAP, wuji_thermal_ios_value(initial),
+             "at most %u; now %u (%s), thermal looks so far %d\n", wuji_thermal_value(THERMAL_LEVEL_TRAPPING), wuji_thermal_value(initial),
              initial < 4 ? wuji_thermal_level_name[initial] : "?", (int)wuji_cpu_thermal_now[3]);
 }
 
