@@ -170,6 +170,7 @@ struct StandbyState {
     uint32_t awakeEvent;
     volatile uint32_t waitNeeded;   // sheng's gStandbyWaitNeeded: the present path must wait for the panel
     uint32_t lastBlank;             // native_legacy_swapstat[8] at the last notify
+    uint32_t hints;                 // wuji_display_standby_hint: 1 frame without layers, 2 backlight 0
     Audit audit;
     Audit cachedRow;
 };
@@ -509,6 +510,23 @@ extern "C" int sheng_display_standby_control(int set, int value) {
     return 0;
 }
 
+// Returns whether that is new. Caller holds st->lock.
+static bool wantLocked(StandbyState *st, bool off) {
+    const bool changed = off != st->wantOff;
+    if (off) {
+        if (changed) {
+            st->offRequestedAt = mach_absolute_time();
+            ++st->audit.notify_off;
+        }
+    } else {
+        if (changed) ++st->audit.notify_on;
+        st->offRequestedAt = 0;
+    }
+    st->wantOff = off;
+    if (off ? changed : st->state != SHENG_DISP_STATE_AWAKE) thread_wakeup(reinterpret_cast<event_t>(&st->workEvent));
+    return changed;
+}
+
 // GopFramebuffer (NativeLegacyDisplay.cpp): the display goes off (power state 0, blank frame) or comes on (power state 1, a frame with a
 // surface after a blank). Thread context, never waits for the panel.
 extern "C" void sheng_display_standby_notify(bool off) {
@@ -520,29 +538,27 @@ extern "C" void sheng_display_standby_notify(bool off) {
     const uint32_t blanks = blankFrames();
     blank = blanks != st->lastBlank;
     st->lastBlank = blanks;
-    if (off) {
-        if (!st->wantOff) {
-            st->wantOff = true;
-            st->offRequestedAt = mach_absolute_time();
-            changed = true;
-            ++st->audit.notify_off;
-            if (blank) ++st->audit.notify_blank;
-            thread_wakeup(reinterpret_cast<event_t>(&st->workEvent));
-        }
-    } else {
-        changed = st->wantOff;
-        if (changed) ++st->audit.notify_on;
-        st->wantOff = false;
-        st->offRequestedAt = 0;
-        if (st->state != SHENG_DISP_STATE_AWAKE) {
-            thread_wakeup(reinterpret_cast<event_t>(&st->workEvent));
-        }
-    }
+    changed = wantLocked(st, off);
+    if (changed && off && blank) ++st->audit.notify_blank;
     const uint32_t mode = st->mode, offs = st->audit.notify_off;
     IOLockUnlock(st->lock);
     if (changed)
         WUJI_LOG("wuji disp standby: display %s (%s, %u offs), mode %u\n", off ? DC("off") : DC("on"),
                  off ? (blank ? DC("blank frame") : DC("power state 0")) : DC("frame or power state 1"), offs, mode);
+}
+
+// macOS lets the display sleep without either: it sets the backlight to 0 and sends a frame without layers (masks 0/0/0), which
+// GopFramebuffer refuses. That frame also comes alone, about 80 s into a boot with the screen in use, so the panel goes off when both hold
+// (1 the frame, 2 the backlight) and on when either ends. LegacyDisplayProbe.cpp calls this for every frame, WujiBacklight.cpp for every level.
+extern "C" void wuji_display_standby_hint(uint32_t hint, bool on) {
+    StandbyState *st = __atomic_load_n(&gState, __ATOMIC_ACQUIRE);
+    if (!st || !st->lock || !st->workerStarted || !(__atomic_load_n(&st->hints, __ATOMIC_RELAXED) & hint) == !on) return;
+    IOLockLock(st->lock);
+    const bool was = st->hints == 3u;
+    __atomic_store_n(&st->hints, on ? st->hints | hint : st->hints & ~hint, __ATOMIC_RELAXED);
+    const bool off = st->hints == 3u, changed = off != was && wantLocked(st, off);
+    IOLockUnlock(st->lock);
+    if (changed) WUJI_LOG("wuji disp standby: display %s (macOS)\n", off ? DC("off") : DC("on"));
 }
 
 // GopFramebuffer, before it presents a frame: returns at once unless the panel is (going) asleep; then wakes it and waits for it,

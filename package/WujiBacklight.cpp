@@ -39,6 +39,7 @@
 // [13] transfer timeouts, [14] packets sent for the panel standby (WujiDisplayStandby.cpp), [15] transfers done.
 // sheng's native_backlight_request[6] (goal, fade, timer runs) is left out: the kernel's __DATA is full; the L row prints -1 for it.
 extern "C" {volatile int32_t native_backlight_stats[16];}
+extern "C" void wuji_display_standby_hint(uint32_t hint, bool on);   // WujiDisplayStandby.cpp
 
 namespace {
 constexpr uint64_t kDsi0 = 0x9ac0000;
@@ -141,7 +142,11 @@ class WujiBacklight : public IOService {
         if (!self) return;
         const uint64_t pending = __atomic_exchange_n(&gRequest, 0ull, __ATOMIC_ACQUIRE);
         gStalled = false;   // a new request tries the DSI again after a timeout
-        if (pending >> 63) self->beginFade((uint32_t)(pending >> 16) & 0xffff, (uint32_t)pending & 0xffff);
+        if (pending >> 63) {
+            const uint32_t goal = (uint32_t)(pending >> 16) & 0xffff;
+            self->beginFade(goal, (uint32_t)pending & 0xffff);
+            wuji_display_standby_hint(2, goal == 0);
+        }
     }
     static void fadeStep(OSObject *owner, IOTimerEventSource *sender) {
         WujiBacklight *self = static_cast<WujiBacklight *>(owner);
