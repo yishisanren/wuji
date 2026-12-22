@@ -183,6 +183,7 @@ extern ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
 extern boolean_t pmap_is_modified(ppnum_t pn);
 extern void pmap_clear_modify(ppnum_t pn);
 extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
+extern unsigned int ml_phys_read_word(vm_offset_t);
 extern void pudding_fbcon_mark(const char *);
 void pandora_gpu_init(void);
 void pudding_gpu_init(void);
