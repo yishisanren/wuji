@@ -4,7 +4,7 @@
  * no CSI, no RPMh rail: only the regulator chip, two PMIC pins, one RPMh clock and two bit-banged I2C buses. Step 2, from =10 on, is
  * WujiCameraIsp.c.
  *
- * Boot-arg wuji-cam (macOS: 1 unless =0; iPadOS: 0) registers kern.wuji_cam (root writes); at 0 nothing here runs, and until it is written nothing is touched.
+ * Boot-arg wuji-cam (macOS: unless =0; iPadOS: only =1) registers kern.wuji_cam (root writes); without it nothing here runs, and until it is written nothing is touched.
  *   =1  the regulator chip's identity, enables and voltages, read only                       reads back 10 + chip
  *   =2  the three voltages written and read back, outputs off; only after =1                 reads back 20 + chip
  *   =3  power up in order, the sensor's identity read, power down; only after =1 and =2      reads back 0xd154
@@ -889,13 +889,13 @@ static struct sysctl_oid cam_oid = {
 void
 wuji_camera_init(void)
 {
-#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
-	uint32_t on = 1;
-#else
 	uint32_t on = 0;
+	const bool given = PE_parse_boot_argn(kBootArg, &on, sizeof(on));
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+	if (!given || on) {
+#else
+	if (given && on == 1) {
 #endif
-	(void)PE_parse_boot_argn(kBootArg, &on, sizeof(on));
-	if (on) {
 		sysctl_register_oid(&cam_oid);
 		wuji_cam_isp_init();
 		wuji_cam_service_publish();

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // The second display (WujiExtDisplay.cpp) without the kernel: its two modes and their EDID, who may plug it and when, and a frame's way
-// into its own memory. work/t114/host tests this file as it is.
+// into its own memory. work/t114b/host tests this file as it is.
 #ifndef WUJI_EXT_DISPLAY_CORE_H
 #define WUJI_EXT_DISPLAY_CORE_H
 #include <stdint.h>
@@ -58,53 +58,89 @@ static inline void ext_edid(const struct ext_mode *m, uint8_t e[128])
 	e[127] = (uint8_t)-sum;
 }
 
-// Who asks and what is so. One lock of the caller's around every function. The workloop does what `want` says (ext_next, ext_did); a
-// writer holds a ticket (`asked`) until `done` reaches it.
-struct ext_ctl { uint32_t want, now, asked, done, why; int status, gone; };
+// Who asks and what is so. One lock of the caller's around every function. The workloop does what `want` says (ext_next, ext_did).
+// A 1 or 2 has one writer at a time, whose place (`writer`) is taken until it has read its result; one that has left (2 s) changes nothing about
+// what happens, the workloop frees its place. A 0 is always taken, by any number of writers, each with a ticket: it cannot fail.
+enum { EXT_FREE, EXT_WAITS, EXT_LEFT, EXT_DONE };
+struct ext_ctl {
+	uint32_t want, now;
+	uint32_t plugging;                           // what the workloop is plugging in at this moment, whatever has been asked for since
+	uint32_t writer; int status;
+	uint32_t offs, offs_done;
+	uint32_t why;                                // EXT_WINDOWSERVER: no display any more
+	int ready, gone;                             // ready: everything slow is done, a display can be plugged in
+};
 
-static inline int ext_ask(struct ext_ctl *c, uint32_t to)
+static inline int ext_ask(struct ext_ctl *c, uint32_t to, uint32_t *ticket)
 {
 	if (to > EXT_1440P) return EINVAL;
 	if (c->gone) return ENXIO;
-	if (to && c->why) return EPERM;
-	if (c->asked != c->done || (to && c->now && to != c->now)) return EBUSY;   // from one mode to the other only through 0
+	if (!to) {
+		if (c->writer == EXT_WAITS) c->status = ECANCELED;
+		c->want = EXT_OFF;
+		*ticket = ++c->offs;
+		return 0;
+	}
+	if (c->why) return EPERM;
+	if (!c->ready) return EAGAIN;
+	if (c->writer != EXT_FREE || c->offs != c->offs_done || (c->now && to != c->now)) return EBUSY;   // from one mode to the other only through 0
 	c->want = to;
 	c->status = 0;
-	c->asked++;
+	c->writer = EXT_WAITS;
 	return 0;
 }
-// The writer waits no longer. What it asked for must not happen behind its back later: 0 stays wanted, a plug does not.
-static inline void ext_give_up(struct ext_ctl *c) { if (c->asked != c->done) c->want = EXT_OFF; }
-// WindowServer is gone: no display from here on. True when the workloop has something to take away.
+// EINPROGRESS: not yet. Else how it went, once.
+static inline int ext_result(struct ext_ctl *c, uint32_t to, uint32_t ticket)
+{
+	if (!to) return (int32_t)(c->offs_done - ticket) < 0 ? EINPROGRESS : c->gone ? ENXIO : 0;
+	if (c->writer != EXT_DONE) return EINPROGRESS;
+	c->writer = EXT_FREE;
+	return c->status;
+}
+// The writer waits no longer, right after EINPROGRESS. What it asked for goes on.
+static inline void ext_leave(struct ext_ctl *c, uint32_t to) { if (to) c->writer = EXT_LEFT; }
+// WindowServer is gone: no display from here on. True when there is one, or one on its way.
 static inline bool ext_lock_out(struct ext_ctl *c, uint32_t why)
 {
-	if (c->gone || !(c->now || c->want)) return false;
+	if (c->gone || !(c->now || c->want || c->plugging)) return false;
 	c->why = why;
 	c->want = EXT_OFF;
-	if (c->asked != c->done) c->status = EPERM;
+	if (c->writer == EXT_WAITS) c->status = EPERM;
 	return true;
 }
-// The workloop: true with the state to bring about, false when all is as wanted (and every ticket is done).
+static inline void ext_settle(struct ext_ctl *c)
+{
+	if (c->writer != EXT_DONE) c->writer = c->writer == EXT_WAITS ? EXT_DONE : EXT_FREE;
+	c->offs_done = c->offs;
+}
+// The workloop: true with the state to bring about, false when all is as wanted (and everybody who asked is answered).
 static inline bool ext_next(struct ext_ctl *c, uint32_t *to)
 {
 	*to = c->want;
-	if (c->want != c->now) return true;
-	c->done = c->asked;
-	return false;
+	if (c->want == c->now) { ext_settle(c); return false; }
+	c->plugging = c->want;
+	return true;
 }
 static inline void ext_did(struct ext_ctl *c, uint32_t to, int error)
 {
+	c->plugging = EXT_OFF;
+	if (c->gone) return;
 	c->now = error ? (uint32_t)EXT_OFF : to;
 	if (!error) return;
 	c->want = EXT_OFF;
-	c->status = error;
+	if (c->writer == EXT_WAITS) c->status = error;
 }
 static inline void ext_gone(struct ext_ctl *c)
 {
-	if (c->asked != c->done) c->status = ENXIO;
-	c->done = c->asked;
+	if (c->writer == EXT_WAITS) c->status = ENXIO;
 	c->want = c->now = EXT_OFF;
 	c->gone = 1;
+	ext_settle(c);
+}
+static inline const char *ext_state(const struct ext_ctl *c)
+{
+	if (c->plugging || (c->want && c->want != c->now)) return "plugging";
+	return c->want != c->now ? "unplugging" : c->now ? ext_mode(c->now)->name + 10 : "off";
 }
 
 // One frame: a w x h piece of the source at (sx, sy) shown at (dx, dy), black around it; w 0 is a black screen. half: the source is
