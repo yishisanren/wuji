@@ -76,6 +76,8 @@ def memreserve(fdt):
         raise ValueError('not an FDT')
     entries, at = [], struct.unpack_from('>I', fdt, 16)[0]
     while True:
+        if at + 16 > len(fdt):
+            raise ValueError('the FDT memory reservation block has no end')
         start, size = struct.unpack_from('>QQ', fdt, at)
         if not (start or size):
             return entries
@@ -112,8 +114,16 @@ def check_boot(image, serial):
     if not fixed or len(fixed) % 16:
         raise SystemExit('REJECT: cannot read the reserved-memory nodes')
     denied = [(a, a + n) for a, n in struct.iter_unpack('>QQ', fixed)]
-    denied += memreserve(read('/sys/firmware/fdt'))
-    if check_iomem(dt, denied, read('/proc/iomem').decode()) < BASE + owned + MARGIN:
+    # Where this bootloader puts a ramdisk: ours goes the same way, and must not land in the high bank.
+    initrd = [read('/proc/device-tree/chosen/linux,initrd-' + end) for end in ('start', 'end')]
+    if any(len(x) not in (4, 8) for x in initrd):
+        raise SystemExit('REJECT: cannot read where the bootloader puts the ramdisk')
+    denied.append(tuple(int.from_bytes(x, 'big') for x in initrd))
+    try:
+        end = check_iomem(dt, denied + memreserve(read('/sys/firmware/fdt')), read('/proc/iomem').decode())
+    except ValueError as e:
+        raise SystemExit(f'REJECT: {e}')
+    if end < BASE + owned + MARGIN:
         raise SystemExit('REJECT: Android RAM does not cover the expanded high bank')
     print(f'Wuji 16 GB map and {owned >> 20} MiB plus loader headroom checked')
 

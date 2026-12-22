@@ -31,7 +31,7 @@ procedure = [
   "Run Actions, package, os = 27 on the macos-26 runner with the UNIXNU_UNIQUE_CHIP_ID secret set.",
 ]
 findings = [
-  "24A446 targets TB324ZC 16 GB only. Select wuji16.dts, WUJI_RAM16 and a 12 GiB owned window together. The fallback OS keeps the original memory settings. UniXNU menu timeout is zero.",
+  "24A446 targets TB324ZC 16 GB only. Select wuji16.dts, WUJI_RAM16 and the 0x32FE00000 (12.75 GiB less 2 MiB) owned window together. The fallback OS keeps the original memory settings. UniXNU menu timeout is zero.",
   "board.toml adds wuji-autoreset=300 (0035): every boot resets itself after 300 s, 10 s after a crash-loop snapshot or 5 s after a reboot request, and comes back to Android with its console in /data/unixnu/wuji-log.img; scripts/wuji-cycle.sh runs that cycle from the Mac.",
   "xnu-12377 for arm64e needs Apple Clang (__ptrauth authenticates-null-values), so the iPadOS 27 profile builds on macOS; the iPadOS 17 arm64 profile also builds on Linux.",
   "On a macOS host the kernel step needs Xcode as the developer directory: the Command Line Tools have no iPhoneOS platform, migcom or iig, and build-firehose.sh needs xcodebuild -runFirstLaunch to have completed. With Xcode 27.2 the kernel step at cb97792 completes locally.",
@@ -85,7 +85,7 @@ procedure = [
   "adb reboot bootloader, then fastboot boot boot.img over the bottom USB-C port.",
 ]
 findings = [
-  "uefi-wuji 3975a26 uses a one-second BDS timeout and a 12.25 GiB high bank when WUJI_RAM16=1. Reject an older firmware tree before assembly.",
+  "uefi-wuji 3975a26 uses a one-second BDS timeout and a high bank that ends 2 MiB below the top of memory (0xBFFE00000) when WUJI_RAM16=1. Reject an older firmware tree before assembly.",
   "The TB324ZC ABL drops the ramdisk of a boot_img v4 header, so the board uses header_version 0.",
   "Only the bottom USB-C port enumerates in ABL fastboot; the side port works for adb under Android and drops in fastboot.",
   "Observed on the device (docs/HANDOFF.md): uefi-wuji acca938 with SimpleFbDxe, UniXNURamDiskDxe and DarwinBoot hands off to XNU, which reaches the native kPETextScreen console.",
@@ -174,7 +174,7 @@ inputs = [
 ]
 configuration = [
   "Fallback dts/wuji.dts memory@0 reg = <0x8 0xc0000000 0x1 0x40000000> (high bank 0x8C0000000, 5 GiB).",
-  "24A446 overrides the fallback 0x130000000 with 0x300000000 and uses a high bank of 0x310000000 at 0x8C0000000.",
+  "24A446 overrides the fallback 0x130000000 with 0x32FE00000 and uses a high bank of 0x33FE00000 at 0x8C0000000.",
   "dts/wuji.dts sets apps_smmu status = okay.",
 ]
 procedure = [
