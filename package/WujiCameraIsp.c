@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 /*
- * wuji front camera, step 2: one frame. The levels =10 to =13 of kern.wuji_cam (WujiCamera.c, boot-arg wuji-cam=1), root only:
+ * wuji front camera, step 2: one frame. The levels =10 to =13 of kern.wuji_cam (WujiCamera.c, boot-arg wuji-cam), root only:
  *   =10  the camera's clocks and power domains on, each one checked, and off again; no other camera register
  *   =11  and the versions of CSID0, TFE0 and CSIPHY2 read
  *   =12  color bars: TPG15 -> CSID0 -> TFE0's write master 23 -> SMMU -> memory, 640x480; the sensor stays without power

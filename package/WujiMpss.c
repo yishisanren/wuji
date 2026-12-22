@@ -5,7 +5,7 @@
  * mobile network. The modem is started, watched, and stopped again. The radio only in =7 and =8; no voice, no messages, no PIN, nothing
  * written to the storage or the card.
  *
- * Boot-arg wuji-mpss=1 registers the write-only, root-only sysctl kern.wuji_mpss; without it nothing here runs. From the computer:
+ * Boot-arg wuji-mpss (macOS: 1 unless =0; iPadOS: 0) registers the write-only, root-only sysctl kern.wuji_mpss; at 0 nothing here runs. From the computer:
  *   =1  the checks: firmware files, PAS support, SMEM, DSM segment 2 to the modem and back, the rmtfs buffer shared and back
  *   =2  the modem started, its storage server (rmtfs) says "no", and stopped; once a boot, only after =1 has passed
  *   =3  the same with its four files served from copies in memory and its configuration over TFTP (QcomTftp.c), two read-only questions
@@ -3173,12 +3173,17 @@ static struct sysctl_oid apn_oid = {
 	.oid_version = SYSCTL_OID_VERSION,
 };
 
-/* LegacyDisplayProbe.cpp, once: without the boot-arg nothing is registered, mapped or started. */
+/* LegacyDisplayProbe.cpp, once: switched off, nothing is registered, mapped or started. */
 void
 wuji_mpss_init(void)
 {
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+	uint32_t on = 1;
+#else
 	uint32_t on = 0;
-	if (PE_parse_boot_argn(kBootArg, &on, sizeof(on)) && on == 1) {
+#endif
+	(void)PE_parse_boot_argn(kBootArg, &on, sizeof(on));
+	if (on) {
 		sysctl_register_oid(&mpss_oid);
 		sysctl_register_oid(&apn_oid);
 		WUJI_LOG("mpss: kern.wuji_mpss is there: 1 checks, 2 starts and stops the modem, 3 serves its files, "

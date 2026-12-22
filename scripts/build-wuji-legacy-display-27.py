@@ -472,6 +472,24 @@ def object_vtable(data, found, name, count):
     return [entries.get(va + 16 + i * 8) for i in range(count)]
 
 
+def check_ext_display(data, bindings):
+    """WujiExtDisplay's vtable against the original slots, as NativeLegacyDisplay's above; whatever it wants of the family is bound already."""
+    found = object_symbols(data)
+    entries = object_vtable(data, found, '__ZTV14WujiExtDisplay', len(slots) + 1)
+    require(all(entries[:-1]) and not entries[-1], f'__ZTV14WujiExtDisplay: exactly {len(slots)} entries')
+    for i, (name, word) in enumerate(entries[:-1]):
+        require(word >> 63 and word >> 48 & 1 and word >> 49 & 3 == 0 and (word >> 32) & 0xffff == slots[i][1],
+                f'WujiExtDisplay slot {i} ({name}) signed with the original diversity {slots[i][1]:#x}')
+        if name.startswith(('__ZN14WujiExtDisplay', '__ZNK14WujiExtDisplay')):
+            continue
+        if '25IOMobileFramebufferLegacy' in name:
+            require(i not in pure and bindings.get(name) == slots[i][0] + slide, f'WujiExtDisplay slot {i} ({name}) is the original entry')
+        else:
+            require(i < BASE and slots[i][0] not in family, f'WujiExtDisplay slot {i} ({name}) is inherited unchanged by the original family')
+    missing = {n for n, _, k in found if k == 1 and 'IOMobileFramebufferLegacy' in n} - set(bindings)
+    require(not missing, 'WujiExtDisplay: every original-class import is bound: ' + ', '.join(sorted(missing)))
+
+
 # The software AES-CBC provider (UniXNU drivers/SoftwareAES, NativeAES.cpp), an IOAESAccelerator of the original
 # IOCryptoAcceleratorFamily, as UniXNU-sheng builds it for macOS. AppleImage4 matches the device tree's "defaults" node and its start
 # waits for an IOAESAccelerator service without a limit (kmod_expert_finalize), holding its expert lock; wuji has no AES engine, so
@@ -721,10 +739,10 @@ def data_const_strings(obj):
 
 
 # wuji sensors (kits/wuji/WujiSensors*.c, WujiSns*.c, QcomQrtr.c, wuji-f 0x40): the ADSP's IPC router and FastRPC file service on
-# WujiAudio.cpp's GLINK, and the SEE client on them. Cellular, experiments 1 to 5 and 7 and the service (kits/wuji/WujiMpss.c, boot-arg wuji-mpss=1):
+# WujiAudio.cpp's GLINK, and the SEE client on them. Cellular, experiments 1 to 5 and 7 and the service (kits/wuji/WujiMpss.c, boot-arg wuji-mpss):
 # kern.wuji_mpss starts and stops the modem, =3 with its files served (QcomTftp.c: its configuration), =4 to =6 with the IPA beside it, =7 dials and pings, =8 stays connected. The microphones (kits/wuji/WujiMic.c,
 # wuji-mic=0 leaves them out), on WujiAudio.cpp's thread. The front camera (kits/wuji/WujiCamera.c, WujiCameraIsp.c and
-# WujiCameraStream.c, boot-arg wuji-cam=1): kern.wuji_cam and, with WujiCameraService.cpp below, the service WujiCamera.
+# WujiCameraStream.c, boot-arg wuji-cam): kern.wuji_cam and, with WujiCameraService.cpp below, the service WujiCamera.
 # QcomQrtr.c is UniXNU-sheng's with lookups, DEL_CLIENT and a control callback added. The hardware clock
 # (kits/wuji/WujiRtc.c). No jump tables, and every literal in __DATA_CONST: __TEXT is full.
 # The video core (kits/wuji/WujiVideo.c): kern.wuji_video starts and stops its firmware. WUJI_VIDEO=1 on the build command line adds the
@@ -833,12 +851,22 @@ run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func', '--global
      OUT / 'WujiThermalLevel.o', OUT / 'WujiThermalLevel.late.o'])
 data_const_strings(OUT / 'WujiThermalLevel.late.o')
 input_objects.append(OUT / 'WujiThermalLevel.late.o')
-# The front camera's service (kits/wuji/WujiCameraService.cpp), its classes late in the same way: wuji_camera_init, with wuji-cam=1.
+# The front camera's service (kits/wuji/WujiCameraService.cpp), its classes late in the same way: wuji_camera_init, unless wuji-cam=0.
 compile_cpp(ROOT / 'kits/wuji/WujiCameraService.cpp', OUT / 'WujiCameraService.o')
 run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func', '--globalize-symbol=__GLOBAL__sub_I_WujiCameraService.cpp',
      OUT / 'WujiCameraService.o', OUT / 'WujiCameraService.late.o'])
 data_const_strings(OUT / 'WujiCameraService.late.o')
 input_objects.append(OUT / 'WujiCameraService.late.o')
+# macOS: the second display (kits/wuji/WujiExtDisplay.cpp, boot-arg wuji-dp=2), a second subclass of the original framebuffer. Its class is
+# late too, and registers only with the boot-arg.
+if MACOS:
+    compile_cpp(ROOT / 'kits/wuji/WujiExtDisplay.cpp', OUT / 'WujiExtDisplay.o',
+                ['-fno-jump-tables', '-I', str(OUT), '-I', str(ROOT / 'drivers/GopFramebuffer')])
+    check_ext_display((OUT / 'WujiExtDisplay.o').read_bytes(), bindings)
+    run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func', '--globalize-symbol=__GLOBAL__sub_I_WujiExtDisplay.cpp',
+         OUT / 'WujiExtDisplay.o', OUT / 'WujiExtDisplay.late.o'])
+    data_const_strings(OUT / 'WujiExtDisplay.late.o')
+    input_objects.append(OUT / 'WujiExtDisplay.late.o')
 if not gpu_objects:
     for p in sorted((ROOT / 'kits/ArmSmmu4K').glob('ArmSmmu4K*.c')):
         compile_c(p, OUT / (p.stem + '.o'), 'bsd/DEVELOPMENT/wuji_ufs.o.json',
@@ -1092,6 +1120,7 @@ sources = [
 if MACOS:
     sources += [ROOT / 'kits/wuji/ShengEthernet.cpp', ROOT / 'kits/wuji/WifiAwdlIoucRing.h',
                 ROOT / 'kits/wuji/WujiCell.cpp', ROOT / 'kits/wuji/WujiCellNet.h',
+                ROOT / 'kits/wuji/WujiExtDisplay.cpp', ROOT / 'kits/wuji/WujiExtDisplayCore.h',
                 Path(__file__).resolve().with_name(f'net-ether-{BUILD}.json')]
 (OUT / 'build-report.json').write_text(json.dumps(dict(
     source_sha256={source_name(p): sha(p) for p in sources},
