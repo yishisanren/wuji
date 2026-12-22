@@ -554,6 +554,12 @@ extern "C" void wuji_display_standby_hint(uint32_t hint, bool on) {
     if (changed) WUJI_LOG("wuji disp standby: display %s (macOS)\n", off ? DC("off") : DC("on"));
 }
 
+// Whether macOS has the display asleep.
+extern "C" bool wuji_display_dark(void) {
+    StandbyState *st = __atomic_load_n(&gState, __ATOMIC_ACQUIRE);
+    return st && __atomic_load_n(&st->hints, __ATOMIC_RELAXED) == 3u;
+}
+
 // GopFramebuffer, before it presents a frame: returns at once unless the panel is (going) asleep; then wakes it and waits for it,
 // bounded at 1.5 s.
 extern "C" void sheng_display_standby_wait_awake(void) {

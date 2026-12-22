@@ -33,6 +33,10 @@
 #include <sys/sysctl.h>
 #include "Sm8850Platform/Sm8850Rpmh.h"
 #include "AppsSmmuLock.h"
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+#include <IOKit/pwr_mgt/RootDomain.h>
+extern "C" bool wuji_display_dark(void);   // WujiDisplayStandby.cpp
+#endif
 extern "C" {
 #include "WujiTouchCore.h"
 }
@@ -540,7 +544,30 @@ void *volatile gSinkContext;
 constexpr unsigned kMax = 10, kXUnits = 30480, kYUnits = 20320;
 unsigned gActive;
 IOLock *gTapLock;   // only with kern.wuji_tap: then two threads publish
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+// macOS does not wake a sleeping display for a touch. Two touches within half a second do, and what touches the dark panel stays from
+// macOS until it lifts.
+bool dark(uint32_t mask) {
+    static const char kWhy[] __attribute__((section("__DATA_CONST,__const"))) = "double tap";
+    static bool down, drop;
+    static uint64_t last;
+    const bool began = mask && !down;
+    down = mask != 0;
+    if (began && (drop = wuji_display_dark())) {
+        const uint64_t now = mach_absolute_time();
+        uint64_t half = 0;
+        nanoseconds_to_absolutetime(500ull * NSEC_PER_MSEC, &half);
+        IOPMrootDomain *root = last && now - last < half ? IOService::getPMRootDomain() : nullptr;
+        if (root) root->requestUserActive(root, kWhy);
+        last = now;
+    }
+    return drop;
+}
+#endif
 void publish(uint32_t mask, const int *px, const int *py) {
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+    if (dark(mask)) return;
+#endif
     unsigned count = 0;
     native_touch_seq = native_touch_seq + 1;
     __asm__ volatile("dmb ish" ::: "memory");
