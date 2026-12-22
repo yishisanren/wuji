@@ -4872,7 +4872,7 @@ gpu_watch(void)
  *   - work after 32 ms or more without a submission (pandora_gpu_submit wakes this thread): a floor
  *     of max(2 x the current frequency, 578 MHz) for 50 ms (msm_devfreq_active's boost);
  *   - bandwidth: the level's DT bus-freq index, in the same HFI_H2F_MSG_GX_BW_PERF_VOTE.
- * Off with pandora_gpu_perf (a fixed level, 0196); pandora_gpu_perf_max caps it (default 18). A line
+ * Off with pandora_gpu_perf (a fixed level, 0196); pandora_gpu_perf_max caps it (default 16). A line
  * every 10 s: busy share, the levels used, changes, boosts.
  * Patch 0213: a temperature cap. bsd/dev/pandora_cpu.c reads the GPU's sensors and, as the phone's
  * DT asks for (gpuss-N tj_cfg 95 C, step_wise on the kgsl cooling device), lowers
@@ -5147,8 +5147,9 @@ gpu_dcvs_thread(void *arg, wait_result_t result)
 {
 	(void)arg;
 	(void)result;
-	uint32_t top = NGPU - 1, cur = 0;
-	if (PE_parse_boot_argn("pandora_gpu_perf_max", &top, sizeof(top))) top = gpu_perf_from_legacy(top);
+	uint32_t top = 16, cur = 0;     /* 1050 MHz, as measured here */
+	(void)PE_parse_boot_argn("pandora_gpu_perf_max", &top, sizeof(top));
+	top = gpu_perf_from_legacy(top);
 	top = MAX(1u, MIN(top, (uint32_t)NGPU - 1));
 	gmu_wr(GMU_AO_GPU_CX_BUSY_MASK, 0xff000000u);
 	gmu_wr(GMU_POWER_COUNTER_SELECT_XO0, (gmu_rd(GMU_POWER_COUNTER_SELECT_XO0) & ~0xffu) | (1u << 5));

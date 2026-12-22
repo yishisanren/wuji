@@ -848,9 +848,10 @@ static struct sysctl_oid mic_oid = {
 int
 wuji_mic_init(void)
 {
-	uint32_t on = 0;
+	uint32_t on = 1;
 
-	if (!PE_parse_boot_argn(kBootArg, &on, sizeof(on)) || on != 1) {
+	(void)PE_parse_boot_argn(kBootArg, &on, sizeof(on));
+	if (on != 1) {
 		return 0;
 	}
 	struct mic *m = (struct mic *)IOMallocZero(sizeof(*m));

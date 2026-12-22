@@ -300,7 +300,7 @@ static size_t gMostPerTurn;
 static uint32_t gFlags = 0x4, gMicArg;
 extern "C" int PE_parse_boot_argn(const char *name, void *value, int) {
     if (!strcmp(name, "wuji-f")) {*(uint32_t *)value = gFlags; return 1;}
-    if (!strcmp(name, "wuji-mic") && gMicArg) {*(uint32_t *)value = gMicArg; return 1;}
+    if (!strcmp(name, "wuji-mic")) {*(uint32_t *)value = gMicArg; return 1;}
     return 0;
 }
 extern "C" void *IOMallocZero(size_t n) {return calloc(1, n);}

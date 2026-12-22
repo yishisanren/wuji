@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
-/* The built-in digital microphones (WujiMic.c, boot-arg wuji-mic=1 with wuji-f 0x4): the audio thread's side, called by WujiAudio.cpp.
+/* The built-in digital microphones (WujiMic.c, wuji-f 0x4; wuji-mic=0 leaves them out): the audio thread's side, called by WujiAudio.cpp.
  * Without the argument wuji_mic_init says 0 and nothing else here is called. */
 #ifndef WUJI_MIC_H
 #define WUJI_MIC_H
@@ -18,7 +18,7 @@ typedef struct {
 	ShengAudioControl *ctl;
 } WujiMicLink;
 
-/* 1 with wuji-mic=1: the state made, kern.wuji_mic registered; no hardware. Once a boot. */
+/* 1 unless wuji-mic=0: the state made, kern.wuji_mic registered; no hardware. Once a boot. */
 int wuji_mic_init(void);
 /* The path is up: from here on the audio thread calls turn and answer. */
 void wuji_mic_attach(const WujiMicLink *link);

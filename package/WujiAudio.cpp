@@ -45,7 +45,7 @@
 // zeros, DOWN, then the graph stops) and the b6 safety rules; without wuji-f 0x400 or 0x1000000 (or with the battery under 30 %, a
 // latched amplifier fault, three DSP stalls, or after wuji_audio_quiesce) the same ladder runs "dry": the same timing, the amplifiers
 // never called. b10: 0x1000000 (WUJI_F_AUDIO_SPEAKERS) is the service with the speakers and no boot tone (loadForService).
-// The microphones (WujiMic.c) run on this thread too, a step at a time and never waiting, only with the boot-arg wuji-mic=1 (g->mic).
+// The microphones (WujiMic.c) run on this thread too, a step at a time and never waiting, unless wuji-mic=0 (g->mic).
 #include <IOKit/IOLib.h>
 #include "WujiLog.h"
 #include <IOKit/IOMemoryDescriptor.h>
@@ -206,7 +206,7 @@ struct State {
     uint8_t *storage;
     bool glinkStarted, agreedNoted, startedByUs, handedOver;
     bool sns, sending;   // sns: wuji-f 0x40, the sensors' two channels on this link (WujiSns.c); false changes nothing below
-    bool mic, commanding;   // mic: wuji-mic=1 (WujiMic.c); false changes nothing below. commanding: command() waits for the speaker
+    bool mic, commanding;   // mic: not with wuji-mic=0 (WujiMic.c); false changes nothing below. commanding: command() waits for the speaker
     volatile uint32_t micGen;   // how many times the plug-in asked for the input
     uint64_t glinkAt, threadAt;
     uint32_t flags;
@@ -1208,7 +1208,7 @@ bool startOutput() {
 
 // sheng serve(0): want re-read every turn; a start once the plug-in asks (again after a failed or aborted run only on a new request),
 // the stop kKeepMs after the plug-in's (the path stays up and plays zeros meanwhile: a power-up would cut the next sound); input
-// requests are serviceMic's (without wuji-mic=1 nothing captures: the plug-in's input reads silence). Running: 20 ms pumps (2 ms link
+// requests are serviceMic's (with wuji-mic=0 nothing captures: the plug-in's input reads silence). Running: 20 ms pumps (2 ms link
 // polls, the checks every 50 ms); idle: the link every 250 ms (idleMs: more often with the sensors on), or at once on a request
 // (gPending bit 2).
 void serve() {

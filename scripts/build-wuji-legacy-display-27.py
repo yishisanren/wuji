@@ -722,7 +722,7 @@ def data_const_strings(obj):
 
 # wuji sensors (kits/wuji/WujiSensors*.c, WujiSns*.c, QcomQrtr.c, wuji-f 0x40): the ADSP's IPC router and FastRPC file service on
 # WujiAudio.cpp's GLINK, and the SEE client on them. Cellular, experiments 1 and 2 (kits/wuji/WujiMpss.c, boot-arg wuji-mpss=1):
-# kern.wuji_mpss starts and stops the modem, =3 with its files served. The microphones (kits/wuji/WujiMic.c, boot-arg wuji-mic=1), on
+# kern.wuji_mpss starts and stops the modem, =3 with its files served. The microphones (kits/wuji/WujiMic.c, wuji-mic=0 leaves them out), on
 # WujiAudio.cpp's thread. QcomQrtr.c is UniXNU-sheng's with lookups, DEL_CLIENT and a control callback added. The hardware clock
 # (kits/wuji/WujiRtc.c). No jump tables, and every literal in __DATA_CONST: __TEXT is full.
 for stem, recipe in (('WujiSensorsCore', 'osfmk/DEVELOPMENT/startup.o.json'), ('WujiSensors', 'osfmk/DEVELOPMENT/startup.o.json'),
