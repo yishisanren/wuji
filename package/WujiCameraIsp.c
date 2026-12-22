@@ -712,6 +712,18 @@ queue_address(unsigned b)
 	wr(Csid, CSID_RUP_AUP, 1);
 }
 
+/* At once, the paths alone or everything: does it say that it is done? */
+static bool
+receiver_reset(bool whole)
+{
+	wr(Csid, CSID_TOP + 8, TOP_RESET_DONE);
+	wr(Csid, CSID_TOP + 4, TOP_RESET_DONE);
+	wr(Csid, CSID_IRQ_CMD, 1);
+	wr(Csid, CSID_RST_CFG, whole ? 0x11 : 1);
+	wr(Csid, CSID_RST_CMD, whole ? 5 : 1);
+	return wait_for(Csid, CSID_TOP, TOP_RESET_DONE, TOP_RESET_DONE, 100000);
+}
+
 static int
 receiver_start(const struct shape *s, uint32_t source)
 {
@@ -724,12 +736,7 @@ receiver_start(const struct shape *s, uint32_t source)
 	};
 	NEXT("CSID0 reset");
 	isp.armed |= ArmReceiver;
-	wr(Csid, CSID_TOP + 8, TOP_RESET_DONE);
-	wr(Csid, CSID_TOP + 4, TOP_RESET_DONE);
-	wr(Csid, CSID_IRQ_CMD, 1);
-	wr(Csid, CSID_RST_CFG, 0x11);
-	wr(Csid, CSID_RST_CMD, 5);
-	if (!wait_for(Csid, CSID_TOP, TOP_RESET_DONE, TOP_RESET_DONE, 100000)) {
+	if (!receiver_reset(true)) {
 		WUJI_LOG("wuji cam: CSID0 does not come out of its reset: %#x\n", rd(Csid, CSID_TOP));
 		return ETIMEDOUT;
 	}
@@ -774,7 +781,8 @@ receiver_start(const struct shape *s, uint32_t source)
 }
 
 /* Off, and known to be idle: the reset of the paths reports done once nothing moves behind them any more (Linux's stop relies on the
- * same), and the write master's addresses stand still. */
+ * same), and the write master's addresses stand still. The paths' reset runs on the sensor's clock: with the sensor off it never reports
+ * (boot 57), so the sensor goes last; if it is dead already, everything is reset, as at the start, which needs no such clock. */
 static int
 receiver_stop(void)
 {
@@ -788,11 +796,12 @@ receiver_stop(void)
 	wr(Csid, CSID_RX + 4, 0);
 	wr(Csid, CSID_RDI0 + 4, 0);
 	wr(Csid, CSID_BUF_DONE + 4, 0);
-	wr(Csid, CSID_TOP + 8, TOP_RESET_DONE);
-	wr(Csid, CSID_IRQ_CMD, 1);
-	wr(Csid, CSID_RST_CFG, 1);
-	wr(Csid, CSID_RST_CMD, 1);
-	bool idle = wait_for(Csid, CSID_TOP, TOP_RESET_DONE, TOP_RESET_DONE, 100000) && !rd(Tfe, WM_CFG);
+	bool idle = receiver_reset(false);
+	if (!idle) {
+		NEXT("the paths do not answer: CSID0 reset");
+		idle = receiver_reset(true);
+	}
+	idle = idle && !rd(Tfe, WM_CFG);
 	for (unsigned i = 0; i < 4; i++) {
 		was[i] = rd(Tfe, WM_STATUS + 4 * i);
 	}
@@ -1200,9 +1209,6 @@ wuji_cam_isp_up(int value)
 int
 wuji_cam_isp_stop(void)
 {
-	if (isp.armed & ArmSensor) {
-		(void)wuji_cam_sensor_write(SENSOR_STREAM, 0);  /* its power goes too, whatever it answers */
-	}
 	const int err = isp.armed & ArmReceiver ? receiver_stop() : 0;
 	if (isp.armed & ArmTpg) {
 		tpg_reset();
@@ -1212,6 +1218,9 @@ wuji_cam_isp_stop(void)
 		wr(Phy, PHY_POWER, 0);
 		wr(Phy, PHY_RESET, 1);
 		IODelay(30);
+	}
+	if (isp.armed & ArmSensor) {
+		(void)wuji_cam_sensor_write(SENSOR_STREAM, 0);  /* its power goes next, whatever it answers */
 	}
 	isp.armed &= ArmReceiver;
 	return err;
