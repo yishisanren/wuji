@@ -150,7 +150,7 @@ struct mp_run {
 	uint32_t held;                  /* 1 << step: something of that step has to be taken back */
 	bool auth_ok, ready, asked, sent;
 	bool may_run, dtb_may_run;      /* TrustZone did not say no to the start: it said yes, or never finished answering */
-	bool stuck;                     /* it could not be shut down: nothing is taken from under it any more */
+	bool stuck;                     /* it or its DTB image could not be shut down: nothing is taken from under it any more */
 	uint32_t slave;                 /* the modem's slave-kernel, last seen */
 	uint64_t started, asked_at;     /* mach time */
 	struct mpss_image main, dtb;
@@ -1086,6 +1086,7 @@ step_down(void *ctx, unsigned step)
 			WUJI_LOG("mpss: the DTB image was never let run: nothing to shut down\n");
 			err = 0;
 		}
+		m->stuck = err != 0;
 		break;
 	case StStart:
 		err = modem_stop(m);
