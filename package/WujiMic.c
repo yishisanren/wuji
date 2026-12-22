@@ -97,8 +97,7 @@ struct mic {
 	int error;
 	bool locked, failed, leak;      /* leak: the DSP did not let go of something on the way down */
 	uint32_t failed_gen, gen;
-	uint32_t held, sure;            /* what the DSP may have given us, and what it said it has */
-	uint32_t lost, refused;         /* lost: unanswered commands this boot */
+	uint32_t held, lost, refused;   /* held: what the DSP may have given us; lost: unanswered commands this boot */
 	bool trying, sent, answered;    /* the step's command: tried, sent, answered */
 	uint32_t token, serial, status, attempt;
 	uint64_t since;
@@ -533,10 +532,9 @@ command_over(struct mic *m)
 		}
 	}
 	if (m->step > StRun) {
-		m->leak |= status && (m->sure & bit);   /* (a STOP may be refused, nothing ran yet: its CLOSE follows) */
+		m->leak |= status && bit;       /* asked for only while held (a STOP may be refused, nothing ran yet: its CLOSE follows) */
 		go(m, m->step + 1);
 	} else if (!status) {
-		m->sure |= bit;
 		if (m->step >= StClkTx && m->step <= StClkRxTx) {
 			m->took[m->step - StClkTx] = m->attempt + 1;
 		}
@@ -558,7 +556,7 @@ begin(struct mic *m, unsigned test, uint32_t gen)
 	m->how = test >= TestRecord ? test - TestRecord : __atomic_load_n(&m->pick, __ATOMIC_ACQUIRE);
 	m->gen = gen;
 	m->error = 0;
-	m->held = m->sure = m->refused = 0;
+	m->held = m->refused = 0;
 	m->regs = m->wrong = 0;
 	m->stale = 0;
 	m->blocks = m->samples = 0;
