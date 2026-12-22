@@ -302,6 +302,7 @@ void native_legacy_copy_timing_observed(uint64_t ticks,uint64_t bytes) {
 __attribute__((noinline)) void native_legacy_transfer_observed(IOReturn status,const void *request,uint64_t bytes) {
     native_legacy_transfer_calls=native_legacy_transfer_calls+1;
     if(status==kIOReturnSuccess)native_legacy_swap_stage(2);
+    if(status==kIOReturnSuccess && !wuji_display_dark())wuji_display_frame();   // the copy is done (a GPU swap retires before): the panel gets it, however late
     native_legacy_transfer_status=status;native_legacy_transfer_request=(uintptr_t)request;native_legacy_transfer_bytes=bytes;
     if(status!=kIOReturnSuccess && boot_progress_stage) {
         char message[120];snprintf(message,sizeof(message),"DISPLAY COPY FAILED status=%08x prepare=%u tries=%u",
@@ -317,7 +318,6 @@ void native_legacy_gpu_fallback_observed(int status) {
     native_legacy_gpu_last_status=(uint32_t)status;native_legacy_gpu_fallbacks=native_legacy_gpu_fallbacks+1;
 }
 __attribute__((noinline)) void native_legacy_retirement_observed(IOService *display) {
-    if(!wuji_display_dark())wuji_display_frame();   // its pixels are in the scanout buffer: the panel gets them even after a slow copy
     const unsigned char *bytes=reinterpret_cast<const unsigned char *>(display);
     uint64_t current=0,pending=0;uint32_t completed=0,presented=0,frames=0;
     memcpy(&current,bytes+5472,8);memcpy(&pending,bytes+5480,8);

@@ -277,7 +277,7 @@ volatile uint32_t gFrames;
 unsigned stillStep() {
     static uint32_t seen;
     static uint64_t until;
-    if (!(__atomic_load_n(&wuji_idle, __ATOMIC_RELAXED) & 4)) return kIdleMs;
+    if (!(__atomic_load_n(&wuji_idle, __ATOMIC_RELAXED) & 4)) {(void)wuji_dpu_refresh(true); return kIdleMs;}
     const uint32_t frames = __atomic_load_n(&gFrames, __ATOMIC_SEQ_CST);
     if (frames != seen) {seen = frames; until = deadlineIn(kStillMs); return kStillMs;}
     if (mach_absolute_time() < until) return kStillMs;
