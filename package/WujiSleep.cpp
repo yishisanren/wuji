@@ -106,7 +106,9 @@ bool wuji_display_shown(void), wuji_dpu_scanout_on(void), wuji_ext_busy(void);
 uint64_t native_legacy_copying(void);                          // LegacyDisplayProbe.cpp
 int wuji_touch_sleep(uint32_t limit), wuji_touch_woke(void);
 void wuji_touch_wake(void);
-bool wuji_wifi_idle(void), wuji_awdl_there(void);
+bool wuji_wifi_idle(void), wuji_wifi_still(void), wuji_awdl_there(void);
+int wuji_wifi_sleep(uint32_t limit), wuji_wifi_woke(void);     // WujiWifiPark.h
+void wuji_wifi_wake(void);
 bool wuji_audio_busy(void), wuji_audio_still(void);
 int wuji_audio_sleep(uint32_t limit), wuji_audio_woke(void);
 void wuji_audio_resume(void);
@@ -131,14 +133,16 @@ namespace {
 #define SL_CONST __attribute__((section("__DATA_CONST,__const")))
 
 enum {PmCancelled = 1, PmEnter, PmWoke};                       // macos-0095
-enum Part {Cores, Display, Touch, Sensors, Audio, Battery, Files, Gpu, Usb, Disk, Parts};
-constexpr char kParts[Parts][8] SL_CONST = {"cores", "display", "touch", "sensors", "audio", "battery", "files", "gpu", "usb", "disk"};
+enum Part {Cores, Wifi, Display, Touch, Sensors, Audio, Battery, Files, Gpu, Usb, Disk, Parts};
+constexpr char kParts[Parts][8] SL_CONST = {"cores", "wifi", "display", "touch", "sensors", "audio", "battery", "files", "gpu", "usb", "disk"};
 constexpr char kStages[WslStages][12] SL_CONST = {"idle", "queued", "quieting", "quiet", "entering", "asleep", "waking", "restoring", "awake",
                                                   "done", "cancelled", "failed"};
-// How long each part may take to stop, ms: 21 s together, under the 28 s asked of the root domain (it gives at most 30).
-constexpr uint16_t kStopMs[Parts] SL_CONST = {2000, 3000, 1000, 2500, 3000, 2500, 5000, 1000, 500, 0};
+// How long each part may take to stop, ms: together under the 28 s asked of the root domain (it gives at most 30).
+constexpr uint16_t kStopMs[Parts] SL_CONST = {2000, 5000, 3000, 1000, 2500, 3000, 2500, 5000, 1000, 500, 0};
+constexpr uint32_t stopAllMs() {uint32_t all = 0; for (const uint16_t ms : kStopMs) all += ms; return all;}
 constexpr uint32_t kAckUs = 28000000, kDiskMs = 3000, kUsbRestartMs = 10000;
-static_assert(WSL_QUEUE_MS + 21000 + WSL_QUIET_MS + WSL_GUARD_ENTER_S * 1000 < WSL_GUARD_S * 1000, "a round that takes all of its time would not sleep");
+static_assert(stopAllMs() + 2000 < kAckUs / 1000, "the root domain would not wait for the last part");
+static_assert(WSL_QUEUE_MS + stopAllMs() + WSL_QUIET_MS + WSL_GUARD_ENTER_S * 1000 < WSL_GUARD_S * 1000, "a round that takes all of its time would not sleep");
 // And to work again. They start together, so they all have until the same moment, kBackMs after that: a tablet that is reset without need is worse
 // than one that stays stuck a little longer, which the power key held down ends as well. What is good, what brings the reset, what is only noted:
 //   cores     each has signalled itself and all eight     one does not                                -
@@ -152,6 +156,8 @@ static_assert(WSL_QUEUE_MS + 21000 + WSL_QUIET_MS + WSL_GUARD_ENTER_S * 1000 < W
 //   touch     the chip answers                            it does not                                 -
 //   battery   all of its values have come                 they do not                                 -
 //   sensors, audio   the DSP answers                      it does not                                 the key's own round: it does not
+//   wifi      the chip is as it was left and the radio    nobody can say that it keeps off the        the key's own round: no Wi-Fi until the
+//             is as the user has it                       memory, or it does not say anything         next boot, but the chip is shut out
 //   files     the write-out has ended                     it does not                                 -
 //   disk      no command is lost or still out             one is                                      -
 // kStuckMs counts for one and the same copy or submission, from its own beginning, and is on top of kBackMs; so is the USB's restart.
@@ -361,6 +367,7 @@ int copyEnds() {
 int stopPart(unsigned part, uint32_t limit) {
     switch (part) {
     case Cores: return crossed(nowMs() + limit);
+    case Wifi: return wuji_wifi_sleep(limit);
     case Display: return wuji_display_sleep(limit);
     case Touch: return wuji_touch_sleep(limit);
     case Sensors: return wuji_sns_sleep(limit);
@@ -398,6 +405,7 @@ void startParts() {
     if (asked(Gpu)) wuji_gpu_hold(false);                      // the display's first picture is made by it
     if (asked(Display)) wuji_display_wake();
     if (asked(Touch)) wuji_touch_wake();
+    if (asked(Wifi)) wuji_wifi_wake();
     if (s->slept) wuji_soccp_look();
     if (asked(Battery)) {
         wuji_battery_wake();
@@ -422,6 +430,7 @@ int partBack(unsigned part, uint64_t until) {
         const int err = waitFor(until, wuji_display_shown);
         return err ? err : copyEnds();
     }
+    case Wifi: return waitWoke(until, wuji_wifi_woke);
     case Touch: return waitWoke(until, wuji_touch_woke);
     case Sensors: return waitWoke(until, wuji_sns_woke);
     case Audio: return waitWoke(until, wuji_audio_woke);
@@ -492,7 +501,7 @@ void startAgain() {
     }
     // The display and the GPU late, to see as much of what they do as can be; the disk last, when the files' own writes are over: nothing comes between
     // its answer and the guard. The display again after the GPU: another copy may be under way by now, and the reset may go away right here.
-    static const uint8_t order[] SL_CONST = {Cores, Usb, Touch, Battery, Sensors, Audio, Files, Display, Gpu, Display, Disk};
+    static const uint8_t order[] SL_CONST = {Cores, Usb, Touch, Battery, Sensors, Audio, Wifi, Files, Display, Gpu, Display, Disk};
     bool good = fed;
     for (const uint8_t part : order) {
         if (!asked(part)) continue;
@@ -500,7 +509,7 @@ void startAgain() {
         const int err = partBack(part, until);
         if (err || s->back[part] < 0) record(s->back, s->backMs, part, err, from);
         // A tablet in somebody's hands is not reset for what it can be used without; only the key does not sleep it again.
-        const bool spared = err && own && (part == Usb || part == Sensors || part == Audio);
+        const bool spared = err && own && (part == Usb || part == Sensors || part == Audio || (part == Wifi && wuji_wifi_woke() == -1));
         if (spared) {
             IOLockLock(s->lock);
             s->keyOff = kParts[part];
@@ -547,7 +556,8 @@ void startAgain() {
 }
 void stopAll() {
     State *s = gS;
-    static const uint8_t order[] SL_CONST = {Cores, Display, Touch, Sensors, Audio, Battery, Files, Gpu, Usb};
+    // The Wi-Fi early: it is the likeliest to say no, and then little has to be started again.
+    static const uint8_t order[] SL_CONST = {Cores, Wifi, Display, Touch, Sensors, Audio, Battery, Files, Gpu, Usb};
     int err = 0;
     const bool own = wuji_sleep_own();
     if (!own) {because(SC("shutdown")); err = ECANCELED;}
@@ -654,7 +664,8 @@ bool needAudio() {return gS->stopped[Audio] == -1 ? wuji_audio_busy() : !gS->sto
 // Stopped by its own word, and nothing has come from the DSP or is owed to it since.
 bool needSensors() {return !gS->stopped[Sensors] && !wuji_sns_still();}
 bool needUsbHost() {return !wuji_usb_idle();}
-bool needWifi() {return !wuji_wifi_idle();}
+// Stopped, the registers have to say so still: nobody else looks after the chip by now.
+bool needWifi() {return gS->stopped[Wifi] == -1 ? !wuji_wifi_idle() : !gS->stopped[Wifi] && !wuji_wifi_still();}
 bool needTypec() {return !wuji_pmic_idle();}
 struct Need {char name[8]; bool (*on)();};
 constexpr Need kNeeds[] SL_CONST = {{"modem", wuji_mpss_busy}, {"camera", wuji_cam_busy}, {"video", wuji_video_busy}, {"audio", needAudio},

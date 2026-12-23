@@ -1329,8 +1329,6 @@ extern "C" void sheng_wifi_net_park(int parked) {
   else post_event(kEvPowerChanged, nullptr, 0);
 }
 // ---- the whole machine's sleep (WujiSleep.cpp) ----
-// The first version needs an image that never starts the Wi-Fi (wuji-f without 0x2): switched off, the stack says so also when the module did not.
-extern "C" bool wuji_wifi_idle(void) {return !(wuji_wifi_board_flags() & WUJI_F_WIFI);}
 extern "C" bool wuji_awdl_there(void) {
   static const char name[] __attribute__((section("__DATA_CONST,__const"))) = "awdl0";
   ifnet_t ifp = nullptr;
