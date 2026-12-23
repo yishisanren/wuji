@@ -7,6 +7,8 @@
  *   UIM 0x0b  0x2f card status: 0x10 {u16 primary GW application, 3 more, u8 slots, per slot {card, 4 bytes, applications, each {type,
  *             state, 4 bytes, AID with its length, 7 bytes}}}
  *             0x46 switch slot: 0x01 u8 logical slot, 0x02 u32 physical slot, from 1
+ *             0x47 slot status: 0x10 {u8 slots, per physical slot {u32 card, 2 there, u32 state, 1 active, u8 logical slot, from 1, ICCID
+ *             with its length}}; the EID is in another TLV that is not read
  *             0x38 change provisioning session: 0x01 {0 primary GW, 1 activate}, 0x10 {u8 slot, AID with its length}
  *   DMS 0x02  0x2d operating mode, answer 0x01 u8; 0x2e set it, 0x01 u8: 0 online, 1 low power
  *   NAS 0x03  0x24 serving system: 0x01 {u8 registration, CS, PS, network, radios, a u8 each}, 0x10 u8 roaming indicator
@@ -24,7 +26,7 @@
 
 enum { CellUim, CellDms, CellNas, CellDpm, CellWda, CellWds, CellServices };
 /* In this order; CellPing is no request but the session itself, CellStop belongs to the way back. */
-enum { CellCard, CellSlot, CellProvision, CellMode, CellOnline, CellLow, CellServing, CellRegister, CellPort, CellFormat, CellBind,
+enum { CellCard, CellSlot, CellSlots, CellProvision, CellMode, CellOnline, CellLow, CellServing, CellRegister, CellPort, CellFormat, CellBind,
 	CellSubscription, CellFamily, CellStart, CellSettings, CellPing, CellStop, CellAsks };
 /* Per service: its number, and where to begin again once it has gone. */
 static const struct {uint8_t number, first;} cell_services[CellServices] IPA_CONST = {
@@ -38,6 +40,7 @@ static const struct {
 } cell_asks[CellAsks] IPA_CONST = {
 	[CellCard] = {CellUim, 0x2f, 0, 10, 0, {0}, "the card's status"},
 	[CellSlot] = {CellUim, 0x46, 1, 10, 11, {1, 1, 0, 1, 2, 4, 0, 2, 0, 0, 0}, "logical slot 1 pointed at physical slot 2"},
+	[CellSlots] = {CellUim, 0x47, 0, 10, 0, {0}, "the slots' status"},
 	[CellProvision] = {CellUim, 0x38, 1, 10, 5, {1, 2, 0, 0, 1}, "slot 1's application made the primary one"},
 	[CellMode] = {CellDms, 0x2d, 0, 10, 0, {0}, "the operating mode"},
 	[CellOnline] = {CellDms, 0x2e, 1, 10, 4, {1, 1, 0, 0}, "the modem online"},
@@ -161,13 +164,16 @@ cell_card_read(const uint8_t *v, uint32_t size, struct cell_card *c)
 	}
 	return true;
 }
+/* Which card is wanted, as kern.wuji_cell_want has it: the one in physical slot 1, the eSIM in physical slot 2, or slot 1's if there is one. */
+enum { CellWant1 = 1, CellWant2, CellWantAny };
 /* What to do about it: look again later, CellSlot, CellProvision, on with CellMode, or stop: it wants a PIN or PUK, is locked or refused.
- * switched, provisioned: it was asked for, that is once a run; chosen: with success. */
+ * The modem starts with either physical slot at the logical one of its number. switched, provisioned: it was asked for, that is once a run;
+ * chosen: with success. Never another card than the wanted one. */
 enum { CardWait = -1, CardStop = -2 };
 static inline int
-cell_card_next(const struct cell_card *c, bool switched, bool provisioned, bool chosen)
+cell_card_next(const struct cell_card *c, unsigned want, bool switched, bool provisioned, bool chosen)
 {
-	const unsigned s = c->slot[0].card != 1;
+	const unsigned s = want == CellWant1 ? 0 : want == CellWant2 ? !switched : c->slot[0].card != 1;
 	const uint8_t app = c->slot[s].app;
 	if (c->slot[s].card != 1 || app == CELL_NO_APP) {
 		return CardWait;
@@ -193,6 +199,28 @@ cell_put_aid(uint8_t *out, const struct cell_card *c)
 	return 5u + c->slot[0].aid_bytes;
 }
 _Static_assert(5 + CELL_AID_MAX <= CELL_MORE_BYTES, "an AID in a request");
+
+/* The first two physical slots. Their ICCIDs are stepped over, not copied. */
+struct cell_slots {struct {uint32_t card, state; uint8_t logical;} at[2];};
+static inline bool
+cell_slots_read(const QcomQmiMessage *m, struct cell_slots *s)
+{
+	uint32_t size = 0, at = 1;
+	const uint8_t *v = qcom_qmi_tlv(m, 0x10, &size);
+	if (!v || !size || v[0] < 2) {
+		return false;
+	}
+	for (unsigned i = 0; i < 2; i++) {
+		if (at + 10 > size || at + 10 + v[at + 9] > size) {
+			return false;
+		}
+		s->at[i].card = cell_get32(v + at);
+		s->at[i].state = cell_get32(v + at + 4);
+		s->at[i].logical = v[at + 8];
+		at += 10u + v[at + 9];
+	}
+	return true;
+}
 
 /* ---- the network ---- */
 struct cell_serving {

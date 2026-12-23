@@ -1,0 +1,383 @@
+wuji: the modem's four partitions on LUN 5, read-only (wuji_ufs_modem_read, for package/WujiMpss.c)
+
+Read twice through the command slots' pool, never through slot 0, and never written: where a command is put together, on both ways, what may go
+to which LUN is checked before anything is touched. LUN 5 gets TEST UNIT READY, READ CAPACITY(10) and READ(10) inside what its GPT has been
+checked to say; 0xd0 gets the probe's one START STOP UNIT. A slot is taken only where the disk keeps a free one and none has ever been lost, and
+without standing in the disk's line; a command that does not come back takes its slot with it, uncleared. LUN 0's commands are what they were.
+
+diff --git a/bsd/dev/wuji_ufs.c b/bsd/dev/wuji_ufs.c
+--- a/bsd/dev/wuji_ufs.c
++++ b/bsd/dev/wuji_ufs.c
+@@ -426,6 +426,13 @@
+ 	boolean_t done = FALSE;
+ 	boolean_t verbose;
+ 
++	/* 0108: LUN 0, or wuji_ufs_probe's START STOP UNIT to 0xd0, byte for byte. The modem's LUN never goes by slot 0. */
++	if (lun != 0 && (lun != 0xd0 || cdb_len != 6 || length != 0 || cdb[0] != 0x1b || cdb[1] != 0 || cdb[2] != 0 || cdb[3] != 0 ||
++	    cdb[4] != 0x10 || cdb[5] != 0)) {
++		*ocs_out = 0xff;
++		return EPERM;
++	}
++
+ 	/* A whole mount issues thousands of commands; only the first few are
+ 	 * worth putting on the console. */
+ 	verbose = wuji_ufs.diag_cmds > 0;
+@@ -567,12 +574,51 @@
+ }
+ 
+ /*
++ * 0108: the modem's four partitions on LUN 5, read and never written (wuji_ufs_modem_read). A command that comes with one of these goes to
++ * that LUN and has to be one of three: TEST UNIT READY, READ CAPACITY(10), or a READ(10) inside [first, first + blocks), which is set to
++ * what has been checked so far.
++ */
++#define WUJI_MODEM_LUN          5
++#define WUJI_MODEM_S            10      /* no command is begun after so long; one that is out has its own 5 s */
++#define WUJI_MODEM_TRIES        100     /* answers of BUSY to one command, 1 ms apart */
++struct ufs_modem {
++	uint64_t first, blocks;
++	uint64_t deadline;
++};
++
++static boolean_t
++ufs_modem_allows(const struct ufs_modem *modem, const uint8_t *cdb, unsigned cdb_len, uint32_t length, boolean_t to_device)
++{
++	uint8_t rest = 0;
++	for (unsigned i = 1; i < cdb_len; i++) {
++		rest |= cdb[i];
++	}
++	if (to_device) {
++		return FALSE;
++	}
++	if (cdb[0] == 0x00) {
++		return cdb_len == 6 && length == 0 && rest == 0;
++	}
++	if (cdb[0] == 0x25) {
++		return cdb_len == 10 && length == 8 && rest == 0;
++	}
++	if (cdb[0] != 0x28 || cdb_len != 10 || (cdb[1] | cdb[6] | cdb[9]) != 0) {
++		return FALSE;
++	}
++	const uint64_t lba = (uint64_t)cdb[2] << 24 | (uint64_t)cdb[3] << 16 | (uint64_t)cdb[4] << 8 | cdb[5];
++	const uint64_t at = lba - modem->first;         /* below it: larger than any LUN */
++	const uint32_t run = (uint32_t)cdb[7] << 8 | cdb[8];
++	return run != 0 && run <= DATA_BYTES / WUJI_UFS_BLOCK && length == run * WUJI_UFS_BLOCK && at < modem->blocks && run <= modem->blocks - at;
++}
++
++/*
+  * One SCSI command on slot s >= 1 with its data in the slot's data area, polled to completion. A command the device refused for
+  * now (BUSY 0x08, TASK SET FULL 0x28: more commands than it queues) runs again, as ShengUfs does. A timeout leaves the slot out of
+  * the pool for good: the controller may still own its buffer.
++ * 0108: with `modem` it goes to that LUN, once, and 0 only says that it was answered: ufs_modem_command reads the answer.
+  */
+ static int
+-ufs_slot_command(uint32_t s, const uint8_t *cdb, unsigned cdb_len, uint32_t length, boolean_t to_device)
++ufs_slot_run(const struct ufs_modem *modem, uint32_t s, const uint8_t *cdb, unsigned cdb_len, uint32_t length, boolean_t to_device)
+ {
+ 	volatile uint32_t *utrd = (volatile uint32_t *)(wuji_ufs.ctrl + 32 * s);
+ 	size_t ucd_off = (size_t)wuji_slot_count * DATA_BYTES + (size_t)s * SLOT_UCD_STRIDE;
+@@ -583,6 +629,9 @@
+ 	uint32_t direction = length ? (to_device ? 1U : 2U) : 0U;
+ 	uint32_t bit = 1U << s;
+ 
++	if (modem != NULL && !ufs_modem_allows(modem, cdb, cdb_len, length, to_device)) {
++		return EPERM;
++	}
+ 	os_atomic_inc(&wuji_cmd_count, relaxed);
+ 	for (unsigned attempt = 0;; attempt++) {
+ 		if (ufs_read(UFS_UTRLDBR) & bit) {
+@@ -591,7 +640,7 @@
+ 		bzero(ucd, PRDT_OFF + 16);
+ 		ucd[0] = 0x01;                        /* COMMAND UPIU */
+ 		ucd[1] = length ? (to_device ? 0x20 : 0x40) : 0x00;
+-		ucd[2] = 0;                           /* LUN 0 */
++		ucd[2] = modem != NULL ? WUJI_MODEM_LUN : 0;
+ 		ucd[3] = (uint8_t)s;                  /* task tag: the request list entry */
+ 		ufs_be32(ucd + 12, length);
+ 		for (unsigned i = 0; i < cdb_len; i++) {
+@@ -660,6 +709,9 @@
+ 		if (length && !to_device) {
+ 			ufs_cache_invalidate(data, length);
+ 		}
++		if (modem != NULL) {
++			return 0;
++		}
+ 		uint32_t ocs = utrd[2] & 0xffU;
+ 		const uint8_t *rsp = ucd + RSP_OFF;
+ 		if (ocs != 0 || rsp[0] != 0x21 || rsp[3] != (uint8_t)s) {
+@@ -680,6 +732,13 @@
+ 	}
+ }
+ 
++/* LUN 0. */
++static int
++ufs_slot_command(uint32_t s, const uint8_t *cdb, unsigned cdb_len, uint32_t length, boolean_t to_device)
++{
++	return ufs_slot_run(NULL, s, cdb, cdb_len, length, to_device);
++}
++
+ /* Slots serve threads that may sleep; anything else (a panic writer, interrupts off) keeps slot 0. */
+ static boolean_t
+ ufs_slots_usable(void)
+@@ -3252,6 +3311,262 @@
+ 	return 0;
+ }
+ 
++/*
++ * 0108: LUN 5, read-only: the modem's modemst1, modemst2, fsg and fsc. It goes by the pool's slots alone, never waits in the disk's line,
++ * and leaves the disk one free slot at the moment it takes its own. A slot whose command does not come back is lost as the disk's are, with
++ * what the device may still write into it; after any lost slot nothing is read here again on this boot.
++ */
++#define MODEM_STR(id, text) static const char id[] __attribute__((section("__DATA_CONST,__const"))) = text
++MODEM_STR(kModemLost, "wuji-ufs: LUN 5: slot %u is lost at op 0x%x: its 128 KiB are NOT cleared, and nobody uses them again before a restart\n");
++MODEM_STR(kModemAnswer, "wuji-ufs: LUN 5: slot %u op 0x%x: ocs 0x%x type 0x%x flags 0x%x lun %u tag %u response %u status 0x%x residue %u, sense key %d\n");
++MODEM_STR(kModemCheck, "wuji-ufs: LUN 5: refused, check %d\n");
++MODEM_STR(kModemDiffers, "wuji-ufs: LUN 5: two readings of the %u bytes at block %u differ\n");
++MODEM_STR(kModemNoSlot, "wuji-ufs: LUN 5: no slot to be had: %d (lost %u, out %u): nothing sent\n");
++
++/* A slot, without waiting: 0; EAGAIN: none that the disk can spare now; EBUSY: none for the rest of this boot, or of a system sleep. */
++static int
++ufs_modem_slot(uint32_t *s)
++{
++	int error = EAGAIN;
++	lck_mtx_lock(&wuji_slot_lock);
++	if (wuji_slot_frozen || wuji_ufs_refused || wuji_ufs_unowned || wuji_slot_lost != 0) {
++		error = EBUSY;
++	} else if ((wuji_slot_free & (wuji_slot_free - 1U)) != 0) {     /* two at least */
++		*s = (uint32_t)__builtin_ctz(wuji_slot_free);
++		wuji_slot_free &= ~(1U << *s);
++		if (++wuji_slot_busy > wuji_slot_peak) {
++			wuji_slot_peak = wuji_slot_busy;
++		}
++		error = 0;
++	}
++	lck_mtx_unlock(&wuji_slot_lock);
++	return error;
++}
++
++/* The sense key of an answer with CHECK CONDITION, or -1 where it holds no current sense data in the fixed format. */
++static int
++ufs_modem_sense(const uint8_t *rsp)
++{
++	const uint32_t segment = (uint32_t)rsp[10] << 8 | rsp[11], length = (uint32_t)rsp[32] << 8 | rsp[33];
++	return length >= 14 && segment >= 2 + length && segment <= 512 - 32 && (rsp[34] & 0x7f) == 0x70 ? rsp[34 + 2] & 0xf : -1;
++}
++
++/*
++ * One command: its buffer filled with `fill` before each try, its data copied to `out`, or with `same` compared to it, and the buffer cleared
++ * before the slot goes back. EBUSY: nothing was sent. ETIMEDOUT: the slot is lost. EAGAIN: a unit attention. Otherwise the slot is back.
++ */
++static int
++ufs_modem_command(const struct ufs_modem *modem, const uint8_t *cdb, unsigned cdb_len, uint32_t length, uint8_t fill, uint8_t *out,
++    boolean_t same)
++{
++	uint32_t s = 0;
++	int error = EAGAIN;
++
++	while (mach_absolute_time() < modem->deadline && (error = ufs_modem_slot(&s)) == EAGAIN) {
++		delay(512);
++	}
++	if (error != 0 || s == 0 || s >= wuji_slot_count || length > DATA_BYTES) {      /* 0 is the disk's: not even looked at */
++		printf(kModemNoSlot, error, wuji_slot_lost, wuji_slot_busy);
++		return EBUSY;
++	}
++	uint8_t *data = ufs_slot_data(s);
++	const uint8_t *rsp = wuji_slot_region + (size_t)wuji_slot_count * DATA_BYTES + (size_t)s * SLOT_UCD_STRIDE + RSP_OFF;
++	const volatile uint32_t *utrd = (const volatile uint32_t *)(wuji_ufs.ctrl + 32 * s);
++	for (unsigned attempt = 0;; attempt++) {
++		boolean_t held = (ufs_read(UFS_UTRLDBR) & (1U << s)) != 0;      /* before a byte of its buffer is touched */
++		if (!held) {
++			memset(data, fill, length);
++			error = ufs_slot_run(modem, s, cdb, cdb_len, length, FALSE);
++			held = error == EBUSY;
++		}
++		if (held) {
++			os_atomic_inc(&wuji_slot_lost, relaxed);
++			error = ETIMEDOUT;
++		}
++		if (error == ETIMEDOUT) {
++			printf(kModemLost, s, cdb[0]);
++			return error;
++		}
++		if (error != 0) {
++			break;
++		}
++		/* Whose answer it is comes first, and only then what it says. */
++		const uint32_t ocs = utrd[2] & 0xffU;
++		const uint32_t residue = (uint32_t)rsp[12] << 24 | (uint32_t)rsp[13] << 16 | (uint32_t)rsp[14] << 8 | rsp[15];
++		const boolean_t ours = ocs == 0 && rsp[0] == 0x21 && rsp[2] == WUJI_MODEM_LUN && rsp[3] == (uint8_t)s && rsp[6] == 0;
++		if (ours && (rsp[7] == 0x08 || rsp[7] == 0x28) && attempt < WUJI_MODEM_TRIES && mach_absolute_time() < modem->deadline) {
++			os_atomic_inc(&wuji_slot_retries, relaxed);
++			delay(1000);
++			continue;
++		}
++		if (ours && rsp[7] == 0 && (rsp[1] & 0x60) == 0 && residue == 0) {
++			if (!same) {
++				memcpy(out, data, length);
++			} else if (memcmp(out, data, length) != 0) {
++				printf(kModemDiffers, length, (uint32_t)cdb[2] << 24 | (uint32_t)cdb[3] << 16 | (uint32_t)cdb[4] << 8 | cdb[5]);
++				error = EIO;
++			}
++			break;
++		}
++		const int key = ours && rsp[7] == 0x02 ? ufs_modem_sense(rsp) : -1;
++		error = key == 6 ? EAGAIN : EIO;
++		printf(kModemAnswer, s, cdb[0], ocs, rsp[0], rsp[1], rsp[2], rsp[3], rsp[6], rsp[7], residue, key);
++		break;
++	}
++	bzero(data, length);
++	ufs_cache_clean(data, length);
++	ufs_slot_give(s);
++	return error;
++}
++
++/* Blocks of the range that `modem` allows. */
++static int
++ufs_modem_blocks(const struct ufs_modem *modem, uint8_t fill, uint8_t *out, boolean_t same)
++{
++	int error = 0;
++	for (uint64_t at = 0; at < modem->blocks && error == 0;) {
++		const uint32_t run = (uint32_t)MIN(modem->blocks - at, (uint64_t)wuji_ufs.dma_blocks);
++		const uint64_t lba = modem->first + at;
++		const uint8_t cdb[10] = { 0x28, 0, (uint8_t)(lba >> 24), (uint8_t)(lba >> 16), (uint8_t)(lba >> 8), (uint8_t)lba,
++			0, (uint8_t)(run >> 8), (uint8_t)run, 0 };
++		error = ufs_modem_command(modem, cdb, sizeof(cdb), run * WUJI_UFS_BLOCK, fill, out + at * WUJI_UFS_BLOCK, same);
++		at += run;
++	}
++	return error;
++}
++
++static boolean_t
++ufs_gpt_named(const uint8_t *entry, const char *name)
++{
++	for (unsigned c = 0; c < 36; c++) {
++		if (((uint32_t)entry[56 + 2 * c] | (uint32_t)entry[57 + 2 * c] << 8) != (uint8_t)name[c]) {
++			return FALSE;
++		}
++		if (name[c] == 0) {
++			return TRUE;
++		}
++	}
++	return FALSE;
++}
++
++/* Where the four are, from the LUN's own GPT, checked as wuji_ufs_probe checks LUN 0's: each there once, of its size, clear of the others.
++ * work: one block for the header, eight for the table. 0, an errno, or which check said no, negative. */
++static int
++ufs_modem_find(struct ufs_modem *modem, uint8_t *work, const size_t size[4], uint64_t first[4])
++{
++	static const char names[4][9] __attribute__((section("__DATA_CONST,__const"))) = { "modemst1", "modemst2", "fsg", "fsc" };
++	uint8_t tur[6] = { 0x00 }, capacity[10] = { 0x25 };
++	uint8_t *table = work + WUJI_UFS_BLOCK;
++	int error = EAGAIN;
++
++	for (unsigned attempt = 0; attempt < 3 && error == EAGAIN; attempt++) { /* its first command may find a unit attention */
++		error = ufs_modem_command(modem, tur, sizeof(tur), 0, 0, work, FALSE);
++	}
++	if (error == 0) {
++		error = ufs_modem_command(modem, capacity, sizeof(capacity), 8, 0xff, work, FALSE);
++	}
++	if (error != 0) {
++		return error;
++	}
++	const uint64_t last = (uint64_t)work[0] << 24 | (uint64_t)work[1] << 16 | (uint64_t)work[2] << 8 | work[3];
++	if (last < 2 || last == 0xffffffffULL || work[4] != 0 || work[5] != 0 || work[6] != 0x10 || work[7] != 0) {
++		return -1;
++	}
++	modem->first = 1;
++	modem->blocks = 1;
++	error = ufs_modem_blocks(modem, 0, work, FALSE);
++	if (error != 0) {
++		return error;
++	}
++	const uint32_t header_size = ufs_gpt_le32(work + 12), header_crc = ufs_gpt_le32(work + 16);
++	const uint64_t entries = ufs_gpt_le64(work + 72), usable = ufs_gpt_le64(work + 40), usable_end = ufs_gpt_le64(work + 48);
++	const uint32_t count = ufs_gpt_le32(work + 80), table_crc = ufs_gpt_le32(work + 88);
++	if (memcmp(work, "EFI PART", 8) != 0 || ufs_gpt_le32(work + 8) != 0x00010000U || ufs_gpt_le32(work + 20) != 0 ||
++	    ufs_gpt_le64(work + 24) != 1 || ufs_gpt_le64(work + 32) != last || header_size < 92 || header_size > WUJI_UFS_BLOCK) {
++		return -2;
++	}
++	bzero(work + 16, sizeof(uint32_t));
++	if (ufs_gpt_crc32(work, header_size) != header_crc) {
++		return -3;
++	}
++	const uint64_t blocks = ((uint64_t)count * 128 + WUJI_UFS_BLOCK - 1) / WUJI_UFS_BLOCK;
++	if (ufs_gpt_le32(work + 84) != 128 || count == 0 || count > 256 || usable > usable_end || usable_end >= last || entries < 2 ||
++	    entries >= usable || blocks > usable - entries) {
++		return -4;
++	}
++	modem->first = entries;
++	modem->blocks = blocks;
++	error = ufs_modem_blocks(modem, 0, table, FALSE);
++	if (error != 0) {
++		return error;
++	}
++	if (ufs_gpt_crc32(table, (size_t)count * 128) != table_crc) {
++		return -5;
++	}
++	for (unsigned p = 0; p < 4; p++) {
++		unsigned found = 0;
++		for (unsigned i = 0; i < count; i++) {
++			const uint8_t *e = table + (size_t)i * 128;
++			const uint64_t from = ufs_gpt_le64(e + 32), to = ufs_gpt_le64(e + 40);
++			if (!ufs_gpt_named(e, names[p])) {
++				continue;
++			}
++			if (found++ != 0 || (ufs_gpt_le64(e) | ufs_gpt_le64(e + 8)) == 0 || from < usable || to < from || to > usable_end ||
++			    size[p] % WUJI_UFS_BLOCK != 0 || to - from + 1 != size[p] / WUJI_UFS_BLOCK) {
++				return -6;
++			}
++			first[p] = from;
++		}
++		if (found == 0) {
++			return -7;
++		}
++		for (unsigned q = 0; q < p; q++) {
++			if (first[p] < first[q] + size[q] / WUJI_UFS_BLOCK && first[q] < first[p] + size[p] / WUJI_UFS_BLOCK) {
++				return -8;
++			}
++		}
++	}
++	return 0;
++}
++
++/*
++ * dst: where modemst1, modemst2, fsg and fsc go, of these sizes; NULL: only looked up. Each is read twice, into a buffer filled with zeroes and
++ * then with ones, and has to be the same. After an error dst holds whatever had come. EBUSY: no slot to be had, or no time left; nothing is out.
++ * ETIMEDOUT: a slot has been lost to a command that the controller may still carry out. All others: nothing is out.
++ */
++int wuji_ufs_modem_read(uint8_t *const dst[4], const size_t size[4]);
++int
++wuji_ufs_modem_read(uint8_t *const dst[4], const size_t size[4])
++{
++	struct ufs_modem modem = { 0 };
++	uint64_t first[4] = { 0 };
++
++	if (!wuji_ufs.ready || !ufs_slots_usable()) {   /* without the pool there is only slot 0 */
++		return ENXIO;
++	}
++	uint8_t *work = (uint8_t *)kalloc_data(9 * WUJI_UFS_BLOCK, Z_WAITOK | Z_ZERO);
++	if (work == NULL) {
++		return ENOMEM;
++	}
++	clock_interval_to_deadline(WUJI_MODEM_S, NSEC_PER_SEC, &modem.deadline);
++	int error = ufs_modem_find(&modem, work, size, first);
++	if (error < 0) {
++		printf(kModemCheck, -error);
++		error = ENXIO;
++	}
++	for (unsigned p = 0; p < 4 && error == 0 && dst != NULL; p++) {
++		modem.first = first[p];
++		modem.blocks = size[p] / WUJI_UFS_BLOCK;
++		error = ufs_modem_blocks(&modem, 0, dst[p], FALSE);
++		if (error == 0) {
++			error = ufs_modem_blocks(&modem, 0xff, dst[p], TRUE);
++		}
++	}
++	bzero(work, 9 * WUJI_UFS_BLOCK);
++	kfree_data(work, 9 * WUJI_UFS_BLOCK);
++	return error == EAGAIN ? EIO : error;
++}
++
+ int wuji_ufs_vsync(void);
+ int
+ wuji_ufs_vsync(void)
