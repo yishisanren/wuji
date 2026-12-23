@@ -1195,7 +1195,8 @@ bool readersGone() {
 }
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
 // The whole machine's sleep (WujiSleep.cpp) asks for this when the controller did not come through it: off the bus and on again, once, with
-// the steps of "stop N". Its own reset is armed all the while.
+// the steps of "stop N". Its own reset may be gone before this is over, or although it failed (partBack's caller spares the port with the key):
+// where a port that fails means a reset, after a round, the USB guard is armed as well.
 enum : uint32_t {RestartNone, RestartAsked, RestartGood, RestartBad};
 uint32_t gRestart;                  // atomic
 constexpr unsigned kRestartWait = 30;   // s: how long a failed port waits to be asked
@@ -1209,7 +1210,8 @@ bool restartTurn(Serve &s, bool failed) {
     const char *const was = gHost.stage;
     IOLockUnlock(gHostLock);
     uint64_t at = 0;
-    const bool up = stopPort() && startPort(s, at);
+    if (gRound) (void)boot_reset_guard(BR_GUARD_USB, kGuardRest);
+    const bool up = stopPort() && startPort(s, at) && (!gRound || boot_reset_guard(BR_GUARD_USB, 0) == BR_GUARD_DONE);
     IOLockLock(gHostLock);
     gHost.stage = was;                  // the last round's, not this one's
     IOLockUnlock(gHostLock);
