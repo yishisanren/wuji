@@ -4037,6 +4037,21 @@ gpu_pace(int client)
 	return 0;
 }
 
+/* The machine's sleep (wuji_gpu_hold): no submission gets on the ring. With gpu_lock held, given up while waiting; as gpu_pace. */
+static bool gpu_held;
+static int
+gpu_hold_wait(int client)
+{
+	const uint32_t opens = gpu_clients[client].opens;
+	while (gpu_held) {
+		(void)lck_mtx_sleep(&gpu_lock, LCK_SLEEP_DEFAULT, (event_t)&gpu_held, THREAD_UNINT);
+		if (!gpu_clients[client].used || gpu_clients[client].opens != opens) {
+			return EBADF;
+		}
+	}
+	return 0;
+}
+
 /* wuji: ACCESS is the submit manifest's list when it is complete, else NULL: 16 bytes each, handle, first 4 KiB page, page count with the
  * read and write bits on top (NativeAdrenoAbiSubmitAccessLegacy). The flush walk then looks only at those pages. A page left out keeps
  * its modified bit, so the submission that does use it flushes it. */
@@ -4062,6 +4077,9 @@ pandora_gpu_submit(int client, const uint64_t *iova, const uint64_t *bytes, cons
 	lck_mtx_lock(&gpu_lock);
 	const uint64_t t_pace = mach_absolute_time();
 	int err = gpu_pace(client);
+	if (!err) {
+		err = gpu_hold_wait(client);
+	}
 	const uint64_t t_locked = mach_absolute_time();
 	t0 += t_locked - t_pace;        /* (the times below are the submission's own) */
 	t_alloc += t_locked - t_pace;
@@ -5819,7 +5837,18 @@ pudding_gpu_init(void)
 }
 
 /* ---- the whole machine's sleep (WujiSleep.cpp) ---- */
-/* Everything submitted is done. Nothing holds submissions back: the last look comes when every program is suspended. */
+/* on: from the return, no submission gets on the ring; they wait for the off. */
+void wuji_gpu_hold(bool on);
+void
+wuji_gpu_hold(bool on)
+{
+	lck_mtx_lock(&gpu_lock);
+	gpu_held = on;
+	thread_wakeup((event_t)&gpu_held);
+	lck_mtx_unlock(&gpu_lock);
+}
+
+/* Everything submitted is done. Under wuji_gpu_hold it stays so. */
 bool wuji_gpu_quiet(void);
 bool
 wuji_gpu_quiet(void)
@@ -5827,11 +5856,18 @@ wuji_gpu_quiet(void)
 	return !gpu_ready || (int32_t)(gpu_seqno - gpu_retired()) <= 0;
 }
 
+/* As the wait ends, before any thread runs again: no lock, no log. */
+void wuji_gpu_slept(void);
+void
+wuji_gpu_slept(void)
+{
+	__atomic_store_n(&gpu_slept, true, __ATOMIC_RELEASE);
+}
+
 /* After the wake. false: the GPU, its GMU or its SMMU reports a fault. */
 bool wuji_gpu_woke(void);
 bool
 wuji_gpu_woke(void)
 {
-	__atomic_store_n(&gpu_slept, true, __ATOMIC_RELAXED);
 	return !gpu_ready || !gpu_fault_seen();
 }

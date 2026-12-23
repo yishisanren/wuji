@@ -11,6 +11,7 @@
 #include <kern/sched.h>
 #include <pexpert/pexpert.h>
 #include "BootResetCore.h"
+#include "WujiLog.h"
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
 #include "BootPower.h"
 #endif
@@ -208,23 +209,36 @@ static void wdt_thread(void *arg, wait_result_t wr) {
   (void)arg; (void)wr;
   thread_set_thread_name(current_thread(), "boot_watchdog");
   __atomic_store_n(&wdt_pinging, 1, __ATOMIC_RELEASE);
+  uint64_t before = 0;   // the counter as the last wait began, of ms
+  unsigned slept = 0;
   // The guards before the ping: one that has run out gets no further 30 s.
   while (!br_guard_over(guards, &wdt_stopped, watchdog_ticks) && (!wdt_deadline || uptime_s() < wdt_deadline)) {
     const unsigned ms = br_guard_sleep_ms(guards, watchdog_ticks(), wdt_frequency());
     if (!ms) continue;   // run out, or disarmed, just now
+    const uint64_t now = watchdog_ticks();
+    if (slept && !br_counter_moved(before, now, slept, wdt_frequency())) {
+      WUJI_LOG("watchdog: the counter stands still (%llu after %u ms): no more pings\n", (unsigned long long)(now - before), slept);
+      break;
+    }
+    before = now;
+    slept = ms;
     wdt_ping();
     IOSleep(ms);
   }
   boot_reset_watchdog_stop();   // no ping from here on, whatever the reason: no guard is armed or disarmed any more
   if (br_guard_first(guards) == BR_GUARD_LATCHED && &wuji_autoreset_note_reboot) wuji_autoreset_note_reboot();
+  // For sleep-trial.sh, after the reset has been asked for: whose guard it was.
+  if (__atomic_load_n(&guards[BR_GUARD_SLEEP], __ATOMIC_ACQUIRE) == BR_GUARD_LATCHED) WUJI_LOG("wuji sleep: its time is up\n");
   __atomic_store_n(&wdt_pinging, 0, __ATOMIC_RELEASE);
 }
 // Platform sleep (WujiSleep.cpp, through ArmCpu's board tick every 10 s): the ping wdt_thread cannot send while the system sleeps, sent
 // from the boot core with interrupts masked. Nothing unless that thread is pinging (the watchdog taken over, not stopped, its deadline
-// not passed) and no guard has run out. 0 taken, 1 a guard has run out, 2 nobody pings any more, else the hypervisor's refusal.
+// not passed) and no guard has run out. 0 taken, 1 a guard has run out, 2 nobody pings any more, 3 the counter has not moved since the last
+// one, else the hypervisor's refusal.
 int boot_reset_watchdog_ping(void) {
   if (br_guard_over(guards, &wdt_stopped, watchdog_ticks)) return br_guard_first(guards) == BR_GUARD_LATCHED ? 1 : 2;
   if (!__atomic_load_n(&wdt_pinging, __ATOMIC_ACQUIRE)) return 2;
+  if (watchdog_ticks() <= __atomic_load_n(&wdt_taken_at, __ATOMIC_ACQUIRE)) return 3;
   return wdt_ping();
 }
 int boot_reset_watchdog(uint32_t deadline, char *text, unsigned cap) {

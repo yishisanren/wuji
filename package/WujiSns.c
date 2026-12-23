@@ -38,6 +38,7 @@
 #include "WujiLog.h"
 #include "WujiSensors.h"
 #include "WujiSensorsCore.h"
+#include "WujiSleep.h"
 #include "WujiSns.h"
 #include "WujiSnsCore.h"
 
@@ -71,6 +72,7 @@ static const QcomPdDomain kDomains[] SNS_CONST = {
 };
 
 enum {Router, Rpc, Channels};
+enum Sleep {On, Stop, Still, Wake, Drained};                     /* Wake: until the link has been emptied; Drained: until the ring has */
 enum {RecordData, RecordUp, RecordDown};                         /* rx ring kinds: this * 2 + channel */
 enum Step {StepChannels = 2, StepHello, StepService, StepRegistry, StepSmmu, StepAttach, StepListener, StepFiles, StepSuid, StepSamples,
            StepOrientation};
@@ -119,7 +121,9 @@ struct sns {
     uint32_t logged[WSN_NOTES];
     uint64_t file_at, listen_at, lookup_at, fault_at;
     uint32_t lookups, recoveries;
-    volatile uint32_t asleep;                                    /* 1 asked to stop, 2 stopped, 0 on */
+    volatile uint32_t asleep;                                    /* enum Sleep */
+    volatile uint32_t turns;                                     /* the audio thread's: each took what the link had before it */
+    uint32_t turn, told, woke_from, failed_before, still_at;     /* send_failed as the stop began; the samples when it had all */
     WsnFresh fresh;
     /* SMMU */
     vm_offset_t dma, tables, smmu;
@@ -241,6 +245,7 @@ void wuji_sns_service(QcomGlink *glink, int gone)
             if (++l->send_failed <= 4) WUJI_LOG("sns: %s: %d bytes not sent (%d)\n", c->name, length, rc);
         }
     }
+    __atomic_store_n(&l->turns, l->turns + 1, __ATOMIC_RELEASE);
 }
 
 uint32_t wuji_sns_idle_ms(void)
@@ -791,13 +796,35 @@ static void report(void)
              l->sent, l->send_failed, l->callback_us, l->send_us);
 }
 
+/* The streams are off, by the DSP's own word: each request to stop went out and was granted; and the DSP waits for none of ours. */
+static int settled(const struct sns *l)
+{
+    return wuji_sensors_quieted() && l->send_failed == l->failed_before && !l->next_done && l->tx[Router].head == l->tx[Router].tail &&
+           l->tx[Rpc].head == l->tx[Rpc].tail;
+}
 /* The sensor client: looked for once the DSP has read its registry (it knows no sensor before), dropped when its samples stop. */
 static void sensors(uint64_t now)
 {
     struct sns *l = gL;
     const uint32_t asleep = __atomic_load_n(&l->asleep, __ATOMIC_ACQUIRE);
-    if (asleep) {                                                /* attached stays: the messages under way are still taken */
-        if (asleep == 1 && !wuji_sensors_quiet()) (void)__atomic_compare_exchange_n(&l->asleep, &(uint32_t){1}, 2u, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+    if (asleep == Stop) {                                        /* attached stays: the messages under way are still taken */
+        uint32_t stop = Stop;
+        if (!l->told) l->told = !wuji_sensors_quiet();
+        if (l->told && settled(l))
+            (void)__atomic_compare_exchange_n(&l->asleep, &stop, (uint32_t)Still, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+        return;
+    }
+    if (asleep == Wake && (int32_t)(__atomic_load_n(&l->turns, __ATOMIC_ACQUIRE) - l->turn) >= 2) {
+        __atomic_store_n(&l->asleep, (uint32_t)Drained, __ATOMIC_RELEASE);
+        wakeThread();                                            /* what the link had is in the ring: the next pump takes it */
+        return;
+    }
+    if (asleep == Drained) {
+        wuji_sensors_detach();
+        l->attached = 0;
+        l->woke_from = (uint32_t)wuji_sensors_accel[3];
+        __atomic_store_n(&l->asleep, (uint32_t)On, __ATOMIC_RELEASE);
+    } else if (asleep) {
         return;
     }
     /* the DSP asks for hundreds of files in a row; quiet for a while means done. Without any request for 10 s: ask anyway. */
@@ -890,6 +917,7 @@ int wuji_sns_command(int c)
     if (!gL) return EAGAIN;
     if (!((c >= 1 && c <= 3) || (c >= 16 && c <= 23))) return EINVAL;
     if (gL->dead) return ENXIO;
+    if (c < 3 && wuji_sleep_holds()) return EBUSY;
     __atomic_store_n(&gL->command, (uint32_t)c, __ATOMIC_RELEASE);
     wakeThread();
     return 0;
@@ -899,24 +927,43 @@ int wuji_sns_command(int c)
 int wuji_sns_sleep(uint32_t limit_ms)
 {
     struct sns *l = gL;
-    if (!l || l->dead) return 0;
-    __atomic_store_n(&l->asleep, 1u, __ATOMIC_RELEASE);
+    if (!enabled()) return ENOTSUP;
+    if (!l) return EAGAIN;
+    if (l->dead) return ENXIO;
+    if (!l->attached || !wuji_sensors_streaming()) return EAGAIN;
+    l->told = 0;
+    l->failed_before = l->send_failed;
+    __atomic_store_n(&l->asleep, (uint32_t)Stop, __ATOMIC_RELEASE);
     wakeThread();
     int32_t seen = wuji_sensors_accel[3];
     for (uint32_t ms = 0, quiet = 0; ms < limit_ms; ms += 20) {
         IOSleep(20);
-        if (l->dead) return 0;
+        if (l->dead) return EIO;
         const int32_t now = wuji_sensors_accel[3];
-        quiet = __atomic_load_n(&l->asleep, __ATOMIC_ACQUIRE) == 2 && now == seen ? quiet + 20 : 0;
+        quiet = __atomic_load_n(&l->asleep, __ATOMIC_ACQUIRE) == Still && now == seen ? quiet + 20 : 0;
         seen = now;
+        l->still_at = (uint32_t)now;
         if (quiet >= 300) return 0;
     }
     return ETIMEDOUT;
 }
+int wuji_sns_still(void)
+{
+    const struct sns *l = gL;
+    return l && !l->dead && __atomic_load_n(&l->asleep, __ATOMIC_ACQUIRE) == Still && settled(l) && (uint32_t)wuji_sensors_accel[3] == l->still_at;
+}
 void wuji_sns_wake(void)
 {
     struct sns *l = gL;
-    if (!l || l->dead || !__atomic_exchange_n(&l->asleep, 0u, __ATOMIC_ACQ_REL)) return;
-    /* command 1 at a later step only detaches: sensors() attaches again and asks for the SUIDs */
-    if (l->attached) (void)wuji_sns_command(1);
+    if (!l || l->dead || !__atomic_load_n(&l->asleep, __ATOMIC_ACQUIRE)) return;
+    l->turn = __atomic_load_n(&l->turns, __ATOMIC_ACQUIRE);
+    __atomic_store_n(&l->asleep, (uint32_t)Wake, __ATOMIC_RELEASE);
+    wuji_audio_wake();
+    wakeThread();
+}
+int wuji_sns_woke(void)
+{
+    const struct sns *l = gL;
+    if (!l || l->dead) return -1;
+    return !__atomic_load_n(&l->asleep, __ATOMIC_ACQUIRE) && wuji_sensors_streaming() && (uint32_t)wuji_sensors_accel[3] != l->woke_from;
 }

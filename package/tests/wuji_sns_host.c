@@ -491,6 +491,29 @@ static void findAccel(void)
     const uint32_t n = field(s, field(s, 0, 0x09, &kImu[0], 8), 0x11, &kImu[1], 8);
     report(kLookup, WSN_MSGID_SUID_EVENT, p, field(p, field(p, 0, 0x0a, "accel", 5), 0x12, s, n));
 }
+/* The DSP's answer to our request number transaction. */
+static void response(uint16_t transaction, uint16_t result)
+{
+    const uint8_t m[] = {2, (uint8_t)transaction, (uint8_t)(transaction >> 8), 0x20, 0, 7, 0, 2, 4, 0, (uint8_t)(result != 0), 0, (uint8_t)result, 0};
+    wuji_sensors_receive(m, sizeof m);
+}
+/* Before the machine sleeps: off only with the DSP's yes to this very request. */
+static void testQuiet(void)
+{
+    assert(wuji_sensors_streaming() && wuji_sensors_quieted());
+    const uint32_t before = gRequestCount;
+    assert(!wuji_sensors_quiet() && gRequestCount == before + 1 && !wuji_sensors_quieted());
+    const uint16_t asked = (uint16_t)(gRequest[1] | gRequest[2] << 8);
+    response((uint16_t)(asked - 1), 0); assert(!wuji_sensors_quieted());       /* the last request's answer, late */
+    response(asked, 3); assert(!wuji_sensors_quieted());                       /* refused */
+    samples(3, 0, 9.8f, 0); assert(!wuji_sensors_quieted());
+    response(asked, 0); assert(wuji_sensors_quieted());
+    /* asked again and never answered; the next attach starts over */
+    assert(!wuji_sensors_quiet() && !wuji_sensors_quieted());
+    wuji_sensors_detach(); assert(!wuji_sensors_quieted());
+    assert(!wuji_sensors_attach(qmiSend, 0) && wuji_sensors_quieted());
+    PASS("quiet: the DSP's yes to the request to stop, not to another one, not a no");
+}
 static void testOrientation(void)
 {
     assert(wuji_sensors_degrees() == -1 && !wuji_sensors_streaming());
@@ -535,7 +558,7 @@ static void testOrientation(void)
 int main(int argc, char **argv)
 {
     verbose = getenv("VERBOSE") != 0;
-    testRing(); testRpc(); testLookup(); testCalls(); testSmmu(); testRouter(); testOrientation();
+    testRing(); testRpc(); testLookup(); testCalls(); testSmmu(); testRouter(); testOrientation(); testQuiet();
     if (argc > 1) testRealArchive(argv[1]);
     printf("all passed\n");
     return 0;

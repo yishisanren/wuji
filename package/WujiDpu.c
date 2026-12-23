@@ -1130,3 +1130,16 @@ wuji_dpu_refresh(bool on)
 	__atomic_store_n(&kept, ar, __ATOMIC_SEQ_CST);
 	return true;
 }
+
+/* Read back, for the machine's sleep: no autorefresh, and no transfer under way. false also when nothing can say so. */
+bool wuji_dpu_still(void);
+bool
+wuji_dpu_still(void)
+{
+	const uint32_t i = DPU_INTF(1);
+	if (!dpu_va || sc.ready) {
+		return false;
+	}
+	const uint32_t vdisplay = dpu_rd(i + INTF_TEAR_INIT) & 0xffffu, line = dpu_rd(i + INTF_TEAR_LINE) & 0xffffu;
+	return vdisplay && !(dpu_rd(i + INTF_AUTOREFRESH) & AUTOREFRESH_EN) && (line == 0u || line >= vdisplay);
+}

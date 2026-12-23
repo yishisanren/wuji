@@ -265,14 +265,16 @@ static int wuji_usbhost SYSCTL_HANDLER_ARGS {
 SNS_TEXT(d_usbhost, "USB host mode: host N, auto, off; its steps: stop N, bank, lane, load, each with #ID; 0 ends one; read the state");
 SYSCTL_PROC(_kern, OID_AUTO, wuji_usbhost, CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, wuji_usbhost, "A", d_usbhost);
 
-#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
-// kern.wuji_sleep (WujiSleep.cpp), only with wuji-sleep=1: "N" puts the whole machine to sleep for N seconds, "ok ROUND" from the computer
-// takes back the reset that is armed meanwhile. Read: the last round, a line for each part of it.
 #include "WujiSleep.h"
+volatile uint32_t wuji_sleep_hold;     // here, where both systems have it: the drivers ask
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+// kern.wuji_sleep (WujiSleep.cpp), only with wuji-sleep=1: "N" puts the whole machine to sleep for N seconds, "ok ROUND NUMBER" from the
+// computer, with the number the log gave after the wake, takes back the reset that is armed meanwhile. Read: the last round, a line for
+// each part of it.
 static int wuji_sleep SYSCTL_HANDLER_ARGS {
 #pragma unused(oidp, arg1, arg2)
   if (req->newptr) {
-    char word[16] = {0};
+    char word[32] = {0};
     if (req->newlen >= sizeof word) return EINVAL;
     const int error = SYSCTL_IN(req, word, req->newlen);
     return error ? error : wuji_sleep_command(word);
@@ -285,7 +287,7 @@ static int wuji_sleep SYSCTL_HANDLER_ARGS {
   IOFreeData(text, WUJI_SLEEP_TEXT);
   return error;
 }
-SNS_TEXT(d_sleep, "Timed sleep: write seconds, or ok ROUND; read the last round");
+SNS_TEXT(d_sleep, "Timed sleep: write seconds, or ok ROUND NUMBER; read the last round");
 SYSCTL_PROC(_kern, OID_AUTO, wuji_sleep, CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, wuji_sleep, "A", d_sleep);
 #endif
 

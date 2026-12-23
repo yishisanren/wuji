@@ -54,7 +54,10 @@ uint32_t wuji_backlight_wake_level(void);
 uint32_t wuji_backlight_dsi0_read(uint32_t reg);
 extern volatile int32_t native_backlight_stats[16];
 bool wuji_dpu_refresh(bool on);   // WujiDpu.c
-bool wuji_dpu_busy(void);         // WujiDpuPresent.cpp
+bool wuji_dpu_still(void);
+bool native_legacy_freeze(void);   // LegacyDisplayProbe.cpp
+void native_legacy_thaw(void);
+extern volatile uint32_t native_legacy_transfer_good;
 void wuji_cam_stream_dark(bool dark);   // WujiCameraStream.c
 void sheng_wifi_wake(void);       // WujiWifiProbe.cpp: its thread looks at wuji_wifi_save now
 // kern.wuji_idle: what stops when nothing needs it. 1: the DPU's transfers while the panel sleeps, 2: the Wi-Fi receiver between beacons
@@ -182,7 +185,11 @@ struct StandbyState {
     volatile uint32_t waitNeeded;   // sheng's gStandbyWaitNeeded: the present path must wait for the panel
     uint32_t lastBlank;             // native_legacy_swapstat[8] at the last notify
     uint32_t hints;                 // wuji_display_standby_hint: 1 frame without layers, 2 backlight 0
-    volatile bool held;             // wuji_display_sleep: a late frame does not wake the panel
+    // wuji_display_sleep: a late frame neither wakes the panel nor starts the transfers; they are off, the panel too; the pictures wait
+    volatile bool held;
+    bool still, frozen;
+    bool unlit;                     // the last try to light it failed: the state says AWAKE all the same (three in a row: FAULTED)
+    uint32_t lit;                   // native_legacy_transfer_good as the panel was lit again
     Audit audit;
     Audit cachedRow;
 };
@@ -308,6 +315,7 @@ bool executeExitStandby(StandbyState *st) {
         ok = wakeOnce(st, attempt == 0);
     }
     if (!ok) (void)wuji_backlight_panel_wake();
+    __atomic_store_n(&st->unlit, !ok, __ATOMIC_RELEASE);
     st->audit.last_wake_ms = msSince(t0);
     ++st->audit.wakes;
     return ok;
@@ -392,6 +400,24 @@ void standbyWorkerThread(void *arg, wait_result_t) {
                 st->state = SHENG_DISP_STATE_FAULTED;
                 __atomic_store_n(&st->waitNeeded, 0u, __ATOMIC_RELEASE);
                 thread_wakeup(reinterpret_cast<event_t>(&st->awakeEvent));
+            }
+            if (st->held && !st->still && st->state == SHENG_DISP_STATE_ASLEEP) {
+                IOLockUnlock(st->lock);
+                (void)wuji_dpu_refresh(false);
+                const bool still = wuji_dpu_still();   // a transfer that has not ended, or cannot be read: wuji_display_sleep runs out
+                if (!still) IOSleep(5);
+                IOLockLock(st->lock);
+                st->still = st->held && still;
+                thread_wakeup(reinterpret_cast<event_t>(&st->awakeEvent));
+                continue;
+            }
+            if (st->frozen && !st->held && (st->state == SHENG_DISP_STATE_AWAKE || st->state == SHENG_DISP_STATE_FAULTED)) {
+                st->frozen = false;
+                st->lit = __atomic_load_n(&native_legacy_transfer_good, __ATOMIC_ACQUIRE);
+                IOLockUnlock(st->lock);
+                native_legacy_thaw();       // lit again: the picture that waited comes now
+                IOLockLock(st->lock);
+                continue;
             }
             unsigned wait = kIdleMs;
             if (st->state == SHENG_DISP_STATE_AWAKE && !targetSleep) {
@@ -642,7 +668,8 @@ extern "C" bool wuji_display_dark(void) {
 // A frame comes (sheng_display_standby_wait_awake) or was shown (LegacyDisplayProbe.cpp): the transfers go on or start again.
 extern "C" void wuji_display_frame(void) {
     __atomic_add_fetch(&gFrames, 1u, __ATOMIC_SEQ_CST);
-    (void)wuji_dpu_refresh(true);
+    const StandbyState *st = __atomic_load_n(&gState, __ATOMIC_ACQUIRE);
+    if (!st || !__atomic_load_n(&st->held, __ATOMIC_SEQ_CST)) (void)wuji_dpu_refresh(true);
 }
 
 // GopFramebuffer, before it presents a frame: returns at once unless the panel is (going) asleep; then wakes it and waits for it,
@@ -723,35 +750,35 @@ extern "C" unsigned sheng_display_standby_diag_row(unsigned index, char *row, un
 }
 
 // ---- the whole machine's sleep (WujiSleep.cpp) ----
-// Panel off, and no flip under way for 60 ms. limit: a panel that is just waking takes about 500 ms, then 130 ms to go off.
-// 0; ENXIO: no panel sleep on this boot or it has failed; ETIMEDOUT. wuji_display_wake undoes it, after an error too.
+// Three steps: no picture goes to the GPU and the last one is done, the panel off, the transfers to it off. limit: a panel that is just
+// waking takes about 500 ms, then 130 ms to go off. The scanout without copies (WujiDpuPresent.cpp) is not stopped here: it must be off.
+// 0; ENXIO: no panel sleep on this boot; EIO: the panel has failed; ETIMEDOUT. wuji_display_wake undoes it, after an error too.
 extern "C" int wuji_display_sleep(uint32_t limit) {
     StandbyState *st = __atomic_load_n(&gState, __ATOMIC_ACQUIRE);
     if (!st || !st->lock || !st->workerStarted) return ENXIO;
     const uint64_t deadline = deadlineIn(limit);
     IOLockLock(st->lock);
     if (st->mode < SHENG_DISP_MODE_SOFT) {IOLockUnlock(st->lock); return ENXIO;}
-    st->held = true;
+    st->frozen = true;
+    st->still = false;
+    __atomic_store_n(&st->held, true, __ATOMIC_SEQ_CST);
+    IOLockUnlock(st->lock);
+    while (!native_legacy_freeze()) {
+        if (mach_absolute_time() >= deadline) return ETIMEDOUT;
+        IOSleep(5);
+    }
+    IOLockLock(st->lock);
     st->inSystemSleep = true;
     thread_wakeup(reinterpret_cast<event_t>(&st->workEvent));
-    while (st->state != SHENG_DISP_STATE_ASLEEP && st->state != SHENG_DISP_STATE_FAULTED && mach_absolute_time() < deadline) {
+    while (!st->still && st->state != SHENG_DISP_STATE_FAULTED && mach_absolute_time() < deadline) {
         assert_wait_deadline(reinterpret_cast<event_t>(&st->awakeEvent), THREAD_UNINT, deadline);
         IOLockUnlock(st->lock);
         thread_block(THREAD_CONTINUE_NULL);
         IOLockLock(st->lock);
     }
-    const uint32_t state = st->state;
+    const int err = st->state == SHENG_DISP_STATE_FAULTED ? EIO : st->still ? 0 : ETIMEDOUT;
     IOLockUnlock(st->lock);
-    if (state != SHENG_DISP_STATE_ASLEEP) return state == SHENG_DISP_STATE_FAULTED ? ENXIO : ETIMEDOUT;
-    uint32_t seen = __atomic_load_n(&gFrames, __ATOMIC_SEQ_CST);
-    for (unsigned quiet = 0; quiet < 6;) {
-        if (mach_absolute_time() >= deadline) return ETIMEDOUT;
-        IOSleep(10);
-        const uint32_t now = __atomic_load_n(&gFrames, __ATOMIC_SEQ_CST);
-        quiet = now == seen && !wuji_dpu_busy() ? quiet + 1 : 0;
-        seen = now;
-    }
-    return 0;
+    return err;
 }
 
 // Panel on again, whatever macOS asked for before the sleep. Does not wait.
@@ -762,11 +789,19 @@ extern "C" void wuji_display_wake(void) {
     st->inSystemSleep = false;
     st->wantOff = false;
     st->offRequestedAt = 0;
-    st->held = false;
+    __atomic_store_n(&st->held, false, __ATOMIC_SEQ_CST);
+    st->still = false;
     thread_wakeup(reinterpret_cast<event_t>(&st->workEvent));
     IOLockUnlock(st->lock);
+    wuji_display_frame();              // a panel that never went off has its transfers again
 }
-extern "C" bool wuji_display_awake(void) {
+// The panel is lit and a picture has arrived since.
+extern "C" bool wuji_display_shown(void) {
     StandbyState *st = __atomic_load_n(&gState, __ATOMIC_ACQUIRE);
-    return st && __atomic_load_n(&st->state, __ATOMIC_ACQUIRE) == SHENG_DISP_STATE_AWAKE;
+    if (!st || !st->lock) return false;
+    IOLockLock(st->lock);
+    const bool shown = st->state == SHENG_DISP_STATE_AWAKE && !st->held && !st->frozen && !__atomic_load_n(&st->unlit, __ATOMIC_ACQUIRE) &&
+        __atomic_load_n(&native_legacy_transfer_good, __ATOMIC_ACQUIRE) != st->lit;
+    IOLockUnlock(st->lock);
+    return shown;
 }

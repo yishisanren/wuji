@@ -31,10 +31,14 @@ int wuji_sns_step(int *step);
 int wuji_sns_command(int command);
 
 /* ---- the whole machine's sleep (WujiSleep.cpp) ---- */
-/* The streams off, then no sample for 300 ms. 0 (also with the sensors off or dead: nothing streams), ETIMEDOUT. */
+/* The streams off, each word for it sent and granted, no request of the DSP left unserved, then no sample for 300 ms. 0; ENOTSUP: no sensors on this
+ * image; ENXIO: they are dead; EAGAIN: they do not stream yet; ETIMEDOUT. The DSP and its link stay on. */
 int wuji_sns_sleep(uint32_t limit_ms);
-/* The sensors are looked up anew. */
+/* Looked at once more before the cores stop: all of it still so. */
+int wuji_sns_still(void);
+/* What came meanwhile is taken off the link first, then the sensors are looked up anew. woke: 1 a sample has come since, 0 not yet, -1 dead. */
 void wuji_sns_wake(void);
+int wuji_sns_woke(void);
 
 #ifdef __cplusplus
 }

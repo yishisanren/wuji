@@ -26,6 +26,7 @@
 #include <kern/locks.h>
 #include <pexpert/pexpert.h>
 #include "WujiLog.h"
+#include "WujiSleep.h"
 #include "Sm8850Platform/Sm8850Rpmh.h"
 #include "WujiCameraCore.h"
 #include "WujiCameraIsp.h"
@@ -773,6 +774,10 @@ run(int value)
 		lck_mtx_unlock(&cam_lock);
 		return err;
 	}
+	if (wuji_sleep_holds()) {
+		lck_mtx_unlock(&cam_lock);
+		return EBUSY;
+	}
 	err = one_level(value);
 	cam.result = err ? -err : value >= 10 ? value * 100 : value == 3 ? (int)SENSOR_ID : value ? value * 10 + (int)cam.chip : 0;
 	if (!value && all_back()) {
@@ -783,10 +788,25 @@ run(int value)
 }
 
 /* ---- the stream (WujiCameraStream.c): a run of its own thread, as long as somebody watches ---- */
+bool
+wuji_cam_all_off(void)
+{
+	if (!lck_mtx_try_lock(&cam_lock)) {
+		return false;
+	}
+	const bool off = all_back() && !cam.cut;
+	lck_mtx_unlock(&cam_lock);
+	return off;
+}
+
 int
 wuji_cam_stream_begin(void)
 {
 	if (!lck_mtx_try_lock(&cam_lock)) {
+		return EBUSY;
+	}
+	if (wuji_sleep_holds()) {
+		lck_mtx_unlock(&cam_lock);
 		return EBUSY;
 	}
 	if (cam.cut || !all_back()) {

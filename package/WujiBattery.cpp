@@ -51,6 +51,7 @@ extern "C" {
 #include "ShengBattmgr.h"
 }
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+#include <sys/errno.h>
 #include "WujiPmicGlink.h"   // the USB-C ports' messages on this channel, and a reading when it asks
 #endif
 
@@ -64,7 +65,7 @@ extern "C" {volatile int32_t native_battery_stats[16];}
 // mach_absolute_time of the last refresh cycle that read the capacity and the temperature; 0: none since the channel came up. The words
 // above keep their last values when the channel goes or the firmware stops answering.
 extern "C" {volatile uint64_t native_battery_at;}
-static volatile uint32_t gAskNow;   // wuji_battery_ask
+static volatile uint32_t gQuiet;    // the machine's sleep: 1 asked, no request goes out any more; 2 none is out; 3 over, what came meanwhile is read first
 class WujiBattery;
 static WujiBattery *volatile gBattery;
 // The raw readings behind the values: [0] capacity property (hundredths of a percent), [1] gauge 1 remaining, [2] gauge 1 full, [3] gauge 2
@@ -235,9 +236,15 @@ class WujiBattery : public IOPMPowerSource {
     }
 
     // sheng's pump without the charger authentication queue that shared it.
+    // A cycle that is held up goes on where it was; its readings are then no news (wuji_pmic_ask's cycle begins after it).
+    static bool quiet() {
+        uint32_t asked = 1;
+        return __atomic_compare_exchange_n(&gQuiet, &asked, 2u, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE) || asked;
+    }
     void pump() {
         if (!wasUp) return;
         if (bm.in_flight || bm.limit_in_flight || bm.keyboard_in_flight >= 0) return;
+        if (quiet()) return;
         // wuji: without usb-sdp-ma no limit goes out at all; the codec still asks for 1.5 A on a charging downstream port (CDP).
         if (!sdpLimit) bm.limit_due = 0;
         uint8_t out[SHENG_BATTMGR_REQUEST_BYTES];
@@ -457,8 +464,10 @@ class WujiBattery : public IOPMPowerSource {
             valid |= (uint32_t)have << i;
             v[i] = have ? bm.value[fields[i]] : 0;
         }
+        ShengBatterySnapshot cell;
+        sheng_battmgr_snapshot(&bm, &cell);
         // The current as the snapshot has it: positive while the cell takes charge.
-        const struct wuji_power p = {gAskDone, bm.cycles_done, valid, v[0] / 1000, -v[1] / 1000, v[2], v[3], v[4], v[5] / 1000, v[6] / 1000};
+        const struct wuji_power p = {gAskDone, bm.cycles_done, valid, v[0] / 1000, -v[1] / 1000, v[2], v[3], v[4], v[5] / 1000, v[6] / 1000, cell.charge_known && cell.temperature_valid};
         wuji_pmic_power(&p);
     }
     void takeAsk() {
@@ -511,9 +520,10 @@ class WujiBattery : public IOPMPowerSource {
                 self->resetCodec();
             }
         }
-        if (__atomic_exchange_n(&gAskNow, 0u, __ATOMIC_ACQ_REL)) refreshAction(self, self->refresh);
+        if (__atomic_load_n(&gQuiet, __ATOMIC_ACQUIRE) == 1) self->pump();
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
-        self->takeAsk();
+        const bool woke = __atomic_load_n(&gQuiet, __ATOMIC_ACQUIRE) == 3;
+        if (!woke) self->takeAsk();
 #endif
         for (;;) {
             uint8_t data[kMessage];
@@ -532,6 +542,12 @@ class WujiBattery : public IOPMPowerSource {
             if (result == BmAnswer || result == BmCycleDone) self->request->cancelTimeout();
             self->handle(result);
         }
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+        uint32_t over = 3;                  // an answer that came late, to a question of before, is no answer to the next one
+        if (!woke || !__atomic_compare_exchange_n(&gQuiet, &over, 0u, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return;
+        self->pump();
+        self->takeAsk();
+#endif
     }
     static void requestAction(OSObject *owner, IOTimerEventSource *) {
         WujiBattery *self = OSDynamicCast(WujiBattery, owner);
@@ -550,6 +566,7 @@ class WujiBattery : public IOPMPowerSource {
 
 public:
     void poke() {inbox->interruptOccurred(nullptr, nullptr, 0);}
+    bool up() {return __atomic_load_n(&channelUp, __ATOMIC_ACQUIRE);}
     bool startBattery() {
         // wuji: reads only unless asked (pandora's rule); sheng's codec defaults to 900 mA on a computer's port.
         uint32_t ma = 0;
@@ -626,19 +643,36 @@ extern "C" void wuji_battery_start(void) {
     battery->release();  // the platform's attachment keeps it
 }
 
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
 // ---- the whole machine's sleep (WujiSleep.cpp) ----
-// Seconds since the last reading of charge and temperature; -1: none, or no battery service on this boot.
+// Whether this image has the battery at all: only then may it be left out.
+static bool wanted() {
+    unsigned mode = 0;
+    return PE_parse_boot_argn("wuji-battery", &mode, sizeof mode) && mode >= 2;
+}
+// Seconds since the last reading of charge and temperature; -1: no battery on this image; -2: there is, but no reading on this connection.
 extern "C" int32_t wuji_battery_age(void) {
     const uint64_t at = __atomic_load_n(&native_battery_at, __ATOMIC_ACQUIRE), now = mach_absolute_time();
     uint64_t ns = 0;
-    if (!at) return -1;
+    if (!at) return wanted() ? -2 : -1;
     if (now > at) absolutetime_to_nanoseconds(now - at, &ns);
     return ns / 1000000000ull > 0x7fffffffull ? 0x7fffffff : (int32_t)(ns / 1000000000ull);
 }
-// A new round of readings now, not at the next minute.
-extern "C" void wuji_battery_ask(void) {
+// No request out and none goes out. 0, ENOTSUP: no battery on this image, ENXIO: it did not come up or its channel is down, ETIMEDOUT. The channel and the co-processor stay on.
+extern "C" int wuji_battery_sleep(uint32_t limit) {
     WujiBattery *battery = gBattery;
-    if (!battery) return;
-    __atomic_store_n(&gAskNow, 1u, __ATOMIC_RELEASE);
+    if (!wanted()) return ENOTSUP;
+    if (!battery || native_battery_stats[0] < 4 || !battery->up()) return ENXIO;
+    __atomic_store_n(&gQuiet, 1u, __ATOMIC_RELEASE);
     battery->poke();
+    for (uint32_t ms = 0; __atomic_load_n(&gQuiet, __ATOMIC_ACQUIRE) != 2; ms += 5) {
+        if (ms >= limit) return ETIMEDOUT;
+        IOSleep(5);
+    }
+    return 0;
 }
+extern "C" void wuji_battery_wake(void) {
+    if (__atomic_load_n(&gQuiet, __ATOMIC_ACQUIRE)) __atomic_store_n(&gQuiet, 3u, __ATOMIC_RELEASE);
+    if (WujiBattery *battery = gBattery) battery->poke();
+}
+#endif

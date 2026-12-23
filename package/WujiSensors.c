@@ -51,7 +51,7 @@ static volatile uint32_t gAxes = 0;
 
 static struct {
     uint8_t gate_read, enabled, attached, known[kSensors], streaming[kSensors];
-    uint16_t transaction;
+    uint16_t transaction, stopping[kSensors];   /* stopping: the word to stop that has no good answer yet, 0 none */
     WsnSuid suid[kSensors];
     WsnOrientState orient;
     WujiSensorsSend send;
@@ -187,7 +187,7 @@ int wuji_sensors_attach(WujiSensorsSend send, void *context)
     gS.send_context = context;
     __atomic_store_n(&gS.send, send, __ATOMIC_RELEASE);
     gS.attached = 1;
-    for (unsigned k = 0; k < kSensors; ++k) {gS.known[k] = 0; gS.streaming[k] = 0;}
+    for (unsigned k = 0; k < kSensors; ++k) {gS.known[k] = 0; gS.streaming[k] = 0; gS.stopping[k] = 0;}
     forgetOrientation();
     if (wuji_sensors_stats[0] < 2) wuji_sensors_stats[0] = 2;
     WUJI_LOG("sns: service 400 attached, looking up the sensors\n");
@@ -208,9 +208,17 @@ int wuji_sensors_quiet(void)
     uint8_t message[128];
     int bad = 0;
     for (unsigned k = 0; k < kSensors; ++k)
-        if (gS.streaming[k])
-            bad |= sendMessage(message, wsn_build_request(message, sizeof message, nextTransaction(), &gS.suid[k], WSN_MSGID_CLIENT_DISABLE, 0, 0));
+        if (gS.streaming[k]) {
+            __atomic_store_n(&gS.stopping[k], nextTransaction(), __ATOMIC_RELEASE);
+            bad |= sendMessage(message, wsn_build_request(message, sizeof message, gS.stopping[k], &gS.suid[k], WSN_MSGID_CLIENT_DISABLE, 0, 0));
+        }
     return bad;
+}
+int wuji_sensors_quieted(void)
+{
+    for (unsigned k = 0; k < kSensors; ++k)
+        if (__atomic_load_n(&gS.stopping[k], __ATOMIC_ACQUIRE)) return 0;
+    return 1;
 }
 int32_t wuji_sensors_degrees(void) {return wsn_orientation_degrees(wuji_sensors_orientation);}
 void wuji_sensors_set_axes(uint32_t axes)
@@ -245,6 +253,10 @@ void wuji_sensors_receive(const uint8_t *data, uint32_t length)
         wuji_sensors_stats[10] = (int32_t)result;
         if (result) {
             if (++wuji_sensors_stats[5] <= 4) WUJI_LOG("sns: request refused, result 0x%x\n", result);
+        } else {
+            const uint16_t transaction = (uint16_t)(data[1] | data[2] << 8);
+            for (unsigned k = 0; k < kSensors; ++k)
+                if (gS.stopping[k] == transaction) __atomic_store_n(&gS.stopping[k], (uint16_t)0, __ATOMIC_RELEASE);
         }
         return;
     }

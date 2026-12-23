@@ -231,7 +231,7 @@ struct State {
     volatile uint32_t want, serving, startGen, published, dead;
     bool threadStarted, publishTried;
     uint32_t failedGen;
-    bool running, warm, dry, ampFault;
+    bool running, warm, dry, ampFault, unstopped;   // unstopped: a graph refused or did not answer the last stop
     uint64_t syncFirst, stopAsked, checkedAt, runAt;
     int64_t baseLead;
     uint32_t stalls, why, runLost;
@@ -242,7 +242,10 @@ struct State {
 };
 State *g;
 volatile uint32_t gPending;
-volatile uint32_t gAsleep;   // the machine goes to sleep: requests are kept, none is served
+// The machine goes to sleep: requests are kept, none is served. AsStop asked; AsStill the audio thread has seen all of it stopped; AsWake asked
+// to go on; AsLost it does not: the DSP has gone.
+enum : uint32_t {AsOn, AsStop, AsStill, AsWake, AsLost};
+volatile uint32_t gAsleep;
 
 bool mapWindow(Window &w, uint64_t base, uint64_t size) {
     IODeviceMemory *memory = IODeviceMemory::withRange(base, size);
@@ -703,6 +706,7 @@ bool graphs(uint32_t opcode) {
     const uint32_t first = streamFirst ? WAR_SG_PLAY : WAR_SG_SPEAKER, second = streamFirst ? WAR_SG_SPEAKER : WAR_SG_PLAY;
     const bool a = command(wuji_ar_graph_command(b, sizeof b, kPort, ++g->token, opcode, first), b, opcode);
     const bool c = command(wuji_ar_graph_command(b, sizeof b, kPort, ++g->token, opcode, second), b, opcode);
+    if (opcode == WAR_OP_GRAPH_STOP) g->unstopped = !a || !c;
     return a && c;
 }
 
@@ -1216,6 +1220,9 @@ bool startOutput() {
 void serve() {
     if (g->sns) wuji_sns_serving();
     for (;;) {
+        uint32_t wake = AsWake;
+        (void)__atomic_compare_exchange_n(&gAsleep, &wake, (g->slave & kFatal) || g->glink.broken ? AsLost : AsOn, false, __ATOMIC_ACQ_REL,
+                                          __ATOMIC_ACQUIRE);
         const uint32_t want = wanted();
         if (want & ShengAudioOutputRunning) {
             g->stopAsked = 0;
@@ -1236,6 +1243,11 @@ void serve() {
             serviceMic();
             WarAnswer a;
             while (pop(a)) {}
+            // Nothing plays and nothing records, the graphs have said so and the amplifiers too (or they are held in reset).
+            uint32_t asked = AsStop;
+            if (__atomic_load_n(&gAsleep, __ATOMIC_ACQUIRE) == AsStop && !g->unstopped && !g->inFlight && (!g->mic || wuji_mic_idle()) &&
+                (g->quiesced || !wuji_audio_amps_up()))
+                (void)__atomic_compare_exchange_n(&gAsleep, &asked, AsStill, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
         }
     }
 }
@@ -1555,22 +1567,40 @@ extern "C" void wuji_audio_quiesce(void) {
 }
 
 // ---- the whole machine's sleep (WujiSleep.cpp) ----
-// Whether a program plays or records now.
+// A program plays or records, a test of the microphone is on, or the sound is still on its way up.
 extern "C" bool wuji_audio_busy(void) {
-    return g && (__atomic_load_n(&g->want, __ATOMIC_ACQUIRE) & (ShengAudioOutputRunning | ShengAudioInputRunning));
+    if (!g || __atomic_load_n(&g->dead, __ATOMIC_ACQUIRE)) return false;
+    return !__atomic_load_n(&g->serving, __ATOMIC_ACQUIRE) || (g->mic && !wuji_mic_idle()) ||
+           (__atomic_load_n(&g->want, __ATOMIC_ACQUIRE) & (ShengAudioOutputRunning | ShengAudioInputRunning));
 }
-// The amplifiers off and the graphs stopped at once instead of 5 s after the last sound. 0 or ETIMEDOUT.
+extern "C" bool wuji_audio_still(void) {return __atomic_load_n(&gAsleep, __ATOMIC_ACQUIRE) == AsStill;}
+extern "C" int wuji_audio_asleep(void) {
+    const uint32_t s = __atomic_load_n(&gAsleep, __ATOMIC_ACQUIRE);
+    return s == AsStop || s == AsStill;
+}
+// 1 the audio thread goes on and the DSP is there, 0 not yet, -1 lost.
+extern "C" int wuji_audio_woke(void) {
+    const uint32_t s = __atomic_load_n(&gAsleep, __ATOMIC_ACQUIRE);
+    return !g || __atomic_load_n(&g->dead, __ATOMIC_ACQUIRE) || s == AsLost ? -1 : s == AsOn;
+}
+// The amplifiers off and the graphs stopped at once instead of 5 s after the last sound, in the audio thread's own words. 0; ENOTSUP: no
+// sound on this image; ENXIO: it did not come up; ETIMEDOUT. The DSP stays on.
 extern "C" int wuji_audio_sleep(uint32_t limit) {
-    if (!g || !g->serving) return 0;
-    __atomic_store_n(&gAsleep, 1u, __ATOMIC_RELEASE);
-    for (uint32_t ms = 0;; ms += 20) {
+    if (!g) return ENOTSUP;
+    if (__atomic_load_n(&g->dead, __ATOMIC_ACQUIRE) || !__atomic_load_n(&g->serving, __ATOMIC_ACQUIRE)) return ENXIO;
+    __atomic_store_n(&gAsleep, AsStop, __ATOMIC_RELEASE);
+    for (uint32_t ms = 0; !wuji_audio_still(); ms += 20) {
+        if (ms >= limit) return ETIMEDOUT;
+        if (__atomic_load_n(&g->dead, __ATOMIC_ACQUIRE)) return EIO;
         wuji_audio_wake();
         IOSleep(20);
-        if (!__atomic_load_n(&g->running, __ATOMIC_ACQUIRE) && (!g->mic || wuji_mic_idle())) return 0;
-        if (ms >= limit) return ETIMEDOUT;
     }
+    return 0;
 }
 extern "C" void wuji_audio_resume(void) {
-    __atomic_store_n(&gAsleep, 0u, __ATOMIC_RELEASE);
-    if (g) wuji_audio_wake();
+    if (!wuji_audio_asleep()) return;
+    __atomic_store_n(&gAsleep, AsWake, __ATOMIC_RELEASE);
+    // A recording asked for meanwhile found its supplies refused (wuji_mic_prepare).
+    if (g->mic && (__atomic_load_n(&g->want, __ATOMIC_ACQUIRE) & ShengAudioInputRunning)) (void)wuji_mic_prepare();
+    wuji_audio_wake();
 }

@@ -45,6 +45,7 @@
 #include <sys/sysctl.h>
 #include <vm/vm_kern_xnu.h>
 #include "WujiLog.h"
+#include "WujiSleep.h"
 #include "WujiExtDisplayCore.h"
 
 static_assert(kRequestSwapID != 0 && kLegacyLastSwapID != 0, "not in legacy-display-26C5035r.json");
@@ -789,7 +790,7 @@ int extAsk(uint32_t to) {
     clock_interval_to_deadline(kWaitMs, NSEC_PER_MSEC, &deadline);
     uint32_t ticket = 0;
     IOLockLock(gLock);
-    int error = gExt ? ext_ask(&gCtl, to, &ticket) : ENXIO;
+    int error = to && wuji_sleep_holds() ? EBUSY : gExt ? ext_ask(&gCtl, to, &ticket) : ENXIO;
     if (!error) {
         gExt->ring();
         for (bool late = false; (error = ext_result(&gCtl, to, ticket)) == EINPROGRESS; ) {
@@ -895,4 +896,13 @@ void wuji_extdisp_start(void) {
     }
     OSSafeReleaseNULL(tree);
     OSSafeReleaseNULL(type);
+}
+
+// The machine's sleep (WujiSleep.cpp): a second display is plugged in, on its way in or out, or its last frames are not finished yet.
+extern "C" bool wuji_ext_busy(void) {
+    if (!gLock) return false;
+    IOLockLock(gLock);
+    const bool busy = gExt && (gCtl.now || gCtl.want || gCtl.plugging || gCtl.left || gCtl.writer != EXT_FREE);
+    IOLockUnlock(gLock);
+    return busy;
 }

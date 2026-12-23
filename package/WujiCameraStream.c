@@ -22,6 +22,7 @@
 #include <kern/thread.h>
 #include <kern/sched_prim.h>
 #include "WujiLog.h"
+#include "WujiSleep.h"
 #include "WujiCameraIsp.h"
 #include "WujiCameraProto.h"
 
@@ -348,7 +349,7 @@ deadline(uint32_t ms)
 static int
 refused(const struct wuji_cam_client *who)
 {
-	return who->closed ? ECANCELED : s.state == Stuck || __atomic_load_n(&dark, __ATOMIC_ACQUIRE) ? ENXIO : s.state != Idle ? EBUSY : 0;
+	return who->closed ? ECANCELED : s.state == Stuck || __atomic_load_n(&dark, __ATOMIC_ACQUIRE) ? ENXIO : s.state != Idle || wuji_sleep_holds() ? EBUSY : 0;
 }
 
 int
@@ -501,6 +502,17 @@ wuji_cam_stream_busy(void)
 	const bool busy = s.state != Idle && s.state != Stuck;
 	lck_mtx_unlock(&stream_lock);
 	return busy;
+}
+
+/* The machine's sleep (WujiSleep.cpp): a stream, a run of kern.wuji_cam, or something of the camera that was left on. */
+bool wuji_cam_busy(void);
+bool
+wuji_cam_busy(void)
+{
+	lck_mtx_lock(&stream_lock);
+	const bool busy = s.state != Idle;
+	lck_mtx_unlock(&stream_lock);
+	return busy || !wuji_cam_all_off();
 }
 
 void
