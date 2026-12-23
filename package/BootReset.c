@@ -45,7 +45,9 @@ static int platform_power_invoke(uint32_t fid) {
   IOLog("[power] PSCI %x returned %lld\n", fid, (long long)status);
   return -1;
 }
+extern void wuji_torch_restart(void);   // WujiTorch.c
 static int platform_halt_restart(unsigned type) {
+  if (type == kPEHaltCPU || type == kPERestartCPU) wuji_torch_restart();   // not in a panic, whose types and notices come here too
   IOLog("[power] platform request %u off=%d reset=%d\n", type,
         platform_off_available, platform_reset_available);
   return boot_power_dispatch(type, platform_off_available, platform_reset_available,
