@@ -1033,7 +1033,7 @@ bool hostSession(Serve &s, int port, uint32_t seconds) {
     IOLockUnlock(gHostLock);
     bool back = result != kHeld;
     if (reached != kStepNone) {
-        uint64_t runAt;
+        uint64_t runAt = 0;
         stage(kStageLeaving);
         back = back && boot_reset_guard(BR_GUARD_USB, kGuardHost) == BR_GUARD_DONE && leaveHost(reached, fault);
         const uint32_t configs = wuji_usb_cdc_configs(nullptr);
