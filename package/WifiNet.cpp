@@ -1336,4 +1336,11 @@ extern "C" bool wuji_awdl_there(void) {
   ifnet_release(ifp);
   return true;
 }
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+extern "C" uint64_t wuji_wifi_bytes(void) {   // in and out, so far
+  struct ifnet_stats_param stats; memset(&stats, 0, sizeof stats);
+  if (gIf) ifnet_stat(gIf, &stats);
+  return stats.bytes_in + stats.bytes_out;
+}
+#endif
 #endif
