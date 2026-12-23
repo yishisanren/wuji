@@ -468,7 +468,7 @@ void worker(void *, wait_result_t) {
     int rc = -1;
     for (unsigned n = 0; n < 480 && (rc || !notifier); ++n) {
         if (rc) rc = armcpu_sleep_register(&kBoard);
-        if (!rc && !notifier && IOService::getPMRootDomain()) notifier = registerSleepWakeInterest(sleepWake, nullptr, nullptr);
+        if (!rc && !notifier && IOService::getPMRootDomain()) notifier = registerPrioritySleepWakeInterest(sleepWake, nullptr, nullptr);
         if (rc || !notifier) IOSleep(250);
     }
     WUJI_LOG("wuji sleep: %s (ArmCpu %d, notifications %d)\n", !rc && notifier ? SC("ready") : SC("NOT ready"), rc, notifier != nullptr);
