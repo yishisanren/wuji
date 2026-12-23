@@ -95,3 +95,4 @@ macos-0095-wuji-sleep-permit.patch
 macos-0096-wuji-ufs-sleep.patch
 macos-0097-wuji-psci-sleep-query.patch
 macos-0098-wuji-governor-after-sleep.patch
+macos-0099-oppo-vm-align-64bit-user-va-16k.patch
