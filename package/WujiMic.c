@@ -64,7 +64,7 @@ MIC_STR(kRecording, "recording");
 #define MIC_TEST_BLOCKS 200u
 #define MIC_DRIFT       (3 * (int64_t)MIC_PERIOD)
 #define MIC_GAIN        24u              /* dB: speech at arm's length is near -60 dBFS from these microphones */
-_Static_assert(MIC_OFFSET + 2 * MIC_READS * MIC_BYTES <= 0x10000, "our half of the DSP's buffer");
+_Static_assert(MIC_OFFSET + 2 * MIC_READS * MIC_BYTES == WUJI_MIC_END, "our half of the DSP's buffer");
 
 enum { TestVotes = 1, TestRegs = 2, TestRecord = 16, Pick = 32 };
 

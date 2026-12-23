@@ -1,7 +1,8 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 /* UniXNU-sheng package/ShengAudioReach.c (writer, graph_open, the builders, ar_parse) and package/ShengGpr.c (gpr_decode, the SPF
  * query of gpr_spf_next), unchanged in layout. Differences, each marked "wuji:": the I2S interface and data line are parameters, the
- * converter's output width may differ from the stream's, the PRM clock builder takes its attribute, names carry wuji_. */
+ * converter's output width may differ from the stream's, the PRM clock builder takes its attribute, names carry wuji_, and the DisplayPort
+ * graphs are there beside the speaker's, with module instances of their own. */
 #include "WujiAudioReach.h"
 
 #define PARAM_HEADER 16u
@@ -27,6 +28,7 @@
 #define PARAM_MEDIA_FORMAT 0x0800100Cu
 #define PARAM_CODEC_DMA_INTF 0x08001063u
 #define PARAM_HW_EP_POWER_MODE 0x08001176u
+#define PARAM_DP_INTF 0x08001154u
 #define CONTAINER_GC 0x0B001001u
 #define MEDIA_PCM 0x09001000u
 #define PERF_LOW_LATENCY 2u
@@ -59,6 +61,10 @@
 #define AR_IID_CAP_ENC 0x6023u
 #define AR_IID_CAP_SHMEM 0x6024u
 #define AR_IID_MIC_DMA 0x6070u
+#define AR_MOD_DP_SINK 0x07001069u
+#define AR_IID_DP_DEC 0x60A1u
+#define AR_IID_DP_CNV 0x60A2u
+#define AR_IID_DP_SINK 0x60B1u
 
 typedef struct {uint8_t *p; uint32_t n, cap; int bad;} W;
 
@@ -159,6 +165,15 @@ static const Container kCapC WAR_CONST = {WAR_SG_CAPTURE, POS_GLOBAL_DEV};
 static const Module kCapM[3] WAR_CONST = {{AR_MOD_PCM_CNV, AR_IID_CAP_CNV, 1, 1}, {AR_MOD_PCM_ENC, AR_IID_CAP_ENC, 1, 1},
                                           {AR_MOD_RD_SHMEM, AR_IID_CAP_SHMEM, 1, 0}};
 static const Link kCapL[3] WAR_CONST = {{AR_IID_MIC_DMA, AR_IID_CAP_CNV}, {AR_IID_CAP_CNV, AR_IID_CAP_ENC}, {AR_IID_CAP_ENC, AR_IID_CAP_SHMEM}};
+/* DisplayPort (OPPO-Pad-Mini-macOS-Release board/opd2515/package/qcom/ShengAudioReach.c ar_open_dp_*, ar_config_dp_*, BSD-2-Clause-Patent). */
+static const Sg kDpSg WAR_CONST = {WAR_SG_DP_DEVICE, PERF_LOW_LATENCY, DIR_TX, SCENARIO_PLAYBACK};
+static const Container kDpC WAR_CONST = {WAR_SG_DP_DEVICE, POS_STREAM};
+static const Module kDpM[1] WAR_CONST = {{AR_MOD_DP_SINK, AR_IID_DP_SINK, 1, 0}};
+static const Sg kDpPlaySg WAR_CONST = {WAR_SG_DP_STREAM, PERF_LOW_LATENCY, DIR_RX, SCENARIO_PLAYBACK};
+static const Container kDpPlayC WAR_CONST = {WAR_SG_DP_STREAM, POS_STREAM};
+static const Module kDpPlayM[3] WAR_CONST = {{AR_MOD_WR_SHMEM, WAR_IID_DP_SHMEM, 0, 1}, {AR_MOD_PCM_DEC, AR_IID_DP_DEC, 1, 1},
+                                             {AR_MOD_PCM_CNV, AR_IID_DP_CNV, 1, 1}};
+static const Link kDpPlayL[3] WAR_CONST = {{WAR_IID_DP_SHMEM, AR_IID_DP_DEC}, {AR_IID_DP_DEC, AR_IID_DP_CNV}, {AR_IID_DP_CNV, AR_IID_DP_SINK}};
 
 uint32_t wuji_ar_open_speaker_device(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token)
 {
@@ -178,6 +193,16 @@ uint32_t wuji_ar_open_mic_device(uint8_t *out, uint32_t capacity, uint32_t port,
 uint32_t wuji_ar_open_capture_stream(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token)
 {
     return graph_open(out, capacity, port, token, &kCapSg, &kCapC, kCapM, 3, kCapL, 3);
+}
+
+uint32_t wuji_ar_open_dp_device(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token)
+{
+    return graph_open(out, capacity, port, token, &kDpSg, &kDpC, kDpM, 1, 0, 0);
+}
+
+uint32_t wuji_ar_open_dp_stream(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token)
+{
+    return graph_open(out, capacity, port, token, &kDpPlaySg, &kDpPlayC, kDpPlayM, 3, kDpPlayL, 3);
 }
 
 static void hw_ep_mf(W *w, uint32_t iid, const WarFormat *f)
@@ -208,6 +233,21 @@ uint32_t wuji_ar_config_speaker_device(uint8_t *out, uint32_t capacity, uint32_t
     return finish(&w);
 }
 
+/* The first controller's only stream, to a monitor of its own: channel allocation (front left and right), stream and controller all 0. */
+uint32_t wuji_ar_config_dp_device(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token, const WarFormat *f)
+{
+    W w;
+    begin(&w, out, capacity, port, WAR_APM_IID, token, WAR_OP_SET_CFG);
+    const uint32_t cmd = cmd_payload_start(&w);
+    hw_ep_mf(&w, AR_IID_DP_SINK, f);
+    frame_size_factor(&w, AR_IID_DP_SINK);
+    const uint32_t at = param_begin(&w, AR_IID_DP_SINK, PARAM_DP_INTF);
+    put32(&w, 0); put32(&w, 0); put32(&w, 0);
+    param_end(&w, at);
+    cmd_payload_end(&w, cmd);
+    return finish(&w);
+}
+
 static void pcm_output(W *w, uint32_t iid, const WarFormat *f, uint32_t interleaving)
 {
     const uint32_t at = param_begin(w, iid, PARAM_PCM_OUTPUT);
@@ -218,15 +258,26 @@ static void pcm_output(W *w, uint32_t iid, const WarFormat *f, uint32_t interlea
     param_end(w, at);
 }
 
-uint32_t wuji_ar_config_playback_stream(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token, const WarFormat *in, const WarFormat *dev)
+static uint32_t playback_stream(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token, const WarFormat *in, const WarFormat *dev,
+                                uint32_t dec, uint32_t cnv)
 {
     W w;
     begin(&w, out, capacity, port, WAR_APM_IID, token, WAR_OP_SET_CFG);
     const uint32_t cmd = cmd_payload_start(&w);
-    pcm_output(&w, AR_IID_PLAY_DEC, in, INTERLEAVED);
-    pcm_output(&w, AR_IID_PLAY_CNV, dev, DEINTERLEAVED_UNPACKED);   /* wuji: the converter widens to the I2S slot when asked */
+    pcm_output(&w, dec, in, INTERLEAVED);
+    pcm_output(&w, cnv, dev, DEINTERLEAVED_UNPACKED);   /* wuji: the converter widens to the I2S slot when asked */
     cmd_payload_end(&w, cmd);
     return finish(&w);
+}
+
+uint32_t wuji_ar_config_playback_stream(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token, const WarFormat *in, const WarFormat *dev)
+{
+    return playback_stream(out, capacity, port, token, in, dev, AR_IID_PLAY_DEC, AR_IID_PLAY_CNV);
+}
+
+uint32_t wuji_ar_config_dp_stream(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token, const WarFormat *in, const WarFormat *dev)
+{
+    return playback_stream(out, capacity, port, token, in, dev, AR_IID_DP_DEC, AR_IID_DP_CNV);
 }
 
 uint32_t wuji_ar_config_mic_device(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token, const WarFormat *f, uint32_t lpaif, uint32_t intf,
@@ -258,12 +309,12 @@ uint32_t wuji_ar_config_capture_stream(uint8_t *out, uint32_t capacity, uint32_t
     return finish(&w);
 }
 
-uint32_t wuji_ar_config_playback_shmem(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token, const WarFormat *f)
+static uint32_t playback_shmem(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token, const WarFormat *f, uint32_t iid)
 {
     W w;
-    begin(&w, out, capacity, port, AR_IID_PLAY_SHMEM, token, WAR_OP_SET_CFG);
+    begin(&w, out, capacity, port, iid, token, WAR_OP_SET_CFG);
     const uint32_t cmd = cmd_payload_start(&w);
-    const uint32_t at = param_begin(&w, AR_IID_PLAY_SHMEM, PARAM_MEDIA_FORMAT);
+    const uint32_t at = param_begin(&w, iid, PARAM_MEDIA_FORMAT);
     const uint32_t body = align8(12u + 16u + f->channels);
     put32(&w, 1); put32(&w, MEDIA_PCM); put32(&w, body + PARAM_HEADER - 12u);
     put32(&w, f->rate); put16(&w, f->bits); put16(&w, 1); put16(&w, f->bits); put16(&w, f->bits - 1u); put16(&w, 1);
@@ -272,6 +323,16 @@ uint32_t wuji_ar_config_playback_shmem(uint8_t *out, uint32_t capacity, uint32_t
     param_end(&w, at);
     cmd_payload_end(&w, cmd);
     return finish(&w);
+}
+
+uint32_t wuji_ar_config_playback_shmem(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token, const WarFormat *f)
+{
+    return playback_shmem(out, capacity, port, token, f, AR_IID_PLAY_SHMEM);
+}
+
+uint32_t wuji_ar_config_dp_shmem(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token, const WarFormat *f)
+{
+    return playback_shmem(out, capacity, port, token, f, WAR_IID_DP_SHMEM);
 }
 
 uint32_t wuji_ar_graph_command(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token, uint32_t opcode, uint32_t sg)
@@ -296,14 +357,24 @@ uint32_t wuji_ar_map(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t to
     return finish(&w);
 }
 
-uint32_t wuji_ar_write(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token, uint64_t address, uint32_t handle, uint32_t bytes)
+static uint32_t write_to(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token, uint64_t address, uint32_t handle, uint32_t bytes, uint32_t iid)
 {
     W w;
-    begin(&w, out, capacity, port, AR_IID_PLAY_SHMEM, token, WAR_OP_WRITE);
+    begin(&w, out, capacity, port, iid, token, WAR_OP_WRITE);
     put32(&w, (uint32_t)address); put32(&w, (uint32_t)(address >> 32)); put32(&w, handle); put32(&w, bytes);
     put32(&w, 0); put32(&w, 0); put32(&w, 0);                      /* no time stamp, no flags */
     put32(&w, 0); put32(&w, 0); put32(&w, 0); put32(&w, 0);         /* no metadata */
     return finish(&w);
+}
+
+uint32_t wuji_ar_write(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token, uint64_t address, uint32_t handle, uint32_t bytes)
+{
+    return write_to(out, capacity, port, token, address, handle, bytes, AR_IID_PLAY_SHMEM);
+}
+
+uint32_t wuji_ar_dp_write(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token, uint64_t address, uint32_t handle, uint32_t bytes)
+{
+    return write_to(out, capacity, port, token, address, handle, bytes, WAR_IID_DP_SHMEM);
 }
 
 uint32_t wuji_ar_read(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token, uint64_t address, uint32_t handle, uint32_t bytes)

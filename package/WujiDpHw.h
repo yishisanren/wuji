@@ -6,7 +6,7 @@
 // Port of Opd2515Dp.cpp and of the DPO part of Opd2515DpuProbe.cpp (OPPO-Pad-Mini-macOS-Release, board/opd2515, BSD-2-Clause-Patent).
 // Order, times and values are theirs. What is not (work/t126/progress.md says why): everything is undone from a journal, back to what was
 // there; a clock's source is only changed once the PLL has locked, and nothing downstream is touched before the clock is seen to run; a
-// video stream that is not ready, a flip and a stop that cannot be seen are errors. No audio, no WAS4783, no page tables.
+// video stream that is not ready, a flip and a stop that cannot be seen are errors. No WAS4783, no page tables.
 //
 // Never written: a DP interrupt enable (MDSS interrupt 12 shares its line with the built-in display's and has no handler), and anything of the
 // built-in display (CTL_0, VIG_0 and 1, INTF_1).
@@ -23,7 +23,7 @@ namespace wuji_dp {
 using namespace wuji_dp_proto;
 
 enum Win : uint8_t {GccUsb, GccPhy, GccDisp, Tcsr, Dispcc, Qmp, Dp, Mdss, Wins};
-enum Mark : uint8_t {MarkPhy, MarkDp, MarkPll, MarkIntf, Marks};   // the first of its kind in a run, and each could stop the machine
+enum Mark : uint8_t {MarkPhy, MarkDp, MarkPll, MarkIntf, MarkSound, Marks};   // the first of its kind in a run, and each could stop the machine
 // The includer's.
 uint32_t rd(Win w, uint32_t off);
 void wr(Win w, uint32_t off, uint32_t value);
@@ -65,6 +65,7 @@ struct Out {
     bool pipe, statusBit;                        // statusBit: INTF_0's status word is known to tell that it runs
     uint8_t bytes;                               // a pixel
     uint32_t frame, flips;                       // the frame counter at the last flip
+    bool sounds;                                 // the link carries the DSP's sound: its clock must not go while the DSP's port is open
     uint32_t unflushed;                          // what CTL_1 had not taken yet of the last stop, as the pipeline came up
 
     bool fail(const char *what, uint32_t a = 0, uint32_t b = 0, uint32_t c = 0) {
@@ -755,6 +756,45 @@ struct Out {
         wr(Mdss, Ctl1 + Flush, FlushAll);
         pause(2000);
         pipe = false;
+    }
+
+    // ---- sound ----
+    // Stage 6, on a running picture (Opd2515Dp.cpp, s2AudioOnLocked): the packets' headers, the link's rate, and the engine last. What is sent then is
+    // the DSP's (WujiDpAudio.c). select: the display controller's source for it too, which Android and Linux set and OPPO's does not. The picture stays
+    // as it is if this fails.
+    bool soundOn(bool select) {
+        if (stages != 5 || !pipe || rate < 0 || rate > 3 || !linkRuns()) return fail("no picture for the sound");
+        if (!mark(MarkSound)) return fail("log");
+        if (!begin()) return false;
+        const uint32_t l = kDpOffLink;
+        const bool isrc = !(rd(Dp, l + kLinkAudioIsrc0 + 4) & 0xff0000);   // else it is somebody's: neither it nor its packet is touched
+        set(Dp, l + kLinkAudioSdp, isrc ? 0x100066 : 0x100026, ~0u);
+        set(Dp, l + kLinkAudioSdp2, 3, 0);
+        const uint32_t header[][2] = {{kLinkAudioSt0, kDpAudioHdrSt0}, {kLinkAudioSt0 + 4, kDpAudioHdrSt1}, {kLinkAudioTs0, kDpAudioHdrTs0}, {kLinkAudioTs0 + 4, kDpAudioHdrTs1},
+                                      {kLinkAudioIf0, kDpAudioHdrIf0}, {kLinkAudioIf0 + 4, kDpAudioHdrIf1}, {kLinkAudioCm0, kDpAudioHdrCm0}, {kLinkAudioCm0 + 4, kDpAudioHdrCm1},
+                                      {kLinkAudioIsrc0, kDpAudioHdrIsrc0}, {kLinkAudioIsrc0 + 4, kDpAudioHdrIsrc1}};
+        for (unsigned i = 0; i < (isrc ? 10 : 8); ++i) put(Dp, l + header[i][0], header[i][1]);
+        put(Dp, l + kLinkAudioAcr, dpAudioAcr(rate));
+        set(Dp, l + kLinkMainlinkLevels, ~0xfe0u, dpAudioSafeToExit(lanes));
+        bool good = true;
+        if (select) {
+            const uint32_t is = rd(Mdss, kMdssAudioSelect);
+            if (!is) put(Mdss, kMdssAudioSelect, 1);
+            good = is <= 1 && rd(Mdss, kMdssAudioSelect) == 1;
+            if (!good) fail("the display controller's audio source", is, rd(Mdss, kMdssAudioSelect));
+        }
+        if (good) set(Dp, l + kLinkAudioCfg, 1, 1);
+        if (full) good = fail("journal");
+        if (!good) { undo(5); full = false; return false; }   // full: the next journal entry is one of the picture's
+        sounds = true;
+        return true;
+    }
+    // Only once the DSP has let go of its port.
+    void soundOff() {
+        if (!sounds || stuck) return;
+        if (!linkRuns()) { stuck = true; fail("the link clock has stopped under the sound"); return; }
+        undo(5);
+        sounds = false;
     }
 
     // ---- modes ----
