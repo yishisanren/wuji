@@ -3202,13 +3202,7 @@ static void writer(void *arg, wait_result_t result) {
 // Called by the panic screen (scripts/xnu-panic-screen.c) once the message is in boot_progress_panic_text, with interrupts masked and the
 // other CPUs still running: the message buffer with the panic text appended, then a header (state 5) that makes it visible, written
 // through NativeUfs's panic path. Only the first call writes; a panic before the writer opened its window writes nothing.
-#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
-extern void wuji_torch_kill(void);   // WujiTorch.c
-#endif
 void boot_log_panic_flush(void) {
-#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
-  wuji_torch_kill();   // first: whatever fails below, the lamp is off
-#endif
   if (&boot_reset_watchdog_stop) boot_reset_watchdog_stop();
   static volatile int done;
   struct boot_log_header *live = boot_log_live;

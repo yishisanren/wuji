@@ -589,13 +589,13 @@ extern "C" void sheng_display_standby_probe(void) {
 }
 
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
-// WujiTorch.c: the panel is known to be lit and nobody has asked for it to go dark; from the request on, not from when it is off. No after
-// a wake that failed, and where nobody keeps the state.
-extern "C" bool wuji_display_lit(void) {
+// WujiTorch.c: the panel is known to be lit, by a standby that would switch it off, and nobody has asked for it to go dark; from the request on,
+// not from when it is off. No after a wake that failed, and to whoever would have to wait for the lock. offs: how often it has been asked so far.
+extern "C" bool wuji_display_lit(uint32_t *offs) {
     StandbyState *st = __atomic_load_n(&gState, __ATOMIC_ACQUIRE);
-    if (!st || !st->lock || !st->workerStarted) return false;
-    IOLockLock(st->lock);
-    const bool lit = st->state == SHENG_DISP_STATE_AWAKE && !st->wantOff && !st->inSystemSleep && !st->held && !__atomic_load_n(&st->unlit, __ATOMIC_ACQUIRE);
+    if (!st || !st->lock || !IOLockTryLock(st->lock)) return false;
+    const bool lit = st->mode >= SHENG_DISP_MODE_SOFT && dsiReady() && st->state == SHENG_DISP_STATE_AWAKE && !st->wantOff && !st->inSystemSleep && !st->held && !__atomic_load_n(&st->unlit, __ATOMIC_ACQUIRE);
+    *offs = st->audit.notify_off;
     IOLockUnlock(st->lock);
     return lit;
 }
