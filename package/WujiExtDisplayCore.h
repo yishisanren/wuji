@@ -7,7 +7,7 @@
 #include <string.h>
 #include <sys/errno.h>
 
-enum { EXT_OFF, EXT_1080P, EXT_1440P };          // what kern.wuji_extdisp takes, and the state
+enum { EXT_OFF, EXT_1080P, EXT_1440P, EXT_REAL };   // the state, and what kern.wuji_extdisp takes; but EXT_REAL, a monitor, is WujiDp.cpp's
 enum { EXT_OPEN, EXT_WINDOWSERVER };             // why no display is plugged any more in this boot
 
 struct ext_mode {
@@ -74,7 +74,7 @@ struct ext_ctl {
 
 static inline int ext_ask(struct ext_ctl *c, uint32_t to, uint32_t *ticket)
 {
-	if (to > EXT_1440P) return EINVAL;
+	if (to > EXT_REAL) return EINVAL;
 	if (c->gone) return ENXIO;
 	if (!to) {
 		if (c->writer == EXT_WAITS) c->status = ECANCELED;
@@ -141,7 +141,7 @@ static inline void ext_gone(struct ext_ctl *c)
 static inline const char *ext_state(const struct ext_ctl *c)
 {
 	if (c->plugging || (c->want && c->want != c->now)) return "plugging";
-	return c->want != c->now ? "unplugging" : c->now ? ext_mode(c->now)->name + 10 : c->left ? "draining" : "off";
+	return c->want != c->now ? "unplugging" : c->now == EXT_REAL ? "monitor" : c->now ? ext_mode(c->now)->name + 10 : c->left ? "draining" : "off";
 }
 
 // One frame: a w x h piece of the source at (sx, sy) shown at (dx, dy), black around it; w 0 is a black screen. half: the source is
@@ -179,7 +179,7 @@ static inline bool ext_row_shown(const struct ext_frame *f, uint32_t y, const ui
 	return !memcmp(scratch, now, (size_t)f->width * 4);
 }
 // The frame into `back`, unless `front` (nullptr: nothing on show) is the same picture: then false and `back` is no longer of use.
-// digest: 64 bits over what `back` holds, from which no picture can be had again. Widths are even.
+// digest: 64 bits over what `back` holds, from which no picture can be had again; nullptr: not wanted. Widths are even.
 static inline bool ext_compose(const struct ext_frame *f, uint32_t *back, const uint32_t *front, uint64_t *digest)
 {
 	uint32_t y = 0;
@@ -189,12 +189,12 @@ static inline bool ext_compose(const struct ext_frame *f, uint32_t *back, const 
 	for (y = 0; y < f->height; y++) {
 		uint32_t *row = back + (uint64_t)y * f->width;
 		ext_row(f, y, row);
-		for (uint32_t x = 0; x + 2 <= f->width; x += 2) {
+		if (digest) for (uint32_t x = 0; x + 2 <= f->width; x += 2) {
 			h = (h ^ (row[x] | (uint64_t)row[x + 1] << 32)) * 0x9e3779b97f4a7c15ull;
 			h ^= h >> 32;
 		}
 	}
-	*digest = h;
+	if (digest) *digest = h;
 	return true;
 }
 #endif

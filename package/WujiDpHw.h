@@ -1,0 +1,758 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// The DisplayPort output's registers without the kernel: clocks, the combo PHY's DP half, AUX, EDID, link training, the video stream, and the
+// display controller's second pipeline (CTL_1, DMA_0, LM_4, PP_4, INTF_0). WujiDp.cpp and work/t126/host include it as it is, each with
+// its own registers underneath.
+//
+// Port of Opd2515Dp.cpp and of the DPO part of Opd2515DpuProbe.cpp (OPPO-Pad-Mini-macOS-Release, board/opd2515, BSD-2-Clause-Patent).
+// Order, times and values are theirs. What is not (work/t126/progress.md says why): everything is undone from a journal, back to what was
+// there; a clock's source is only changed once the PLL has locked, and nothing downstream is touched before the clock is seen to run; a
+// video stream that is not ready, a flip and a stop that cannot be seen are errors. No audio, no WAS4783, no page tables.
+//
+// Never written: a DP interrupt enable (MDSS interrupt 12 shares its line with the built-in display's and has no handler), and anything of the
+// built-in display (CTL_0, VIG_0 and 1, INTF_1).
+//
+// What an access needs, and what happens without it: the machine stops. GCC, then DISPCC, the MDSS domain, the DP controller behind its AUX
+// clock, the PHY behind its domain and AUX clocks; P0 and INTF_0 only behind the pixel clock.
+#ifndef WUJI_DP_HW_H
+#define WUJI_DP_HW_H
+#include <string.h>
+#include "WujiDpProto.h"
+#include "WujiPmicGlinkCore.h"
+
+namespace wuji_dp {
+using namespace wuji_dp_proto;
+
+enum Win : uint8_t {GccUsb, GccPhy, GccDisp, Tcsr, Dispcc, Qmp, Dp, Mdss, Wins};
+enum Mark : uint8_t {MarkPhy, MarkDp, MarkPll, MarkIntf, Marks};   // the first of its kind in a run, and each could stop the machine
+// The includer's.
+uint32_t rd(Win w, uint32_t off);
+void wr(Win w, uint32_t off, uint32_t value);
+void pause(uint32_t us);
+bool stay(void);                                 // false: another connection than the one begun with, or somebody wants the output off
+bool mark(Mark m);                               // the log line that says what comes next is on the disk
+
+// What was there before, in the order it was changed. Stages: undo() takes the last one back. A field changed twice in a stage has one entry.
+struct Undo {
+    enum Kind : uint8_t {Field, Clock, Rcg};
+    Win win;
+    Kind kind;
+    bool ratio;                                  // Rcg: with an M, N and D
+    uint32_t off, mask, old, mnd[3];
+};
+
+struct Out {
+    static constexpr unsigned kEntries = 320, kStages = 6;
+    Undo entry[kEntries];
+    uint32_t entries, from[kStages], stages;
+    bool full;                                   // a change was not made, there was no room to remember it
+    bool stuck;                                  // something could not be taken back or be seen to stop: nothing is touched from here on
+    uint32_t wrong, wrongAt, wrongWas, wrongIs;  // read back after an undo, and not what it was
+    const char *why;                             // the first error of this run
+    uint32_t detail[3];
+
+    bool reverse, four;
+    DpcdCaps dpcd;
+    EdidSummary edid;
+    uint8_t dpcdRaw[16], edidRaw[256], status[8];
+    uint32_t edidLen, tmdsMaxKhz, auxCtrl, auxXfers, auxError, auxIntr;
+    int rate;                                    // index of kDpPllRates, of the link as trained
+    uint8_t lanes, swing, pre, tps, tries;
+    bool controller, linkClocks, pixelClock, ready;
+    DpTimingMode mode;
+    uint32_t lineNs;                             // of the mode
+    bool pipe, statusBit;                        // statusBit: INTF_0's status word is known to tell that it runs
+    uint8_t bytes;                               // a pixel
+    uint32_t frame, flips;                       // the frame counter at the last flip
+
+    bool fail(const char *what, uint32_t a = 0, uint32_t b = 0, uint32_t c = 0) {
+        if (!why) { why = what; detail[0] = a; detail[1] = b; detail[2] = c; }
+        return false;
+    }
+
+    // ---- the journal ----
+    bool begin() {
+        if (stages == kStages) return fail("journal");
+        from[stages++] = entries;
+        return true;
+    }
+    Undo *note(Win w, uint32_t off, uint32_t mask, uint32_t old, Undo::Kind kind = Undo::Field) {
+        for (uint32_t i = stages ? from[stages - 1] : 0; i < entries; ++i) {
+            Undo &u = entry[i];
+            if (u.win != w || u.off != off) continue;
+            u.old |= old & mask & ~u.mask;       // bits this entry did not have are still as they were
+            u.mask |= mask;
+            return &u;
+        }
+        if (entries == kEntries || !stages) { full = true; return nullptr; }
+        entry[entries] = {w, kind, false, off, mask, old & mask, {}};
+        return &entry[entries++];
+    }
+    void set(Win w, uint32_t off, uint32_t mask, uint32_t value) {
+        const uint32_t was = rd(w, off);
+        if (note(w, off, mask, was)) wr(w, off, (was & ~mask) | (value & mask));
+    }
+    void put(Win w, uint32_t off, uint32_t value) { set(w, off, ~0u, value); }
+    static bool wait(Win w, uint32_t off, uint32_t mask, uint32_t want, uint32_t us, uint32_t step) {
+        for (uint32_t t = 0;; t += step) {
+            if ((rd(w, off) & mask) == want) return true;
+            if (t >= us) return false;
+            pause(step);
+        }
+    }
+    bool clockOn(Win w, uint32_t cbcr) {
+        const uint32_t was = rd(w, cbcr);
+        if (!note(w, cbcr, kCbcrEnableBit, was, Undo::Clock)) return false;
+        wr(w, cbcr, was | kCbcrEnableBit);
+        return wait(w, cbcr, kCbcrClkOffBit, 0, 4000, 20);
+    }
+    // Source and dividers. The update can wait for the branch to be on, so whether it has happened is rcgTook()'s to say.
+    bool rcg(uint32_t cmd, uint32_t mask, uint32_t cfg, const Pixel0Mnd *mnd) {
+        const uint32_t was = rd(Dispcc, cmd + 4);
+        Undo *u = note(Dispcc, cmd, ~0u, was, Undo::Rcg);   // once in a stage
+        if (!u) return false;
+        u->ratio = mnd;
+        if (mnd) for (unsigned i = 0; i < 3; ++i) u->mnd[i] = rd(Dispcc, cmd + 8 + 4 * i);
+        if (mnd && mnd->useMnd) {
+            const uint32_t v[3] = {mnd->mReg, mnd->nReg, mnd->dReg};
+            for (unsigned i = 0; i < 3; ++i) wr(Dispcc, cmd + 8 + 4 * i, (rd(Dispcc, cmd + 8 + 4 * i) & ~0xffffu) | v[i]);
+        }
+        wr(Dispcc, cmd + 4, (was & ~mask) | cfg);
+        wr(Dispcc, cmd, rd(Dispcc, cmd) | kRcgCmdUpdate);
+        (void)wait(Dispcc, cmd, kRcgCmdUpdate, 0, 1000, 10);
+        return true;
+    }
+    static bool rcgTook(uint32_t cmd, uint32_t mask, uint32_t cfg) {
+        return wait(Dispcc, cmd, kRcgCmdUpdate, 0, 2000, 10) && (rd(Dispcc, cmd + 4) & mask) == cfg;
+    }
+    void undoOne(const Undo &u) {
+        uint32_t is;
+        if (u.kind == Undo::Rcg) {
+            if (u.ratio) for (unsigned i = 0; i < 3; ++i) wr(Dispcc, u.off + 8 + 4 * i, u.mnd[i]);
+            wr(Dispcc, u.off + 4, u.old);
+            wr(Dispcc, u.off, rd(Dispcc, u.off) | kRcgCmdUpdate);
+            if (!wait(Dispcc, u.off, kRcgCmdUpdate, 0, 2000, 10)) { stuck = true; fail("a clock source does not go back", u.off); return; }
+            is = rd(Dispcc, u.off + 4);
+        } else {
+            const uint32_t mask = u.mask;
+            is = rd(u.win, u.off);
+            if ((is & mask) != u.old) wr(u.win, u.off, (is & ~mask) | u.old);
+            if (u.kind == Undo::Clock && !(u.old & kCbcrEnableBit) && !wait(u.win, u.off, kCbcrClkOffBit, kCbcrClkOffBit, 2000, 10)) {
+                stuck = true;
+                fail("a clock does not stop", u.off);
+                return;
+            }
+            is = rd(u.win, u.off) & mask;
+        }
+        if (is == u.old || wrong++) return;
+        wrongAt = static_cast<uint32_t>(u.win) << 24 | u.off;
+        wrongWas = u.old;
+        wrongIs = is;
+    }
+    // Back to where `stage` began. Consumers were changed after what feeds them, so they go first.
+    void undo(uint32_t stage) {
+        while (stages > stage && !stuck) {
+            while (entries > from[stages - 1] && !stuck) undoOne(entry[--entries]);
+            if (!stuck) --stages;
+        }
+    }
+
+    // ---- power and clocks ----
+    // The display must be on, which the caller sees to; here it is read again from the top.
+    bool displayOn() {
+        const uint32_t ahb = rd(GccDisp, kGccDispAhbCbcr & 0xfff);
+        if (!pmic::clockRuns(ahb)) return fail("GCC display AHB clock off", ahb);
+        const uint32_t gdscr = rd(Dispcc, kCcMdssGdsc), cfg = rd(Dispcc, kCcMdssGdsc + 4);
+        if (pmic::domain(gdscr, cfg)) return fail("MDSS domain off", gdscr, cfg);
+        const uint32_t cc = rd(Dispcc, kCcAhbCbcr);
+        return pmic::clockRuns(cc) || fail("DISPCC AHB clock off", cc);
+    }
+    // Stage 1, first half: the AUX clock, the PHY's domain and clocks, and the lanes' shape. two lanes: the PHY's common part is not reset.
+    bool phyOn(bool fourLanes, bool reversed) {
+        reverse = reversed;
+        four = fourLanes;
+        if (!begin() || !displayOn()) return false;
+        const uint32_t link = rd(Dispcc, kCcDptx0LinkCbcr), intf = rd(Dispcc, kCcDptx0LinkIntfCbcr), pixel = rd(Dispcc, kCcDptx0Pixel0Cbcr);
+        if (!(link & intf & pixel & kCbcrClkOffBit)) return fail("the DP clocks are somebody else's", link, intf, pixel);
+        const uint32_t linkCfg = rd(Dispcc, kCcDptx0LinkRcg + 4), pixelCfg = rd(Dispcc, kCcDptx0Pixel0Rcg + 4);
+        if ((linkCfg | pixelCfg) & 0x700u) return fail("the DP clocks have a source already", linkCfg, pixelCfg);   // it could not be gone back to
+        if (rd(Dispcc, kCcDptx0AuxRcg + 4) & 0x700u) {
+            if (!rcg(kCcDptx0AuxRcg, ~0u, 0, nullptr) || !rcgTook(kCcDptx0AuxRcg, 0x371fu, 0)) return fail("AUX clock source");
+        }
+        if (!clockOn(Dispcc, kCcDptx0AuxCbcr)) return fail("AUX clock", rd(Dispcc, kCcDptx0AuxCbcr));
+
+        const uint32_t at = kGccUsb3PhyGdsc & 0xfff, gdscr = rd(GccPhy, at), cfg = rd(GccPhy, at + 4);
+        const pmic::Block domain = pmic::domain(gdscr, cfg);
+        if ((domain && domain != pmic::BlockDomain) || (gdscr & 2)) return fail("PHY domain is not ours to hold", gdscr, cfg);
+        if (domain || (gdscr & 1)) {             // OPPO's gives up here: its boot loader leaves the domain on
+            set(GccPhy, at, 1, 0);
+            if (!wait(GccPhy, at + 4, 1u << 16, 1u << 16, 2000, 10) || !wait(GccPhy, at, kGdscPwrOnBit, kGdscPwrOnBit, 2000, 10))
+                return fail("PHY domain", rd(GccPhy, at), rd(GccPhy, at + 4));
+        }
+        set(Tcsr, kTcsrUsb3Clkref & 0xfff, 1, 1);
+        if (!clockOn(GccUsb, kGccUsb3AuxCbcr & 0xfff)) return fail("PHY AUX clock", rd(GccUsb, kGccUsb3AuxCbcr & 0xfff));
+        if (!clockOn(GccUsb, kGccUsb3ComAuxCbcr & 0xfff)) return fail("PHY common AUX clock", rd(GccUsb, kGccUsb3ComAuxCbcr & 0xfff));
+
+        if (!mark(MarkPhy)) return fail("log");
+        const QmpComPlan plan = planQmpComForDp(rd(Qmp, kComPhyModeCtrl), !four, reverse, false);
+        put(Qmp, kComPwrDownCtrl, 0x01);
+        if (plan.needComReset) {
+            put(Qmp, kComResetOvrdCtrl, 0x0a);
+            put(Qmp, kComPhyModeCtrl, plan.modeCtrl);
+            wr(Qmp, kComSwReset, 0x01);
+            put(Qmp, kComTypecCtrl, plan.typecCtrl);
+            put(Qmp, kComSwiCtrl, 0x00);
+            wr(Qmp, kComSwReset, 0x00);
+            put(Qmp, kComResetOvrdCtrl, 0x00);
+        } else {
+            put(Qmp, kComTypecCtrl, plan.typecCtrl);
+            put(Qmp, kComPhyModeCtrl, plan.modeCtrl);
+            set(Qmp, kComResetOvrdCtrl, plan.resetOvrdMaskClear, 0);
+        }
+        return !full || fail("journal");
+    }
+    static void phyAuxAck() {
+        wr(Qmp, kQmpOffDpPhy + kPhyAuxIntClear, 0x1f);
+        wr(Qmp, kQmpOffDpPhy + kPhyAuxIntClear, 0x9f);
+        wr(Qmp, kQmpOffDpPhy + kPhyAuxIntClear, 0x00);
+    }
+    void auxInit() {
+        wr(Dp, kDpOffAux + kAuxTimeoutCount, 0xffff);
+        wr(Dp, kDpOffAux + kAuxLimits, 0xffff);
+        wr(Dp, kDpOffAux + kAuxCtrl, (auxCtrl & ~kAuxCtrlReset) | kAuxCtrlEnable);
+    }
+    // Stage 1, second half: the controller out of reset with AUX on, the PHY's AUX part powered.
+    bool controllerOn() {
+        if (!mark(MarkDp)) return fail("log");
+        const uint32_t version = rd(Dp, kDpHwVersion), enables = (rd(Dp, kDpIntrStatus) & kDpIntrEnables1Mask) | (rd(Dp, kDpIntrStatus2) & kDpIntr2EnablesMask);
+        if (!version || version == ~0u) return fail("DP controller does not answer", version);
+        if (enables) return fail("DP interrupts are enabled", enables);
+        auxCtrl = rd(Dp, kDpOffAux + kAuxCtrl);
+        note(Dp, kDpOffAux + kAuxCtrl, ~0u, auxCtrl);
+        note(Dp, kDpOffAux + kAuxTimeoutCount, ~0u, rd(Dp, kDpOffAux + kAuxTimeoutCount));
+        note(Dp, kDpOffAux + kAuxLimits, ~0u, rd(Dp, kDpOffAux + kAuxLimits));
+        controller = true;
+        wr(Dp, kDpSwReset, 1);
+        pause(1000);
+        wr(Dp, kDpSwReset, 0);
+        auxInit();
+        wr(Dp, kDpPhyCtrl, 0x05);
+        pause(1000);
+        wr(Dp, kDpPhyCtrl, 0x00);
+
+        put(Qmp, kQmpOffDpPhy + kPhyPdCtl, 0x67);
+        put(Qmp, kQmpOffDpPll + kSerdesBiasEn, 0x17);
+        for (uint32_t i = 0; i < 10; ++i) put(Qmp, kQmpOffDpPhy + kPhyAuxCfg0 + i * 4, kAuxCfgSettings[i]);
+        put(Qmp, kQmpOffDpPhy + kPhyAuxIntMask, 0x1f);   // of the PHY towards the controller; the controller's own stay off
+        phyAuxAck();
+        pause(2000);
+        return !full || fail("journal");
+    }
+
+    // ---- AUX ----
+    static bool intr2(uint32_t bit, uint32_t ms) {
+        for (uint32_t t = 0; t <= ms; ++t) {
+            const uint32_t v = rd(Dp, kDpIntrStatus2);
+            if (v & bit) { wr(Dp, kDpIntrStatus2, (bit << 1) | (v & kDpIntr2EnablesMask)); return true; }
+            pause(1000);
+        }
+        return false;
+    }
+    static void auxAck() {
+        (void)rd(Dp, kDpOffAux + kAuxPhyIntStatus);
+        wr(Dp, kDpOffAux + kAuxPhyIntClear, 0x1f);
+        wr(Dp, kDpOffAux + kAuxPhyIntClear, 0x9f);
+        wr(Dp, kDpOffAux + kAuxPhyIntClear, 0x00);
+        phyAuxAck();
+    }
+    // 0, or the interrupt status that says what went wrong (bit 31: no answer, bit 30: bytes out of order).
+    uint32_t auxOnce(bool native, bool read, bool more, uint32_t addr, uint8_t *buf, uint32_t len) {
+        uint32_t st = rd(Dp, kDpIntrStatus);
+        if (st & kDpIntrStatus1Mask) wr(Dp, kDpIntrStatus, ((st & kDpIntrStatus1Mask) << 1) | (st & kDpIntrEnables1Mask));
+        ++auxXfers;
+        const uint8_t head[4] = {static_cast<uint8_t>(((addr >> 16) & 0x0f) | (read ? 0x10 : 0)), static_cast<uint8_t>(addr >> 8), static_cast<uint8_t>(addr),
+                                 static_cast<uint8_t>(len - 1)};
+        for (uint32_t i = 0; i < 4 + (read ? 0 : len); ++i)
+            wr(Dp, kDpOffAux + kAuxData, static_cast<uint32_t>(i < 4 ? head[i] : buf[i - 4]) << 8 | (i ? 0 : 0x80000000u));
+        wr(Dp, kDpOffAux + kAuxTransCtrl, 0);
+        auxAck();
+        wr(Dp, kDpOffAux + kAuxTransCtrl, buildDpAuxTransCtrl(native, read, more));
+        uint32_t raw = 0;
+        st = 0;
+        for (uint32_t t = 0; t < 5000 && !st; ++t) {   // 50 ms
+            raw = rd(Dp, kDpIntrStatus);
+            st = raw & kDpIntrStatus1Mask;
+            if (!st) pause(10);
+        }
+        auxIntr = raw;
+        if (st) wr(Dp, kDpIntrStatus, (st << 1) | (raw & kDpIntrEnables1Mask));
+        if (st & kDpIntrAuxError) auxAck();
+        if (!st) return 1u << 31;
+        if (st & ~kDpIntrAuxDone) return st;
+        if (!read) return 0;
+        wr(Dp, kDpOffAux + kAuxTransCtrl, rd(Dp, kDpOffAux + kAuxTransCtrl) & ~kAuxTransGo);
+        wr(Dp, kDpOffAux + kAuxData, 0x80000001u);
+        (void)rd(Dp, kDpOffAux + kAuxData);      // the reply command
+        for (uint32_t i = 0; i < len; ++i) {
+            const uint32_t v = rd(Dp, kDpOffAux + kAuxData);
+            buf[i] = static_cast<uint8_t>(v >> 8);
+            if (((v >> 16) & 0xff) != i) return 1u << 30;
+        }
+        return 0;
+    }
+    uint32_t aux(bool native, bool read, bool more, uint32_t addr, uint8_t *buf, uint32_t len, uint32_t tries) {
+        uint32_t error = 1u << 31;
+        for (uint32_t i = 0; i < tries && stay(); ++i) {
+            error = auxOnce(native, read, more, addr, buf, len);
+            if (!error || !(error & (kDpIntrRetryMask | 1u << 31))) break;
+            pause(600);
+        }
+        auxError = error;
+        return error;
+    }
+    uint32_t dpcdRead(uint32_t addr, uint8_t *to, uint32_t len, uint32_t tries = 8) { return aux(true, true, false, addr, to, len, tries); }
+    uint32_t dpcdWrite(uint32_t addr, const uint8_t *data, uint32_t len) {
+        uint8_t copy[16];
+        memcpy(copy, data, len);
+        return aux(true, false, false, addr, copy, len, 8);
+    }
+    uint32_t dpcdWrite(uint32_t addr, uint8_t value) { return dpcdWrite(addr, &value, 1); }
+    bool edidBlock(uint8_t offset, uint8_t *to) {
+        bool good = !aux(false, false, true, 0x50, &offset, 1, 8);
+        for (uint32_t i = 0; good && i < 8; ++i) good = !aux(false, true, i < 7, 0x50, to + i * 16, 16, 8);
+        return good;
+    }
+    // Who is there: DPCD and EDID.
+    bool identify() {
+        dpcd = {};
+        edid = {};
+        edidLen = tmdsMaxKhz = 0;
+        uint8_t first = 0, branch[4] = {}, extended[16] = {};
+        (void)dpcdRead(0x00102, &first, 1, 16);
+        if (dpcdRead(0x00000, dpcdRaw, 16, 16)) return fail("DPCD", auxError, auxIntr);
+        dpcd = parseDpcdCaps(dpcdRaw);
+        if (dpcd.extCapsPresent && !dpcdRead(0x02200, extended, 16)) {
+            const DpcdCaps e = parseDpcdCaps(extended);
+            if (e.valid) dpcd = e;
+        }
+        if (!dpcd.valid) return fail("DPCD makes no sense", dpcdRaw[0], dpcdRaw[1], dpcdRaw[2]);
+        (void)dpcdRead(0x00200, status, 8);
+        // An HDMI or DVI adapter says how fast its TMDS side can go.
+        if ((dpcd.raw[5] & 1) && !dpcdRead(0x00080, branch, 4, 6) && (dpcd.raw[5] & 0x10) && ((branch[0] & 7) == 2 || (branch[0] & 7) == 3))
+            tmdsMaxKhz = branch[1] * 2500u;
+        if (!edidBlock(0, edidRaw)) return fail("EDID", auxError, auxIntr);
+        edidLen = 128;
+        if (edidRaw[126] && edidBlock(0x80, edidRaw + 128) && edidBlockChecksumOk(edidRaw + 128)) edidLen = 256;
+        parseEdidInto(edidRaw, edidLen, &edid);
+        const uint8_t unread = static_cast<uint8_t>(edidRaw[126] + 1 - edidLen / 128);   // macOS is given what was read, and told of no more
+        edidRaw[126] = static_cast<uint8_t>(edidRaw[126] - unread);
+        edidRaw[127] = static_cast<uint8_t>(edidRaw[127] + unread);
+        return (edid.valid && edid.modeCount) || fail("EDID makes no sense", edid.valid, edid.modeCount);
+    }
+
+    // ---- the link ----
+    void levels(uint8_t bw, uint8_t s, uint8_t p) {
+        uint8_t v = 0, x = 0;
+        if (!lookupTxSwingPre(bw, s, p, &v, &x)) return;
+        for (uint32_t tx = kQmpOffDpTx0; tx <= kQmpOffDpTx1; tx += kQmpOffDpTx1 - kQmpOffDpTx0) {
+            put(Qmp, tx + kTxDrvLvl, v);
+            put(Qmp, tx + kTxEmpPost1Lvl, x);
+        }
+    }
+    // The PLL and the transmitters. In the stage the caller has begun; again and again in the same one.
+    bool pllOn(int index, uint8_t n) {
+        const DpPllRateCfg &r = kDpPllRates[index];
+        const uint32_t pll = kQmpOffDpPll, phy = kQmpOffDpPhy;
+        for (const RegVal8 &v : kSerdesComCommon) put(Qmp, pll + v.off, v.val);
+        put(Qmp, pll + 0x03c, r.hsclkSel1);
+        put(Qmp, pll + 0x088, r.decStart);
+        put(Qmp, pll + 0x090, r.frac1);
+        put(Qmp, pll + 0x094, r.frac2);
+        put(Qmp, pll + 0x098, r.frac3);
+        put(Qmp, pll + 0x080, r.lockCmp1);
+        put(Qmp, pll + 0x084, r.lockCmp2);
+        put(Qmp, pll + 0x120, r.lockCmpEn);
+        put(Qmp, pll + 0x058, r.vcocal1);
+        put(Qmp, pll + 0x05c, r.vcocal2);
+        for (uint32_t tx = kQmpOffDpTx0; tx <= kQmpOffDpTx1; tx += kQmpOffDpTx1 - kQmpOffDpTx0) {
+            for (const RegVal8 &v : kDpTxInitTbl) put(Qmp, tx + v.off, v.val);
+            put(Qmp, tx + kTxDrvLvl, 0x2a);
+            put(Qmp, tx + kTxEmpPost1Lvl, 0x20);
+        }
+        levels(r.bwCode, 0, 0);
+
+        put(Qmp, phy + kPhyCfg1, 0x0f);
+        put(Qmp, phy + kPhyPdCtl, dpPhyPdCtl(n, reverse));
+        put(Qmp, phy + kPhyMode, dpPhyModeReg(reverse));
+        put(Qmp, phy + kPhyAuxCfg0 + 4, 0x13);
+        put(Qmp, phy + kPhyAuxCfg0 + 8, 0xa4);
+        put(Qmp, phy + kPhyTx01LaneCtl, 0x05);
+        put(Qmp, phy + kPhyTx23LaneCtl, 0x05);
+        put(Qmp, phy + kPhyVcoDiv, r.phyVcoDiv);
+        put(Qmp, phy + kPhySpare0, dpPhySpare0(n, reverse));
+        put(Qmp, phy + kPhyCfg, 0x01);
+        if (full) return fail("journal");
+        wr(Qmp, phy + kPhyCfg, 0x05);
+        wr(Qmp, phy + kPhyCfg, 0x01);
+        wr(Qmp, phy + kPhyCfg, 0x09);
+        wr(Qmp, pll + kSerdesResetsmCtrl, 0x20);
+        const bool ready0 = wait(Qmp, pll + kSerdesCReadyStatus, 1, 1, 10000, 200);
+        const bool locked = wait(Qmp, pll + kSerdesCmnStatus, 3, 3, 10000, 200);
+        wr(Qmp, phy + kPhyCfg, 0x19);
+        const bool ready1 = wait(Qmp, phy + kPhyStatus, 3, 3, 10000, 200);
+
+        uint8_t b0 = 0, b1 = 0, d0 = 0, d1 = 0;
+        dpTxLaneBiasAndDrvr(n, reverse, &b0, &b1, &d0, &d1);
+        put(Qmp, kQmpOffDpTx0 + kTxHighzDrvrEn, d0);
+        put(Qmp, kQmpOffDpTx0 + kTxTransceiverBias, b0);
+        put(Qmp, kQmpOffDpTx1 + kTxHighzDrvrEn, d1);
+        put(Qmp, kQmpOffDpTx1 + kTxTransceiverBias, b1);
+        wr(Qmp, phy + kPhyCfg, 0x18);
+        pause(2000);
+        wr(Qmp, phy + kPhyCfg, 0x19);
+        const bool ready2 = wait(Qmp, phy + kPhyStatus, 2, 2, 10000, 200);
+        put(Qmp, kQmpOffDpTx0 + kTxLanePol, 0x0a);
+        put(Qmp, kQmpOffDpTx1 + kTxLanePol, 0x0a);
+        levels(r.bwCode, 0, 0);
+        if (ready0 && locked && ready1 && ready2) return true;
+        return fail("PLL does not lock", static_cast<uint32_t>(index) << 8 | n, rd(Qmp, pll + kSerdesCReadyStatus) << 16 | rd(Qmp, pll + kSerdesCmnStatus),
+                    rd(Qmp, phy + kPhyStatus));
+    }
+    void pllOff() { wr(Qmp, kQmpOffDpPhy + kPhyPdCtl, 0x02); pause(20000); }
+    // A stage of its own, on a PLL that has locked. Off with undo().
+    bool linkClocksOn() {
+        if (!mark(MarkPll)) return fail("log");
+        if (!begin()) return false;
+        linkClocks = true;
+        if (!rcg(kCcDptx0LinkRcg, 0x371f, 1u << 8 | 1, nullptr)) return fail("journal");
+        const bool a = clockOn(Dispcc, kCcDptx0LinkCbcr), b = clockOn(Dispcc, kCcDptx0LinkIntfCbcr);
+        if (a && b && rcgTook(kCcDptx0LinkRcg, 0x371f, 1u << 8 | 1)) return true;
+        return fail("link clock", rd(Dispcc, kCcDptx0LinkRcg), rd(Dispcc, kCcDptx0LinkCbcr), rd(Dispcc, kCcDptx0LinkIntfCbcr));
+    }
+    static bool pattern(uint32_t n) {            // 1 to 4: TPS
+        wr(Dp, kDpOffLink + kLinkStateCtrl, 0);
+        wr(Dp, kDpOffLink + kLinkStateCtrl, 1u << (n - 1));
+        return wait(Dp, kDpOffLink + kLinkMainlinkReady, 1u << (n + 2), 1u << (n + 2), 10000, 200);
+    }
+    void applyLevels() {
+        levels(kDpPllRates[rate].bwCode, swing, pre);
+        uint8_t b[4];
+        memset(b, dpEncodeTrainLaneByte(swing, pre), sizeof b);
+        (void)dpcdWrite(0x00103, b, lanes);
+    }
+    // 0, 1: clock recovery failed, 2: equalization failed.
+    int trainOnce(uint8_t st[6]) {
+        const uint8_t interval = dpcd.raw[14] & 0x7f;
+        const uint32_t equalizeMs = interval ? interval < 4 ? interval * 4u : 16u : 1u;
+        if (!pattern(1)) return 1;
+        (void)dpcdWrite(0x00102, 0x21);
+        swing = pre = 0;
+        applyLevels();
+        uint8_t last = 0;
+        bool locked = false;
+        for (uint32_t i = 0, same = 0; i < 16 && !locked; ++i) {
+            pause(100);
+            if (dpcdRead(0x00202, st, 6)) return 1;
+            if ((locked = dpCrOk(st, lanes))) break;
+            if (swing >= 3) return 1;
+            dpAdjustLevels(st, lanes, &swing, &pre);
+            if (swing != last) { last = swing; same = 0; }
+            else if (++same >= 4) return 1;
+            applyLevels();
+        }
+        if (!locked) return 1;
+        tps = dpcd.tps4Supported ? 4 : dpcd.tps3Supported ? 3 : 2;
+        if (!pattern(tps)) return 2;
+        (void)dpcdWrite(0x00102, tps == 4 ? 0x07 : tps == 3 ? 0x23 : 0x22);
+        for (uint32_t i = 0; i < 6; ++i) {
+            pause(equalizeMs * 1000);
+            if (dpcdRead(0x00202, st, 6)) return 2;
+            if (dpEqOk(st, lanes)) return 0;
+            dpAdjustLevels(st, lanes, &swing, &pre);
+            applyLevels();
+        }
+        return 2;
+    }
+    // Stage 2 (PLL) and 3 (link clocks): the link at the lowest rate that carries the mode, down from there when it does not train.
+    bool train(int start, int most, uint8_t n) {
+        rate = start;
+        lanes = n;
+        (void)dpcdWrite(0x00600, 0x01);          // the sink awake
+        if (!begin()) return false;
+        const uint32_t stage = stages;
+        for (tries = 1; tries <= 4; ++tries) {
+            if (tries > 1) {
+                wr(Dp, kDpOffLink + kLinkMainlinkCtrl, rd(Dp, kDpOffLink + kLinkMainlinkCtrl) & ~1u);
+                undo(stage);
+                linkClocks = false;
+                if (stuck) return false;
+                pllOff();
+            }
+            if (!stay()) return fail("gone");
+            if (!pllOn(rate, lanes) || !linkClocksOn()) return false;
+            wr(Dp, kDpOffLink + kLinkStateCtrl, 0);
+            wr(Dp, kDpOffLink + kLinkMainlinkCtrl, 0);
+            wr(Dp, kDpOffLink + kLinkMainlinkCtrl, 2);
+            pause(100);
+            wr(Dp, kDpOffLink + kLinkMainlinkCtrl, 0);
+            wr(Dp, kDpOffLink + kLinkMainlinkCtrl, 1u | 0x02000000u);
+            wr(Dp, kDpOffLink + kLinkMainlinkLevels, 0x0a08);
+            const bool alternate = dpcd.raw[13] & 1;   // eDP's scrambler seed
+            wr(Dp, kDpOffLink + kLinkConfigCtrl, 2u << 13 | (lanes - 1u) << 4 | 0x107u | (dpcd.enhancedFrame ? 0x40u : 0) | (alternate ? 0x400u : 0));
+            wr(Dp, kDpOffLink + kLinkLaneMap, 0xe4);
+            (void)dpcdWrite(0x00101, static_cast<uint8_t>(lanes | (dpcd.enhancedFrame ? 0x80 : 0)));
+            (void)dpcdWrite(0x00100, kDpPllRates[rate].bwCode);
+            const uint8_t spread[2] = {static_cast<uint8_t>(dpcd.downspread ? 0x10 : 0), 0x01};
+            (void)dpcdWrite(0x00107, spread, 2);
+            if (alternate) (void)dpcdWrite(0x0010a, 0x01);
+            uint8_t st[6] = {};
+            const int stopped = trainOnce(st);
+            wr(Dp, kDpOffLink + kLinkStateCtrl, 0);
+            (void)dpcdWrite(0x00102, 0x00);
+            memcpy(status + 2, st, 6);
+            if (!stopped) return true;
+            if (!stay()) return fail("gone");
+            if (!dpTrainFallback(stopped == 2, st, &rate, most, &lanes))
+                return fail(stopped == 1 ? "clock recovery" : "equalization", st[0] | st[1] << 8 | st[2] << 16, static_cast<uint32_t>(rate) << 8 | lanes);
+            pause(2000);
+        }
+        return fail("training", static_cast<uint32_t>(rate) << 8 | lanes);
+    }
+    // What the sink says of the link now; also after an HPD interrupt, which it answers.
+    bool linkGood() {
+        uint8_t st[8] = {};
+        if (dpcdRead(0x00200, st, 8)) return fail("link status", auxError);
+        memcpy(status, st, 8);
+        if (st[1]) (void)dpcdWrite(0x00201, st[1]);
+        return dpEqOk(st + 2, lanes) || fail("link lost", st[2] | st[3] << 8 | st[4] << 16);
+    }
+
+    // ---- the stream ----
+    static uint32_t htotal(const DpTimingMode &m) { return static_cast<uint32_t>(m.hdisplay) + m.hfp + m.hsync + m.hbp; }
+    static uint32_t vtotal(const DpTimingMode &m) { return static_cast<uint32_t>(m.vdisplay) + m.vfp + m.vsync + m.vbp; }
+    void testPattern(bool on) {
+        wr(Dp, kDpOffP0 + kP0TpgMainCtrl, on ? 0x100 : 0);
+        if (on) wr(Dp, kDpOffP0 + kP0TpgCfgCtrl, 0x05);
+        wr(Dp, kDpOffP0 + kP0BistEn, on);
+        wr(Dp, kDpOffP0 + kP0TimingEngineEn, on);
+    }
+    bool video(uint32_t ms) {
+        wr(Dp, kDpOffLink + kLinkStateCtrl, 0x80);
+        const bool seen = intr2(kDpIntr2ReadyVideo, ms), is = wait(Dp, kDpOffLink + kLinkMainlinkReady, 1, 1, 10000, 200);
+        ready = seen || is;
+        return ready || fail("the video is not ready", rd(Dp, kDpOffLink + kLinkMainlinkReady));
+    }
+    // Stage 4: the pixel clock, the mode's numbers, and the controller's own test pattern.
+    bool stream(const DpTimingMode &m) {
+        const DpPllRateCfg &r = kDpPllRates[rate];
+        const Pixel0Mnd mnd = solvePixel0Mnd(m.pclkKhz, r.vcoDivKhz);
+        const uint32_t cfg = 2u << 8 | (mnd.useMnd ? 0x2000u : 0);
+        if (!begin()) return false;
+        pixelClock = true;
+        // The divider too (OPPO's leaves what it finds): any but 0 and 1 would halve the clock and worse.
+        if (!rcg(kCcDptx0Pixel0Rcg, 0x371f, cfg, &mnd)) return fail("journal");
+        if (!clockOn(Dispcc, kCcDptx0Pixel0Cbcr) || !rcgTook(kCcDptx0Pixel0Rcg, 0x371f, cfg))
+            return fail("pixel clock", rd(Dispcc, kCcDptx0Pixel0Rcg), rd(Dispcc, kCcDptx0Pixel0Cbcr));
+        mode = m;
+        const DpTuResult tu = calcDpTu(m, r.bwCode, lanes);
+        uint32_t mvid = 0, nvid = 0;
+        computeDpMvidNvid(mnd.m, mnd.n, r.bwCode, false, &mvid, &nvid);
+        const uint32_t ht = htotal(m), vt = vtotal(m), hss = static_cast<uint32_t>(m.hdisplay) + m.hfp, vss = static_cast<uint32_t>(m.vdisplay) + m.vfp;
+        lineNs = static_cast<uint32_t>(ht * 1000000ull / m.pclkKhz);
+        const uint32_t l = kDpOffLink, p = kDpOffP0;
+        wr(Dp, l + kLinkMainlinkCtrl, rd(Dp, l + kLinkMainlinkCtrl) | 3u << 23);
+        wr(Dp, l + kLinkMisc0, (rd(Dp, l + kLinkMisc0) & ~0xe0u) | 0x21);
+        wr(Dp, l + kLinkTotalHorVer, vt << 16 | ht);
+        wr(Dp, l + kLinkStartHorVer, (vt - vss) << 16 | (ht - hss));
+        wr(Dp, l + kLinkSyncWidthPol, (m.vsyncNeg ? 1u << 31 : 0) | static_cast<uint32_t>(m.vsync) << 16 | (m.hsyncNeg ? 1u << 15 : 0) | m.hsync);
+        wr(Dp, l + kLinkActiveHorVer, static_cast<uint32_t>(m.vdisplay) << 16 | m.hdisplay);
+        wr(Dp, p + kP0IntfConfig, rd(Dp, p + kP0IntfConfig) & ~0x10u);
+        wr(Dp, l + kLinkMvid, mvid);
+        wr(Dp, l + kLinkNvid, nvid);
+        wr(Dp, p + kP0CompressionDto, 0);
+        wr(Dp, l + kLinkValidBoundary, tu.validBoundary);
+        wr(Dp, l + kLinkTu, tu.tuReg);
+        wr(Dp, l + kLinkValidBoundary2, tu.validBoundary2);
+
+        const uint32_t vstart = (vt - vss) * ht + (ht - hss), vend = (vt - (vss - m.vdisplay)) * ht - 1 - (hss - m.hdisplay);
+        wr(Dp, p + kP0HsyncCtl, ht << 16 | m.hsync);
+        wr(Dp, p + kP0VsyncPeriodF0, vt * ht);
+        wr(Dp, p + kP0VsyncPulseF0, static_cast<uint32_t>(m.vsync) * ht);
+        wr(Dp, p + kP0VsyncPeriodF1, 0);
+        wr(Dp, p + kP0VsyncPulseF1, 0);
+        wr(Dp, p + kP0DisplayHctl, (ht - (hss - m.hdisplay) - 1) << 16 | (ht - hss));
+        wr(Dp, p + kP0ActiveHctl, 0);
+        wr(Dp, p + kP0DisplayVStartF0, vstart);
+        wr(Dp, p + kP0DisplayVEndF0, vend);
+        for (uint32_t o = 0x30; o <= 0x48; o += 4) if (o != kP0DisplayVEndF0) wr(Dp, p + o, 0);
+        wr(Dp, p + kP0HsyncSkew, 0);
+        testPattern(true);
+        return video(200);
+    }
+    // Back to where stage 1 left it: the link quiet, the pixel and link clocks at their old source, then the PLL. Also halfway up.
+    void linkOff() {
+        if (stuck || !controller || stages < 2) return;
+        if (linkClocks) {
+            if (pixelClock && pmic::clockRuns(rd(Dispcc, kCcDptx0Pixel0Cbcr))) testPattern(false);
+            const uint32_t l = kDpOffLink;
+            wr(Dp, l + kLinkStateCtrl, 0x100);
+            (void)intr2(kDpIntr2IdleSent, 30);
+            wr(Dp, l + kLinkStateCtrl, 0);
+            wr(Dp, l + kLinkMainlinkCtrl, 0);
+            wr(Dp, l + kLinkMainlinkCtrl, 2);
+            pause(200);
+            wr(Dp, l + kLinkMainlinkCtrl, 0);
+            wr(Dp, kDpSwReset, 1);
+            pause(1000);
+            wr(Dp, kDpSwReset, 0);
+            auxInit();
+        }
+        undo(1);
+        if (!stuck) linkClocks = pixelClock = ready = false;
+    }
+    // Everything back as it was found.
+    void off() {
+        if (pipe) pipeOff();
+        linkOff();
+        undo(0);
+        if (!stuck) controller = false;
+    }
+
+    // ---- the second pipeline ----
+    enum : uint32_t {Top = 0x1014, TopClear = 0x1018, Underrun = 1u << 24, Ctl0 = 0x20000, Ctl1 = 0x21000, Vig0 = 0x2c000, Dma0 = 0x98000, Rec0 = 0x99000,
+                     Lm4 = 0x124000, Intf0 = 0x18e000, IntfFrame = 0xac, IntfLine = 0xb0, IntfStatus = 0x26c, Flush = 0x18, Address = 0x4c,
+                     FlushDma0 = 1u << 11, FlushAll = 1u << 11 | 1u << 10 | 1u << 17 | 1u << 31, Dpu = 0xd0000000};
+    // Whether the second pipeline is free. INTF_0 is not read here, its clock may be off.
+    bool pipeFree() {
+        const uint32_t version = rd(Mdss, 0);
+        if (version != Dpu) return fail("display controller version", version);
+        for (uint32_t c = 0; c < 6; ++c) {
+            const uint32_t at = Ctl0 + c * 0x1000, intf = rd(Mdss, at + 0xf4), layer = rd(Mdss, at + 0x130), used = rd(Mdss, at + 0x12c) | rd(Mdss, at + 0xfc);
+            if (intf == ~0u || (intf & 1) || (layer & 1u << 4) || (used & 1) || (c == 1 && (intf | layer | used))) return fail("second pipeline in use", c, intf, layer);
+        }
+        return true;
+    }
+    // RGB888 of three bytes is Linux's setup_format() worked out by hand (dpu_hw_sspp.c, field by field): not seen on this hardware.
+    static uint32_t format(uint8_t n) { return n == 4 ? 0x000236ff : 0x0002243f; }
+    static uint32_t unpack(uint8_t n) { return n == 4 ? 0x03020001 : 0x00020001; }
+    // Stage 5, on a running stream: from the test pattern to the picture at `address`.
+    bool pipeOn(uint32_t address, uint8_t n) {
+        const DpTimingMode &m = mode;
+        if (stages != 4 || !ready || !pipeFree() || !begin()) return fail("no stream");
+        if (!mark(MarkIntf)) return fail("log");
+        if (rd(Mdss, Intf0) & 1) return fail("INTF_0 runs already");
+        const DpoIntfTiming t = computeDpoIntfTiming(m.hdisplay, m.hfp, m.hsync, m.hbp, m.vdisplay, m.vfp, m.vsync, m.vbp, m.hsyncNeg, m.vsyncNeg, false);
+        const uint32_t size = static_cast<uint32_t>(m.vdisplay) << 16 | m.hdisplay;
+        bytes = n;
+        put(Mdss, Dma0 + 0x10, 0);
+        // What a pipe asks the memory with is the built-in display's, as long as that one fetches with it.
+        if (rd(Mdss, Ctl0 + 0xfc) & 1u << 16) {
+            for (uint32_t q = 0x28; q <= 0x38; q += 4) put(Mdss, Dma0 + q, rd(Mdss, Vig0 + q));
+            put(Mdss, Rec0 + 0x78, rd(Mdss, Vig0 + 0x1078));
+        }
+        const uint32_t rec[][2] = {{0x00, format(n)}, {0x04, unpack(n)}, {0x08, 0x80000000u}, {0x14, size}, {0x18, 0}, {0x1c, size}, {0x20, 0}, {0x24, 0}, {0x28, 0},
+                                   {0x40, 0}, {0x44, 0}, {Address, address}, {0x50, 0}, {0x54, 0}, {0x58, 0}, {0x5c, static_cast<uint32_t>(m.hdisplay) * n}, {0x60, 0}};
+        for (const auto &r : rec) put(Mdss, Rec0 + r[0], r[1]);
+
+        put(Mdss, Lm4, rd(Mdss, Lm4) & ~(1u << 31));
+        const uint32_t mixer[][2] = {{0x04, size}, {0x14, 0xc0c0}, {0x1c, 0}, {0x20, 0}, {0x40, 0x100}, {0x44, 0xc000}, {0x48, 0x03ff0000}};
+        for (const auto &r : mixer) put(Mdss, Lm4 + r[0], r[1]);
+        for (uint32_t s = 1; s <= 10; ++s) if (rd(Mdss, Lm4 + 0x44 + s * 0x30) != 0xc0c0) put(Mdss, Lm4 + 0x44 + s * 0x30, 0xc0c0);
+
+        const uint32_t timing[][2] = {{0x08, t.hsync}, {0x0c, t.vper}, {0x14, t.vpw}, {0x3c, t.dhctl}, {0x1c, t.dvs}, {0x24, t.dve}, {0x40, t.dhctl}, {0x2c, t.avs},
+                                      {0x34, t.ave}, {0x44, 0}, {0x48, 0xff}, {0x4c, 0}, {0x50, t.pol}, {0xa8, 3}};
+        for (const auto &r : timing) put(Mdss, Intf0 + r[0], r[1]);
+        if (t.fetch) put(Mdss, Intf0 + 0x170, t.fetch);
+        put(Mdss, Intf0 + 0x04, (rd(Mdss, Intf0 + 0x04) & ~(1u << 31)) | 3u << 29 | (t.fetch ? 1u << 31 : 0));
+        put(Mdss, Intf0 + 0x90, 0x213f);
+        put(Mdss, Intf0 + 0x60, t.cfg2);
+        put(Mdss, Intf0 + 0x64, t.ddhctl);
+        put(Mdss, Intf0 + 0x68, 0);
+        put(Mdss, Intf0 + 0x25c, (rd(Mdss, Intf0 + 0x25c) & ~0xfu) | 4);
+
+        const uint32_t control[][2] = {{0x14, 0xfu << 28}, {0xf4, 1}, {0xfc, 1}, {0x12c, 1}, {0x130, 1u << 4}};
+        for (const auto &r : control) put(Mdss, Ctl1 + r[0], r[1]);
+        if (full) return fail("journal");
+        wr(Mdss, Ctl1 + 0x110, 1);
+        wr(Mdss, Ctl1 + Flush, FlushAll);
+        frame = rd(Mdss, Intf0 + IntfFrame);
+        flips = 0;
+        pipe = true;
+        wr(Mdss, Intf0, 1);
+        testPattern(false);
+        if (!video(100)) return false;
+        if (!wait(Mdss, Ctl1 + Flush, FlushAll, 0, 100000, 1000)) return fail("the first frame is not taken", rd(Mdss, Ctl1 + Flush));
+        const uint32_t f = rd(Mdss, Intf0 + IntfFrame);
+        for (uint32_t ms = 0; ms < 60 && rd(Mdss, Intf0 + IntfFrame) == f; ++ms) pause(1000);
+        if (rd(Mdss, Intf0 + IntfFrame) == f) return fail("no frames", f);
+        statusBit = rd(Mdss, Intf0 + IntfStatus) & 1;
+        return true;
+    }
+    // The page the next frame is fetched from. The one before is fetched until flipped().
+    void flip(uint32_t address) {
+        frame = rd(Mdss, Intf0 + IntfFrame);
+        wr(Mdss, Rec0 + Address, address);
+        wr(Mdss, Ctl1 + Flush, FlushDma0);
+        ++flips;
+    }
+    bool flipped() const { return !(rd(Mdss, Ctl1 + Flush) & FlushDma0) && rd(Mdss, Intf0 + IntfFrame) != frame; }
+    bool underrun() {
+        if (!(rd(Mdss, Top) & Underrun)) return false;
+        wr(Mdss, TopClear, Underrun);
+        return true;
+    }
+    // Until the end of a frame the display controller goes on fetching. It has stopped once neither frames nor lines are counted, for more than
+    // two frames, and its status says so if it ever said the opposite. Else the memory stays its own: stuck.
+    void pipeOff() {
+        if (!pipe || stuck) return;
+        wr(Dp, kDpOffLink + kLinkStateCtrl, 0x100);
+        (void)intr2(kDpIntr2IdleSent, 30);
+        const uint32_t was = rd(Mdss, Intf0 + IntfFrame);
+        wr(Mdss, Intf0, 0);
+        for (uint32_t i = 0; i < 60 && rd(Mdss, Intf0 + IntfFrame) == was; ++i) pause(1000);
+        uint32_t still = 0, f = rd(Mdss, Intf0 + IntfFrame), l = rd(Mdss, Intf0 + IntfLine);
+        for (uint32_t ms = 0; still < 40 && ms < 250; ++ms) {
+            pause(1000);
+            const uint32_t nf = rd(Mdss, Intf0 + IntfFrame), nl = rd(Mdss, Intf0 + IntfLine);
+            still = nf == f && nl == l && !(statusBit && (rd(Mdss, Intf0 + IntfStatus) & 1)) ? still + 1 : 0;
+            f = nf;
+            l = nl;
+        }
+        if (still < 40) { stuck = true; fail("INTF_0 does not stop", f, l); return; }
+        undo(4);
+        wr(Mdss, Ctl1 + 0x110, 1);
+        wr(Mdss, Ctl1 + Flush, FlushAll);
+        pause(2000);
+        pipe = false;
+    }
+
+    // ---- modes ----
+    // The first is where the display begins: 1080p60, then what the monitor prefers, or the largest it has if that is too much for us, as 4K and 5K
+    // are. 60 Hz only in this version.
+    // room: of both pages together.
+    static uint8_t pixelBytes(const DpTimingMode &m, uint64_t room) {
+        for (uint8_t n = 4; n >= 3; --n) if (2 * ((static_cast<uint64_t>(m.hdisplay) * m.vdisplay * n + 4095) & ~4095ull) <= room) return n;
+        return 0;
+    }
+    bool usable(const DpTimingMode &m, uint8_t bw, uint8_t n, uint64_t room) const {
+        return m.vrefreshMhz >= 59000 && m.vrefreshMhz <= 61000 && !(m.hdisplay & 7) && pixelBytes(m, room) && dpModeFitsAll(m, edid, bw, n, 2560, tmdsMaxKhz);
+    }
+    unsigned modes(DpTimingMode out[2], uint8_t bw, uint8_t n, uint64_t room) const {
+        int fhd = -1, wish = -1, best = -1;
+        for (uint32_t i = 0; i < edid.modeCount; ++i) {
+            const DpTimingMode &m = edid.modes[i];
+            if (!usable(m, bw, n, room)) continue;
+            if (fhd < 0 && m.hdisplay == 1920 && m.vdisplay == 1080) fhd = static_cast<int>(i);
+            if (wish < 0 && m.preferred) wish = static_cast<int>(i);
+            if (best < 0 || dpModeScore(m, false) > dpModeScore(edid.modes[best], false)) best = static_cast<int>(i);
+        }
+        unsigned count = 0;
+        if (fhd >= 0) out[count++] = edid.modes[fhd];
+        if (wish < 0) wish = best;
+        if (wish >= 0 && wish != fhd) out[count++] = edid.modes[wish];
+        return count;
+    }
+    int fastest() const { const int i = findDpPllRateIndex(dpcd.maxBwCode); return i < 0 ? 1 : i; }
+    uint8_t mostLanes() const { return four || dpcd.maxLanes < 2 ? dpcd.maxLanes : 2; }
+};
+}  // namespace wuji_dp
+#endif

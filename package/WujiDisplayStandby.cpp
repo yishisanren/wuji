@@ -43,6 +43,7 @@
 #include "WujiLog.h"
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
 #include "WujiPmicGlink.h"
+#include "WujiDp.h"
 #endif
 
 extern "C" {
@@ -151,6 +152,10 @@ constexpr uint32_t kMaxLevel = 0xfff;
 // The worker re-plans at least this often while idle (every wait is bounded); the present path waits for a wake this long at most
 // (sheng: 1500 ms); a system sleep waits for the standby this long at most (sheng: 500 ms).
 constexpr unsigned kIdleMs = 2000, kWaitAwakeMs = 1500, kQuiesceMs = 500;
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+// The external display stops within half a second; what it may be in the middle of (a log line on its way to the disk, macOS taking the display) takes longer.
+constexpr unsigned kExternalMs = 4000;
+#endif
 enum {kDiagRows = 3};
 
 // Snapshot for the diag rows (wuji's subset of sheng_disp_standby_audit: DSI0 only, no DISP_CC/MDP/DSI1, no vblank).
@@ -344,6 +349,7 @@ void standbyWorkerThread(void *arg, wait_result_t) {
 
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
     bool permit = false;            // wuji_clocks_take
+    bool quiesced = false, said = false;   // wuji_dpout_quiesce
 #endif
     for (;;) {
         IOLockLock(st->lock);
@@ -373,6 +379,16 @@ void standbyWorkerThread(void *arg, wait_result_t) {
                     IOLockLock(st->lock);
                     continue;
                 }
+                // The external display goes dark first, and nothing of it is touched until the panel is on again. If it does not stop, the panel
+                // and every clock stay on.
+                if (!quiesced) {
+                    IOLockUnlock(st->lock);
+                    quiesced = !wuji_dpout_quiesce(kExternalMs);
+                    if (!quiesced && !said) WUJI_LOG("wuji disp standby: the external display does NOT stop, the panel stays on\n");
+                    said = !quiesced;
+                    IOLockLock(st->lock);
+                    continue;
+                }
 #endif
                 st->state = d.next_state;
                 __atomic_store_n(&st->waitNeeded, 1u, __ATOMIC_RELEASE);
@@ -381,6 +397,7 @@ void standbyWorkerThread(void *arg, wait_result_t) {
             }
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
             if (permit) {wuji_clocks_give(); permit = false;}   // the wish has ended, or the panel is off and the state tells the readers
+            if (quiesced && !targetSleep && st->state != SHENG_DISP_STATE_ASLEEP && d.action == SHENG_DISP_ACTION_NONE) {wuji_dpout_resume(); quiesced = false;}
 #endif
             if (d.action == SHENG_DISP_ACTION_EXIT_SOFT || d.action == SHENG_DISP_ACTION_EXIT_CLKGATE ||
                 d.action == SHENG_DISP_ACTION_ABORT_TO_AWAKE) {
@@ -728,6 +745,9 @@ extern "C" unsigned sheng_display_standby_diag_row(unsigned index, char *row, un
 extern "C" int wuji_display_sleep(uint32_t limit) {
     StandbyState *st = __atomic_load_n(&gState, __ATOMIC_ACQUIRE);
     if (!st || !st->lock || !st->workerStarted) return ENXIO;
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+    if (wuji_dpout_busy()) return EBUSY;   // an external display is on, or being set up: the machine does not sleep
+#endif
     const uint64_t deadline = deadlineIn(limit);
     IOLockLock(st->lock);
     if (st->mode < SHENG_DISP_MODE_SOFT) {IOLockUnlock(st->lock); return ENXIO;}
