@@ -859,8 +859,9 @@ wuji_media_step(struct wuji_media *m, uint32_t *news, struct wuji_media_format *
 			r = picture_side(m);
 			if (r == EAGAIN || r == ECANCELED) {
 				r = 0;          /* these buffers are not for the stream as it is now, the next step begins anew; or there is none */
+			} else {
+				*news = WujiMediaResized;
 			}
-			*news = WujiMediaResized;
 			m->heard = now_ns();
 		} else if (m->last) {
 			m->last = m->draining = false;

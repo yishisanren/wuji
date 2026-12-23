@@ -510,7 +510,7 @@ bool turn(Session *s, wuji_media *m) {
     if (r) return broke(s, "the core", r);
     if (news & WujiMediaResized && (f.width != s->format.width || f.height != s->format.height)) {
         s->format = f;
-        if (!pixelBuffers(s)) return broke(s, "the program's queue takes nothing more", 0);
+        if (!pixelBuffers(s)) return !__atomic_load_n(&s->stopping, __ATOMIC_ACQUIRE) && broke(s, "the program's queue takes nothing more", 0);
     }
     if (news & WujiMediaDrained) {
         s->draining = false;
