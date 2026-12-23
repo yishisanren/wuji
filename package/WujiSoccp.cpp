@@ -347,7 +347,7 @@ bool next(ShengAdspChannel &c, Lane &q, bool down) {
     if (!q.count) {IOLockUnlock(gClientLock); return false;}
     const Message &m = q.queue[q.head];
     const uint32_t ticket = m.ticket;
-    const int result = down ? SHENG_ADSP_DOWN : m.until && mach_absolute_time() >= m.until ? SHENG_ADSP_LATE : SHENG_ADSP_SENT;
+    const int result = m.until && mach_absolute_time() >= m.until ? SHENG_ADSP_LATE : down ? SHENG_ADSP_DOWN : SHENG_ADSP_SENT;
     const bool gone = result || qcom_glink_send(&gGlink, c.glink, m.data, m.length) == QcomGlinkOk;
     if (gone) {q.head = (q.head + 1) % kQueue; q.count--;}
     IOLockUnlock(gClientLock);
@@ -359,18 +359,20 @@ bool next(ShengAdspChannel &c, Lane &q, bool down) {
 void empty(ShengAdspChannel &c) {
     for (Lane &q : c.lane) while (next(c, q, true)) {}
 }
+uint32_t gLossesTold;
 void clientState(void *context, QcomGlinkChannel *, int up) {
     ShengAdspChannel *c = static_cast<ShengAdspChannel *>(context);
     WUJI_LOG("wuji soccp: channel %s %s\n", c->name, up ? "up" : "down");
     if (kShared && up) empty(*c);
+    if (kShared && !up && gGlink.dropped != gLossesTold && c->client.lost) c->client.lost(c->context);   // tellLosses would come too late
     if (c->client.state) c->client.state(c->context, up);
     if (kShared && !up) empty(*c);
 }
 // The library throws a message away that does not fit where it says it goes, and stops for good when the FIFO makes no sense: whoever waits
 // for an answer, or keeps what he was told, has to know. A stopped link is a channel that has gone.
 void tellLosses() {
-    static uint32_t dropped;
     static bool broken;
+    uint32_t &dropped = gLossesTold;
     if (!kShared || broken || (!gGlink.broken && gGlink.dropped == dropped)) return;
     broken = gGlink.broken;
     dropped = gGlink.dropped;

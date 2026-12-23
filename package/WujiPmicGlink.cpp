@@ -240,7 +240,7 @@ int portText(char *text, size_t room, unsigned i) {
 }
 const char *whyText(Why why) {
     static const char *const words[WhyCount] = {"none", "good", "timeout", "channel down", "not sent", "firmware error",
-        "version or length not known", "command error", "not supported", "cancelled", "reset by itself", "wrong data length", "no connectors",
+        "command error", "not supported", "cancelled", "reset by itself", "wrong data length", "no connectors",
         "an old completion was left", "completion makes no sense", "a message was lost"};
     return words[why];
 }
@@ -261,11 +261,8 @@ Ucsi runRound(bool full, uint32_t connection) {
         else if (g.round.poll && now >= g.pollAt) {g.round.poll = false; request(out, header(out, kOwnerUcsi, kRead));}
         else IOLockSleepDeadline(g.lock, &g.round, g.round.poll && g.pollAt < g.roundUntil ? g.pollAt : g.roundUntil, THREAD_UNINT);
     }
-    if (!full) {
-        forget(g.round.changed);
-        // It was answered, and then something happened to the link before this thread ran.
-        if (g.round.why == WhyGood && (g.suspect || !g.up || g.connection != connection)) g.round.why = g.suspect ? WhyLost : WhyDown;
-    }
+    // It was answered, and then something happened to the link before this thread ran.
+    if (!full && g.round.why == WhyGood && (g.suspect || !g.up || g.connection != connection)) g.round.why = g.suspect ? WhyLost : WhyDown;
     const Ucsi u = g.round;
     if (u.looked) g.look = u;
     if (u.why == WhyGood) g.good++;
@@ -504,6 +501,7 @@ extern "C" void wuji_pmic_state(int up) {
         forget(3);
         if (g.trial) g.wanted = false;   // nobody can say now that the power is as it was: no PAN_EN by itself
         g.listening = g.waiting = g.answered = g.acknowledged = false;
+        retryAcks();   // nothing gets out any more; those that were too late before the channel went still count as that
         g.acks.down += g.ackCount;
         g.ackCount = 0;
         unlink();
@@ -575,7 +573,11 @@ extern "C" bool wuji_pmic_receive(const uint8_t *m, uint32_t length) {
         else if (!g.trial || !(cci & kCciFlags)) changed(3);
     } else if (owner == kOwnerUcsi) {
         uint8_t out[kLargest];
-        if (!g.due || !ucsiFits(g.due, m, length)) odd(g.ucsi, m, length);   // and what is due stays due
+        const bool fits = g.due && ucsiFits(g.round, g.due, m, length);
+        // First what it says of the ports, whatever becomes of the round; one that is not to be trusted may have said anything.
+        if (!fits || (opcode == kRead && get32(m + length - 4))) changed(3);
+        else if (opcode == kRead) changed(cciPorts(get32(m + kHeader + 4)));
+        if (!fits) odd(g.ucsi, m, length);   // and what is due stays due
         else {
             g.ucsi.answers++;
             g.due = 0;
@@ -610,8 +612,8 @@ extern "C" bool wuji_pmic_receive(const uint8_t *m, uint32_t length) {
     } else if (opcode != kDpCommand || type != kRequest || !g.listening) odd(g.dp, m, length);
     else {
         g.dp.answers++;
-        // What it looks like is known from nowhere: a mere header, or one that comes late, is seen, but confirms nothing.
-        if (g.waiting && !g.acknowledged && length > kHeader && mach_absolute_time() < g.enableUntil) {
+        // What it looks like is known from nowhere: one without a whole word after the header, or a late one, is seen, but confirms nothing.
+        if (g.waiting && !g.acknowledged && length >= kHeader + 4 && mach_absolute_time() < g.enableUntil) {
             g.waiting = false; g.answered = true; answer = msSince(g.enableAt);
         } else if (!g.answered) g.unclear++;
     }

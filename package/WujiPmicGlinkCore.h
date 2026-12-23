@@ -44,7 +44,7 @@ inline uint64_t ucsiNotices(uint32_t has) {
                            (has & kHasExternalSupply ? 0 : 1ull << 17) | (has & kHasPdReset ? 0 : 1ull << 23));
 }
 // How a round ended; WujiPmicGlink.cpp has the words for the log.
-enum Why : uint8_t {WhyRunning, WhyGood, WhyTimeout, WhyDown, WhyUnsent, WhyReturned, WhyVersion, WhyError, WhyUnsupported,
+enum Why : uint8_t {WhyRunning, WhyGood, WhyTimeout, WhyDown, WhyUnsent, WhyReturned, WhyError, WhyUnsupported,
                     WhyCancelled, WhyReset, WhyLength, WhyPorts, WhyLeft, WhyFlags, WhyLost, WhyCount};
 // From StepMore on: what the capabilities allow besides. Both ports have been read then, and how it goes changes nothing for them.
 enum Step : uint8_t {StepNone, StepLook, StepFirst, StepEnable, StepEnableAck, StepCap, StepCapAck, StepStatus, StepStatusAck,
@@ -152,14 +152,15 @@ inline uint32_t ucsiAdvance(Ucsi &u, uint8_t *out) {
     default: return ucsiPdos(u, u.port, out);   // StepPdosAck
     }
 }
-// Whether this can be the answer to the request that is out: nothing else in it says what it answers. A read's length goes with the version
-// inside; of a version that is not known, either will do.
-inline bool ucsiFits(uint32_t due, const uint8_t *m, uint32_t length) {
+// Whether this can be the answer to the request that is out: nothing else in it says what it answers. A read's version is one that is known,
+// with its length, and the round's from the first good look on; before that, the last one is kept for the log.
+inline bool ucsiFits(Ucsi &u, uint32_t due, const uint8_t *m, uint32_t length) {
     if (get32(m + 4) != kRequest || get32(m + 8) != due) return false;
     if (due == kWrite) return length == 16;
     if (length != 64 && length != 544) return false;
-    const uint32_t bytes = ucsiBytes((uint16_t)get32(m + kHeader));
-    return !bytes || bytes == length - 16;
+    const uint16_t version = (uint16_t)get32(m + kHeader);
+    if (!u.bytes) u.version = version;
+    return version == u.version && ucsiBytes(version) == length - 16;
 }
 // The answer to the request that is out (ucsiFits). Returns the bytes to send.
 inline uint32_t ucsiAnswer(Ucsi &u, const uint8_t *m, uint32_t length, uint8_t *out) {
@@ -169,16 +170,11 @@ inline uint32_t ucsiAnswer(Ucsi &u, const uint8_t *m, uint32_t length, uint8_t *
         return header(out, kOwnerUcsi, kRead);
     }
     u.returned = get32(m + length - 4);
-    const uint16_t version = (uint16_t)get32(m + kHeader);
-    const bool same = !u.bytes || version == u.version;
-    u.version = version;
     u.cci = get32(m + kHeader + 4);
     memcpy(u.message, m + kHeader + 16, sizeof u.message);
     u.looked = true;
-    if (u.returned) {ucsiEnd(u, WhyReturned); return 0;}
-    if (!same || !ucsiBytes(version)) {ucsiEnd(u, WhyVersion); return 0;}
+    if (u.returned) {ucsiEnd(u, u.cci & kCciReset ? WhyReset : WhyReturned); return 0;}
     u.bytes = length - 16;
-    u.changed |= (uint8_t)cciPorts(u.cci);   // whatever becomes of the command
     if (!u.full) {ucsiEnd(u, WhyGood); return 0;}
     return ucsiAdvance(u, out);
 }
