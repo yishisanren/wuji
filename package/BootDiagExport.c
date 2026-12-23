@@ -136,7 +136,7 @@ static int unixnu_awdl_diag SYSCTL_HANDLER_ARGS {
 #pragma unused(oidp, arg1, arg2)
   unsigned awdl = 0;
   if (!&sheng_wifi_awdl_diag_text || !PE_parse_boot_argn("awdl", &awdl, sizeof awdl) || awdl != 1) return ENOTSUP;
-  const size_t capacity = 24 * 1024;
+  const size_t capacity = 32 * 1024;     // 128 stays and what came during each
   char *text = IOMallocData(capacity);
   if (!text) return ENOMEM;
   const size_t length = sheng_wifi_awdl_diag_text(text, capacity);

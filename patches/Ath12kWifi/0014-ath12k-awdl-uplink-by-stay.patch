@@ -1,0 +1,49 @@
+ath12k: tell the AWDL diagnostics what became of a unicast frame
+
+By when it was handed to the hardware, not by when the answer came: outside a stay, in one on another channel, in one on en0's. Without
+boot-arg awdl=1 nobody counts, and the mark in the descriptor is 0.
+
+diff --git a/dp.h b/dp.h
+--- a/dp.h
++++ b/dp.h
+@@ -347,6 +347,7 @@ struct ath12k_tx_desc_info {
+ 	u32 desc_id; /* Cookie */
+ 	u8 mac_id;
+ 	u8 pool_id;
++	u8 awdl_when; /* nw_awdl_diag_tx_when(), 0 without boot-arg awdl=1 */
+ };
+ 
+ struct ath12k_tx_desc_params {
+diff --git a/wifi7/dp_tx.c b/wifi7/dp_tx.c
+--- a/wifi7/dp_tx.c
++++ b/wifi7/dp_tx.c
+@@ -323,6 +323,11 @@ skip_htt_meta:
+ 
+ 	tx_desc->skb = skb;
+ 	tx_desc->mac_id = dp_link_vif->pdev_idx;
++	{
++		extern unsigned int nw_awdl_diag_tx_when(void);
++
++		tx_desc->awdl_when = is_mcast ? 0 : nw_awdl_diag_tx_when();
++	}
+ 	ti.desc_id = tx_desc->desc_id;
+ 	ti.data_len = skb->len;
+ 	skb_cb->paddr = ti.paddr;
+@@ -961,6 +966,17 @@ void ath12k_wifi7_dp_tx_completion_handler(struct ath12k_dp *dp, int ring_id)
+ 					   HAL_WBM_COMPL_TX_INFO0_TQM_RELEASE_REASON);
+ 		dp->device_stats.tqm_rel_reason[rel_status]++;
+ 
++		if (tx_desc->awdl_when) {
++			extern void nw_awdl_diag_tx_done(unsigned int when, int acked);
++
++			nw_awdl_diag_tx_done(tx_desc->awdl_when,
++					     ts.buf_rel_source == HAL_WBM_REL_SRC_MODULE_FW ?
++					     le32_get_bits(tx_status->info0,
++							   HTT_TX_WBM_COMP_INFO0_STATUS) ==
++					     HAL_WBM_REL_HTT_TX_COMP_STATUS_OK :
++					     rel_status == HAL_WBM_TQM_REL_REASON_FRAME_ACKED);
++		}
++
+ 		/* Release descriptor as soon as extracting necessary info
+ 		 * to reduce contention
+ 		 */

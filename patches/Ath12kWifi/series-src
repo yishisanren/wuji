@@ -2,3 +2,4 @@
 # patches/Ath12kWifi/apply.py to a copy, out/wuji-src (-p1, fuzz 0); the component's checkout is not written.
 src-0001-awdl-diagnostics.patch
 src-0002-awdl-stop-with-interface.patch
+src-0003-awdl-try.patch

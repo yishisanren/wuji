@@ -115,10 +115,10 @@ BROKEN = [
     (BRIDGE, '    if (!mode) awdl_owe_filter();\n', '', 'restore'),
     (BRIDGE, '    if (g_awdl_rt) g_awdl_rt->rx_filter_mode = 0;\n', '', 'restore'),
     # no frame is taken while no stay goes out, and none stays for ever
-    (BRIDGE, '  if (awdl_holds() && awdl_wanted_locked()) {  ', '  if (0) {  ', 'held'),
-    (BRIDGE, '  if (awdl_holds() && awdl_wanted_locked()) {\n', '  if (0) {\n', 'held'),
-    (BRIDGE, '  if (awdl_holds() && awdl_wanted_locked()) {  ', '  if (awdl_holds()) {  ', 'held'),
-    (BRIDGE, '  if (awdl_holds() && awdl_wanted_locked()) {\n', '  if (awdl_holds()) {\n', 'held'),
+    (BRIDGE, '  if (awdl_rests() && awdl_wanted_locked()) {  ', '  if (0) {  ', 'held'),
+    (BRIDGE, '  if (awdl_rests() && awdl_wanted_locked()) {\n', '  if (0) {\n', 'held'),
+    (BRIDGE, '  if (awdl_rests() && awdl_wanted_locked()) {  ', '  if (awdl_rests()) {  ', 'held'),
+    (BRIDGE, '  if (awdl_rests() && awdl_wanted_locked()) {\n', '  if (awdl_rests()) {\n', 'held'),
     # and whoever asked for it hears so
     (ASKED, '    case -11: return EAGAIN; ', '    case -11: return 0; ', 'asked'),
     (ASKED, '    case -100: return ENETDOWN; ', '    case -100: return 0; ', 'asked'),
@@ -144,12 +144,12 @@ BROKEN = [
     (BRIDGE, '    g_awdl_radio.cut_off = false;\n', '', 'power'),
     (BRIDGE, '    g_awdl_radio.cut_off = false; g_awdl_radio.cut++;\n', '    g_awdl_radio.cut++;\n', 'power'),
     # en0 hears nothing: whose silence it is, what is done about it, and how often
-    (BRIDGE, '    nw_awdl_bridge_preempt_roc(NW_ROC_END_CANCELLED);\n    awdl_owe_filter();\n', '    awdl_owe_filter();\n', 'heals'),
-    (BRIDGE, '    awdl_owe_filter();\n    awdl_restore_filter();\n', '', 'rescue'),
+    (BRIDGE, '  nw_awdl_bridge_preempt_roc(NW_ROC_END_CANCELLED);\n  awdl_owe_filter();\n', '  awdl_owe_filter();\n', 'heals'),
+    (BRIDGE, '  awdl_owe_filter();\n  awdl_restore_filter();\n', '', 'rescue'),
     (BRIDGE, '    if (!d->stall_shots) awdl_diag_shoot(d, now, nw_wifi_tx_enqueued(), true); ', '    ', 'heals'),
     (BRIDGE, 'g_awdl_rescue.quiet_ms >= NW_AWDL_REJOIN_MS && ', '', 'heals'),
-    (BRIDGE, ' && nw_mainline_link_dead(link)) {', ') {', 'rescue'),
-    (BRIDGE, 'if (g_awdl_rescue.held && !g_awdl_rescue.rejoined && ', 'if (g_awdl_rescue.held && ', 'often'),
+    (BRIDGE, '|| !nw_mainline_link_dead(link)) return', ') return', 'rescue'),
+    (BRIDGE, 'if (g_awdl_rescue.rejoined || ', 'if (', 'often'),
     (BRIDGE, '    if (last == 0u || now - last >= NW_AWDL_REJOIN_EVERY_MS) {', '    if (1) {', 'often'),
     (BRIDGE, ' && now - g_awdl_rescue.back_ms >= NW_AWDL_HEARD_MS) {', ') {', 'rescue'),
     (BRIDGE, 'g_awdl_rescue.back_ms == 0u || g_awdl_rescue.quiet_ms >= NW_AWDL_QUIET_MS / 2u', 'g_awdl_rescue.back_ms == 0u', 'heals'),
@@ -160,6 +160,69 @@ BROKEN = [
     (BRIDGE, '  } else if (state > 0) {\n    g_awdl_rescue.quiet_ms', '  } else {\n    g_awdl_rescue.quiet_ms', 'roams'),
     (BRIDGE, '  if (g_awdl_rescue.seen < 20u || g_awdl_rescue.quiet_ms < NW_AWDL_QUIET_MS) return;', '  if (g_awdl_rescue.quiet_ms < NW_AWDL_QUIET_MS) return;', 'roams'),
     (BRIDGE, '  if (state < 0) g_awdl_rescue.back_ms = 0u; ', '  ', 'roams'),
+    # kern.unixnu_awdl_try: each thing on its own, and only for en0's channel
+    (BRIDGE, 'own_seldom = (READ_ONCE(g_awdl_try) & NW_AWDL_TRY_RATE) && ', 'own_seldom = ', 'rate'),
+    (BRIDGE, 'NW_AWDL_TRY_RATE) && coex.connected && target_freq == coex.home_freq_mhz &&', 'NW_AWDL_TRY_RATE) && coex.connected &&', 'rate'),
+    (BRIDGE, 'peer_count == 0u && !escalated && !discovery_boost && !has_pending_tx && !af_waits;', '!escalated && !discovery_boost && !has_pending_tx && !af_waits;', 'rate'),
+    (BRIDGE, '!escalated && !discovery_boost && !has_pending_tx && !af_waits;', '!escalated && !has_pending_tx && !af_waits;', 'rate'),
+    (BRIDGE, '!escalated && !discovery_boost && !has_pending_tx && !af_waits;', '!escalated && !discovery_boost && !af_waits;', 'rate'),
+    (BRIDGE, '!escalated && !discovery_boost && !has_pending_tx && !af_waits;', '!escalated && !discovery_boost && !has_pending_tx;', 'rate'),
+    (BRIDGE, '          if (own_seldom && req_dwell > NW_AWDL_MIN_ROC_DWELL) req_dwell = NW_AWDL_MIN_ROC_DWELL;\n', '', 'rate'),
+    (BRIDGE, '            if (target_freq == coex.home_freq_mhz) rt->last_own_roc_ms', '            rt->last_own_roc_ms', 'rate'),
+    (BRIDGE, 'rt->roc_try = desc->freq_mhz == rt->last_home_freq_mhz ? ', 'rt->roc_try = true ? ', 'filters'),
+    (BRIDGE, 'if (rt && (rt->roc_try & NW_AWDL_TRY_NO_PROMISC))', 'if (rt && 0)', 'filters'),
+    (BRIDGE, '      if (!(rt->roc_try & NW_AWDL_TRY_NO_FILTER)) rt->rx_filter_mode = -1;', '      rt->rx_filter_mode = -1;', 'filters'),
+    (BRIDGE, '|| (rt->roc_try & NW_AWDL_TRY_NO_FILTER)) return', '|| (g_awdl_try & NW_AWDL_TRY_NO_FILTER)) return', 'filters'),
+    (BRIDGE, '|| (rt->roc_try & NW_AWDL_TRY_NO_FILTER)) return', ') return', 'filters'),
+    (BRIDGE, 'if (value < 0 || value > NW_AWDL_TRY_MAX) return -EINVAL;', '', 'rate'),
+    # en0 is not answered
+    (BRIDGE, '  if (!(READ_ONCE(g_awdl_try) & NW_AWDL_TRY_RESCUE)) {\n', '  if (0) {\n', 'deaf-not'),
+    (BRIDGE, 'if (!(READ_ONCE(g_awdl_try) & NW_AWDL_TRY_RESCUE) || n < 42u', 'if (n < 42u', 'deaf'),
+    (BRIDGE, 'if (asks && i < 8u) {', 'if (i < 8u) {', 'deaf-not'),
+    (BRIDGE, 'if (asks && i < 8u) {', 'if (asks) {', 'deaf-not'),
+    (BRIDGE, 'at = f + (sent ? 30 : 26);', 'at = f + 26;', 'deaf'),
+    (BRIDGE, 'at = f + (sent ? 38 : 28);', 'at = f + 28;', 'deaf'),
+    (BRIDGE, 'at = f + (sent ? 38 : 22);', 'at = f + 22;', 'deaf'),
+    (BRIDGE, 'f[14] == 0x45u && f[34] == 8u', '0', 'deaf'),
+    (BRIDGE, 'f[54] == 128u || f[54] == 135u', '0', 'deaf'),
+    (BRIDGE, '>= NW_AWDL_IDLE_MS) g_awdl_deaf.asked = g_awdl_deaf.ms = 0u;', '>= 86400000u) g_awdl_deaf.asked = g_awdl_deaf.ms = 0u;', 'deaf-not'),
+    (BRIDGE, 'g_awdl_deaf.asked && now - g_awdl_deaf.asked_ms <= NW_AWDL_ASK_MS)', 'g_awdl_deaf.asked)', 'deaf-not'),
+    (BRIDGE, 'else if (state > 0 && g_awdl_deaf.asked &&', 'else if (g_awdl_deaf.asked &&', 'deaf-not'),
+    (BRIDGE, ' || g_awdl_deaf.asked < NW_AWDL_ASKED ||', ' ||', 'deaf-not'),
+    (BRIDGE, ' || g_awdl_radio.roc_ms == 0u ||\n        now - g_awdl_radio.roc_ms > NW_AWDL_RECENT_MS)', ')', 'deaf-not'),
+    (BRIDGE, '  if (g_awdl_deaf.ms >= 1000u) g_awdl_deaf.back_ms = 0u;\n', '', 'deaf'),
+    (BRIDGE, 'g_awdl_deaf.answer_ms - g_awdl_deaf.back_ms >= NW_AWDL_HEARD_MS', '1', 'deaf'),
+    (BRIDGE, '  if (g_awdl_deaf.stage) target_freq = 0u;', '  ', 'deaf'),
+    (BRIDGE, 'return awdl_holds() || g_awdl_deaf.stage != AWDL_DEAF_NO;', 'return awdl_holds();', 'deaf'),
+    (BRIDGE, '!g_awdl_radio.roc_id && !g_awdl_radio.roc_lost && !awdl_holds();', '!awdl_holds();', 'deaf-away'),
+    (BRIDGE, '!g_awdl_radio.roc_id && !g_awdl_radio.roc_lost && !awdl_holds();', 'true;', 'deaf-away'),
+    (BRIDGE, 'if (home && awdl_deaf_six(now)) {', 'if (0) {', 'deaf'),
+    (BRIDGE, 'if (!roc || roc->state == NW_ROC_IDLE) { awdl', 'if (!roc) { awdl', 'deaf'),
+    (BRIDGE, 'if (g_awdl_rescue.rejoined || ', 'if (', 'deaf-joins'),
+    (BRIDGE, '  awdl_owe_filter();\n  awdl_restore_filter();\n', '', 'deaf'),
+    (BRIDGE, 'g_awdl_deaf.ms >= NW_AWDL_REJOIN_MS && ', '', 'deaf'),
+    (BRIDGE, 'if (g_awdl_rescue.held && !g_awdl_deaf.stage && ', 'if (g_awdl_rescue.held && ', 'deaf'),
+    (BRIDGE, '    if (g_awdl_deaf.stage) awdl_deaf_stage(g_awdl_rescue.held ? AWDL_DEAF_HELD : AWDL_DEAF_NO, now);\n', '', 'deaf-away'),
+    (BRIDGE, 'awdl_deaf_stage(g_awdl_rescue.held ? AWDL_DEAF_HELD : AWDL_DEAF_NO, now);', 'awdl_deaf_stage(AWDL_DEAF_NO, now);', 'deaf-joins'),
+    (BRIDGE, '    memset(g_awdl_deaf.who, 0, sizeof(g_awdl_deaf.who)); g_awdl_deaf.asked', '    g_awdl_deaf.asked', 'deaf-joins'),
+    (BRIDGE, ' g_awdl_deaf.asked = g_awdl_deaf.ms = 0u; g_awdl_deaf.back_ms = 0u;\n    return;', '\n    return;', 'deaf-not'),
+    # where the frames for en0 went
+    (DIAG, 'const unsigned first = f[at + 4u] & 0xfeu;', 'const unsigned first = 0u;', 'ways'),
+    (DIAG, 'byte - first < len - 3u &&', '1 &&', 'ways'),
+    (DIAG, '    if (at + 2u + len > n) return AWDL_TIM_CUT;\n', '', 'ways'),
+    (DIAG, 'if (len < 4u || !aid) return AWDL_TIM_CUT;', '', 'ways'),
+    (DIAG, "idx == 15u || idx == 33u || idx == 34u || (idx == 35u && !reinject)", "idx == 33u || idx == 34u || idx == 35u", 'ways'),
+    (DIAG, "idx == 34u || (idx == 35u && !reinject)", "idx == 34u", 'ways'),
+    (DIAG, ' awdl_diag_mark(d, r, 0u); }', ' }', 'ways'),
+    (DIAG, '  awdl_diag_mark(d, r, 1u);\n', '', 'ways'),
+    (DIAG, ' awdl_diag_mark(d, r, 2u); }', ' }', 'ways'),
+    (DIAG, '    to[i]->miss[r->home] += r->data == AWDL_DIAG_NEVER;\n', '', 'ways'),
+    (DIAG, 'to[i]->rx[r->home][k] += r->rx[0][k];', 'to[i]->rx[0][k] += r->rx[0][k];', 'ways'),
+    (DIAG, '.home ? 3u : 2u;', '.home ? 2u : 3u;', 'ways'),
+    (DIAG, '!d->open || !d->ready_ms || d->end_ms ? 1u', '!d->open ? 1u', 'ways'),
+    (DIAG, '  if (!d || when - 1u > 2u) return;', '  if (!d) return;', 'ways'),
+    (DIAG, 'd->seen.wait <= 0 || d->seen.n[AWDL_RX_TAKEN] != taken)', 'd->seen.wait <= 0)', 'ways'),
+    (DIAG, '        if (tim != AWDL_TIM_SET) d->tim_since = 0u;\n        else if', '        if', 'ways'),
     (DIAG, 'quiet = now - (d->data_ms > busy ? d->data_ms : busy);', 'quiet = now - d->data_ms; (void)busy;', 'roams'),
     (DIAG, 'g_awdl_rescue.seen < 20u ? ", no rescue" : ""', '""', 'not-ours'),
     (DIAG, 'if (d->connected && memcmp(frame + 16u, d->bssid, sizeof(d->bssid)) == 0) {', 'if (d->connected) {', 'not-ours'),
@@ -254,6 +317,11 @@ WMI = ('static void ath12k_wmi_event_scan_started(', 'static void ath12k_wmi_eve
 RINGS = tuple(f'static int ath12k_dp_rxdma_rings_{c}(struct ath12k_base *ab, int *any)\n{{' for c in ('wcn7850', 'qcc2072'))
 FILTER = ('int ath12k_dp_rxdma_ring_sel_config_wcn7850(', 'int ath12k_dp_rxdma_ring_sel_config_wcn7850_awdl(', 'int ath12k_dp_rxdma_ring_sel_config_qcc2072(')
 SCAN, RX_FILTER, DP_RX = 'awdl_scan_events_host', 'awdl_rx_filter_host', 'wifi7/dp_rx.c'
+RING, DP_MON, MON = 'awdl_mon_ring_host', 'wifi7/dp_mon.c', 'dp_mon.c'
+RING_WALK = ('static void\nath12k_wifi7_dp_mon_get_buf_len(', 'static void\nath12k_wifi7_dp_mon_next_link_desc_get(', 'static u32\nath12k_wifi7_dp_rx_mon_mpdu_pop(',
+             'static u32\nath12k_wifi7_dp_rx_mon_dest_process(')
+SOURCES = ('wmi.c', 'mac.c', DP_RX, DP_MON, MON)
+TEST_OF = {DP_RX: RX_FILTER, DP_MON: RING}
 # the same for the driver: file, text, what it becomes
 DRIVER_BROKEN = [
     ('wmi.c', 'if (!ar || ar->scan.is_roc) {', 'if (ar && ar->scan.is_roc) {'),
@@ -278,6 +346,15 @@ DRIVER_BROKEN = [
     (DP_RX, '\t\t\tif (err)\n\t\t\t\tret = err;\n', '\t\t\t(void)err;\n'),
     (DP_RX, 'ath12k_dp_rxdma_rings_qcc2072(ab, &ret);', 'ret = ath12k_dp_rxdma_rings_qcc2072(ab, NULL);'),
     (DP_RX, 'ath12k_dp_rxdma_rings_wcn7850(ab, &ret);', 'ret = ath12k_dp_rxdma_rings_wcn7850(ab, NULL);'),
+    (DP_MON, 'nw_awdl_mon_dbg(2, 1); }\n\t\t\tdrop_mpdu = true;\n\t\t\tbreak;', 'nw_awdl_mon_dbg(2, 1); }\n\t\t\tspin_unlock_bh(&pmon->mon_lock);\n\t\t\treturn rx_bufs_used;'),
+    (DP_MON, 'nw_awdl_mon_dbg(3, 1); }\n\t\t\tdrop_mpdu = true;\n\t\t\tbreak;', 'nw_awdl_mon_dbg(3, 1); }\n\t\t\tspin_unlock_bh(&pmon->mon_lock);\n\t\t\treturn rx_bufs_used;'),
+    (DP_MON, 'nw_awdl_mon_dbg(4, 1); }\n\t\t\tdrop_mpdu = true;\n\t\t\tbreak;', 'nw_awdl_mon_dbg(4, 1); }\n\t\t\tspin_unlock_bh(&pmon->mon_lock);\n\t\t\treturn rx_bufs_used;'),
+    (DP_MON, '\t\tif (paddr >= dp->link_desc_banks[desc_bank].paddr &&\n\t\t    paddr - dp->link_desc_banks[desc_bank].paddr <\n\t\t    dp->link_desc_banks[desc_bank].size) {\n', '\t\tif (1) {\n'),
+    (DP_MON, 'i + 1, num_msdus);\n\t\t\t\tdrop_mpdu = true;\n\t\t\t\tcontinue;\n', 'i + 1, num_msdus);\n\t\t\t\tgoto next_msdu;\n'),
+    (DP_MON, ' && ++links < MON_MPDU_MAX_LINKS);', ' && ++links < 1000 * MON_MPDU_MAX_LINKS);'),
+    (DP_MON, '\twhile (drop_mpdu && *head_msdu) {', '\twhile (0) {'),
+    (DP_MON, '\t*tail_msdu = last;', '\t*tail_msdu = msdu;'),
+    (DP_MON, ' &&\n\t\t    ppdu_id != pmon->mon_ppdu_info.ppdu_id) {', ') {'),
     (DP_RX, '\treturn ath12k_dp_rxdma_rings_qcc2072(ab, NULL);\n', '\tint any = 0;\n\n\tath12k_dp_rxdma_rings_qcc2072(ab, &any);\n\treturn any;\n'),
     (DP_RX, '\treturn ath12k_dp_rxdma_rings_wcn7850(ab, NULL);\n', '\tint any = 0;\n\n\tath12k_dp_rxdma_rings_wcn7850(ab, &any);\n\treturn any;\n'),
 ]
@@ -285,13 +362,13 @@ DRIVER_BROKEN = [
 
 def without_awdl(where):
     """The driver's files without the patches for AWDL: 0010 and what comes after it taken back."""
-    series = [n for n in (ROOT / 'patches/Ath12kWifi/series').read_text().split('\n') if n.startswith('00') and 'awdl' in n and n >= '0010']
-    for f in ('wmi.c', 'mac.c', DP_RX):
+    series = [n for n in (ROOT / 'patches/Ath12kWifi/series').read_text().split('\n') if n.startswith('00') and n >= '0010']
+    for f in SOURCES:
         write(where / f, (ATH12K / f).read_text())
     for name in reversed(series):
-        must(['git', 'apply', '-R', '-p1', *(f'--include={f}' for f in ('wmi.c', 'mac.c', DP_RX)), ROOT / 'patches/Ath12kWifi' / name], cwd=where,
+        must(['git', 'apply', '-R', '-p1', *(f'--include={f}' for f in SOURCES), ROOT / 'patches/Ath12kWifi' / name], cwd=where,
              env=dict(os.environ, GIT_CEILING_DIRECTORIES=str(where.parent)))
-    return {f: (where / f).read_text() for f in ('wmi.c', 'mac.c', DP_RX)}
+    return {f: (where / f).read_text() for f in SOURCES}
 
 
 def driver(test, src, where, plain=False):
@@ -299,6 +376,9 @@ def driver(test, src, where, plain=False):
     if test == SCAN:
         write(where / 'mac_scan.inc', '\n'.join(function(src['mac.c'], p) for p in MAC))
         write(where / 'wmi_scan.inc', '\n'.join(function(src['wmi.c'], p) for p in WMI))
+    elif test == RING:
+        sizes = ''.join(re.findall(r'^#define MON_\w+ +\d+\n', src[DP_MON], re.M)) + '#define DP_NOT_PPDU_ID_WRAP_AROUND 20000\n#define MON_DEST_RING_STUCK_MAX_CNT 16\n'
+        write(where / 'mon_ring.inc', sizes + function(src[MON], 'u32 ath12k_dp_mon_comp_ppduid(') + ''.join(function(src[DP_MON], p) for p in RING_WALK))
     else:
         text = '\n'.join(function(src[DP_RX], p) for p in (*RINGS, *FILTER) if p in FILTER or p in src[DP_RX])
         write(where / 'rx_filter.inc', text)
@@ -322,10 +402,10 @@ def main():
     texts = {DIAG: (patched / DIAG).read_text(), BRIDGE: (patched / BRIDGE).read_text(), **{f: (ROOT / f).read_text() for f in (BOARD, CORE, ASKED)}}
     for src in (plain, patched):
         coex_window(src, OUT / 'coex' / src.name)
-    flags = ['-DWUJI_DIAG', '-DWUJI_STOP']
+    flags = ['-DWUJI_DIAG', '-DWUJI_STOP', '-DWUJI_TRY']
     must(bridge(OUT / 'bridge', patched, flags)); must(bridge(OUT / 'bridge-plain', plain)); must(requests(OUT / 'requests')); must(asked(OUT / 'asked', patched, flags))
     cases = [(OUT / 'bridge', c) for c in ('off', 'gates', 'rocs', 'runtimes', 'stall', 'text', 'stop', 'down-first', 'quick', 'late', 'whose', 'lost', 'noid', 'power', 'filter', 'midway', 'gate', 'orders',
-                                       'match', 'gone', 'owed', 'restore', 'held', 'marked', 'rescue', 'heals', 'user', 'roams', 'often', 'not-ours')] + [(OUT / 'asked', 'asked')] + [(OUT / 'requests', c) for c in ('notes', 'demand')]
+                                       'match', 'gone', 'owed', 'restore', 'held', 'marked', 'rescue', 'heals', 'user', 'roams', 'often', 'not-ours', 'ways', 'rate', 'filters', 'deaf', 'deaf-joins', 'deaf-not', 'deaf-away')] + [(OUT / 'asked', 'asked')] + [(OUT / 'requests', c) for c in ('notes', 'demand')]
     exe_of = {case: exe for exe, case in cases}
     with ThreadPoolExecutor(max_workers=min(8, os.cpu_count() or 2)) as pool:
         for exe, case, result in pool.map(lambda c: (*c, run([*c])), cases):
@@ -345,10 +425,10 @@ def main():
         print(f'PASS: the bridge is told the same about en0 ({len((OUT / "bridge.trace.coex").read_text().splitlines())} questions)')
         print(f'PASS: the hardware is told the same with and without the diagnostics ({len((OUT / "bridge.trace").read_text().splitlines())} calls)')
 
-        src = {f: (ATH12K / f).read_text() if (ATH12K / f).is_file() else '' for f in ('wmi.c', 'mac.c', DP_RX)}
+        src = {f: (ATH12K / f).read_text() if (ATH12K / f).is_file() else '' for f in SOURCES}
         if 'nw_awdl_roc_event' in src['wmi.c']:
             before = without_awdl(OUT / 'driver-before/src')
-            for test in (SCAN, RX_FILTER):
+            for test in (SCAN, RX_FILTER, RING):
                 was, now = driver(test, before, OUT / 'driver-before', plain=True), driver(test, src, OUT / 'driver', plain=True)
                 if was != now:
                     raise SystemExit(f'FAIL: without awdl=1 the driver does something else than before the patches ({test}.plain in {OUT}/driver, driver-before)')
@@ -362,7 +442,7 @@ def main():
                 i, (f, old, new) = numbered
                 if src[f].count(old) != 1:
                     return f'{f}: {src[f].count(old)} times, not once: {old!r}'
-                test, changed = RX_FILTER if f == DP_RX else SCAN, {**src, f: src[f].replace(old, new)}
+                test, changed = TEST_OF.get(f, SCAN), {**src, f: src[f].replace(old, new)}
                 if driver(test, changed, OUT / f'driver{i}').returncode or driver(test, changed, OUT / f'driver{i}', plain=True) != driver(test, src, OUT / f'driver{i}', plain=True):
                     return None
                 return f'{f}: still passes with {new!r} for {old!r}'

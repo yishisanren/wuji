@@ -15,3 +15,5 @@
 0010-ath12k-awdl-diagnostics.patch
 0011-ath12k-awdl-scan-ids.patch
 0012-ath12k-awdl-rx-filter-errors.patch
+0013-ath12k-mon-ring-to-its-end.patch
+0014-ath12k-awdl-uplink-by-stay.patch

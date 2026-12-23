@@ -84,6 +84,7 @@ struct {
   struct scan { uint32_t freq, id; uint64_t ready_at, end_at; unsigned reason; bool away; } scan[8]; unsigned scans;
   int filter, asked_filter;              /* as set now / as it was when the last request came */
   unsigned requests, cancels, filters, tx, late;
+  struct stay { uint64_t at; uint32_t freq, ms; int flags; unsigned filters; } stay[4096];     /* the last requests, and the filter changes before each */
   uint64_t last_request, last_ready, last_back;
   /* another thread's turn on the way to a request: when the bridge picks the channel; when it has the locks and the wiphy's works run;
    * when ath12k makes its vdev; when it has its scan id but is not sent yet; and when it has just gone out */
@@ -186,10 +187,12 @@ static inline int rdev_remain_on_channel(struct cfg80211_registered_device *r, s
 #else
   hw.id++;
 #endif
+  const int flags = nw_awdl_rxcfg_roc_flags();         /* mac.c: 1, not promiscuous */
+  hw.stay[hw.requests % 4096u] = (struct stay){ g_now, c->center_freq, ms, flags, hw.filters };
   hw.requests++; hw.last_request = g_now; hw.asked_filter = hw.filter;
   hw.state = DRV_RUNNING; hw.is_roc = true; hw.freq = c->center_freq; *cookie = ++hw.cookie;
   hw.scan[hw.scans++] = (struct scan){ .freq = c->center_freq, .id = hw.id, .ready_at = hw.no_ready ? 0 : g_now + hw.ready_ms, .end_at = hw.no_ready ? 0 : g_now + hw.ready_ms + ms };
-  trace("roc %u %u", c->center_freq, ms);
+  trace("roc %u %u flags %d", c->center_freq, ms, flags);
   turn(&hw.sent);
   if (hw.no_start) {                     /* ath12k_start_scan(), then ath12k_scan_stop(): 150 ms each. The firmware gets to it afterwards */
     struct scan *s = &hw.scan[hw.scans - 1u];
@@ -253,6 +256,9 @@ void nw_mainline_p2p_coex_get(struct nw_sta_coex_state *out) {
 }
 void nw_wifi_status_get(struct nw_wifi_status *s) { lx_shared_spin_lock(&boundary_lock); *s = status; lx_shared_spin_unlock(&boundary_lock); }
 uint32_t nw_wifi_tx_enqueued(void) { g_samples++; return g_tx_enqueued; }
+unsigned g_reo, g_aid = 1; int g_waiting;      /* the driver's rings: frames taken from REO, what waits in the monitor's */
+void nw_wifi_rx_split(uint32_t *reo, int *waiting) { *reo = g_reo; *waiting = g_waiting; }
+unsigned nw_wifi_aid(void) { return g_aid; }
 #define BIG "4294967295 "
 void nw_wifi_rx_state(char *b, int n) { g_samples++; snprintf(b, (size_t)n, "reo " BIG BIG BIG BIG "err " BIG "push " BIG BIG BIG BIG "dma3=1; refill free 4095; waiting 0 0 0 0; queued 0, dropped 0"); }
 void nw_wifi_ring_state(char *b, int n) { g_samples++; snprintf(b, (size_t)n, "exc 0 rel 0 st 0 dmaerr 0/-1 txc 0/0/0; free mon 0 mac 0/0 idle 0; relsrc 0 0 0 0"); }
