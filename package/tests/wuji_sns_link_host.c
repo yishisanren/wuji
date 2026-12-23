@@ -17,6 +17,7 @@
 #include <string.h>
 #include <sys/param.h>
 #include <sys/wait.h>
+#include <ucontext.h>
 #include <unistd.h>
 #include "ArmSmmu4KStreams.h"
 
@@ -86,7 +87,9 @@ static void clear_wait(thread_t t, int r) {(void)t; (void)r;}
 static void thread_wakeup(event_t e) {(void)e; gWoken = true;}
 static void tickMs(void);
 static void thread_block(void *c) {(void)c; while (gWait-- && !gWoken) tickMs();}
-static void IOSleep(unsigned ms) {(void)ms; assert(!"wuji_sns_sleep waits in a thread that is not played here: see sleepHook");}
+static ucontext_t gThreadContext, gCaller;                       /* wuji_sns_sleep's caller waits beside the sensor thread */
+static uint64_t gCallerAt;
+static void IOSleep(unsigned ms) {gCallerAt = gNow + ms; swapcontext(&gCaller, &gThreadContext);}
 extern volatile uint32_t wuji_sleep_hold;
 volatile uint32_t wuji_sleep_hold;
 static kern_return_t kmem_alloc_contig(void *map, vm_offset_t *va, vm_size_t bytes, vm_offset_t mask, ppnum_t a, ppnum_t b, int f, int tag)
@@ -157,7 +160,11 @@ static void wuji_audio_file_free(uint8_t *data, size_t size) {(void)size; free(d
 /* The barriers go: "volatile" as a qualifier is never followed by a parenthesis. */
 #define __asm__
 #define volatile(...)
+#include "../WujiSnsCore.h"
+static void popped(WsnRing *r);
+#define wsn_ring_pop popped
 #include "../WujiSns.c"
+#undef wsn_ring_pop
 #include "../WujiSensorsCore.c"
 #undef volatile
 #define le16 q_le16
@@ -172,11 +179,21 @@ static void wuji_audio_file_free(uint8_t *data, size_t size) {(void)size; free(d
 #include "../WujiSnsCore.c"
 #include "../WujiSensors.c"
 
+static bool gWatch;                                              /* whoever asks right now hears that it is not still */
+static void popped(WsnRing *r)
+{
+    extern void sendsCounted(void);
+    wsn_ring_pop(r);
+    sendsCounted();
+    if (gWatch && r == &gL->rx) assert(!settled(gL));
+}
+
 /* ---- the DSP ---- */
 static struct {
     /* the script */
     bool deaf, noListener, longRequest, silent, late, never;     /* late: knows the sensor without a registry; never: not at all */
     uint32_t wantAttach;                                         /* attach's result */
+    uint32_t hold;                                               /* this request, counted from 1, does not come by itself */
     uint32_t handle[2];                                          /* what opening the old listener and listener1 gives, 0x55 when 0 */
     bool zeroHandle, unsentNext;
     int stopSays;                                                /* the answer to a stream's stop: the error, -1 none */
@@ -189,11 +206,13 @@ static struct {
 } gDsp;
 static QcomGlinkChannel gChannels[2];
 static struct {uint8_t data[4096]; uint32_t length, channel; uint64_t at;} gInbox[64];
-static unsigned gInHead, gInTail;
+static unsigned gInHead, gInTail, gAsked;                         /* gAsked: delivered up to here, the DSP's last request has reached us */
 static uint64_t gGoneAt, gFaultAt, gSampleAt, gAudioAt, gEnd;
 static struct {uint64_t at; int command;} gCommands[4];
 static void (*gHook)(void);
-static uint32_t gMinIdle = 1000, gMaxIdle;
+static uint32_t gMinIdle = 1000, gMaxIdle, gRefused;             /* sends refused for good */
+void sendsCounted(void);
+void sendsCounted(void) {assert(gL->send_failed == gRefused);}   /* before an empty ring can be seen */
 static bool gNoSound;                                            /* the audio thread ends before it serves */
 
 static void deliver(uint32_t channel, const void *data, uint32_t length, uint32_t delay)
@@ -250,7 +269,7 @@ static uint32_t put(uint8_t *b, uint32_t at, const void *p, uint32_t n)
 static uint8_t gRequest[65536];
 static void request(void)
 {
-    if (!gDsp.waiting) return;
+    if (!gDsp.waiting || (gDsp.hold && gDsp.requests + 1 == gDsp.hold)) return;
     uint8_t *b = gRequest;
     uint32_t handle = 1, sc, at = 0;
     const char dir[] = "/mnt/vendor/persist/sensors/registry/registry", file[] = "/mnt/vendor/persist/sensors/registry/registry/sns_x";
@@ -286,6 +305,7 @@ static void request(void)
     gDsp.requests++;
     gDsp.waiting = false;
     answer(gDsp.nextContext, 0, 1);
+    gAsked = gInTail;
 }
 static void checkReply(uint32_t context, uint32_t result, const uint8_t *r, uint32_t n)
 {
@@ -415,7 +435,7 @@ int qcom_glink_send(QcomGlink *g, QcomGlinkChannel *c, const void *data, uint32_
     (void)g;
     if (++n % 3 == 0) return QcomGlinkAgain;                     /* no intent just now */
     const bool router = c == &gChannels[0];
-    if (!router && gDsp.unsentNext && rd32((const uint8_t *)data + 16) == 3 && rd32((const uint8_t *)data + 20) >> 24 == 4) return QcomGlinkNotOpen;
+    if (!router && gDsp.unsentNext && rd32((const uint8_t *)data + 16) == 3 && rd32((const uint8_t *)data + 20) >> 24 == 4) {gRefused++; return QcomGlinkNotOpen;}
     uint8_t exact[512];
     memcpy(exact, data, length);
     if (router) routerMessage(exact, length); else rpcMessage(exact, length);
@@ -431,6 +451,7 @@ static void tickMs(void)
 {
     if (++gNow >= gEnd) longjmp(gDone, 1);
     if (gHook) gHook();
+    if (gCallerAt && gNow >= gCallerAt) {gCallerAt = 0; swapcontext(&gThreadContext, &gCaller);}
     for (unsigned i = 0; i < 4; ++i) if (gCommands[i].at == gNow) assert(!wuji_sns_command(gCommands[i].command));
     if (gFaultAt == gNow) {REG(0x80000 + 78 * 0x1000 + 0x58) = 2; REG(0x80000 + 78 * 0x1000 + 0x60) = 0xdead000;}
     if (gSampleAt && gNow >= gSampleAt) {
@@ -683,7 +704,7 @@ static void sleepHook(void)
         __atomic_store_n(&gL->asleep, (uint32_t)Stop, __ATOMIC_RELEASE);
         wakeThread();
     }
-    if (gNow == 45000 + 7999) gL->still_at = (uint32_t)wuji_sensors_accel[3];
+    if (gNow == 45000 + 7999) {gL->still_at = (uint32_t)wuji_sensors_accel[3]; gL->still_work = gL->work;}
     if (gNow == 45000 + 8000) {gStill = wuji_sns_still(); assert(gDsp.stops == 1);}
     if (gNow == 45000 + 9000) {assert(gStill == wuji_sns_still() && gDsp.stops == 1 && gDsp.streams == 1); wuji_sns_wake(); assert(!wuji_sns_woke());}
     if (gNow == 45000 + 11000) assert(wuji_sns_woke() == 1);    /* by the wake itself, not by the 5 s without samples */
@@ -699,6 +720,40 @@ static void sleepRefused(void)
     assert(!gStill && step() == 12 && wuji_sensors_degrees() == 270 && wuji_sns_woke() == 1);
 }
 static void sleepUnanswered(void) {gDsp.stopSays = -1; pack(); gHook = sleepHook; play(20000); assert(!gStill && wuji_sns_woke() == 1);}
+/* The whole of wuji_sns_sleep. The router chatters on after the stop; then the DSP asks for a file, 30 KB of it to be fetched in pieces. */
+static int gSlept = -1;
+static uint64_t gSleptAt;
+static void sleeper(void) {gSlept = wuji_sns_sleep(5000); gSleptAt = gNow; swapcontext(&gCaller, &gThreadContext);}
+static void crossHook(void)
+{
+    static char stack[1 << 18];
+    const uint64_t t = gNow - 45000;
+    const uint32_t junk[8] = {1, 99, 5, 77};
+    if (t == 8000) {
+        gWatch = true;
+        getcontext(&gCaller); gCaller.uc_stack.ss_sp = stack; gCaller.uc_stack.ss_size = sizeof stack;
+        makecontext(&gCaller, sleeper, 0); gCallerAt = gNow;
+    }
+    if (t >= 8000 && t <= 9000 && t % 200 == 0) deliver(0, junk, sizeof junk, 0);
+    if (t < 10000) return;
+    if (t == 10000) assert(gSlept == 0 && gSleptAt >= 45000 + 9300 && gSleptAt < 45000 + 9400 && wuji_sns_still());
+    if (t == 10001) {gDsp.hold = 0; gDsp.longRequest = true; request(); assert(!gDsp.waiting);}
+    if (t > 10001 && gInHead >= gAsked && !gDsp.waiting) assert(!settled(gL) && !wuji_sns_still());
+    if (t == 11000) {
+        assert(gDsp.waiting && settled(gL) && !wuji_sns_still());            /* all is done, but it has come since */
+        gL->still_work = gL->work; assert(wuji_sns_still());
+        gL->send_failed++; assert(!settled(gL)); gL->send_failed--;
+        gL->rpc_lost = LostUnsent; assert(!settled(gL)); gL->rpc_lost = 0;
+        gL->next_done = 1; assert(!settled(gL)); gL->next_done = 0;
+        gL->rx.tail += 8; assert(!settled(gL)); gL->rx.tail -= 8;
+        assert(settled(gL)); gWatch = false; wuji_sns_wake();
+    }
+}
+static void sleepCrossed(void)
+{
+    gDsp.hold = 3; gDsp.late = true; pack(); gHook = crossHook; play(20000);
+    assert(gSlept == 0 && gDsp.requests == 5 && gDsp.bytes < 100 && step() == 12 && gDsp.streams == 2 && wuji_sns_woke() == 1 && !gL->depth);
+}
 static void neverFound(void)
 {
     pack(); gDsp.never = true;
@@ -741,6 +796,7 @@ int main(void)
         {"the sound does not start: the thread ends", soundFails},
         {"the machine sleeps: the stream off with the DSP's yes, and on again", sleeps},
         {"the DSP refuses to stop the stream: not still", sleepRefused}, {"no answer to the stop: not still", sleepUnanswered},
+        {"messages while it is being asked, and after: not still", sleepCrossed},
     };
     int bad = 0;
     for (unsigned i = 0; i < sizeof all / sizeof all[0]; ++i) {

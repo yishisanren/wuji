@@ -120,10 +120,11 @@ struct sns {
     WsnFs fs;
     uint32_t logged[WSN_NOTES];
     uint64_t file_at, listen_at, lookup_at, fault_at;
-    uint32_t lookups, recoveries;
+    uint32_t lookups, recoveries, depth;
+    volatile uint32_t work;                                      /* odd: a message is in hand (taken); it only goes up */
     volatile uint32_t asleep;                                    /* enum Sleep */
     volatile uint32_t turns;                                     /* the audio thread's: each took what the link had before it */
-    uint32_t turn, told, woke_from, failed_before, still_at;     /* send_failed as the stop began; the samples when it had all */
+    uint32_t turn, told, woke_from, failed_before, still_at, still_work;   /* send_failed as the stop began; samples and work when it had all */
     WsnFresh fresh;
     /* SMMU */
     vm_offset_t dma, tables, smmu;
@@ -239,10 +240,10 @@ void wuji_sns_service(QcomGlink *glink, int gone)
             const uint32_t us = usSince(t0);
             if (us > l->send_us) l->send_us = us;
             if (rc == QcomGlinkAgain) break;
-            wsn_ring_pop(&l->tx[i]);
-            if (rc == QcomGlinkOk) {l->sent++; continue;}
+            if (rc == QcomGlinkOk) {l->sent++; wsn_ring_pop(&l->tx[i]); continue;}
             if (i == Rpc) (void)__atomic_fetch_or(&l->rpc_lost, LostUnsent, __ATOMIC_ACQ_REL);
             if (++l->send_failed <= 4) WUJI_LOG("sns: %s: %d bytes not sent (%d)\n", c->name, length, rc);
+            wsn_ring_pop(&l->tx[i]);                             /* last: an empty ring means that the failure is counted (settled) */
         }
     }
     __atomic_store_n(&l->turns, l->turns + 1, __ATOMIC_RELEASE);
@@ -342,6 +343,10 @@ static void rpcAnswer(const uint8_t *data, uint32_t length)
     if (gL->call_busy && context == (gL->call_context & ~15ull)) {gL->call_busy = 0; gL->call_rv = rv; return;}
     if (++gL->late <= 4) WUJI_LOG("sns: late answer %#llx result %d flags %#x\n", context, rv, flags);
 }
+/* A message is in hand from before it leaves its ring or next_done until all that came of it is queued. One may be served inside another
+ * (serveRequest, rpc, pump): the outermost counts. */
+static void taken(struct sns *l) {if (!l->depth++) __atomic_store_n(&l->work, l->work + 1, __ATOMIC_RELEASE);}
+static void dealt(struct sns *l) {if (!--l->depth) __atomic_store_n(&l->work, l->work + 1, __ATOMIC_RELEASE);}
 /* Handles every message that has come; waits up to ms for one when there is none. */
 static void pump(uint32_t ms)
 {
@@ -350,8 +355,9 @@ static void pump(uint32_t ms)
         uint32_t kind = 0;
         int length, any = 0;
         while (!stopped() && (length = wsn_ring_peek(&l->rx, &kind, l->packet, sizeof l->packet)) >= 0) {
-            wsn_ring_pop(&l->rx);
+            if (!any) taken(l);
             any = 1;
+            wsn_ring_pop(&l->rx);
             const unsigned channel = kind & 1;
             if (kind / 2 == RecordData) {
                 if (channel == Rpc) rpcAnswer(l->packet, (uint32_t)length);
@@ -363,6 +369,7 @@ static void pump(uint32_t ms)
             if (channel != Router) continue;
             if (l->up[Router]) routerUp(); else forgetService();
         }
+        if (any) dealt(l);
         if (any || pass || !ms || stopped()) return;
         if (__atomic_exchange_n(&l->wake, 0u, __ATOMIC_ACQ_REL)) continue;
         assert_wait_timeout((event_t)&l->wake, THREAD_UNINT, ms, NSEC_PER_MSEC);
@@ -715,8 +722,7 @@ static int listen(void)
 static void serveRequest(void)
 {
     struct sns *l = gL;
-    if (!l->next_done) return;
-    l->next_done = 0;
+    __atomic_store_n(&l->next_done, 0, __ATOMIC_RELEASE);        /* after taken */
     const int32_t rv = l->next_rv;
     if (rv) {
         if (rv == 0x2e) {(void)next(0, UINT32_MAX, 0); return;}   /* AEE_EINTERRUPTED: start over */
@@ -796,11 +802,15 @@ static void report(void)
              l->sent, l->send_failed, l->callback_us, l->send_us);
 }
 
-/* The streams are off, by the DSP's own word: each request to stop went out and was granted; and the DSP waits for none of ours. */
+/* The streams are off, by the DSP's own word: each request to stop went out and was granted, nothing was lost, and nothing the DSP said waits
+ * or is in hand. next2 being out (next_busy) is how it always is. Any thread may ask: work is the same before and after, or it is no. */
+static int drained(const WsnRing *r) {return __atomic_load_n(&r->head, __ATOMIC_ACQUIRE) == __atomic_load_n(&r->tail, __ATOMIC_ACQUIRE);}
 static int settled(const struct sns *l)
 {
-    return wuji_sensors_quieted() && l->send_failed == l->failed_before && !l->next_done && l->tx[Router].head == l->tx[Router].tail &&
-           l->tx[Rpc].head == l->tx[Rpc].tail;
+    const uint32_t work = __atomic_load_n(&l->work, __ATOMIC_ACQUIRE);
+    return !(work & 1) && drained(&l->rx) && !__atomic_load_n(&l->next_done, __ATOMIC_ACQUIRE) && drained(&l->tx[Router]) && drained(&l->tx[Rpc]) &&
+           wuji_sensors_quieted() && l->send_failed == l->failed_before && !__atomic_load_n(&l->rpc_lost, __ATOMIC_ACQUIRE) &&
+           __atomic_load_n(&l->work, __ATOMIC_ACQUIRE) == work;
 }
 /* The sensor client: looked for once the DSP has read its registry (it knows no sensor before), dropped when its samples stop. */
 static void sensors(uint64_t now)
@@ -888,7 +898,7 @@ static void snsThread(void *unused, wait_result_t result)
             l->why = kWhyLost;
             break;
         }
-        serveRequest();
+        if (l->next_done) {taken(l); serveRequest(); dealt(l);}
         const uint32_t c = __atomic_exchange_n(&l->command, 0u, __ATOMIC_ACQ_REL);
         if (c) command(c);
         sensors(nowMs());
@@ -940,8 +950,10 @@ int wuji_sns_sleep(uint32_t limit_ms)
         IOSleep(20);
         if (l->dead) return EIO;
         const int32_t now = wuji_sensors_accel[3];
-        quiet = __atomic_load_n(&l->asleep, __ATOMIC_ACQUIRE) == Still && now == seen ? quiet + 20 : 0;
+        const uint32_t work = __atomic_load_n(&l->work, __ATOMIC_ACQUIRE);
+        quiet = __atomic_load_n(&l->asleep, __ATOMIC_ACQUIRE) == Still && now == seen && work == l->still_work ? quiet + 20 : 0;
         seen = now;
+        l->still_work = work;
         l->still_at = (uint32_t)now;
         if (quiet >= 300) return 0;
     }
@@ -950,7 +962,8 @@ int wuji_sns_sleep(uint32_t limit_ms)
 int wuji_sns_still(void)
 {
     const struct sns *l = gL;
-    return l && !l->dead && __atomic_load_n(&l->asleep, __ATOMIC_ACQUIRE) == Still && settled(l) && (uint32_t)wuji_sensors_accel[3] == l->still_at;
+    return l && !l->dead && __atomic_load_n(&l->asleep, __ATOMIC_ACQUIRE) == Still && settled(l) && (uint32_t)wuji_sensors_accel[3] == l->still_at &&
+           __atomic_load_n(&l->work, __ATOMIC_ACQUIRE) == l->still_work;             /* nothing has come since, not even if it is dealt with */
 }
 void wuji_sns_wake(void)
 {
