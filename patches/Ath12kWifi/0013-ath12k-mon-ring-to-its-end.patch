@@ -10,11 +10,37 @@ its buffers stay as they are. What was taken before that is freed, and returned 
 An MPDU that is not whole goes nowhere: the count of its MSDUs is not used up, an MSDU is not finished, more than 64 link descriptors, or a
 buffer that cannot take its length. After an MSDU of several buffers the next one has its own length again.
 The record of an MPDU is on the stack, it cannot fail any more. What a ring without such entries gives is the same as before, frame by frame.
-For the AWDL diagnostics each used entry is told once, by what became of it: AWDL's own, given back to the normal path, or dropped.
+For the AWDL diagnostics each used entry is told once, by what became of it: AWDL's own, given back to the normal path, or dropped; and with
+how many receive buffers.
+
+ath12k_wifi7_dp_mon_drain() takes whatever waits in the ring, for the worker to call in every round. The ring has no interrupt: it was looked at
+only when the status ring told the end of a PPDU, and under AWDL's receive filter that ring is told of other stations' action frames alone,
+while en0's own frames come to this one. With no Apple device on the air nobody took them. During a long upload each entry is an A-MSDU of TCP
+acknowledgements and holds a receive buffer for each of them, so some 450 entries hold all 4095 the hardware was given. From then on nothing is
+received, no action frame either, and nothing is ever taken: en0 was deaf until the tablet was started again.
+What is taken once AWDL is off is given back to the normal path as well.
 
 diff --git a/wifi7/dp_mon.c b/wifi7/dp_mon.c
 --- a/wifi7/dp_mon.c
 +++ b/wifi7/dp_mon.c
+@@ -2525,7 +2525,6 @@ ath12k_wifi7_dp_mon_rx_deliver(struct ath12k_pdev_dp *dp_pdev,
+ 
+ 	{
+ 		struct ath12k *ar = ath12k_pdev_dp_to_ar(dp_pdev);
+-		extern int nw_awdl_bridge_is_active(void);
+ 		extern void nw_awdl_mon_stat_hook(u32 ppdu, u32 mpdu);
+ 		extern int nw_awdl_diag_gate(unsigned int src, const u8 *frame, size_t len, u32 freq_mhz);
+ 		extern void nw_awdl_diag_early(unsigned int src, int bad_fcs, int bad_shape);
+@@ -2535,7 +2534,8 @@ ath12k_wifi7_dp_mon_rx_deliver(struct ath12k_pdev_dp *dp_pdev,
+ 		extern int nw_awdl_is_data_frame(const u8 *frame, size_t len);
+ 		extern int nw_awdl_data_rx_hook(const u8 *frame, size_t len,
+ 						u32 freq_mhz, s8 rssi_dbm);
+-		if (ar && !ar->monitor_started && nw_awdl_bridge_is_active()) {
++		/* also what is taken when AWDL is off already */
++		if (ar && !ar->monitor_started) {
+ 			struct ath12k_base *ab = ar->ab;
+ 			struct sk_buff *head = mon_mpdu->head;
+ 			bool not_awdl = false;
 @@ -2546,6 +2546,7 @@ ath12k_wifi7_dp_mon_rx_deliver(struct ath12k_pdev_dp *dp_pdev,
  			u16 reinject_seq_ctrl = 0;
  			u8 reinject_tid = 0;
@@ -343,9 +369,57 @@ diff --git a/wifi7/dp_mon.c b/wifi7/dp_mon.c
  								mon_dst_srng);
  		mpdus_reaped++;
  		if (!ar->monitor_started) {
-+			extern void nw_awdl_diag_mpdu(int fate);
++			extern void nw_awdl_diag_mpdu(int fate, unsigned int bufs);
 +
-+			nw_awdl_diag_mpdu(fate);
++			nw_awdl_diag_mpdu(fate, mpdu_rx_bufs_used);
  			spin_lock_bh(&pmon->mon_lock);
  			pmon->mon_last_linkdesc_paddr = 0;
  			spin_unlock_bh(&pmon->mon_lock);
+@@ -3217,6 +3284,36 @@ ath12k_wifi7_dp_rx_mon_dest_process(struct ath12k *ar, int mac_id,
+ 	return mpdus_reaped;
+ }
+ 
++/* Takes whatever waits in the monitor destination ring, and returns how many
++ * entries that was. The ring has no interrupt. Otherwise it is looked at only when
++ * the status ring tells the end of a PPDU, and in AWDL's receive filter that ring
++ * is told of other stations' action frames alone. But this station's own frames
++ * come here too meanwhile. With nobody else on the air they stayed, each with its
++ * receive buffers, until the hardware had none left: then nothing was received any
++ * more, no action frame either, so nothing ever took them. The worker calls this in
++ * every round, whether AWDL is on or not.
++ */
++int ath12k_wifi7_dp_mon_drain(struct ath12k *ar)
++{
++	struct ath12k_mon_data *pmon = (struct ath12k_mon_data *)&ar->dp.mon_data;
++	int n;
++
++	/* The rings are not there, or another reader owns them. */
++	if (ar->monitor_started || ar->ab->hw_params->rxdma1_enable ||
++	    !test_bit(ATH12K_FLAG_EXT_IRQ_ENABLED, &ar->ab->dev_flags))
++		return 0;
++
++	/* Not those of the last PPDU whose status came. */
++	pmon->mon_ppdu_info.freq = 0;
++	pmon->mon_ppdu_info.rssi_comb = 0;
++
++	rcu_read_lock();
++	n = ath12k_wifi7_dp_rx_mon_dest_process(ar, 0, 0, NULL);
++	rcu_read_unlock();
++
++	return n;
++}
++
+ static enum dp_mon_status_buf_state
+ ath12k_wifi7_dp_rx_mon_buf_done(struct ath12k_base *ab, struct hal_srng *srng,
+ 				struct dp_rxdma_mon_ring *rx_ring)
+diff --git a/wifi7/dp_mon.h b/wifi7/dp_mon.h
+--- a/wifi7/dp_mon.h
++++ b/wifi7/dp_mon.h
+@@ -14,6 +14,7 @@ enum dp_monitor_mode;
+ int ath12k_wifi7_dp_mon_process_ring(struct ath12k_dp *dp, int mac_id,
+ 				     struct napi_struct *napi, int budget,
+ 				     enum dp_monitor_mode monitor_mode);
++int ath12k_wifi7_dp_mon_drain(struct ath12k *ar);
+ enum hal_rx_mon_status
+ ath12k_wifi7_dp_mon_tx_parse_mon_status(struct ath12k_pdev_dp *dp_pdev,
+ 					struct ath12k_mon_data *pmon,

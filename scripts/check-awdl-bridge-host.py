@@ -157,7 +157,7 @@ BROKEN = [
     (BRIDGE, '    if (!d->stall_shots) awdl_diag_shoot(d, now, nw_wifi_tx_enqueued(), true); ', '    ', 'heals'),
     (BRIDGE, 'g_awdl_rescue.quiet_ms >= NW_AWDL_REJOIN_MS && ', '', 'heals'),
     (BRIDGE, ' && nw_mainline_link_dead(link)) {', ') {', 'rescue'),
-    (BRIDGE, 'if (g_awdl_rescue.held && !g_awdl_rescue.rejoined && ', 'if (g_awdl_rescue.held && ', 'often'),
+    (BRIDGE, 'if (known && g_awdl_rescue.held && !g_awdl_rescue.rejoined && ', 'if (g_awdl_rescue.held && ', 'often'),
     (BRIDGE, '    if (last == 0u || now - last >= NW_AWDL_REJOIN_EVERY_MS) {', '    if (1) {', 'often'),
     (BRIDGE, ' && now - g_awdl_rescue.back_ms >= NW_AWDL_HEARD_MS) {', ') {', 'rescue'),
     (BRIDGE, 'g_awdl_rescue.back_ms == 0u || g_awdl_rescue.quiet_ms >= NW_AWDL_QUIET_MS / 2u', 'g_awdl_rescue.back_ms == 0u', 'heals'),
@@ -166,7 +166,7 @@ BROKEN = [
     (BRIDGE, '++g_awdl_rescue.odd >= 8u', '++g_awdl_rescue.odd >= 800000u', 'not-ours'),
     (BRIDGE, '  if (state == 0 || link != g_awdl_rescue.link) {', '  if (state == 0) {', 'roams'),
     (BRIDGE, '  } else if (state > 0) {\n    g_awdl_rescue.quiet_ms', '  } else {\n    g_awdl_rescue.quiet_ms', 'roams'),
-    (BRIDGE, '  if (g_awdl_rescue.seen < 20u || g_awdl_rescue.quiet_ms < NW_AWDL_QUIET_MS) return;', '  if (g_awdl_rescue.quiet_ms < NW_AWDL_QUIET_MS) return;', 'roams'),
+    (BRIDGE, '  const bool known = g_awdl_rescue.seen >= 20u;', '  const bool known = true;', 'roams'),
     (BRIDGE, '  if (state < 0) g_awdl_rescue.back_ms = 0u; ', '  ', 'roams'),
     # kern.unixnu_awdl_try: each thing on its own, and only for en0's channel
     (BRIDGE, 'own_seldom = (rt->tried & NW_AWDL_TRY_RATE) && ', 'own_seldom = ', 'rate'),
@@ -187,6 +187,22 @@ BROKEN = [
     (BRIDGE, '|| (rt->roc_try & NW_AWDL_TRY_NO_FILTER)) return', '|| (g_awdl_try & NW_AWDL_TRY_NO_FILTER)) return', 'filters'),
     (BRIDGE, '|| (rt->roc_try & NW_AWDL_TRY_NO_FILTER)) return', ') return', 'filters'),
     (BRIDGE, '  if (set && (value & ~(NW_AWDL_TRY_RATE | NW_AWDL_TRY_NO_FILTER))) return -EINVAL;\n', '', 'rate'),
+    # the monitor ring is emptied in every round, and a hardware without receive buffers gets new ones
+    (BRIDGE, '  awdl_drain();\n  awdl_apply_config_if_needed();', '  awdl_apply_config_if_needed();', 'flood'),
+    (BRIDGE, '  awdl_drain();\n  awdl_apply_config_if_needed();', '  if (READ_ONCE(g_awdl_rt)) awdl_drain();\n  awdl_apply_config_if_needed();', 'dry'),
+    (BRIDGE, '  awdl_drain();\n  awdl_apply_config_if_needed();', '  if (g_awdl_diag && g_awdl_diag->filter_now > 0) awdl_drain();\n  awdl_apply_config_if_needed();', 'dry'),
+    (BRIDGE, '  d->reaping = true;\n', '', 'flood'),
+    (BRIDGE, '  d->reaping = false;\n', '', 'dry'),
+    (BRIDGE, '  if (n > (int)d->reap_most) d->reap_most = (uint32_t)n;\n', '  d->reap_most += (uint32_t)n;\n', 'flood'),
+    (DIAG, 'd->reap[d->reaping].bufs += bufs;', 'd->reap[d->reaping].bufs++;', 'flood'),
+    (DIAG, ' d->reap[d->reaping].ms = lx_now_ms();', '', 'flood'),
+    (BRIDGE, '.quiet_ms, nw_wifi_rx_refill());', '.quiet_ms, 0);', 'dry'),
+    (BRIDGE, '    g_awdl_rescue.refilled = true; g_awdl_rescue.refills++;', '    g_awdl_rescue.refills++;', 'dry'),
+    (BRIDGE, '    g_awdl_rescue.silent = g_awdl_rescue.refilled = false;\n    return;', '    g_awdl_rescue.silent = false;\n    return;', 'dry'),
+    (BRIDGE, 'g_awdl_rescue.quiet_ms = 0u; g_awdl_rescue.silent = g_awdl_rescue.refilled = false;', 'g_awdl_rescue.quiet_ms = 0u; g_awdl_rescue.silent = false;', 'dry'),
+    (BRIDGE, '  if (g_awdl_rescue.held && !g_awdl_rescue.refilled) {', '  if (!g_awdl_rescue.refilled) {', 'dry'),
+    (BRIDGE, '  if (g_awdl_rescue.held && !g_awdl_rescue.refilled) {', '  if (known && g_awdl_rescue.held && !g_awdl_rescue.refilled) {', 'dry'),
+    (BRIDGE, '  if (g_awdl_rescue.quiet_ms < NW_AWDL_QUIET_MS) return;', '  if (g_awdl_rescue.quiet_ms == 0u) return;', 'dry'),
     # where the frames for en0 went
     (DIAG, 'const unsigned first = f[at + 4u] & 0xfeu;', 'const unsigned first = 0u;', 'ways'),
     (DIAG, 'byte - first < len - 3u &&', '1 &&', 'ways'),
@@ -205,7 +221,8 @@ BROKEN = [
     (DIAG, 'd->seen.wait <= 0 || d->seen.n[AWDL_RX_TAKEN] != taken)', 'd->seen.wait <= 0)', 'ways'),
     (DIAG, '        if (tim != AWDL_TIM_SET) d->tim_since = 0u;\n        else if', '        if', 'ways'),
     (DIAG, 'quiet = now - (d->data_ms > busy ? d->data_ms : busy);', 'quiet = now - d->data_ms; (void)busy;', 'roams'),
-    (DIAG, 'g_awdl_rescue.seen < 20u ? ", no rescue" : ""', '""', 'not-ours'),
+    (DIAG, 'g_awdl_rescue.seen < 20u && !g_awdl_rescue.held ? ", no rescue" : ""', '""', 'not-ours'),
+    (DIAG, 'g_awdl_rescue.seen < 20u && !g_awdl_rescue.held ? ", no rescue" : ""', 'g_awdl_rescue.seen < 20u ? ", no rescue" : ""', 'dry'),
     (DIAG, 'if (d->connected && memcmp(frame + 16u, d->bssid, sizeof(d->bssid)) == 0) {', 'if (d->connected) {', 'not-ours'),
     (DIAG, 'if (d->connected && memcmp(frame + 16u, d->bssid, sizeof(d->bssid)) == 0) {', 'if (d->connected && freq_mhz == 5180u && memcmp(frame + 16u, d->bssid, sizeof(d->bssid)) == 0) {', 'not-ours'),
     (CORE, 'if (tlv[0] == 0x01u) {\n      n[', 'if (tlv[0] == 0x06u) {\n      n[', 'notes'),
@@ -300,7 +317,7 @@ FILTER = ('int ath12k_dp_rxdma_ring_sel_config_wcn7850(', 'int ath12k_dp_rxdma_r
 SCAN, RX_FILTER, DP_RX = 'awdl_scan_events_host', 'awdl_rx_filter_host', 'wifi7/dp_rx.c'
 RING, DP_MON, MON = 'awdl_mon_ring_host', 'wifi7/dp_mon.c', 'dp_mon.c'
 RING_WALK = ('static bool\nath12k_wifi7_dp_mon_link_is_whole(', 'static void\nath12k_wifi7_dp_mon_get_buf_len(', 'static void\nath12k_wifi7_dp_mon_next_link_desc_get(', 'static u32\nath12k_wifi7_dp_rx_mon_mpdu_pop(',
-             'static u32\nath12k_wifi7_dp_rx_mon_dest_process(')
+             'static u32\nath12k_wifi7_dp_rx_mon_dest_process(', 'int ath12k_wifi7_dp_mon_drain(')
 SOURCES = ('wmi.c', 'mac.c', DP_RX, DP_MON, MON)
 TEST_OF = {DP_RX: RX_FILTER, DP_MON: RING}
 # the same for the driver: file, text, what it becomes
@@ -347,7 +364,17 @@ DRIVER_BROKEN = [
     (DP_MON, ' && ++links < MON_MPDU_MAX_LINKS);', ' && ++links < MON_MPDU_MAX_LINKS - 1);'),
     (DP_MON, ' && ++links < MON_MPDU_MAX_LINKS);', ' && ++links < 1000 * MON_MPDU_MAX_LINKS);'),
     (DP_MON, '\twhile (drop_mpdu && *head_msdu) {', '\twhile (0) {'),
-    (DP_MON, 'nw_awdl_diag_mpdu(fate);\n', 'nw_awdl_diag_mpdu(fate && 0);\n'),
+    (DP_MON, 'nw_awdl_diag_mpdu(fate, mpdu_rx_bufs_used);\n', 'nw_awdl_diag_mpdu(fate && 0, mpdu_rx_bufs_used);\n'),
+    (DP_MON, 'nw_awdl_diag_mpdu(fate, mpdu_rx_bufs_used);\n', 'nw_awdl_diag_mpdu(fate, 0);\n'),
+    (DP_MON, 'if (ar && !ar->monitor_started) {', 'if (ar && !ar->monitor_started && nw_awdl_bridge_is_active()) {'),
+    (DP_MON, 'if (ar->monitor_started || ar->ab->hw_params->rxdma1_enable ||', 'if (ar->ab->hw_params->rxdma1_enable ||'),
+    (DP_MON, 'if (ar->monitor_started || ar->ab->hw_params->rxdma1_enable ||', 'if (ar->monitor_started ||'),
+    (DP_MON, '!test_bit(ATH12K_FLAG_EXT_IRQ_ENABLED, &ar->ab->dev_flags))\n\t\treturn 0;', '0)\n\t\treturn 0;'),
+    (DP_MON, '\tpmon->mon_ppdu_info.freq = 0;\n', ''),
+    (DP_MON, '\tpmon->mon_ppdu_info.rssi_comb = 0;\n', ''),
+    (DP_MON, '\trcu_read_lock();\n\tn = ath12k_wifi7_dp_rx_mon_dest_process(ar, 0, 0, NULL);', '\tn = 0; rcu_read_lock();\n'),
+    (DP_MON, '\trcu_read_lock();\n\tn = ath12k_wifi7_dp_rx_mon_dest_process(ar, 0, 0, NULL);\n\trcu_read_unlock();', '\tn = ath12k_wifi7_dp_rx_mon_dest_process(ar, 0, 0, NULL);'),
+    (DP_MON, 'ath12k_wifi7_dp_rx_mon_dest_process(ar, 0, 0, NULL);', 'ath12k_wifi7_dp_rx_mon_dest_process(ar, 0, 64, NULL);'),
     (DP_MON, '\t\t\t\t\t\t\tif (!lost)\n\t\t\t\t\t\t\t\tfate = 2;', '\t\t\t\t\t\t\tfate = lost ? 0 : 2;'),
     (DP_MON, '\t\t\t\tfate = 0;\n\t\t\t\tif (decap_seen', '\t\t\t\tif (decap_seen'),
     (DP_MON, 'nw_awdl_mon_dbg(12, 1);\n\t\t\t\t\t\t\t\tfate = 1;\n', 'nw_awdl_mon_dbg(12, 1);\n'),
@@ -375,7 +402,7 @@ def driver(test, src, where, plain=False):
         write(where / 'mac_scan.inc', '\n'.join(function(src['mac.c'], p) for p in MAC))
         write(where / 'wmi_scan.inc', '\n'.join(function(src['wmi.c'], p) for p in WMI))
     elif test == RING:
-        sizes = ''.join(re.findall(r'^#define MON_\w+ +\d+\n', src[DP_MON], re.M)) + '#define DP_NOT_PPDU_ID_WRAP_AROUND 20000\n#define MON_DEST_RING_STUCK_MAX_CNT 16\n'
+        sizes = '#define HAVE_DRAIN\n' * (RING_WALK[-1] in src[DP_MON]) + ''.join(re.findall(r'^#define MON_\w+ +\d+\n', src[DP_MON], re.M)) + '#define DP_NOT_PPDU_ID_WRAP_AROUND 20000\n#define MON_DEST_RING_STUCK_MAX_CNT 16\n'
         write(where / 'mon_ring.inc', sizes + function(src[MON], 'u32 ath12k_dp_mon_comp_ppduid(') + ''.join(function(src[DP_MON], p) for p in RING_WALK if p in src[DP_MON]))      # the first only since 0013
         deliver = function(src[DP_MON], 'static int\nath12k_wifi7_dp_mon_rx_deliver(').replace('ath12k_wifi7_dp_mon_rx_deliver(', 'deliver_for_real(')
         write(where / 'mon_deliver.inc', deliver[:deliver.index('\n\tmon_skb = ath12k_dp_mon_rx_merg_msdus(')] + '\n\treturn -22;\n}\n')
@@ -405,7 +432,7 @@ def main():
     flags = ['-DWUJI_DIAG', '-DWUJI_STOP', '-DWUJI_TRY']
     must(bridge(OUT / 'bridge', patched, flags)); must(bridge(OUT / 'bridge-plain', plain)); must(requests(OUT / 'requests')); must(asked(OUT / 'asked', patched, flags))
     cases = [(OUT / 'bridge', c) for c in ('off', 'gates', 'rocs', 'runtimes', 'stall', 'text', 'stop', 'down-first', 'quick', 'late', 'whose', 'lost', 'noid', 'power', 'filter', 'midway', 'gate', 'orders',
-                                       'match', 'gone', 'owed', 'restore', 'held', 'marked', 'rescue', 'heals', 'user', 'roams', 'often', 'not-ours', 'timeout', 'ways', 'rate', 'filters')] + [(OUT / 'asked', 'asked')] + [(OUT / 'requests', c) for c in ('notes', 'demand')]
+                                       'match', 'gone', 'owed', 'restore', 'held', 'marked', 'rescue', 'heals', 'user', 'roams', 'often', 'not-ours', 'timeout', 'ways', 'rate', 'filters', 'flood', 'dry')] + [(OUT / 'asked', 'asked')] + [(OUT / 'requests', c) for c in ('notes', 'demand')]
     exe_of = {case: exe for exe, case in cases}
     with ThreadPoolExecutor(max_workers=min(8, os.cpu_count() or 2)) as pool:
         for exe, case, result in pool.map(lambda c: (*c, run([*c])), cases):

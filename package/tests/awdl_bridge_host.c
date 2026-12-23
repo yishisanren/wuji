@@ -27,12 +27,34 @@ static void deliver(unsigned src, const uint8_t *f, size_t n, uint32_t freq) {  
   if (src == 0) { (void)GATE(0, f, n, freq); (void)nw_awdl_mgmt_rx_hook(f, n, freq, -50, g_now * 1000u); }
   else if (GATE(src, f, n, freq)) (void)nw_awdl_mgmt_rx_hook(f, n, freq, -50, g_now * 1000u);
 }
+#ifdef WUJI_TRY
+/* The hardware's receive buffers, once g_rings is set: each ms brings en0 an A-MSDU of nine. During a stay on en0's channel, with AWDL's receive
+ * filter, it goes to the monitor ring, which keeps its buffers until somebody takes it, otherwise to en0. Without buffers nothing is received,
+ * beacons neither. That alone does not wake the worker. */
+enum { POOL = 4096, EACH = 9 };
+static bool g_rings; static uint64_t g_ring_at; static unsigned g_pool, g_waited, g_drains, g_refills; static int g_new;     /* g_new: what a refill gives */
+static void received(void) {
+  for (; g_ring_at < g_now; g_ring_at++) {
+    const bool own = hw.scans && hw.stay[(hw.requests - 1u) % 4096u].freq == status.freq_mhz;
+    if (g_pool < EACH || (radio_away() && !own)) continue;
+    if (!own || !hw.filter) nw_wifi_stats.frames += EACH; else if (g_waiting < 1023) { g_waiting++; g_pool -= EACH; }
+    if ((unsigned)g_waiting > g_waited) g_waited = (unsigned)g_waiting; }
+}
+int nw_wifi_mon_drain(void) {
+  if (!g_rings) return 0;
+  received(); const int n = g_waiting; for (int i = 0; i < n; i++) nw_awdl_diag_mpdu(2, EACH);
+  g_waiting = 0; g_pool += EACH * (unsigned)n; nw_wifi_stats.frames += EACH * (uint32_t)n; g_drains += n > 0; return n; }
+int nw_wifi_rx_refill(void) { g_refills++; g_pool += (unsigned)g_new; return g_new; }
+static bool has_buffers(void) { if (g_rings) received(); return !g_rings || g_pool; }
+#else
+#define has_buffers() true
+#endif
 static void traffic(void) {
   if (g_beacons && g_now >= g_beacon_at) {
     uint8_t b[64] = { 0x80 };
     g_beacon_at = g_now + 100u;
     memcpy(b + 16, status.bssid, 6);
-    if (!radio_away() && !g_deaf) deliver(0, b, sizeof(b), status.freq_mhz);
+    if (!radio_away() && !g_deaf && has_buffers()) deliver(0, b, sizeof(b), status.freq_mhz);
   }
   if (g_data && g_now >= g_data_at) { g_data_at = g_now + g_data_ms; if (!radio_away() && !g_deaf) nw_wifi_stats.frames += g_data_n; }
 }
@@ -177,7 +199,7 @@ static void case_off(void) {
   nw_wifi_stats.frames = 1; g_beacons = g_data = true;
   for (unsigned i = 0; i < g_bads; i++)
     for (unsigned s = 0; s < AWDL_SRC_N; s++) EQ(nw_awdl_diag_gate(s, g_bad[i].f, g_bad[i].n, 5180), nw_awdl_is_action_frame(g_bad[i].f, g_bad[i].n));
-  nw_awdl_diag_early(2, 1, 0); nw_awdl_scan_fw_event(EV_FOREIGN, 0, 5745, 0xa001); nw_awdl_scan_fw_event(EV_COMPLETED, 0, 5745, 0); nw_awdl_diag_mpdu(2);
+  nw_awdl_diag_early(2, 1, 0); nw_awdl_scan_fw_event(EV_FOREIGN, 0, 5745, 0xa001); nw_awdl_scan_fw_event(EV_COMPLETED, 0, 5745, 0); nw_awdl_diag_mpdu(2, 1);
   run(60000); g_deaf = true; run(60000); g_deaf = false; run(5000);
   char t[64]; EQ(g_awdl_rescue.tick_ms, 0);
   CHECK(!g_awdl_diag); EQ(nw_wifi_awdl_diag_text(t, sizeof(t)), 0); EQ(g_allocs, 0); EQ(g_samples, 0); EQ(g_lines, 0); EQ(hw.requests, 0);
@@ -314,7 +336,7 @@ static size_t beacon(uint8_t *f, unsigned first, unsigned bits, uint8_t mask, un
   memset(f, 0, 128); f[0] = 0x80; memcpy(f + 16, status.bssid, 6); size_t n = NW_IEEE80211_HDR_LEN + 12u; f[n + 1u] = 6; n += 8u;       /* an SSID before it */
   if (bits) { f[n] = 5; f[n + 1u] = (uint8_t)(3u + bits); f[n + 4u] = (uint8_t)first | 1u; f[n + 4u + bits] = mask; n += 5u + bits; } return n - cut;
 }
-static void mpdus(unsigned n, int fate) { while (n--) nw_awdl_diag_mpdu(fate); }
+static void mpdus(unsigned n, int fate) { while (n--) nw_awdl_diag_mpdu(fate, 1); }
 static void case_timeout(void) {
   boot(); nw_wifi_awdl_set_events(&kEvents); hw.ready_ms = 7; g_beacons = g_data = true; nw_wifi_awdl_configure(1, 1, kMac); run(5000);
   const struct awdl_diag *d = g_awdl_diag; const struct awdl_diag_roc *r;
@@ -356,7 +378,7 @@ static void case_ways(void) {
     EQ(r->fw, 1); EQ(r->told, 19); EQ(r->data, 12); EQ(r->dwell, r->ask); static const uint16_t none[AWDL_RX_N], after[] = { 2, 0, 3, 3, 0, 1 }; EQ(memcmp(r->rx[0], none, sizeof(none)) | memcmp(r->rx[1], after, sizeof(after)), 0); }
   hw.tail_ms = 0; run(1000);
   /* something waits, and nothing is taken; beacons that say so, one after the other */
-  const uint32_t idle = d->all.idle_ms, tim = d->all.tim_ms; deliver(0, f, beacon(f, 0, 1, 0, 0), 5220); g_waiting = 4; for (unsigned i = 0; i < 400u; i++) { if (i < 250u) nw_awdl_diag_mpdu(1); run(10); if (i % 10u == 0u) deliver(0, f, beacon(f, 0, 1, i < 300u ? 2 : 0, 0), 5220); }
+  const uint32_t idle = d->all.idle_ms, tim = d->all.tim_ms; deliver(0, f, beacon(f, 0, 1, 0, 0), 5220); g_waiting = 4; for (unsigned i = 0; i < 400u; i++) { if (i < 250u) nw_awdl_diag_mpdu(1, 1); run(10); if (i % 10u == 0u) deliver(0, f, beacon(f, 0, 1, i < 300u ? 2 : 0, 0), 5220); }
   CHECK(idle < 1400 && d->all.idle_ms >= 1450 && d->all.idle_ms <= 1550); CHECK(tim < 2500 && d->all.tim_ms >= 2800 && d->all.tim_ms <= 3000); CHECK(d->all.tim[AWDL_TIM_SET] >= 20 && d->all.tim[AWDL_TIM_CLEAR] == 11u);
   g_aid = 0; run(300); deliver(0, f, beacon(f, 0, 1, 2, 0), 5220); EQ(d->all.tim[AWDL_TIM_CUT], 1);
   run(110000); CHECK(logged(" dl own r") >= 1 && logged(" ul home ") >= 1);                                                /* one of ten lines each */
@@ -962,6 +984,33 @@ static void case_rate(void) {
     next_own(); from = hw.requests; run(900); EQ(own_stays(from).n, 0); hw.refuse = -EBUSY; while (hw.refuse) run(1); const uint64_t t = g_now; next_own(); if (g_now - t > 700) FAIL("way %u: %u ms after one refused", way, (unsigned)(g_now - t));
   }
 }
+static void rings(unsigned waiting, unsigned pool) { g_rings = true; g_data = false; g_ring_at = g_now; g_waiting = (int)waiting; g_pool = pool; g_waited = 0; }
+static void hears(unsigned seconds) { for (unsigned i = 0; i < seconds; i++) { const uint32_t n = nw_wifi_stats.frames; run(1000); if (nw_wifi_stats.frames == n) FAIL("en0 received nothing in second %u of %u", i + 1u, seconds); } }
+static void case_flood(void) {             /* a long upload while AWDL is on, and its end in the middle: what waits is taken, always */
+  static char text[32 * 1024]; tried(0); rings(0, POOL); const unsigned from = hw.requests; hears(120);
+  const struct own o = own_stays(from); CHECK(o.n > 20 && g_drains > o.n); if (g_waited > 17u) FAIL("%u waited", g_waited);
+  CHECK(nw_wifi_awdl_diag_text(text, sizeof(text))); unsigned n = 0, bufs = 0, most = 0, again = 9; unsigned long long last = 0; const char *at = strstr(text, "mon ring by status 0 with 0 buffers, last at 0; by worker "); CHECK(at);
+  EQ(sscanf(at, "mon ring by status 0 with 0 buffers, last at 0; by worker %u with %u buffers, last at %llu, most %u; refilled %u\n", &n, &bufs, &last, &most, &again), 5); CHECK(n > 100 && last + 5000u > g_now && last <= g_now); EQ(bufs, n * EACH); CHECK(most > 0 && most <= 17u); EQ(again, 0);
+  /* with stays at most once a second, and with none that opens the filter */
+  for (int bits = 1; bits <= 4; bits += 3) { EQ(nw_awdl_diag_try(1, bits), bits); run(3000); g_waited = 0; hears(30); CHECK(bits == 4 ? g_waited == 0 : g_waited > 0 && g_waited <= 17u); }
+  /* awdl0 goes down while some wait */
+  EQ(nw_awdl_diag_try(1, 0), 0); run(3000); { const unsigned had = g_drains; while (g_drains == had) run(1); } g_now += 5; received(); CHECK(g_waiting >= 5); stop_it(1); worker(); CHECK(!nw_awdl_bridge_is_active()); run(1100); EQ(g_waiting, 0); EQ(g_pool, POOL); hears(30); EQ(g_waiting, 0);
+  EQ(g_awdl_rescue.holds, 0); EQ(g_refills, 0); EQ(g_lost, 0);
+}
+static void case_dry(void) {               /* the hardware has no buffer left */
+  /* they all wait in the ring, with AWDL on and off: the next round has them, and nothing else is needed */
+  tried(0); for (int on = 1; on >= 0; on--) { if (!on) { stop_it(1); worker(); } rings(455, 1); run(1100); CHECK(g_waiting < 17 && g_pool + 9u * (unsigned)g_waiting == POOL); hears(20); }
+  EQ(g_awdl_rescue.holds, 0); EQ(g_refills, 0); start_it(1); run(20000);
+  /* they are lost for good. After three seconds en0 gets its filter and the hardware new ones, once, and with those it hears again: no new join, and stays go on */
+  g_new = POOL - 1; g_pool = 0; g_waiting = 0; run(2500); EQ(g_refills, 0); run(1100); EQ(g_refills, 1); CHECK(g_awdl_rescue.held && hw.scans == 0 && hw.filter == 0); EQ(logged("new receive buffers"), 1); EQ(logged("4095 new receive buffers"), 1);
+  run(15000); CHECK(!g_awdl_rescue.held); CHECK(stays(3000)); EQ(g_refills, 1); EQ(g_lost, 0); EQ(g_awdl_rescue.holds, 1);
+  /* the new ones do not help either: once is enough for this silence, and the system joins again. That join hears nothing from the start, so it is not known to have beacons; it gets some all the same */
+  run(20000); const unsigned join = links; g_new = 0; g_pool = 0; g_waiting = 0; run(7000); EQ(g_refills, 2); EQ(g_lost, 0); run(1900); EQ(g_lost, 1); while (g_join_at) run(1); EQ(links, join + 1); EQ(g_refills, 2); g_new = POOL - 1;
+  run(2500); EQ(g_refills, 2); EQ(g_awdl_rescue.seen, 0); run(1100); EQ(g_refills, 3); CHECK(g_awdl_rescue.held); static char text[32 * 1024]; nw_awdl_diag_mpdu(1, 3); CHECK(nw_wifi_awdl_diag_text(text, sizeof(text)) && strstr(text, "mon ring by status 1 with 3 buffers, ") && strstr(text, "; refilled 3\n") && !strstr(text, "no rescue"));
+  run(15000); CHECK(!g_awdl_rescue.held && stays(3000)); hears(20); EQ(g_lost, 1); EQ(g_refills, 3);
+  /* a silence that is none of AWDL's: a join that never had a beacon, and nothing is held */
+  run(20000); joined(); g_pool = 0; g_waiting = 0; run(10000); CHECK(!g_awdl_rescue.held); EQ(g_refills, 3); EQ(g_lost, 1);
+}
 static void thrown(void) { EQ(nw_awdl_diag_try(1, 5), 5); }
 
 static void at_once(void) { around(); hw.sent = fw_tick; }       /* the firmware is there before the request returns */
@@ -1052,6 +1101,8 @@ int main(int argc, char **argv) {
   else if (!strcmp(argv[1], "ways")) case_ways();
   else if (!strcmp(argv[1], "rate")) case_rate();
   else if (!strcmp(argv[1], "filters")) case_filters();
+  else if (!strcmp(argv[1], "flood")) case_flood();
+  else if (!strcmp(argv[1], "dry")) case_dry();
 #endif
 #endif
 #ifdef WUJI_BOARD

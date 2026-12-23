@@ -40,7 +40,7 @@ static void dev_kfree_skb_any(struct sk_buff *s) { if (s->freed) FAIL("a buffer 
 enum { HAL_REO_ENTR_RING_INFO1_RXDMA_PUSH_REASON = 3, HAL_REO_ENTR_RING_INFO1_RXDMA_ERROR_CODE = 0x7c, HAL_REO_DEST_RING_PUSH_REASON_ERR_DETECTED = 0,
   HAL_REO_ENTR_RING_RXDMA_ECODE_OVERFLOW_ERR = 0, HAL_REO_ENTR_RING_RXDMA_ECODE_MPDU_LEN_ERR = 1, HAL_REO_ENTR_RING_RXDMA_ECODE_FLUSH_REQUEST_ERR = 13,
   DP_LINK_DESC_BANK_MASK = 7, HAL_WBM_REL_BM_ACT_PUT_IN_IDLE = 1, HAL_RX_NUM_MSDU_DESC = 6, RX_MSDU_DESC_INFO0_MSDU_CONTINUATION = 8, RX_MON_STATUS_BASE_BUF_SIZE = 2048,
-  RXDMA_DATA_DMA_BLOCK_SIZE = 128, DP_PPDU_STATUS_START = 0, BANK_AT = 0x10000, BANK = 64 * 128 };
+  RXDMA_DATA_DMA_BLOCK_SIZE = 128, DP_PPDU_STATUS_START = 0, BANK_AT = 0x10000, LINKS = 2048, ATH12K_FLAG_EXT_IRQ_ENABLED = 3 };
 struct ath12k_buffer_addr { u64 paddr; u32 cookie, rbm; };
 struct hal_reo_entrance_ring { struct ath12k_buffer_addr link; u32 msdus, info1; };
 struct hal_rx_msdu_desc_info { u32 msdu_flags, msdu_len; };
@@ -59,23 +59,23 @@ struct dp_link_desc_bank { void *vaddr; dma_addr_t paddr; u32 size; };
 struct hal_srng { int lock; struct { struct { u32 tp, cached_hp; } dst_ring; } u; u32 hp, size; struct hal_reo_entrance_ring *ring; };
 struct dp_srng { void *vaddr; u32 ring_id; };
 struct ath12k_dp { struct dp_link_desc_bank link_desc_banks[8]; struct dp_srng rxdma_err_dst_ring[2]; u32 mon_dest_ring_stuck_cnt; int rx_refill_buf_ring; void *hal; };
-struct params { int num_rxdma_dst_ring; };
-struct ath12k_base { struct ath12k_dp *dp; void *dev; const struct params *hw_params; struct { u32 hal_desc_sz; struct hal_srng srng_list[1]; } hal; struct { int svc_map; } wmi_ab; };
+struct params { int num_rxdma_dst_ring; bool rxdma1_enable; };
+struct ath12k_base { struct ath12k_dp *dp; void *dev; unsigned long dev_flags; const struct params *hw_params; struct { u32 hal_desc_sz; struct hal_srng srng_list[1]; } hal; struct { int svc_map; } wmi_ab; };
 struct ath12k { struct ath12k_base *ab; struct ath12k_pdev_dp dp; bool monitor_started; struct { u32 roc_freq; } scan; int data_lock; struct ieee80211_channel *rx_channel; };
 struct napi_struct { int unused; };
 #define ath12k_ab_to_dp(ab) ((ab)->dp)
 enum { ATH12K_DBG_DATA };
 #define ath12k_dbg(ab, m, ...) ((void)(ab))
 void nw_awdl_mon_dbg(u32 idx, u32 val) { (void)idx; (void)val; }
-static unsigned g_fate[3], g_fates;                 /* what became of each entry: dropped, AWDL's own, given back */
-void nw_awdl_diag_mpdu(int fate) { g_fates++; g_fate[fate == 1 || fate == 2 ? fate : 0]++; }
+static unsigned g_fate[3], g_fates, g_fate_bufs;                 /* what became of each entry: dropped, AWDL's own, given back; and the buffers of them all */
+void nw_awdl_diag_mpdu(int fate, unsigned bufs) { g_fates++; g_fate[fate == 1 || fate == 2 ? fate : 0]++; g_fate_bufs += bufs; }
 
 /* the hardware's memory: 1024 entries, a bank of link descriptors, and buffers with a descriptor each. It fills them in the order it got them;
  * one that comes back goes out again with a new buffer at a new address, under the same cookie. */
-static struct hal_reo_entrance_ring g_ring[1024]; static struct hal_rx_msdu_link g_link[128]; static u8 g_back[128];
+static struct hal_reo_entrance_ring g_ring[1024]; static struct hal_rx_msdu_link g_link[LINKS]; static u8 g_back[LINKS];
 static struct sk_buff g_skb[4096]; static struct hal_rx_desc g_desc[4096]; static struct ath12k_rx_desc_info g_info[4096]; static unsigned g_bufs, g_links;
 static u32 g_posted[4096]; static unsigned g_posts;
-static int g_no_memory; static unsigned g_delivered, g_msdus, g_replenished;
+static int g_no_memory, g_rcu, g_heard; static unsigned g_delivered, g_msdus, g_replenished;
 static struct ath12k_rx_desc_info *ath12k_dp_get_rx_desc(struct ath12k_dp *dp, u32 cookie) { (void)dp; return cookie < lengthof(g_info) ? &g_info[cookie] : NULL; }
 static void ath12k_wifi7_hal_rx_reo_ent_buf_paddr_get(void *e, dma_addr_t *paddr, u32 *cookie, struct ath12k_buffer_addr **a, u8 *rbm, u32 *n) {
   struct hal_reo_entrance_ring *r = e; *paddr = r->link.paddr; *cookie = r->link.cookie; *a = &r->link; *rbm = (u8)r->link.rbm; *n = r->msdus; }
@@ -83,10 +83,10 @@ static void ath12k_wifi7_hal_rx_buf_addr_info_get(struct ath12k_buffer_addr *a, 
 static void ath12k_wifi7_hal_rx_buf_addr_info_set(struct ath12k_buffer_addr *a, dma_addr_t paddr, u32 cookie, u8 rbm) { *a = (struct ath12k_buffer_addr){ paddr, cookie, rbm }; }
 static void ath12k_wifi7_hal_rx_msdu_list_get(struct ath12k *ar, void *link, void *list, u16 *n) {
   const struct hal_rx_msdu_link *l = link; struct hal_rx_msdu_list *o = list; (void)ar;
-  if ((u8 *)link < (u8 *)g_link || (u8 *)link >= (u8 *)(g_link + 128)) FAIL("a link descriptor outside its bank is read");
+  if ((u8 *)link < (u8 *)g_link || (u8 *)link >= (u8 *)(g_link + LINKS)) FAIL("a link descriptor outside its bank is read");
   for (*n = 0; *n < 3 && l->msdu[*n].paddr; ++*n) { o->paddr[*n] = l->msdu[*n].paddr; o->sw_cookie[*n] = l->msdu[*n].cookie; o->msdu_info[*n] = (struct hal_rx_msdu_desc_info){ l->msdu[*n].flags, l->msdu[*n].len }; } }
 static void ath12k_dp_arch_rx_link_desc_return(struct ath12k_dp *dp, struct ath12k_buffer_addr *a, int act) {
-  const u64 n = (a->paddr - BANK_AT) / sizeof(g_link[0]); (void)dp; (void)act; if (n >= 128) FAIL("a link descriptor of nobody goes back");
+  const u64 n = (a->paddr - BANK_AT) / sizeof(g_link[0]); (void)dp; (void)act; if (n >= LINKS) FAIL("a link descriptor of nobody goes back");
   if (g_back[n]++) FAIL("a link descriptor goes back twice"); say("link %llx %u %u\n", (unsigned long long)a->paddr, a->cookie, a->rbm); }
 static u32 ath12k_dp_rx_h_l3pad(struct ath12k_base *ab, struct hal_rx_desc *d) { (void)ab; return d->valid ? 2 : 0; }
 static bool ath12k_wifi7_dp_rxdesc_mpdu_valid(struct ath12k_base *ab, struct hal_rx_desc *d) { (void)ab; return d->valid; }
@@ -105,25 +105,32 @@ static int ath12k_dp_rx_bufs_replenish(struct ath12k_dp *dp, int *ring, struct l
 #define kzalloc_obj(o, f) (g_no_memory ? NULL : calloc(1, sizeof(o)))
 #define kfree free
 static int ath12k_wifi7_dp_mon_rx_deliver(struct ath12k_pdev_dp *dp, struct dp_mon_mpdu *m, struct ppdu *p, struct napi_struct *napi) {
-  struct sk_buff *last = NULL; (void)dp; (void)napi; say("mpdu ppdu %u err %u decap %u:", p->ppdu_id, m->err_bitmap, m->decap_format); g_delivered++;
+  struct sk_buff *last = NULL; (void)dp; if (!napi && !g_rcu) FAIL("mac80211 gets a frame outside of RCU"); g_heard = (int)p->freq + p->rssi_comb; say("mpdu ppdu %u err %u decap %u:", p->ppdu_id, m->err_bitmap, m->decap_format); g_delivered++;
   for (struct sk_buff *s = m->head, *next; s; s = next) { next = s->next; if (s->freed) FAIL("a buffer that was freed is delivered"); say(" %llx/%u", (unsigned long long)s->cb.paddr, s->len); s->freed = true; g_msdus++; last = s; }
   if (last != m->tail) FAIL("the tail is not the last buffer"); say("\n"); return 2; }
+#define test_bit(n, m) (*(m) >> (n) & 1)
+#define rcu_read_lock() (g_rcu++)
+#define rcu_read_unlock() (g_rcu--)
 #include "mon_ring.inc"
+#undef test_bit
+#ifndef HAVE_DRAIN                         /* the driver as it was: nothing looks at the ring but the end of a PPDU in the status ring */
+static int ath12k_wifi7_dp_mon_drain(struct ath12k *ar) { (void)ar; return 0; }
+#endif
 
-static struct params g_params = { 1 }; static struct ath12k_dp g_dp; static struct ath12k_base g_ab; static struct ath12k g_ar; static struct napi_struct g_napi;
+static struct params g_params = { 1, false }; static struct ath12k_dp g_dp; static struct ath12k_base g_ab; static struct ath12k g_ar; static struct napi_struct g_napi;
 #define srng g_ab.hal.srng_list[0]
 static void reset(void) {
-  memset(g_back, 0, sizeof(g_back)); memset(g_link, 0, sizeof(g_link)); memset(g_skb, 0, sizeof(g_skb)); memset(g_info, 0, sizeof(g_info)); memset(g_desc, 0, sizeof(g_desc)); memset(g_ring, 0, sizeof(g_ring)); g_bufs = g_links = g_posts = g_delivered = g_msdus = g_replenished = g_freed = g_fates = 0; memset(g_fate, 0, sizeof(g_fate)); for (u32 i = 0; i < lengthof(g_skb); i++) post(i);
+  memset(g_back, 0, sizeof(g_back)); memset(g_link, 0, sizeof(g_link)); memset(g_skb, 0, sizeof(g_skb)); memset(g_info, 0, sizeof(g_info)); memset(g_desc, 0, sizeof(g_desc)); memset(g_ring, 0, sizeof(g_ring)); g_bufs = g_links = g_posts = g_delivered = g_msdus = g_replenished = g_freed = g_fates = g_fate_bufs = 0; memset(g_fate, 0, sizeof(g_fate)); for (u32 i = 0; i < lengthof(g_skb); i++) post(i);
   g_dp = (struct ath12k_dp){ .link_desc_banks = { { g_link, BANK_AT, sizeof(g_link) } }, .rxdma_err_dst_ring = { { g_ring, 0 } } }; g_no_memory = 0;
-  g_ab = (struct ath12k_base){ .dp = &g_dp, .hw_params = &g_params, .hal = { .hal_desc_sz = 300 } }; g_ar = (struct ath12k){ .ab = &g_ab }; srng.size = lengthof(g_ring); srng.ring = g_ring;
+  g_ab = (struct ath12k_base){ .dp = &g_dp, .hw_params = &g_params, .dev_flags = 1ul << ATH12K_FLAG_EXT_IRQ_ENABLED, .hal = { .hal_desc_sz = 300 } }; g_ar = (struct ath12k){ .ab = &g_ab }; srng.size = lengthof(g_ring); srng.ring = g_ring;
 }
 static u64 at(unsigned link) { return BANK_AT + link * sizeof(g_link[0]); }
 static unsigned g_per = 3;                 /* MSDUs in each link descriptor */
 /* an entry with an MPDU of so many MSDUs; its first link descriptor. bad: in its buffer descriptor */
 static unsigned mpdu(unsigned msdus, unsigned ppdu, bool bad, u32 info1) {
-  const unsigned first = g_links % 128; unsigned l = first;
+  const unsigned first = g_links % LINKS; unsigned l = first;
   for (unsigned i = 0; i < msdus; i++) {
-    if (i && i % g_per == 0) { g_links++; g_link[l].buf_addr_info = (struct ath12k_buffer_addr){ at(g_links % 128), 0, 3 }; l = g_links % 128; }
+    if (i && i % g_per == 0) { g_links++; g_link[l].buf_addr_info = (struct ath12k_buffer_addr){ at(g_links % LINKS), 0, 3 }; l = g_links % LINKS; }
     if (i % g_per == 0) { memset(&g_link[l], 0, sizeof(g_link[l])); g_back[l] = 0; }
     if (g_bufs == g_posts) FAIL("no buffers left"); const unsigned b = g_posted[g_bufs++ % lengthof(g_posted)]; g_desc[b] = (struct hal_rx_desc){ !bad, ppdu };
     g_link[l].msdu[i % g_per].paddr = g_skb[b].cb.paddr; g_link[l].msdu[i % g_per].cookie = b; g_link[l].msdu[i % g_per].len = 100 + i; }
@@ -134,7 +141,22 @@ static unsigned mpdu(unsigned msdus, unsigned ppdu, bool bad, u32 info1) {
 static void again(unsigned entry) { g_ring[srng.hp] = g_ring[entry]; srng.hp = (srng.hp + 1) % srng.size; }       /* the hardware tells it once more */
 static bool kept(unsigned link, unsigned i) { const u32 c = g_link[link].msdu[i].cookie; return g_info[c].skb && !g_info[c].list.next && !g_skb[c].freed && !g_skb[c].cb.unmapped; }      /* still the hardware's */
 static u32 process(u32 quota) { const u32 n = ath12k_wifi7_dp_rx_mon_dest_process(&g_ar, 0, quota, &g_napi); EQ(srng.lock + g_ar.dp.mon_data.mon_lock, 0); return n; }
+static unsigned waiting(void) { return (srng.hp + srng.size - srng.u.dst_ring.tp) % srng.size; }
+static unsigned free_bufs(void) { return g_posts - g_bufs; }     /* the hardware's own, to receive into */
 static bool empty(void) { return srng.u.dst_ring.tp == srng.hp; }
+/* A long upload while AWDL stays on en0's channel for 36 ms in every 1048, and stops after `awdl` ms. All that comes back are the access point's
+ * TCP acknowledgements, nine to an A-MSDU, one of those a millisecond. During a stay they go to the monitor ring, otherwise to REO, which hands its
+ * buffers back at once. Nobody else is on the air, so the status ring tells of no PPDU. The worker comes by every 8 ms. The second in which
+ * en0 received nothing, 0: there was none. */
+static unsigned flood(unsigned awdl, unsigned ms, unsigned *most) {
+  unsigned heard = 0; *most = 0; reset();
+  for (unsigned t = 0; t < ms; t++) {
+    const bool room = free_bufs() >= 9 && waiting() < srng.size - 1;
+    if (t < awdl && t % 1048 < 36) { if (room) mpdu(9, 0, false, 1); } else heard += free_bufs() >= 9;
+    if (waiting() > *most) *most = waiting();
+    if (t % 8 == 7) { const unsigned had = g_msdus; if (ath12k_wifi7_dp_mon_drain(&g_ar) < 0) FAIL("less than nothing was taken"); heard += (g_msdus - had) / 9; }
+    if (t % 1000 == 999) { if (!heard) return t / 1000 + 1; heard = 0; } }
+  return 0; }
 static void hung(int s) { static const char m[] = "FAIL: the ring is never walked to its end\n"; (void)s; if (write(2, m, sizeof(m) - 1) < 0) {} _exit(1); }
 
 /* what becomes of a taken MPDU, by the driver's own function up to where mac80211's monitor interfaces would get it: one word for each */
@@ -151,7 +173,7 @@ static void ath12k_dp_extract_rx_desc_data(void *hal, struct hal_rx_desc_data *i
 static void ath12k_dp_rx_desc_get_dot11_hdr(void *hal, struct hal_rx_desc *d, struct ieee80211_hdr *h) { (void)hal; (void)d; h->seq_ctrl = 7 << 4; }
 static bool ath12k_wifi7_awdl_reinject_is_dup(u16 peer, u8 tid, u16 seq, u64 now) { (void)peer; (void)tid; (void)seq; (void)now; return g_way.dup; }
 int ath12k_wifi7_dp_rx_awdl_reinject(struct ath12k_pdev_dp *d, struct napi_struct *n, struct sk_buff *s) { (void)d; (void)n; dev_kfree_skb_any(s); return g_way.lost >> g_given++ & 1u ? -22 : 0; }
-int nw_awdl_bridge_is_active(void) { return 1; }
+static int g_active = 1; int nw_awdl_bridge_is_active(void) { return g_active; }
 void nw_awdl_mon_stat_hook(u32 ppdu, u32 mpdu) { (void)ppdu; (void)mpdu; }
 int nw_awdl_is_action_frame(const u8 *f, size_t n) { (void)f; (void)n; return g_way.awdl; }
 int nw_awdl_diag_gate(unsigned int src, const u8 *f, size_t n, u32 freq) { (void)src; (void)freq; return nw_awdl_is_action_frame(f, n); }
@@ -180,6 +202,9 @@ static void fates(void) {
 
 int main(int argc, char **argv) {
   signal(SIGALRM, hung); alarm(5);
+  if (argc > 1 && !strcmp(argv[1], "flood")) { unsigned most; const unsigned dead = flood(30000, 60000, &most);
+    if (dead) printf("nothing received from second %u on, %u entries wait with %u buffers, the hardware has %u left\n", dead, waiting(), 9 * waiting(), free_bufs()); else printf("received in each of 60 seconds, at most %u entries waited, the hardware has %u buffers\n", most, free_bufs());
+    return 0; }
   if (argc > 1) {                          /* what comes in a day: MPDUs of any size, with bad ones among them, taken in any portions */
     g_out = fopen(argv[1], "w"); reset(); u32 seed = 7;
     for (int i = 0; i < 6000; i++) {
@@ -236,6 +261,15 @@ int main(int argc, char **argv) {
   /* a monitor interface: an entry waits for its PPDU's status, and is passed after sixteen others */
   reset(); g_ar.monitor_started = true; g_ar.dp.mon_data.mon_last_buf_cookie = ~0u; g_ar.dp.mon_data.mon_ppdu_info.ppdu_id = 1; mpdu(1, 1, false, 1); mpdu(1, 2, false, 1); EQ(process(0), 1); CHECK(!empty());
   for (int i = 0; i < 40 && !empty(); i++) { g_ar.dp.mon_data.mon_ppdu_info.ppdu_id = 700 + (u32)i; process(0); } CHECK(empty()); EQ(g_delivered, 2);
-  reset(); fates();
+  reset(); fates(); g_active = 0; fates(); g_active = 1;       /* AWDL is off by the time they are taken: what is en0's is still given back */
+  /* a long upload with nobody else on the air, and AWDL goes off in the middle of it */
+  { unsigned most; EQ(flood(30000, 60000, &most), 0); CHECK(most <= 8 && empty()); EQ(free_bufs(), lengthof(g_skb)); EQ(g_fate_bufs, g_replenished); }
+  /* the hardware has no buffer left, all of them wait in the ring, and AWDL is off: one look is enough, and it goes on from there */
+  reset(); g_ar.dp.mon_data.mon_ppdu_info = (struct ppdu){ .ppdu_id = 77, .freq = 2437, .rssi_comb = 40 }; while (free_bufs() >= 9) mpdu(9, 5, false, 1); mpdu(1, 5, false, 1); EQ(free_bufs(), 0); EQ(waiting(), 456);
+  g_heard = -1; EQ(ath12k_wifi7_dp_mon_drain(&g_ar), 456); CHECK(empty()); EQ(g_msdus, 4096); EQ(g_freed, 0); EQ(free_bufs(), 4096); EQ(g_heard, 0); EQ(g_rcu, 0);        /* and not on the channel of the last PPDU */
+  mpdu(9, 5, false, 1); EQ(ath12k_wifi7_dp_mon_drain(&g_ar), 1); EQ(ath12k_wifi7_dp_mon_drain(&g_ar), 0); EQ(g_msdus, 4105);
+  /* not while a monitor interface reads the ring, on hardware with other monitor rings, or while there are none */
+  for (int kind = 0; kind < 4; kind++) { reset(); mpdu(1, 0, false, 1); g_ar.monitor_started = kind == 0; g_params.rxdma1_enable = kind == 1; if (kind == 2) g_ab.dev_flags = 0;
+    EQ(ath12k_wifi7_dp_mon_drain(&g_ar), kind == 3); EQ(waiting(), kind != 3); g_params.rxdma1_enable = false; }
   printf("PASS: monitor ring (%u checks)\n", g_checks);
 }
