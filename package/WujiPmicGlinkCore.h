@@ -1,0 +1,283 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// What WujiPmicGlink.cpp decides, without the kernel: the messages of the USB-C owner (UCSI) and of the DisplayPort owner (altmode) on the
+// SOCCP's PMIC GLINK channel, one round of UCSI commands, and which registers the census may read. Hosted: work/t115b/host.
+// Wire formats and CCI bits: UniXNU-pandora's opd2515 board (Opd2515UsbProto.h, from ucsi_qti_glink.ko and altmode-glink.ko); commands and
+// status words: Linux drivers/usb/typec/ucsi/ucsi.h.
+#ifndef WUJI_PMIC_GLINK_CORE_H
+#define WUJI_PMIC_GLINK_CORE_H
+#include <stdint.h>
+#include <string.h>
+
+namespace pmic {
+constexpr uint32_t kOwnerUcsi = 0x800b, kOwnerDp = 0x800c;   // 0x800a is the battery's
+constexpr uint32_t kRequest = 1, kNotice = 2;                // also what an answer to a request has
+constexpr uint32_t kHeader = 12, kLargest = 544;
+inline uint32_t get32(const uint8_t *p) {uint32_t v; memcpy(&v, p, 4); return v;}
+inline void put32(uint8_t *p, uint32_t v) {memcpy(p, &v, 4);}
+inline uint32_t header(uint8_t *out, uint32_t owner, uint32_t opcode) {
+    put32(out, owner); put32(out + 4, kRequest); put32(out + 8, opcode);
+    return kHeader;
+}
+
+// ---- UCSI ----
+constexpr uint32_t kRead = 0x11, kWrite = 0x12, kNotify = 0x13;
+constexpr uint32_t kCciUnsupported = 1u << 25, kCciCancelled = 1u << 26, kCciReset = 1u << 27, kCciBusy = 1u << 28, kCciAck = 1u << 29,
+                   kCciError = 1u << 30, kCciDone = 1u << 31, kCciFlags = 0x7fu << 25;
+inline unsigned cciChange(uint32_t cci) {return cci >> 1 & 0x7f;}
+inline unsigned cciLength(uint32_t cci) {return cci >> 8 & 0xff;}
+// What the round needs (a command's end, an error) and what a port's published state needs (connected, partner, power direction: no
+// capability bit covers them). There is no PPM_RESET here, and no step that leads to one.
+constexpr uint64_t kAckCommand = 0x04 | 1ull << 17, kAckChange = 1ull << 16, kNotices = 0x05, kNoticesFirst = kNotices | 0xd801ull << 16,
+                   kNoticesAll = kNotices | 0xdbe7ull << 16, kGetCapability = 0x06, kGetPdos = 0x10, kGetStatus = 0x12;
+constexpr uint32_t kHasAltModes = 1u << 2, kHasPdos = 1u << 4, kHasExternalSupply = 1u << 6, kHasPdReset = 1u << 7;   // of the capabilities
+constexpr unsigned kPorts = 2;
+// The versions whose layout is known, and the bytes of the buffer that goes with each.
+inline uint32_t ucsiBytes(uint16_t version) {
+    return version == 0x0100 || version == 0x0110 || version == 0x0120 ? 48 : version == 0x0200 || version == 0x0210 ? 528 : 0;
+}
+// Linux ucsi_get_supported_notifications.
+inline uint64_t ucsiNotices(uint32_t has) {
+    return kNoticesAll & ~((has & kHasAltModes ? 0 : 1ull << 24) | (has & kHasPdos ? 0 : 1ull << 21 | 1ull << 22) |
+                           (has & kHasExternalSupply ? 0 : 1ull << 17) | (has & kHasPdReset ? 0 : 1ull << 23));
+}
+// How a round ended; WujiPmicGlink.cpp has the words for the log.
+enum Why : uint8_t {WhyRunning, WhyGood, WhyTimeout, WhyDown, WhyUnsent, WhyShape, WhyReturned, WhyVersion, WhyError, WhyUnsupported,
+                    WhyCancelled, WhyReset, WhyLength, WhyPorts, WhyLeft, WhyFlags, WhyLost, WhyCount};
+// From StepMore on: what the capabilities allow besides. Both ports have been read then, and how it goes changes nothing for them.
+enum Step : uint8_t {StepNone, StepLook, StepFirst, StepEnable, StepEnableAck, StepCap, StepCapAck, StepStatus, StepStatusAck,
+                     StepMore, StepMoreAck, StepPdos, StepPdosAck};
+struct UcsiPort {uint32_t status, rdo, pdo[4]; uint8_t pdos; bool read;};
+struct Ucsi {
+    Step step;
+    Why why, more;                // the ports, and what came after them (WhyRunning: did not come to that)
+    bool full, poll, looked;      // poll: ask for the buffer again before long; looked: what is below is of a look
+    uint8_t ports, port, changed; // connectors the PPM has; the one being asked, from 1; bit n: connector n + 1 has changed since it was read
+    uint16_t version;
+    uint32_t bytes, has;          // of the PPM's buffer, 0 before the first good look; capability bits
+    uint32_t cci, returned, message[4];   // the last look, also one that is refused
+    UcsiPort at[kPorts];
+};
+
+inline uint32_t ucsiStart(Ucsi &u, bool full, uint8_t *out) {
+    memset(&u, 0, sizeof u);
+    u.full = full;
+    u.step = full ? StepFirst : StepLook;
+    return header(out, kOwnerUcsi, kRead);
+}
+inline bool ucsiRunning(const Ucsi &u) {return u.step != StepNone && u.why == WhyRunning;}
+inline void ucsiEnd(Ucsi &u, Why why) {
+    if (!ucsiRunning(u)) return;
+    u.poll = false;
+    // A PPM that has reset itself, or messages that got lost, take the ports with them at any time.
+    const bool after = u.step >= StepMore && why != WhyReset && why != WhyDown && why != WhyLost;
+    if (after) u.more = why;
+    u.why = after ? WhyGood : why;
+}
+// connector: 1, 2; anything else is not one of ours, and could be either.
+inline void ucsiChanged(Ucsi &u, unsigned connector) {u.changed |= connector == 1 ? 1 : connector == 2 ? 2 : 3;}
+inline uint32_t ucsiIssue(Ucsi &u, Step step, uint64_t control, uint8_t *out) {
+    const uint32_t total = kHeader + u.bytes + 4;
+    memset(out, 0, total);
+    header(out, kOwnerUcsi, kWrite);
+    put32(out + kHeader + 8, (uint32_t)control);
+    put32(out + kHeader + 12, (uint32_t)(control >> 32));
+    u.step = step; u.poll = false;
+    return total;
+}
+inline uint32_t ucsiStatus(Ucsi &u, unsigned port, uint8_t *out) {
+    u.port = (uint8_t)port;
+    return ucsiIssue(u, StepStatus, kGetStatus | (uint64_t)port << 16, out);
+}
+// The next port with a PD contract, for the other side's PDOs: what a source offers us, or what a sink takes from us.
+inline uint32_t ucsiPdos(Ucsi &u, unsigned after, uint8_t *out) {
+    for (unsigned p = after + 1; (u.has & kHasPdos) && p <= kPorts; ++p) {
+        const uint32_t s = u.at[p - 1].status;
+        if (!u.at[p - 1].read || !(s >> 19 & 1) || (s >> 16 & 7) != 3) continue;
+        u.port = (uint8_t)p;
+        return ucsiIssue(u, StepPdos, kGetPdos | (uint64_t)p << 16 | 1ull << 23 | 3ull << 32 | (s >> 20 & 1 ? 0 : 1ull << 34), out);
+    }
+    ucsiEnd(u, WhyGood);
+    return 0;
+}
+// One look at the PPM's buffer in a full round: what to send next (0: nothing now). Every command is acknowledged before the next one, and
+// the completion it waits for is never the one of the step before, so what the PPM has not replaced yet is not taken for an answer. Two
+// completions at once, or one with an error, are none.
+inline uint32_t ucsiAdvance(Ucsi &u, uint8_t *out) {
+    const uint32_t cci = u.cci, flags = cci & kCciFlags;
+    u.poll = true;
+    if (flags & kCciBusy) return 0;
+    if (u.step == StepFirst) {
+        // An old completion nobody has acknowledged would be taken for ours; old acknowledgements and resets cannot be.
+        if (flags & ~(kCciAck | kCciReset)) {ucsiEnd(u, WhyLeft); return 0;}
+        return ucsiIssue(u, StepEnable, kNoticesFirst, out);
+    }
+    const bool ack = u.step == StepEnableAck || u.step == StepCapAck || u.step == StepStatusAck || u.step == StepMoreAck || u.step == StepPdosAck;
+    const uint32_t wanted = ack ? kCciAck : kCciDone;
+    if (flags != wanted) {
+        // Not replaced yet: a command still finds the acknowledgement before it, the first one also the reset of long ago; an
+        // acknowledgement still finds the completion it is for.
+        if (!(flags & ~(ack ? kCciDone : u.step == StepEnable ? kCciAck | kCciReset : kCciAck))) return 0;
+        ucsiEnd(u, flags & kCciError ? WhyError : flags & kCciUnsupported ? WhyUnsupported : flags & kCciCancelled ? WhyCancelled :
+                   flags == kCciReset || flags == (kCciReset | kCciAck) ? WhyReset : WhyFlags);
+        return 0;
+    }
+    if (cciChange(cci) && u.step != StepStatus) ucsiChanged(u, cciChange(cci));
+    const unsigned length = cciLength(cci);
+    UcsiPort *at = u.port ? &u.at[u.port - 1] : nullptr;
+    switch (u.step) {
+    case StepEnable: return ucsiIssue(u, StepEnableAck, kAckCommand, out);
+    case StepEnableAck: return ucsiIssue(u, StepCap, kGetCapability, out);
+    case StepCap:
+        if (length != 16) {ucsiEnd(u, WhyLength); return 0;}
+        u.ports = (uint8_t)(u.message[1] & 0x7f);
+        u.has = u.message[1] >> 8 & 0xffff;
+        if (!u.ports) {ucsiEnd(u, WhyPorts); return 0;}
+        return ucsiIssue(u, StepCapAck, kAckCommand, out);
+    case StepCapAck: return ucsiStatus(u, 1, out);
+    case StepStatus:
+        // 9 bytes in UCSI 1.x, whose MESSAGE_IN has 16; more since.
+        if (length < 9 || (u.bytes == 48 && length > 16)) {ucsiEnd(u, WhyLength); return 0;}
+        *at = UcsiPort{u.message[0], u.message[1], {}, 0, true};
+        u.changed &= (uint8_t)~(1u << (u.port - 1));
+        if (cciChange(cci) && cciChange(cci) != u.port) ucsiChanged(u, cciChange(cci));
+        return ucsiIssue(u, StepStatusAck, kAckCommand | (cciChange(cci) == u.port ? kAckChange : 0), out);
+    case StepStatusAck:
+        if (u.port < kPorts && u.port < u.ports) return ucsiStatus(u, u.port + 1u, out);
+        return ucsiIssue(u, StepMore, ucsiNotices(u.has), out);
+    case StepMore: return ucsiIssue(u, StepMoreAck, kAckCommand, out);
+    case StepMoreAck: return ucsiPdos(u, 0, out);
+    case StepPdos:
+        if (length > 16 || length % 4) {ucsiEnd(u, WhyLength); return 0;}
+        at->pdos = (uint8_t)(length / 4);
+        for (unsigned i = 0; i < at->pdos; ++i) at->pdo[i] = u.message[i];
+        return ucsiIssue(u, StepPdosAck, kAckCommand, out);
+    default: return ucsiPdos(u, u.port, out);   // StepPdosAck
+    }
+}
+// The answer to the request that is out (the caller has seen that it is). Returns the bytes to send.
+inline uint32_t ucsiAnswer(Ucsi &u, const uint8_t *m, uint32_t length, uint8_t *out) {
+    if (!ucsiRunning(u)) return 0;
+    if (get32(m + 8) == kWrite) {
+        if (length != 16) {ucsiEnd(u, WhyShape); return 0;}
+        if ((u.returned = get32(m + 12))) {ucsiEnd(u, WhyReturned); return 0;}
+        return header(out, kOwnerUcsi, kRead);
+    }
+    if (length != 64 && length != 544) {ucsiEnd(u, WhyShape); return 0;}
+    u.returned = get32(m + length - 4);
+    const uint16_t version = (uint16_t)get32(m + kHeader);
+    const bool same = !u.bytes || version == u.version;
+    u.version = version;
+    u.cci = get32(m + kHeader + 4);
+    memcpy(u.message, m + kHeader + 16, sizeof u.message);
+    u.looked = true;
+    if (u.returned) {ucsiEnd(u, WhyReturned); return 0;}
+    if (!same || ucsiBytes(version) != length - 16) {ucsiEnd(u, WhyVersion); return 0;}
+    u.bytes = length - 16;
+    if (!u.full) {ucsiEnd(u, WhyGood); return 0;}
+    return ucsiAdvance(u, out);
+}
+
+// ---- DisplayPort (altmode-glink) ----
+constexpr uint32_t kDpCommand = 0x15, kDpNotice = 0x16, kPanEnable = 0x10, kPanAck = 0x11, kPanBytes = 24, kSvidDp = 0xff01;
+inline uint32_t panCommand(uint8_t *out, uint32_t command, uint8_t port) {
+    memset(out, 0, kPanBytes);
+    header(out, kOwnerDp, kDpCommand);
+    put32(out + 12, command);
+    out[16] = port;
+    return kPanBytes;
+}
+struct Pan {uint16_t svid; uint8_t port, orientation, mux, state;};   // state: pins in bits 5:0 (1 to 6: A to F), 6 HPD, 7 HPD interrupt
+// A notice that is owed an ACK.
+inline bool panParse(const uint8_t *m, uint32_t length, Pan &p) {
+    if (length != 32 || get32(m + 4) != kNotice || (get32(m + 8) & 0xff) != kDpNotice || m[12] > 3) return false;
+    p = {(uint16_t)(get32(m + 8) >> 16), m[12], m[13], m[14], m[20]};
+    return true;
+}
+inline uint8_t panLanes(unsigned pins) {return !pins ? 0 : pins == 3 || pins == 5 ? 4 : 2;}   // C and E
+// Whether port 0, whose lanes alone reach the DP controller, has a display: only when everything about it fits together. mux as in Linux: 0
+// nothing is connected, whatever else is still in the notice, 2 four lanes, 3 two and USB.
+inline bool panDisplay(const Pan &p) {
+    const unsigned pins = p.state & 0x3f;
+    return p.svid == kSvidDp && pins >= 1 && pins <= 6 && p.orientation <= 1 && p.mux == (panLanes(pins) == 4 ? 2 : 3);
+}
+
+// ---- the register census ----
+// Three parts, each asked for by itself. PartUp: what is always there to be read. The others only behind clocks that PartUp's registers
+// show, read again right before; a part ends at the first region that cannot be shown to be safe.
+enum Reg : uint8_t {Gpio30, Gpio30Io, Gpio60, Gpio60Io, UsbRef, PhyGdsc, PhyCfg, UsbCore, UsbIface, UsbAggr, UsbUtmi, UsbSleep, UsbBcr,
+                    UsbGdsc, UsbCfg, UsbAux, UsbAuxCom, UsbPipe, UsbAuxRcg, DispAhb,
+                    MdssGdsc, MdssCfg, MdpClk, MdpRcg, MdpSource, LinkClk, LinkIntf, PixelClk, DpAux, DispccAhb, Dwc3Id, Dwc3Version, Regs};
+#define PMIC_CONST __attribute__((section("__DATA_CONST,__const")))
+static const uint32_t kRegAt[Regs] PMIC_CONST = {
+    0x0f11e000, 0x0f11e004, 0x0f13c000, 0x0f13c004, 0x01fd504c, 0x00150018, 0x0015001c, 0x00139018, 0x00139090, 0x00139094, 0x0013902c,
+    0x00139028, 0x00139000, 0x00139004, 0x00139008, 0x00139068, 0x0013906c, 0x00139070, 0x00139078, 0x00127004,
+    0x09bab000, 0x09bab004, 0x09baa010, 0x09baa164, 0x09baa168, 0x09baa05c, 0x09baa064, 0x09baa06c, 0x09baa074, 0x09baa0c4,
+    0x0a60c120, 0x0a60c1a0};
+enum Part : uint8_t {PartUp, PartDisplay, PartUsb, Parts};
+enum Region : uint8_t {RegionGpio30, RegionGpio60, RegionTcsr, RegionPhy, RegionUsb, RegionDisp, RegionMdss, RegionDispcc, RegionDwc3, Regions};
+static const uint8_t kRegion[Regions][3] PMIC_CONST = {{PartUp, Gpio30, Gpio30Io}, {PartUp, Gpio60, Gpio60Io}, {PartUp, UsbRef, UsbRef},
+    {PartUp, PhyGdsc, PhyCfg}, {PartUp, UsbCore, UsbAuxRcg}, {PartUp, DispAhb, DispAhb}, {PartDisplay, MdssGdsc, MdssCfg},
+    {PartDisplay, MdpClk, DispccAhb}, {PartUsb, Dwc3Id, Dwc3Version}};   // one page each
+// How a part ended; BlockNone: not asked for.
+enum Block : uint8_t {BlockNone, BlockDone, BlockLog, BlockMap, BlockPermit, BlockDomain, BlockConflict, BlockClock, BlockHeld, BlockId, Blocks};
+struct Census {uint32_t got; uint32_t value[Regs]; Block part[Parts]; uint8_t region[Parts], clock[Parts];};   // where it ended; the clock of BlockClock
+struct CensusAccess {
+    bool (*say)(void *, unsigned region);          // which one is next, on the disk; false: it is not there
+    bool (*map)(void *, uint32_t page);            // stays until the part is over
+    bool (*enter)(void *, Part);                   // nobody stops what the part needs from here on
+    uint32_t (*read)(void *, uint32_t at);
+    void (*leave)(void *, Part);
+    void *context;
+};
+inline bool clockRuns(uint32_t cbcr) {return cbcr && cbcr != ~0u && !(cbcr >> 31);}
+// Linux gdsc.c POLL_CFG_GDSCR: bit 16 of the word after the GDSCR counts; the GDSCR's own bit 31 only has to agree.
+inline Block domain(uint32_t gdscr, uint32_t cfg) {
+    if (gdscr == ~0u || cfg == ~0u || (gdscr >> 31) != (cfg >> 16 & 1)) return BlockConflict;
+    return cfg >> 16 & 1 ? BlockNone : BlockDomain;
+}
+inline uint32_t censusRead(Census &c, const CensusAccess &a, unsigned r) {
+    c.got |= 1u << r;
+    return c.value[r] = a.read(a.context, kRegAt[r]);
+}
+inline Block censusClock(Census &c, const CensusAccess &a, Part part, unsigned r) {
+    c.clock[part] = (uint8_t)r;
+    return clockRuns(censusRead(c, a, r)) ? BlockNone : BlockClock;
+}
+// Whether a region may be read, by what is upstream of it at this moment; with the permit, or the moment means nothing.
+inline Block censusUpstream(Census &c, const CensusAccess &a, unsigned region) {
+    if (region == RegionMdss || region == RegionDispcc)
+        if (Block b = censusClock(c, a, PartDisplay, DispAhb)) return b;
+    if (region == RegionDispcc) {
+        const uint32_t gdscr = censusRead(c, a, MdssGdsc);
+        return domain(gdscr, censusRead(c, a, MdssCfg));
+    }
+    if (region != RegionDwc3) return BlockNone;
+    for (unsigned r = UsbCore; r <= UsbSleep; ++r) if (Block b = censusClock(c, a, PartUsb, r)) return b;
+    if (censusRead(c, a, UsbBcr) & 1) return BlockHeld;
+    const uint32_t gdscr = censusRead(c, a, UsbGdsc);
+    return domain(gdscr, censusRead(c, a, UsbCfg));
+}
+inline Block censusRegion(Census &c, const CensusAccess &a, unsigned region) {
+    const uint8_t *r = kRegion[region];
+    const Part part = (Part)r[0];
+    // Everything that takes time first: the line on the disk, the pages of the region and of what is upstream of it.
+    if (!a.say(a.context, region)) return BlockLog;
+    const uint8_t pages[] = {r[1], (uint8_t)(part == PartDisplay ? DispAhb : part == PartUsb ? UsbCore : r[1]), (uint8_t)(part == PartDisplay ? MdssGdsc : r[1])};
+    for (uint8_t page : pages) if (!a.map(a.context, kRegAt[page] & ~0xfffu)) return BlockMap;
+    if (!a.enter(a.context, part)) return BlockPermit;
+    Block b = censusUpstream(c, a, region);
+    for (unsigned i = r[1]; !b && i <= r[2]; ++i) if (censusRead(c, a, i) >> 16 != 0x3331 && i == Dwc3Id) b = BlockId;   // DWC_usb31
+    a.leave(a.context, part);
+    return b;
+}
+inline Block census(Census &c, Part part, const CensusAccess &a) {
+    Block b = BlockDone;
+    for (unsigned i = 0; i < Regions; ++i) if (kRegion[i][0] == part) for (unsigned r = kRegion[i][1]; r <= kRegion[i][2]; ++r) c.got &= ~(1u << r);
+    for (unsigned i = 0; b == BlockDone && i < Regions; ++i) if (kRegion[i][0] == part) {
+        c.region[part] = (uint8_t)i;
+        if (Block stop = censusRegion(c, a, i)) b = stop;
+    }
+    return c.part[part] = b;
+}
+}  // namespace pmic
+#endif

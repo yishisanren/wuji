@@ -40,6 +40,7 @@
 #include "WujiUsbCdc.h"
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
 #include "WujiXhciHost.h"
+#include "WujiPmicGlink.h"
 #endif
 
 extern "C" {
@@ -264,7 +265,7 @@ struct HostState {
 };
 IOLock *gHostLock;                  // atomic, made before the USB thread is; none: nobody can ask, and the serial port is as ever
 HostState gHost;
-bool gServing;
+bool gServing, gHeld;   // gHeld: wuji_usb_hold
 uint32_t gPosted;                   // atomic: what serve looks at in each pass
 // The USB thread's own.
 uint32_t gRound, gId;               // the round it is in, or was in last; 0: none this boot
@@ -731,7 +732,7 @@ extern "C" int wuji_usbhost_command(const char *text) {
     int result = 0;
     IOLockLock(gHostLock);
     if (!what) gHost.cancel = gHost.busy;
-    else if (gHost.busy) result = EBUSY;
+    else if (gHost.busy || gHeld) result = EBUSY;
     else if (!gServing) result = ENXIO;
     else if (gHost.round && gHost.id == id) result = EEXIST;    // asked twice: the first one was done
     else {
@@ -741,6 +742,18 @@ extern "C" int wuji_usbhost_command(const char *text) {
     IOLockUnlock(gHostLock);
     return result;
 }
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+// WujiPmicGlink.h, for its census: the registers through the windows survey() has mapped and read through already.
+extern "C" bool wuji_usb_hold(bool hold) {
+    if (!gHostLock) return false;
+    IOLockLock(gHostLock);
+    gHeld = hold && gServing && !gHost.busy;
+    const bool held = gHeld;
+    IOLockUnlock(gHostLock);
+    return held;
+}
+extern "C" uint32_t wuji_usb_read(uint32_t at) {return at < kDwc ? rd(gGcc, (uint32_t)(at - kGcc)) : rd(gDwc, (uint32_t)(at - kDwc));}
+#endif
 extern "C" void wuji_usbhost_text(char *out, size_t size) {
     if (!__atomic_load_n(&gHostLock, __ATOMIC_ACQUIRE)) {strlcpy(out, kOff, size); return;}
     IOLockLock(gHostLock);

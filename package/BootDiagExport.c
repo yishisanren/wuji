@@ -210,6 +210,30 @@ static int wuji_rpmh SYSCTL_HANDLER_ARGS {
 SNS_TEXT(d_rpmh, "RPMh statistics; write a vote (tests)");
 SYSCTL_PROC(_kern, OID_AUTO, wuji_rpmh, CTLTYPE_OPAQUE | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, wuji_rpmh, "S", d_rpmh);
 
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+// WujiPmicGlink.cpp. kern.wuji_typec: what is in the two USB-C ports; root writes 1 (read the firmware's buffer) or 2 (ask for both ports).
+// kern.wuji_dp: the display's plug; root writes 1 (listen) or a part of the census of clock registers: 2 what is always there, 3 the
+// display's, 4 the USB controller's version.
+extern int wuji_typec_command(int) __attribute__((weak_import));
+extern int wuji_dp_command(int) __attribute__((weak_import));
+extern size_t wuji_typec_text(char *, size_t) __attribute__((weak_import));
+extern size_t wuji_dp_text(char *, size_t) __attribute__((weak_import));
+static int wuji_port SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1)
+  char text[768];
+  if (!&wuji_typec_command) return ENOTSUP;
+  if (!req->newptr) return SYSCTL_OUT(req, text, arg2 ? wuji_dp_text(text, sizeof text) : wuji_typec_text(text, sizeof text));
+  if (req->newlen < 1 || req->newlen > 2) return EINVAL;
+  const int result = SYSCTL_IN(req, text, req->newlen);
+  if (result || (req->newlen == 2 && text[1])) return result ? result : EINVAL;
+  return arg2 ? wuji_dp_command(text[0] - '0') : wuji_typec_command(text[0] - '0');
+}
+SNS_TEXT(d_typec, "USB-C ports; write 1 read the UCSI buffer, 2 ask for both ports");
+SYSCTL_PROC(_kern, OID_AUTO, wuji_typec, CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, wuji_port, "A", d_typec);
+SNS_TEXT(d_dp, "Display plug; write 1 listen, 2 to 4 census of clock registers");
+SYSCTL_PROC(_kern, OID_AUTO, wuji_dp, CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 1, wuji_port, "A", d_dp);
+#endif
+
 // kern.wuji_guard: write N and the tablet resets itself N seconds later unless 0 is written before; read the seconds left. For a script to
 // arm before a step that may cost it the console.
 extern int boot_reset_guard(unsigned, uint32_t) __attribute__((weak_import));

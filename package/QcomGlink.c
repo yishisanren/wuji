@@ -162,11 +162,38 @@ static int advertise(QcomGlink *g, QcomGlinkChannel *c, unsigned index)
     return rc;
 }
 
+/* The remote may use this intent again (with reuse it stays advertised). Owed until the FIFO has room for it. */
+static int give_back(QcomGlink *g, QcomGlinkChannel *c, unsigned index)
+{
+    const int reuse = (g->features & QCOM_GLINK_FEATURE_INTENT_REUSE) != 0;
+    const int rc = command(g, reuse ? QCOM_GLINK_RX_DONE_W_REUSE : QCOM_GLINK_RX_DONE, c->lcid, index + 1);
+    c->local[index].owed = rc != QcomGlinkOk;
+    if (!rc && !reuse) c->local[index].advertised = 0;
+    return rc;
+}
+
+/* The FIFO is full: ask the remote to ring us once it has read, so the owner retries then. */
+static void ask_notify(QcomGlink *g)
+{
+    const uint32_t head = *g->tx.head, tail = *g->tx.tail;
+    if (g->notify_sent || head >= g->tx.length || tail >= g->tx.length) return;
+    const uint8_t m[8] = {QCOM_GLINK_READ_NOTIF, 0, 0, 0, 0, 0, 0, 0};
+    const uint32_t raw = tail <= head ? g->tx.length - head + tail : tail - head;
+    if (raw >= FULL_RESERVE + 8) {tx_write(g, m, 8, 0, 0); g->notify_sent = 1;}
+}
+
+int qcom_glink_owes(const QcomGlink *g)
+{
+    for (unsigned i = 0; i < QCOM_GLINK_MAX_CHANNELS; ++i)
+        for (unsigned k = 0; g->channel[i].used && k < g->channel[i].intent_count; ++k) if (g->channel[i].local[k].owed) return 1;
+    return 0;
+}
+
 static void reset_channel(QcomGlinkChannel *c)
 {
     c->open_acked = c->remote_open = c->up = c->intent_asked = 0;
     c->open_sent = c->initiator ? 0 : 2;
-    for (unsigned i = 0; i < QCOM_GLINK_MAX_LOCAL_INTENTS; ++i) c->local[i].advertised = c->local[i].busy = 0, c->local[i].fill = 0;
+    for (unsigned i = 0; i < QCOM_GLINK_MAX_LOCAL_INTENTS; ++i) c->local[i].advertised = c->local[i].busy = c->local[i].owed = 0, c->local[i].fill = 0;
     for (unsigned i = 0; i < QCOM_GLINK_MAX_REMOTE_INTENTS; ++i) c->remote[i].valid = 0;
 }
 
@@ -178,6 +205,10 @@ static void progress(QcomGlink *g)
         g->version_sent = 1;
     }
     if (!g->version_agreed) return;
+    /* First: without them the remote has nothing left to send into. */
+    for (unsigned i = 0; i < QCOM_GLINK_MAX_CHANNELS; ++i)
+        for (unsigned k = 0; g->channel[i].used && k < g->channel[i].intent_count; ++k)
+            if (g->channel[i].local[k].owed && give_back(g, &g->channel[i], k)) {ask_notify(g); return;}
     for (unsigned i = 0; i < QCOM_GLINK_MAX_CHANNELS; ++i) {
         QcomGlinkChannel *c = &g->channel[i];
         if (!c->used) continue;
@@ -222,10 +253,7 @@ static int handle_data(QcomGlink *g, uint16_t cmd, uint32_t rcid, uint32_t liid,
                 if (c->client.receive) c->client.receive(c->context, c, c->storage + (size_t)index * c->intent_size, fill);
                 c->local[index].busy = 0;
                 fill = 0;
-                /* The intent is ours again once the remote knows it is done; with reuse it stays advertised. */
-                const int reuse = (g->features & QCOM_GLINK_FEATURE_INTENT_REUSE) != 0;
-                if (command(g, reuse ? QCOM_GLINK_RX_DONE_W_REUSE : QCOM_GLINK_RX_DONE, c->lcid, liid) == QcomGlinkOk && !reuse)
-                    c->local[index].advertised = 0;
+                (void)give_back(g, c, index);
             }
         }
         c->local[index].fill = fill;
@@ -437,13 +465,7 @@ int qcom_glink_send(QcomGlink *g, QcomGlinkChannel *c, const void *data, uint32_
     put32(h + 8, length);
     put32(h + 12, 0);
     if (tx(g, h, 16, (const uint8_t *)data, length)) {
-        /* Ask the remote to ring us once it has read, so the owner retries then. */
-        const uint32_t head = *g->tx.head, tail = *g->tx.tail;
-        if (!g->notify_sent && head < g->tx.length && tail < g->tx.length) {
-            uint8_t m[8] = {QCOM_GLINK_READ_NOTIF, 0, 0, 0, 0, 0, 0, 0};
-            const uint32_t raw = tail <= head ? g->tx.length - head + tail : tail - head;
-            if (raw >= FULL_RESERVE + 8) {tx_write(g, m, 8, 0, 0); g->notify_sent = 1;}
-        }
+        ask_notify(g);
         if (g->kick_pending && g->kick) {g->kick_pending = 0; g->kick(g->kick_context);}
         return QcomGlinkAgain;
     }

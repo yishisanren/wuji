@@ -109,7 +109,15 @@ int gOpenNow;
 volatile uint32_t gPending;
 
 // ---- clients ----
-struct Message {uint32_t length; uint8_t data[SHENG_ADSP_MAX_MESSAGE];};
+struct Message {uint32_t length, ticket; uint64_t until; uint8_t data[SHENG_ADSP_MAX_MESSAGE];};
+struct Lane {Message *queue; uint32_t head, count;};  // kQueue slots
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+constexpr bool kShared = true;    // with WujiPmicGlink.cpp
+constexpr unsigned kLanes = SHENG_ADSP_LANES;
+#else
+constexpr bool kShared = false;
+constexpr unsigned kLanes = 1;    // the battery's
+#endif
 }  // namespace
 struct ShengAdspChannel {
     char name[QCOM_GLINK_NAME];
@@ -119,8 +127,7 @@ struct ShengAdspChannel {
     void *context;
     uint8_t *storage;
     QcomGlinkChannel *glink;
-    Message *queue;  // kQueue slots
-    uint32_t head, count;
+    Lane lane[kLanes];
 };
 namespace {
 ShengAdspChannel gClients[kClients];
@@ -265,6 +272,8 @@ void serviceSmp2p() {
 void applyClients();
 void pumpSends();
 void forceOpens();
+void tellLosses();
+unsigned clients();
 void serviceGlink() {
     if (!gGlinkStarted) return;
     if (!gGlink.rx.data) {
@@ -272,10 +281,11 @@ void serviceGlink() {
         if (volatile uint8_t *rx = item(kItemGlinkRx, &size)) qcom_glink_set_rx(&gGlink, rx, size);
     }
     qcom_glink_poll(&gGlink);
+    tellLosses();
     forceOpens();
     pumpSends();
     uint32_t up = 0;
-    for (unsigned i = 0; i < gClientCount; ++i) if (gClients[i].glink && gClients[i].glink->up) up |= 1u << i;
+    for (unsigned i = 0, n = clients(); i < n; ++i) if (gClients[i].glink && gClients[i].glink->up) up |= 1u << i;
     wuji_soccp_stats[9] = (int32_t)gGlink.rx_messages;
     wuji_soccp_stats[10] = (int32_t)gGlink.tx_messages;
     wuji_soccp_stats[11] = (int32_t)(up | (uint32_t)gGlink.version_agreed << 14 | (uint32_t)gGlink.broken << 15);
@@ -323,10 +333,55 @@ template <typename F> bool waitUntil(uint32_t ms, F done) {
 }
 
 // ---- client glue (SOCCP thread side) ----
+unsigned clients() {return __atomic_load_n(&gClientCount, __ATOMIC_ACQUIRE);}
+bool any(const Lane &q) {
+    IOLockLock(gClientLock);
+    const bool some = q.count != 0;
+    IOLockUnlock(gClientLock);
+    return some;
+}
+// The next message: out, or given up. One lock from the look at the queue to the FIFO: what sheng_adsp_cancel has taken back is not
+// written, and what it no longer finds is. false: nothing there, or no room for it yet.
+bool next(ShengAdspChannel &c, Lane &q, bool down) {
+    IOLockLock(gClientLock);
+    if (!q.count) {IOLockUnlock(gClientLock); return false;}
+    const Message &m = q.queue[q.head];
+    const uint32_t ticket = m.ticket;
+    const int result = down ? SHENG_ADSP_DOWN : m.until && mach_absolute_time() >= m.until ? SHENG_ADSP_LATE : SHENG_ADSP_SENT;
+    const bool gone = result || qcom_glink_send(&gGlink, c.glink, m.data, m.length) == QcomGlinkOk;
+    if (gone) {q.head = (q.head + 1) % kQueue; q.count--;}
+    IOLockUnlock(gClientLock);
+    if (gone && ticket && c.client.sent) c.client.sent(c.context, ticket, result);
+    return gone;
+}
+// What was asked for over one connection does not go out over the next: this thread, which alone sends, empties the queues at every change,
+// so a message in a queue is one of the connection there is. The clients ask again when they hear that it is up.
+void empty(ShengAdspChannel &c) {
+    for (Lane &q : c.lane) while (next(c, q, true)) {}
+}
 void clientState(void *context, QcomGlinkChannel *, int up) {
     ShengAdspChannel *c = static_cast<ShengAdspChannel *>(context);
     WUJI_LOG("wuji soccp: channel %s %s\n", c->name, up ? "up" : "down");
+    if (kShared && up) empty(*c);
     if (c->client.state) c->client.state(c->context, up);
+    if (kShared && !up) empty(*c);
+}
+// The library throws a message away that does not fit where it says it goes, and stops for good when the FIFO makes no sense: whoever waits
+// for an answer, or keeps what he was told, has to know. A stopped link is a channel that has gone.
+void tellLosses() {
+    static uint32_t dropped;
+    static bool broken;
+    if (!kShared || broken || (!gGlink.broken && gGlink.dropped == dropped)) return;
+    broken = gGlink.broken;
+    dropped = gGlink.dropped;
+    if (broken) WUJI_LOG("wuji soccp: GLINK HAS STOPPED on a message that makes no sense: %u messages thrown away\n", dropped);
+    else if (!(dropped & (dropped - 1))) WUJI_LOG("wuji soccp: GLINK: %u messages thrown away\n", dropped);   // the 1st, 2nd, 4th, 8th
+    for (unsigned i = 0, n = clients(); i < n; ++i) {
+        ShengAdspChannel &c = gClients[i];
+        if (!c.glink || !c.glink->up) continue;
+        if (broken) clientState(&c, c.glink, 0);
+        else if (c.client.lost) c.client.lost(c.context);
+    }
 }
 void clientReceive(void *context, QcomGlinkChannel *, const uint8_t *data, uint32_t length) {
     ShengAdspChannel *c = static_cast<ShengAdspChannel *>(context);
@@ -347,7 +402,7 @@ void applyClients() {
 // with the version agreed, a channel the SOCCP has not opened is opened by us (the library's own fields for an initiator).
 void forceOpens() {
     if (!gGlink.version_agreed || msSince(gGlinkAt) < kOpenByMs) return;
-    for (unsigned i = 0; i < gClientCount; ++i) {
+    for (unsigned i = 0, n = clients(); i < n; ++i) {
         QcomGlinkChannel *g = gClients[i].glink;
         if (!g || g->initiator || g->remote_open || g->up) continue;
         g->initiator = 1;
@@ -357,22 +412,10 @@ void forceOpens() {
     }
 }
 void pumpSends() {
-    for (unsigned i = 0; i < gClientCount; ++i) {
+    for (unsigned i = 0, n = clients(); i < n; ++i) {
         ShengAdspChannel &c = gClients[i];
         if (!c.glink || !c.glink->up) continue;
-        for (;;) {
-            IOLockLock(gClientLock);
-            if (!c.count) {IOLockUnlock(gClientLock); break;}
-            Message *m = &c.queue[c.head];
-            IOLockUnlock(gClientLock);
-            // Only this thread takes messages off the queue, so m stays valid while the lock is dropped for the send.
-            const int rc = qcom_glink_send(&gGlink, c.glink, m->data, m->length);
-            if (rc != QcomGlinkOk) break;
-            IOLockLock(gClientLock);
-            c.head = (c.head + 1) % kQueue;
-            c.count--;
-            IOLockUnlock(gClientLock);
-        }
+        for (Lane &q : c.lane) while (next(c, q, false)) {}
     }
 }
 
@@ -513,12 +556,12 @@ void soccpThread(void *, wait_result_t) {
     ping();
     if (!startGlink()) return;
     // From here on the thread answers doorbells and client sends. With the interrupt it sleeps until one comes, but at most a second
-    // while a send waits for an intent or FIFO room or a channel waits to be opened, and a minute otherwise (then it services the link
-    // whatever rang). Polled, it looks every 1 ms for 30 s after the attach, then every 20 ms.
+    // while a send waits for an intent or FIFO room, an intent waits for room to be given back, or a channel waits to be opened, and a minute
+    // otherwise (then it services the link whatever rang). Polled, it looks every 1 ms for 30 s after the attach, then every 20 ms.
     for (;;) {
-        bool pending = false, waiting = false;
-        for (unsigned i = 0; i < gClientCount; ++i) {
-            pending |= gClients[i].count != 0;
+        bool pending = qcom_glink_owes(&gGlink), waiting = false;
+        for (unsigned i = 0, n = clients(); i < n; ++i) {
+            for (const Lane &q : gClients[i].lane) pending |= any(q);
             waiting |= !gClients[i].glink || !gClients[i].glink->up;
         }
         uint32_t ms = pending || waiting ? 1000 : 60000;
@@ -538,38 +581,58 @@ extern "C" ShengAdspChannel *sheng_adsp_channel(const char *name, uint32_t inten
                                                 const ShengAdspClient *client, void *context) {
     if (!gClientLock || !name || !client || !intent_size || !intent_count || intent_count > QCOM_GLINK_MAX_LOCAL_INTENTS) return nullptr;
     uint8_t *storage = static_cast<uint8_t *>(IOMallocData((vm_size_t)intent_size * intent_count));
-    Message *queue = static_cast<Message *>(IOMallocData(sizeof(Message) * kQueue));
+    Message *queue = static_cast<Message *>(IOMallocData(sizeof(Message) * kQueue * kLanes));
     IOLockLock(gClientLock);
     ShengAdspChannel *c = gClientCount < kClients && storage && queue ? &gClients[gClientCount] : nullptr;
     if (c) {
         bzero(c, sizeof *c);
         strlcpy(c->name, name, sizeof c->name);
         c->intent_size = intent_size; c->intent_count = intent_count; c->initiator = initiator;
-        c->client = *client; c->context = context; c->storage = storage; c->queue = queue;
+        c->client = *client; c->context = context; c->storage = storage;
+        for (unsigned i = 0; i < kLanes; ++i) c->lane[i].queue = queue + i * kQueue;
         __atomic_store_n(&gClientCount, gClientCount + 1, __ATOMIC_RELEASE);
     }
     IOLockUnlock(gClientLock);
     if (!c) {
         if (storage) IOFreeData(storage, (vm_size_t)intent_size * intent_count);
-        if (queue) IOFreeData(queue, sizeof(Message) * kQueue);
+        if (queue) IOFreeData(queue, sizeof(Message) * kQueue * kLanes);
         return nullptr;
     }
     wake(kEvSend);
     return c;
 }
 
-extern "C" int sheng_adsp_send(ShengAdspChannel *c, const void *data, uint32_t length) {
-    if (!c || !data || !length) return -2;
+extern "C" int sheng_adsp_send_on(ShengAdspChannel *c, unsigned lane, const void *data, uint32_t length, uint64_t until, uint32_t ticket) {
+    if (!c || lane >= kLanes || !data || !length) return -2;
     if (length > SHENG_ADSP_MAX_MESSAGE) return -1;
     IOLockLock(gClientLock);
-    if (c->count == kQueue) {IOLockUnlock(gClientLock); return -1;}
-    Message &m = c->queue[(c->head + c->count) % kQueue];
+    Lane &q = c->lane[lane];
+    if (q.count == kQueue) {IOLockUnlock(gClientLock); return -1;}
+    Message &m = q.queue[(q.head + q.count) % kQueue];
     memcpy(m.data, data, length);
-    m.length = length;
-    c->count++;
+    m.length = length; m.until = until; m.ticket = ticket;
+    q.count++;
     IOLockUnlock(gClientLock);
     wake(kEvSend);
     return 0;
+}
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+extern "C" int sheng_adsp_cancel(ShengAdspChannel *c, unsigned lane, uint32_t ticket) {
+    int found = 0;
+    IOLockLock(gClientLock);
+    Lane &q = c->lane[lane];
+    for (uint32_t i = 0; i < q.count; ++i) {
+        Message &m = q.queue[(q.head + i) % kQueue];
+        if (found) q.queue[(q.head + i - 1) % kQueue] = m;
+        else found = m.ticket == ticket;
+    }
+    q.count -= (uint32_t)found;
+    IOLockUnlock(gClientLock);
+    return found;
+}
+#endif
+extern "C" int sheng_adsp_send(ShengAdspChannel *c, const void *data, uint32_t length) {
+    return sheng_adsp_send_on(c, SHENG_ADSP_BATTERY, data, length, 0, 0);
 }
 
 // WujiBattery.cpp's wuji_battery_start, with its boot argument wuji-battery (1 survey, 2 attach, 3 start if needed and attach), before it registers its channel.

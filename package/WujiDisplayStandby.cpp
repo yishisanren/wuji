@@ -41,6 +41,9 @@
 #include <pexpert/pexpert.h>
 #include <libkern/libkern.h>
 #include "WujiLog.h"
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+#include "WujiPmicGlink.h"
+#endif
 
 extern "C" {
 // WujiBacklight.cpp (same archive, direct calls): the DSI0 command FIFO, its panel gate, the wake level and DSI0 reads.
@@ -339,6 +342,9 @@ void standbyWorkerThread(void *arg, wait_result_t) {
     uint64_t debounceAbs = 0;
     nanoseconds_to_absolutetime((uint64_t)SHENG_DISP_STANDBY_DEBOUNCE_MS * NSEC_PER_MSEC, &debounceAbs);
 
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+    bool permit = false;            // wuji_clocks_take
+#endif
     for (;;) {
         IOLockLock(st->lock);
         uint32_t action = SHENG_DISP_ACTION_NONE;
@@ -359,11 +365,23 @@ void standbyWorkerThread(void *arg, wait_result_t) {
                     IOLockLock(st->lock);
                     continue;
                 }
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+                // The panel stays on while a register read that needs it is on; the wish is looked at again after the wait.
+                if (!permit) {
+                    IOLockUnlock(st->lock);
+                    permit = !wuji_clocks_take(kQuiesceMs);
+                    IOLockLock(st->lock);
+                    continue;
+                }
+#endif
                 st->state = d.next_state;
                 __atomic_store_n(&st->waitNeeded, 1u, __ATOMIC_RELEASE);
                 action = d.action;
                 break;
             }
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+            if (permit) {wuji_clocks_give(); permit = false;}   // the wish has ended, or the panel is off and the state tells the readers
+#endif
             if (d.action == SHENG_DISP_ACTION_EXIT_SOFT || d.action == SHENG_DISP_ACTION_EXIT_CLKGATE ||
                 d.action == SHENG_DISP_ACTION_ABORT_TO_AWAKE) {
                 st->state = d.next_state;
@@ -523,6 +541,18 @@ extern "C" void sheng_display_standby_probe(void) {
     WUJI_LOG("wuji disp standby: disp-standby=%u: mode %u, stage %d, err %d, dsi0 ctrl %x (backlight stage %d)\n", asked, st->mode,
              st->audit.stage, st->audit.last_err, st->audit.dsi_ctrl, native_backlight_stats[0]);
 }
+
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+// WujiPmicGlink.h, for reads that need the display's clocks. Without a standby nobody keeps the state: not known to be on.
+extern "C" bool wuji_display_on(void) {
+    StandbyState *st = __atomic_load_n(&gState, __ATOMIC_ACQUIRE);
+    if (!st || !st->lock) return false;
+    IOLockLock(st->lock);
+    const bool on = dsiReady() && st->state == SHENG_DISP_STATE_AWAKE && !st->wantOff && !st->inSystemSleep;
+    IOLockUnlock(st->lock);
+    return on;
+}
+#endif
 
 // Get (set 0) or set the mode at run time (sheng: kern.unixnu_disp_standby). 0..2 here; a write resets FAULTED.
 extern "C" int sheng_display_standby_control(int set, int value) {
