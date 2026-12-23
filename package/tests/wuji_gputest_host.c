@@ -37,6 +37,7 @@ static int gpu_lock, gpu_dcvs_chan;
 static uint32_t gpu_dcvs_kick, gpu_wf, gpu_fixed_perf = 9, gpu_fixed_bw = 2;
 static uint64_t gpu_frame_longest_abs;
 static bool gpu_gov_frames;
+static bool gpu_slept;
 uint32_t pandora_gpu_thermal_top, pandora_gpu_body_top;
 static const uint32_t gpu_ddr_kbps[12];
 volatile int32_t wuji_cpu_thermal_now[4], native_battery_stats[16];

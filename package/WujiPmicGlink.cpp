@@ -211,7 +211,7 @@ constexpr uint32_t kPowerNeeds = 0xf;   // voltage, current, online, status
 extern "C" int wuji_pmic_answered(uint32_t number) {
     if (!number || !ready()) return 0;
     IOLockLock(g.lock);
-    const bool in = g.up && g.power.asked >= number, whole = (g.power.valid & kPowerNeeds) == kPowerNeeds && g.power.cell;
+    const bool in = g.up && g.power.connection == g.connection && g.power.asked >= number, whole = (g.power.valid & kPowerNeeds) == kPowerNeeds && g.power.cell;
     IOLockUnlock(g.lock);
     return !in ? 0 : whole ? 1 : -1;
 }
@@ -625,6 +625,13 @@ extern "C" bool wuji_pmic_receive(const uint8_t *m, uint32_t length) {
                        p.port, p.orientation, p.mux, p.state & 0x3f, p.state >> 6 & 1, p.state >> 7, unsaid);
     if (answer != ~0u) WUJI_LOG("wuji dp: PAN_EN answered after %u ms (%u bytes)\n", answer, length);
     return true;
+}
+extern "C" uint32_t wuji_pmic_connection(void) {
+    if (!ready()) return 0;
+    IOLockLock(g.lock);
+    const uint32_t connection = g.connection;
+    IOLockUnlock(g.lock);
+    return connection;
 }
 extern "C" void wuji_pmic_power(const struct wuji_power *power) {
     if (!ready()) return;

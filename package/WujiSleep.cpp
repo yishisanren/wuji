@@ -10,6 +10,8 @@
 //   waitBegins/Tick/Ends    ArmCpu's board calls: the boot core with interrupts off and no other core running: no lock, no log
 // Every failure before the cores stop starts the drivers again. What cannot be trusted afterwards (a core, the interrupt enables, the disk, the
 // signals between the cores) stops the watchdog's pings: the hypervisor resets the tablet 30 s later.
+// From before the first driver stops until the disk is back after the wake, or everything is after a round given up, a shutdown waits (wuji_sleep_own):
+// 20 s, then it asks for a reset instead (macos-0095).
 // One round owns the machine from the request until everything is known to be back and none of its threads is left (wuji_sleep_hold): until then
 // no other round begins, and the drivers refuse to start what the sleep does not stop. The reset armed at the start is only ever shortened. It is
 // taken away in two places, both under the lock and before the round is over: when the cores never stopped and everything is back, and by "ok"
@@ -74,6 +76,8 @@ extern int (*wuji_sleep_pm_hook)(int, uint32_t);
 extern uint32_t wuji_sleep_bound;
 IOReturn wuji_sleep_submit(uint32_t round);
 void wuji_sleep_revoke(uint32_t round);
+bool wuji_sleep_own(void);
+void wuji_sleep_disown(void);
 int wuji_ufs_sleep_quiesce(uint32_t ms);
 int wuji_ufs_sleep_resume(void);
 boolean_t wuji_ufs_sleep_free(void);
@@ -104,12 +108,10 @@ void wuji_gpu_hold(bool on);
 bool wuji_gpu_quiet(void), wuji_gpu_woke(void);
 void wuji_gpu_slept(void);
 bool wuji_video_busy(void), wuji_cam_busy(void), wuji_mpss_busy(void);
-int32_t wuji_battery_age(void);
 int wuji_battery_sleep(uint32_t limit);
 void wuji_battery_wake(void), wuji_soccp_look(void);
 bool wuji_usb_idle(void);
 int wuji_usb_restart(uint32_t limit);
-extern volatile int32_t native_battery_stats[16];
 extern volatile uint32_t wuji_usb_stats[8];
 }
 
@@ -405,6 +407,7 @@ void startAgain() {
         do read_random(&number, sizeof number); while (!number);
         s->number = number;
     }
+    wuji_sleep_disown();                                       // a round that slept has let go already (pmHook)
     if (w.stage == WslCancelled) release();
     IOLockUnlock(s->lock);
     WUJI_LOG("wuji sleep: round %u %s: result %d, drivers %s, faults %#x, reset in %u s\n", w.round, kStages[w.stage], w.result,
@@ -416,7 +419,10 @@ void stopAll() {
     State *s = gS;
     static const uint8_t order[] SL_CONST = {Cores, Display, Touch, Sensors, Audio, Battery, Files, Gpu, Usb};
     int err = 0;
+    const bool own = wuji_sleep_own();
+    if (!own) {because(SC("shutdown")); err = ECANCELED;}
     for (const uint8_t part : order) {
+        if (!own) break;
         IOLockLock(s->lock);
         err = s->w.abort;
         IOLockUnlock(s->lock);
@@ -516,9 +522,10 @@ const char *needed() {
 // Nobody looks after the battery meanwhile: 20 % or a charger, and under 45 degrees. A longer sleep needs a reading, and a fresh one; where
 // there is a battery, a short one needs a reading too.
 bool batteryBad(bool fresh) {
-    const int32_t age = wuji_battery_age();
+    struct wuji_cell cell = {};
+    const int32_t age = wuji_battery_cell(&cell);
     if (age < 0) return fresh || age != -1;
-    return (fresh && age > 90) || (native_battery_stats[1] < 20 && !(native_battery_stats[5] & 2)) || native_battery_stats[4] > 4500;
+    return (fresh && age > 90) || (cell.percent < 20 && !cell.external) || cell.temperature > 4500;
 }
 int lastLooks() {
     State *s = gS;
@@ -532,7 +539,7 @@ int lastLooks() {
     record(s->stopped, s->stoppedMs, Disk, err, from);
     if (err) {because(kParts[Disk]); return err;}
     s->diskHeld = true;
-    // Last of all, for all of this took its time. The root domain has looked too, and no shutdown begins from its look to the wake.
+    // Last of all, for all of this took its time. A shutdown that has come meanwhile waits for this round to end.
     if (IOPMRootDomainGetWillShutdown()) {because(SC("shutdown")); return ECANCELED;}
     if (batteryBad(false)) {because(kParts[Battery]); return EBUSY;}
     armcpu_sleep_stats.last_reason = 0;                        // the last round's
@@ -576,6 +583,7 @@ int pmHook(int event, uint32_t round) {
     const Clocks after = clocks();
     diskBack();
     IOLockLock(s->lock);
+    if (s->slept) wuji_sleep_disown();                         // one that did not sleep still has its drivers to bring back (startAgain)
     if (wsl_woke(&s->w, round, armcpu_sleep_stats.last_reason == kWokeByTimer, nowMs())) {
         s->after = after;
         ring();

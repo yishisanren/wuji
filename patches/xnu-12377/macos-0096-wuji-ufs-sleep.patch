@@ -3,23 +3,24 @@ wuji: UFS turns new commands away, drains and flushes before a system sleep, and
 A controller that does not come back as it was gets no further command: all slots answer EIO before anyone waiting is let go.
 wuji_sync_volumes waits for the local volumes and says how it went. The drain, the lock and the flush share one limit, looked at again once the
 lock is held, before the doorbell and before an answer counts. A flush that timed out may still be in slot 0: wuji_ufs_sleep_free says when
-the controller has given it back.
+the controller has given it back. After a lost slot command, or a doorbell that nobody owns, it never does.
 
 diff --git a/bsd/dev/wuji_ufs.c b/bsd/dev/wuji_ufs.c
-index cb91dc5..9e83944 100644
+index cb91dc5..b9b6ad7 100644
 --- a/bsd/dev/wuji_ufs.c
 +++ b/bsd/dev/wuji_ufs.c
-@@ -169,6 +169,9 @@ static uint8_t *wuji_slot_region;
+@@ -169,6 +169,10 @@ static uint8_t *wuji_slot_region;
  static uint64_t wuji_slot_region_pa;
  static uint32_t wuji_slot_free;
  static uint32_t wuji_slot_waiters;
 +static boolean_t wuji_slot_frozen;     /* system sleep: no new command takes a slot (wuji_ufs_sleep_quiesce) */
 +static boolean_t wuji_ufs_refused;     /* the controller did not come back from a system sleep: every command fails, for good */
++static volatile boolean_t wuji_ufs_unowned; /* a doorbell was up that no command of ours can own (wuji_ufs_sleep_quiesce); for good */
 +static uint64_t wuji_cmd_deadline;     /* slot 0, with the command lock held: when to stop waiting; 0 = the usual count */
  volatile uint32_t wuji_slot_busy, wuji_slot_peak, wuji_slot_lost, wuji_slot_retries;
  volatile uint64_t wuji_slot_waits;
  static LCK_MTX_DECLARE(wuji_slot_lock, &wuji_ufs_lock_grp);
-@@ -378,10 +381,20 @@ ufs_put32(uint8_t *base, size_t offset, uint32_t value)
+@@ -378,10 +382,20 @@ ufs_put32(uint8_t *base, size_t offset, uint32_t value)
  static int ufs_command_unlocked_raw(uint8_t lun, const uint8_t *cdb, unsigned cdb_len,
      uint32_t length, boolean_t to_device, uint32_t *ocs_out);
  
@@ -40,7 +41,7 @@ index cb91dc5..9e83944 100644
  	wuji_cmd_op_lba = cdb_len >= 6 ? ((uint64_t)cdb[2] << 24 | (uint64_t)cdb[3] << 16 | (uint64_t)cdb[4] << 8 | cdb[5]) : 0;
  	wuji_cmd_op_start = mach_absolute_time();
  	wuji_cmd_op = 0x100u | cdb[0];
-@@ -453,6 +466,10 @@ ufs_command_unlocked_raw(uint8_t lun, const uint8_t *cdb, unsigned cdb_len,
+@@ -453,6 +467,10 @@ ufs_command_unlocked_raw(uint8_t lun, const uint8_t *cdb, unsigned cdb_len,
  	if (verbose) {
  		wuji_fbcon_mark("ufs: ring\n");
  	}
@@ -51,7 +52,7 @@ index cb91dc5..9e83944 100644
  	ufs_write(UFS_IS, 0xffffffffU);
  	ufs_write(UFS_UTRLDBR, 1);
  
-@@ -461,6 +478,9 @@ ufs_command_unlocked_raw(uint8_t lun, const uint8_t *cdb, unsigned cdb_len,
+@@ -461,6 +479,9 @@ ufs_command_unlocked_raw(uint8_t lun, const uint8_t *cdb, unsigned cdb_len,
  			done = TRUE;
  			break;
  		}
@@ -61,7 +62,7 @@ index cb91dc5..9e83944 100644
  		ufs_spin(2000);
  	}
  	if (!done) {
-@@ -471,6 +491,10 @@ ufs_command_unlocked_raw(uint8_t lun, const uint8_t *cdb, unsigned cdb_len,
+@@ -471,6 +492,10 @@ ufs_command_unlocked_raw(uint8_t lun, const uint8_t *cdb, unsigned cdb_len,
  		*ocs_out = 0xff;
  		return ETIMEDOUT;
  	}
@@ -72,7 +73,7 @@ index cb91dc5..9e83944 100644
  
  	ufs_cache_invalidate(wuji_ufs.ctrl, DATA_OFF);
  	if (length) {
-@@ -494,17 +518,21 @@ ufs_command_unlocked_raw(uint8_t lun, const uint8_t *cdb, unsigned cdb_len,
+@@ -494,17 +519,21 @@ ufs_command_unlocked_raw(uint8_t lun, const uint8_t *cdb, unsigned cdb_len,
  	return 0;
  }
  
@@ -96,7 +97,7 @@ index cb91dc5..9e83944 100644
  	uint32_t s = (uint32_t)__builtin_ctz(wuji_slot_free);
  	wuji_slot_free &= ~(1U << s);
  	if (++wuji_slot_busy > wuji_slot_peak) {
-@@ -662,6 +690,9 @@ ufs_slot_rw(uint64_t lba, uint32_t run, uint8_t *buf, boolean_t write, boolean_t
+@@ -662,6 +691,9 @@ ufs_slot_rw(uint64_t lba, uint32_t run, uint8_t *buf, boolean_t write, boolean_t
  		(uint8_t)(lba >> 24), (uint8_t)(lba >> 16), (uint8_t)(lba >> 8), (uint8_t)lba,
  		0, (uint8_t)(run >> 8), (uint8_t)run, 0 };
  	uint32_t s = ufs_slot_take();
@@ -106,7 +107,7 @@ index cb91dc5..9e83944 100644
  	if (ufs_read(UFS_UTRLDBR) & (1U << s)) {
  		os_atomic_inc(&wuji_slot_lost, relaxed);   /* 0082: the controller still owns it: out of the pool, its data untouched */
  		return EBUSY;
-@@ -3227,6 +3258,112 @@ wuji_ufs_vsync(void)
+@@ -3227,6 +3259,122 @@ wuji_ufs_vsync(void)
  	return ufs_command(0, cdb, sizeof(cdb), 0, FALSE, &ocs);
  }
  
@@ -116,7 +117,8 @@ index cb91dc5..9e83944 100644
 + * within MS; it leaves the lock held. Resume runs on the same thread after the wake, asks the controller and the device before anyone
 + * else does, and lets go; when they do not answer, every command from then on is refused, those that waited included. A failed quiesce
 + * has already let go. The caller must not touch the disk in between. When its last command timed out, the controller may still own slot 0:
-+ * until wuji_ufs_sleep_free has said yes once, the disk is not as it was.
++ * until wuji_ufs_sleep_free has said yes once, the disk is not as it was. It never says yes again after a slot command was lost or a doorbell
++ * was up that nobody owns: whose memory the controller still writes to is not known then, and a doorbell that clears does not tell.
 + */
 +int wuji_ufs_sleep_quiesce(uint32_t ms);
 +int wuji_ufs_sleep_resume(void);
@@ -125,7 +127,7 @@ index cb91dc5..9e83944 100644
 +boolean_t
 +wuji_ufs_sleep_free(void)
 +{
-+	return (ufs_read(UFS_UTRLDBR) & 1U) == 0;
++	return wuji_slot_lost == 0 && !wuji_ufs_unowned && (ufs_read(UFS_UTRLDBR) & 1U) == 0;
 +}
 +
 +static void
@@ -141,7 +143,7 @@ index cb91dc5..9e83944 100644
 +wuji_ufs_sleep_quiesce(uint32_t ms)
 +{
 +	uint8_t cdb[10] = { 0x35 };
-+	uint32_t ocs = 0, busy, lost;
++	uint32_t ocs = 0, busy, lost, bells;
 +	uint64_t deadline;
 +	int error;
 +
@@ -178,10 +180,19 @@ index cb91dc5..9e83944 100644
 +		delay(512);
 +	}
 +	wuji_cmd_deadline = deadline;
-+	error = ufs_read(UFS_UTRLDBR) != 0 ? EBUSY : ufs_command_unlocked(0, cdb, sizeof(cdb), 0, FALSE, &ocs);
-+	wuji_cmd_deadline = 0;
-+	if (error == 0 && ufs_read(UFS_UTRLDBR) != 0) {
++	bells = ufs_read(UFS_UTRLDBR);
++	if (bells != 0) {
 +		error = EBUSY;
++	} else {
++		error = ufs_command_unlocked(0, cdb, sizeof(cdb), 0, FALSE, &ocs);
++		bells = ufs_read(UFS_UTRLDBR);
++		if (error == 0 && bells != 0) {
++			error = EBUSY;
++		}
++	}
++	wuji_cmd_deadline = 0;
++	if ((bells & ~1U) != 0) {               /* every slot is free: not one of these is anybody's */
++		wuji_ufs_unowned = TRUE;
 +	}
 +	if (error != 0) {
 +		wuji_cmd_unlock();

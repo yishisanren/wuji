@@ -5,9 +5,9 @@ power manager's work loop binds the permit to the change that carries its number
 sleep), and tells the board which round every word is about; a late word of an older round touches nothing. Right before the cores stop the
 battery and the heat are looked at once more. The board may still decline there, and its timer wake is a full wake.
 
-A round and a restart or shutdown exclude each other by one word, wuji_power_owner. The round takes it right before the board stops the disk
-and gives it back when the board has said that the disk runs again; if it is taken, nothing is stopped. A shutdown takes it for good before
-it tells anyone. One that finds a round there waits up to 20 s for it, and then asks for a reset instead of going on beside it.
+A round and a restart or shutdown exclude each other by one word, wuji_power_owner. The board takes it for the round before it stops its first
+driver (wuji_sleep_own) and gives it back when the disk runs again after the wake or, given up, when every driver is back
+(wuji_sleep_disown); if it is taken, no driver is stopped, and no core without it. A shutdown takes it for good before it tells anyone. One that finds a round there waits up to 20 s for it, and then asks for a reset instead of going on beside it.
 
 diff --git a/iokit/IOKit/pwr_mgt/RootDomain.h b/iokit/IOKit/pwr_mgt/RootDomain.h
 index cd58273..5e45bcd 100644
@@ -28,10 +28,10 @@ index cd58273..5e45bcd 100644
  	void        updateUserActivity( void );
  	void        setDisableClamShellSleep( bool );
 diff --git a/iokit/Kernel/IOPMrootDomain.cpp b/iokit/Kernel/IOPMrootDomain.cpp
-index 4b42199..1df0124 100644
+index 4b42199..0202c7d 100644
 --- a/iokit/Kernel/IOPMrootDomain.cpp
 +++ b/iokit/Kernel/IOPMrootDomain.cpp
-@@ -565,6 +565,30 @@ static uint32_t         gDarkWakeFlags = kDarkWakeFlagPromotionEarly;
+@@ -565,6 +565,32 @@ static uint32_t         gDarkWakeFlags = kDarkWakeFlagPromotionEarly;
  
  static uint32_t         gNoIdleFlag = 0;
  static uint32_t         gSleepDisabledFlag = 0;
@@ -52,17 +52,19 @@ index 4b42199..1df0124 100644
 +int (*wuji_sleep_pm_hook)(int event, uint32_t round);
 +IOReturn wuji_sleep_submit(uint32_t round);
 +void wuji_sleep_revoke(uint32_t round);
++bool wuji_sleep_own(void);
++void wuji_sleep_disown(void);
 +void wuji_autoreset_note_reboot(void);  /* bsd/kern/kern_xxx.c: no ping of the watchdog from here on, and a reset 5 s later */
 +}
-+/* Who has the machine: a round, from right before the board stops the disk until it runs again after the wake, or a shutdown, from before it
-+ * tells anyone, for good. */
++/* Who has the machine: a round, from before the board stops its first driver until the disk runs again after the wake or, given up, until every
++ * driver is back; or a shutdown, from before it tells anyone, for good. */
 +enum { kWujiOwnerNone, kWujiOwnerSleep, kWujiOwnerShutdown };
 +static uint32_t wuji_power_owner;
 +#endif
  static uint32_t         gSwdPanic = 1;
  static uint32_t         gSwdSleepTimeout = 0;
  static uint32_t         gSwdWakeTimeout = 0;
-@@ -943,10 +967,36 @@ IOPMRootDomainGetWillShutdown(void)
+@@ -943,10 +969,36 @@ IOPMRootDomainGetWillShutdown(void)
  	return gWillShutdown != 0;
  }
  
@@ -100,7 +102,7 @@ index 4b42199..1df0124 100644
  		IOService::willShutdown();
  		for (int i = 0; i < 100; i++) {
  			if (OSCompareAndSwap(0, 1, &gSleepOrShutdownPending)) {
-@@ -3026,7 +3076,7 @@ IOPMrootDomain::privateSleepSystem( uint32_t sleepReason )
+@@ -3026,7 +3078,7 @@ IOPMrootDomain::privateSleepSystem( uint32_t sleepReason )
  {
  	/* Called from both gated and non-gated context */
  
@@ -109,7 +111,7 @@ index 4b42199..1df0124 100644
  		return kIOReturnNotPermitted;
  	}
  
-@@ -3038,6 +3088,75 @@ IOPMrootDomain::privateSleepSystem( uint32_t sleepReason )
+@@ -3038,6 +3090,89 @@ IOPMrootDomain::privateSleepSystem( uint32_t sleepReason )
  	return kIOReturnSuccess;
  }
  
@@ -141,6 +143,20 @@ index 4b42199..1df0124 100644
 +	if (gRootDomain && os_atomic_cmpxchg(&wuji_sleep_permit, WUJI_SLEEP_REASON | round, 0, acq_rel)) {
 +		gRootDomain->wujiSleepSystem(0);
 +	}
++}
++
++/* The board's worker, before it stops anything: false = a shutdown came first, nothing may be stopped. */
++extern "C" bool
++wuji_sleep_own(void)
++{
++	return os_atomic_cmpxchg(&wuji_power_owner, kWujiOwnerNone, kWujiOwnerSleep, acq_rel);
++}
++
++/* Everything the round had stopped is back, or, after a sleep, the disk is. A shutdown's hold is not touched. */
++extern "C" void
++wuji_sleep_disown(void)
++{
++	os_atomic_cmpxchg(&wuji_power_owner, kWujiOwnerSleep, kWujiOwnerNone, acq_rel);
 +}
 +
 +IOReturn
@@ -185,7 +201,7 @@ index 4b42199..1df0124 100644
  //******************************************************************************
  // powerChangeDone
  //
-@@ -3194,6 +3313,9 @@ IOPMrootDomain::powerChangeDone( unsigned long previousPowerState )
+@@ -3194,6 +3329,9 @@ IOPMrootDomain::powerChangeDone( unsigned long previousPowerState )
  			}
  		}
  		assertOnWakeSecs = 0;
@@ -195,19 +211,19 @@ index 4b42199..1df0124 100644
  		lowBatteryCondition = false;
  		thermalEmergencyState = false;
  
-@@ -3214,7 +3336,24 @@ IOPMrootDomain::powerChangeDone( unsigned long previousPowerState )
+@@ -3214,7 +3352,24 @@ IOPMrootDomain::powerChangeDone( unsigned long previousPowerState )
  		}
  #endif
  
 +#if defined(__arm64__)
 +		// wuji: the permit is spent here, by the round this very change is bound to. Without one the cores stay and the wake path
-+		// below runs as it is. From here until the board has the disk back a shutdown waits (wujiShutdownOwns); one that came first
-+		// keeps the machine, and nothing is stopped.
-+		const bool wujiOwns = wuji_sleep_pm_hook != NULL && os_atomic_cmpxchg(&wuji_power_owner, kWujiOwnerNone, kWujiOwnerSleep, acq_rel);
++		// below runs as it is. So they do when the board does not have the machine (wuji_sleep_own); while it has, a shutdown waits
++		// (wujiShutdownOwns).
 +		if (wuji_sleep_pm_hook != NULL) {
 +			const uint32_t bound = wuji_sleep_bound;
 +			const bool held = bound && os_atomic_cmpxchg(&wuji_sleep_permit, bound, 0, acq_rel);
-+			const bool good = held && wujiOwns && !wujiUrgent && !systemShutdown && !gWillShutdown;
++			const bool good = held && os_atomic_load(&wuji_power_owner, acquire) == kWujiOwnerSleep &&
++			    !wujiUrgent && !systemShutdown && !os_atomic_load(&gWillShutdown, relaxed);
 +			if (wuji_sleep_pm_hook(good ? kWujiPMEnter : kWujiPMCancelled, bound & 0x7fff) && good) {
 +				getPlatform()->sleepKernel();
 +			}
@@ -220,17 +236,13 @@ index 4b42199..1df0124 100644
  
  		// The CPU(s) are off at this point,
  		// Code will resume execution here upon wake.
-@@ -3393,6 +3532,18 @@ IOPMrootDomain::powerChangeDone( unsigned long previousPowerState )
+@@ -3393,6 +3548,14 @@ IOPMrootDomain::powerChangeDone( unsigned long previousPowerState )
  		timeSinceReset = ml_get_time_since_reset();
  		kdebugTrace(kPMLogSystemWake, 0, (uintptr_t)(timeSinceReset >> 32), (uintptr_t) timeSinceReset);
  
 +#if defined(__arm64__)
 +		// wuji: the round's own timer woke it, not an RTC alarm the root domain knows about.
-+		const bool wujiWoke = wuji_sleep_pm_hook != NULL && wuji_sleep_pm_hook(kWujiPMWoke, os_atomic_xchg(&wuji_sleep_bound, 0, acq_rel) & 0x7fff);
-+		if (wujiOwns) {
-+			os_atomic_store(&wuji_power_owner, kWujiOwnerNone, release);
-+		}
-+		if (wujiWoke) {
++		if (wuji_sleep_pm_hook != NULL && wuji_sleep_pm_hook(kWujiPMWoke, os_atomic_xchg(&wuji_sleep_bound, 0, acq_rel) & 0x7fff)) {
 +			isRTCAlarmWake = true;
 +			fullWakeReason = kFullWakeReasonLocalUser;
 +			requestUserActive(this, "wuji timed wake");
@@ -239,7 +251,7 @@ index 4b42199..1df0124 100644
  		if ((gDarkWakeFlags & kDarkWakeFlagPromotionMask) == kDarkWakeFlagPromotionEarly) {
  			wranglerTickled = true;
  			fullWakeReason = kFullWakeReasonLocalUser;
-@@ -6430,6 +6581,21 @@ IOPMrootDomain::overrideOurPowerChange(
+@@ -6430,6 +6593,21 @@ IOPMrootDomain::overrideOurPowerChange(
  	}
  #endif
  
@@ -261,7 +273,7 @@ index 4b42199..1df0124 100644
  	if ((AOT_STATE == desiredPowerState) && (ON_STATE == currentPowerState)) {
  		// Assertion may have been taken in AOT leading to changePowerStateTo(AOT)
  		*inOutChangeFlags |= kIOPMNotDone;
-@@ -6598,6 +6764,11 @@ IOPMrootDomain::handleOurPowerChangeStart(
+@@ -6598,6 +6776,11 @@ IOPMrootDomain::handleOurPowerChangeStart(
  		// Dark to Full transition.
  		if (CAP_GAIN(kIOPMSystemCapabilityGraphics)) {
  			tracePoint( kIOPMTracePointDarkWakeExit );
@@ -273,7 +285,7 @@ index 4b42199..1df0124 100644
  
  #if defined(XNU_TARGET_OS_OSX)
  			// rdar://problem/65627936
-@@ -6735,6 +6906,11 @@ IOPMrootDomain::handleOurPowerChangeStart(
+@@ -6735,6 +6918,11 @@ IOPMrootDomain::handleOurPowerChangeStart(
  
  		// Record sleep cause in IORegistry
  		uint32_t reasonIndex = sleepReason - kIOPMSleepReasonClamshell;
@@ -285,7 +297,7 @@ index 4b42199..1df0124 100644
  		if (reasonIndex < sizeof(IOPMSleepReasons) / sizeof(IOPMSleepReasons[0])) {
  			DLOG("sleep reason %s\n", IOPMSleepReasons[reasonIndex]);
  #if DEVELOPMENT || DEBUG
-@@ -6839,6 +7015,11 @@ IOPMrootDomain::handleOurPowerChangeDone(
+@@ -6839,6 +7027,11 @@ IOPMrootDomain::handleOurPowerChangeDone(
  		if (changeFlags & kIOPMNotDone) {
  			// Power down was cancelled or vetoed.
  			_pendingCapability = _currentCapability;
@@ -297,7 +309,7 @@ index 4b42199..1df0124 100644
  			lastSleepReason = 0;
  
  			// When sleep is cancelled or reverted, don't report
-@@ -7809,6 +7990,15 @@ IOPMrootDomain::checkSystemSleepAllowed( IOOptionBits options,
+@@ -7809,6 +8002,15 @@ IOPMrootDomain::checkSystemSleepAllowed( IOOptionBits options,
  	// Conditions that prevent idle and demand system sleep.
  
  	do {
@@ -313,7 +325,7 @@ index 4b42199..1df0124 100644
  		if (gSleepDisabledFlag) {
  			err = kPMConfigPreventSystemSleep;
  			break;
-@@ -9231,6 +9421,12 @@ IOPMrootDomain::evaluatePolicy( int stimulus, uint32_t arg )
+@@ -9231,6 +9433,12 @@ IOPMrootDomain::evaluatePolicy( int stimulus, uint32_t arg )
  
  	case kStimulusDemandSystemSleep:
  		DLOG("evaluatePolicy( %d, 0x%x )\n", stimulus, arg);
@@ -326,7 +338,7 @@ index 4b42199..1df0124 100644
  		displayIdleForDemandSleep = true;
  		if (wrangler && wranglerIdleSettings) {
  			// Request wrangler idle only when demand sleep is triggered
-@@ -9316,6 +9512,18 @@ IOPMrootDomain::evaluatePolicy( int stimulus, uint32_t arg )
+@@ -9316,6 +9524,18 @@ IOPMrootDomain::evaluatePolicy( int stimulus, uint32_t arg )
  		break;
  	} /* switch(stimulus) */
  

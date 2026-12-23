@@ -39,7 +39,9 @@ struct wuji_dp_link {
 int wuji_dp_link(struct wuji_dp_link *out);
 
 /* WujiBattery.cpp, which owns the channel. Values as the battery manager has them; valid: bit n for the nth value. */
-struct wuji_power {uint32_t asked, cycle, valid; int32_t mv, ma, online, status, usb_type, usb_mv, usb_ma; bool cell;};   /* cell: its charge and temperature were read in this cycle too */
+struct wuji_power {uint32_t asked, cycle, valid; int32_t mv, ma, online, status, usb_type, usb_mv, usb_ma; bool cell;   /* cell: its charge and temperature were read in this cycle too */
+                   uint32_t connection;};               /* the one it was asked on */
+uint32_t wuji_pmic_connection(void);
 void wuji_battery_cycle(uint32_t number);           /* a whole new cycle; the reading after it has asked >= number */
 void wuji_pmic_power(const struct wuji_power *);
 void wuji_pmic_start(void);                         /* before the channel is asked for */
@@ -55,6 +57,10 @@ void wuji_pmic_lost(void *context);
 bool wuji_pmic_idle(void);
 uint32_t wuji_pmic_ask(void);
 int wuji_pmic_answered(uint32_t number);
+/* The battery's last cycle: charge (%), temperature (0.01 C) and outer power, all three read in it, and its age in seconds. -1: no battery on this
+ * image; -2: that cycle lacked one of them, or there was none on this connection yet; the values say nothing then. */
+struct wuji_cell {int32_t percent, temperature; bool external;};
+int32_t wuji_battery_cell(struct wuji_cell *cell);
 
 /* BootDiagExport.c: kern.wuji_typec, kern.wuji_dp. The commands wait for what they started; errno. EBUSY of kern.wuji_typec: another
  * command, or an answer is still due from one that ran out, which only the next connection settles if it never comes. */
