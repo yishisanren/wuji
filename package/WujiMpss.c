@@ -3758,6 +3758,8 @@ wuji_cell_reset(void)
 	lck_mtx_unlock(&mp_lock);
 	if (gone < MP_RESET_MS && live_stop(MP_RESET_MS - gone) == ETIMEDOUT && !__atomic_load_n(&mp_over, __ATOMIC_ACQUIRE)) {
 		WUJI_LOG("mpss: STILL STOPPING after %u ms: restarted all the same\n", MP_RESET_MS);
+	} else if (__atomic_load_n(&mp_over, __ATOMIC_ACQUIRE) && mp_undo) {
+		WUJI_LOG("mpss: NOT STOPPED (taken back %d): restarted all the same\n", mp_undo);
 	}
 }
 
