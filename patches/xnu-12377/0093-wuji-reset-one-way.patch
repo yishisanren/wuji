@@ -1,0 +1,54 @@
+wuji: the reset goes one way. "reset" on the serial port, the low battery and reboot(2) (wuji_autoreset_note_reboot) and wuji-autoreset's time stop
+the pings of the hardware watchdog first (kits/wuji/BootReset.c), before any lock, snapshot or log flush: from then on no guard can be armed or
+taken back, and a thread that gets stuck on its way to PSCI is followed by the watchdog within 30 s. The thread that pings also has the time of
+wuji-autoreset itself, 30 s later: a wuji-autoreset thread that is stuck before it can look at the clock does not keep the tablet up for ever.
+
+diff --git a/bsd/kern/kern_xxx.c b/bsd/kern/kern_xxx.c
+--- a/bsd/kern/kern_xxx.c
++++ b/bsd/kern/kern_xxx.c
+@@ -518,9 +518,16 @@
+ /* wuji cellular (kits/wuji/WujiMpss.c, kern.wuji_mpss=8): the modem stopped before a restart. Waits up to 10 s: threads that may sleep. */
+ extern void wuji_cell_reset(void) __attribute__((weak_import));
+ 
++/* wuji (kits/wuji/BootReset.c): no ping of the hardware watchdog from here on, and no guard is armed or taken back: a reset that was asked for
++ * comes, within 30 s even if the thread that does it gets stuck on its way. Any context, no lock. */
++extern void boot_reset_watchdog_stop(void) __attribute__((weak_import));
++
+ static void __attribute__((noreturn))
+ wuji_autoreset_now(const char *why)
+ {
++	if (&boot_reset_watchdog_stop) {
++		boot_reset_watchdog_stop();
++	}
+ 	if (&wuji_audio_quiesce) {
+ 		wuji_audio_quiesce();
+ 	}
+@@ -548,6 +555,9 @@
+ void
+ wuji_autoreset_note_reboot(void)
+ {
++	if (&boot_reset_watchdog_stop) {
++		boot_reset_watchdog_stop();
++	}
+ 	if (wuji_reboot_asked_ns == 0) {
+ 		wuji_reboot_asked_ns = wuji_uptime_ns();
+ 	}
+@@ -596,6 +606,9 @@
+ 			wuji_autoreset_now("user space asked for a reboot");
+ 		}
+ 		if (now >= (uint64_t)wuji_autoreset_secs * NSEC_PER_SEC) {
++			if (&boot_reset_watchdog_stop) {
++				boot_reset_watchdog_stop();     /* before the snapshot, its locks and the log */
++			}
+ 			if (!wuji_snapshot_taken) {
+ 				wuji_snapshot();
+ 			}
+@@ -619,7 +632,7 @@
+ 		 * pinged every 10 s while the kernel runs) then resets the device. */
+ 		extern int boot_reset_watchdog(uint32_t deadline, char *text, unsigned cap) __attribute__((weak_import));
+ 		char text[160] = "no BootReset";
+-		int rc = &boot_reset_watchdog ? boot_reset_watchdog(0, text, sizeof(text)) : -1;
++		int rc = &boot_reset_watchdog ? boot_reset_watchdog((uint32_t)wuji_autoreset_secs + 30, text, sizeof(text)) : -1;
+ 		printf("wuji-autoreset: %s (%d)\n", text, rc);
+ 	}
+ 	const uint64_t ver = wuji_psci(0x84000000ULL, 0, 0);

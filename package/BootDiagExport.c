@@ -252,7 +252,7 @@ extern int wuji_usbhost_command(const char *) __attribute__((weak_import));
 extern void wuji_usbhost_text(char *, size_t) __attribute__((weak_import));
 static int wuji_usbhost SYSCTL_HANDLER_ARGS {
 #pragma unused(oidp, arg1, arg2)
-  char text[160] = {0};
+  char text[208] = {0};
   if (!&wuji_usbhost_command) return ENOTSUP;
   if (!req->newptr) {
     wuji_usbhost_text(text, sizeof text);

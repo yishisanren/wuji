@@ -98,6 +98,7 @@ struct wuji_usb_cdc_platform {
 struct wuji_usb_cdc_link {
     uint32_t ready, configured, dtr, queued, events, commands, last_event, opens;
     int32_t failed;
+    uint32_t dsts;
 };
 
 #ifdef __cplusplus
@@ -107,7 +108,8 @@ extern "C" {
  * interrupts enabled. The windows must stay mapped and the arena wired for good (the DMA arena is never
  * released: a failed stop may leave the core able to write it). Returns 1 when the core runs in device mode with the run bit set;
  * enumeration completes in wuji_usb_cdc_service. The first start masks interrupts throughout and may plan writes to the SMMU, as ever;
- * a later one sleeps in the core's reset and is refused if it would have to write there. */
+ * a later one sleeps in the core's reset, is refused if the stream's way through the SMMU is not the first start's any more, and gives
+ * nothing back when it fails. */
 int wuji_usb_cdc_init(const struct wuji_usb_cdc_platform *platform);
 /* One pass: while the port is open (configured, DTR set: dwc3_ready), queue the console ring's bytes [*pos, end) the transmit
  * ring has room for (ring_bytes is the ring's size, a power of two; a byte n of the stream is at ring[n % ring_bytes]); then
@@ -130,10 +132,12 @@ uint32_t wuji_usb_cdc_configs(uint32_t *configured);
 /* Counts what makes an end of anything half said over the port: a disconnect, a bus reset, a SET_CONFIGURATION. Starts again with
  * wuji_usb_cdc_rearm. Lock free. */
 uint32_t wuji_usb_cdc_links(void);
-/* 1: power domain up, all five clocks running, no reset: the controller's registers may be touched. Asks the clock controller first. */
+/* 1: power domain up, all five clocks running, no reset: the controller's registers may be touched. Asks the clock controller first. From
+ * the first call on every function here does so before its first access to the controller, and again after each sleep; once the answer was
+ * no the controller is not touched any more: the port has failed and cannot be stopped. */
 int wuji_usb_cdc_powered(void);
 /* Halt the core and give back what was changed (QSCRATCH VBUS bits, GUSB2PHYCFG suspend bits, the SMMU lease if any). 1: all of it
- * done, and none of its event rings points at memory. 0: it was not running, or something was left half way; then nothing may be reset,
+ * done, nothing failed meanwhile, and none of its event rings points at memory. 0: it was not running, or something was left half way; then nothing may be reset,
  * released or started again. Sleeps, up to about 5 s. */
 int wuji_usb_cdc_stop(void);
 /* After a stop that returned 1, asked of the controller itself, reads only. 1: it is powered, halted and off the memory: the DMA mapping

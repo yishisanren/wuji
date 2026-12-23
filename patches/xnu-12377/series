@@ -77,3 +77,4 @@ arm64-sleep-hook.patch
 0081-wuji-own-extents.patch
 0082-wuji-no-unlocked-mirror-write.patch
 0091-wuji-cell-reset.patch
+0093-wuji-reset-one-way.patch

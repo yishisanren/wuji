@@ -33,8 +33,8 @@ enum {
 //   BR_GUARD_DONE      armed, or disarmed: that guard will not reset the tablet any more;
 //   BR_GUARD_NOBODY    ENXIO, arming only: no thread pings the watchdog, so nothing would act on it. Do not begin the step;
 //   BR_GUARD_INVALID   EINVAL: no such guard, or more than a day;
-//   BR_GUARD_OVER      ETIMEDOUT: a guard, this or another, has run out, or the watchdog is not pinged any more. The reset is on its way, nothing
-//                      was changed and nothing takes it back: begin nothing, and do not report the step as good.
+//   BR_GUARD_OVER      ETIMEDOUT: a guard, this or another, has run out, or a reset has been asked for (boot_reset_watchdog_stop). It is on its
+//                      way and nothing takes it back: begin nothing, and do not report the step as good.
 // Every caller has to look at it, at the disarming above all.
 enum {BR_GUARD_USER, BR_GUARD_USB, BR_GUARD_DISPLAY, BR_GUARD_SLEEP, BR_GUARDS};
 enum {BR_GUARD_DONE = 0, BR_GUARD_NOBODY = 6, BR_GUARD_INVALID = 22, BR_GUARD_OVER = 60};
@@ -54,25 +54,30 @@ static inline unsigned br_guard_sleep_ms(const uint64_t at[BR_GUARDS], uint64_t 
   const uint64_t ms = (first - now) * 1000 / hz + 1;
   return ms < 10000 ? (unsigned)ms : 10000;
 }
-// Whether a guard has run out is settled in its own word, by one compare and swap: either the new value is in before the pinging thread looks, or
-// BR_GUARD_LATCHED is, a tick that is always past and that br_guard_set never replaces. at: the new tick, 0 to disarm.
+// The reset goes one way. *over is 1 for good once a guard has run out or somebody has asked for the reset (boot_reset_watchdog_stop), and
+// from then on nobody pings and no guard is armed, moved or disarmed. That a guard has run out is settled in its own word, by one compare and
+// swap: either the new value is in before anybody has seen it run out, or BR_GUARD_LATCHED is, a tick that is always past. No lock: these run
+// in a panic and with interrupts masked too. clock: read anew for each decision, a time from before it would let a late disarming win.
 enum {BR_GUARD_LATCHED = 1};
-static inline int br_guard_set(uint64_t guards[BR_GUARDS], unsigned which, uint64_t now, uint64_t at) {
+static inline int br_guard_over(uint64_t guards[BR_GUARDS], unsigned *over, uint64_t (*clock)(void)) {
+  for (unsigned i = 0; i < BR_GUARDS && !__atomic_load_n(over, __ATOMIC_ACQUIRE); i++) {
+    uint64_t at = __atomic_load_n(&guards[i], __ATOMIC_ACQUIRE);
+    while (at && at <= clock())
+      if (__atomic_compare_exchange_n(&guards[i], &at, (uint64_t)BR_GUARD_LATCHED, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        __atomic_store_n(over, 1, __ATOMIC_RELEASE);
+        break;
+      }
+  }
+  return __atomic_load_n(over, __ATOMIC_ACQUIRE) != 0;
+}
+// ticks: from now, 0 to disarm. What ran out or was asked for before the new value was in wins, whoever looks first.
+static inline int br_guard_set(uint64_t guards[BR_GUARDS], unsigned *over, unsigned which, uint64_t ticks, uint64_t (*clock)(void)) {
   uint64_t old = __atomic_load_n(&guards[which], __ATOMIC_ACQUIRE);
   do {
-    const uint64_t first = br_guard_first(guards);
-    if ((old && old <= now) || (first && first <= now)) return BR_GUARD_OVER;
-  } while (!__atomic_compare_exchange_n(&guards[which], &old, at, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE));
-  return BR_GUARD_DONE;
-}
-// The pinging thread: 1 once a guard has run out, for good; 0: none has, or it was disarmed just now.
-static inline int br_guard_out(uint64_t guards[BR_GUARDS], uint64_t now) {
-  for (unsigned i = 0; i < BR_GUARDS; i++) {
-    uint64_t at = __atomic_load_n(&guards[i], __ATOMIC_ACQUIRE);
-    while (at && at <= now)
-      if (__atomic_compare_exchange_n(&guards[i], &at, (uint64_t)BR_GUARD_LATCHED, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return 1;
-  }
-  return 0;
+    if (br_guard_over(guards, over, clock)) return BR_GUARD_OVER;
+  } while (!__atomic_compare_exchange_n(&guards[which], &old, ticks ? clock() + ticks : 0, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE));
+  if (old && old <= clock()) __atomic_store_n(&guards[which], (uint64_t)BR_GUARD_LATCHED, __ATOMIC_RELEASE);
+  return br_guard_over(guards, over, clock) ? BR_GUARD_OVER : BR_GUARD_DONE;
 }
 struct br_arbiter {
   volatile uint32_t *core;   // 0x3000 bytes

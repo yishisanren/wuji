@@ -590,6 +590,13 @@ int dwc3_start(struct dwc3 *d)
     wr(d, DWC3_DCTL, rd(d, DWC3_DCTL) | DWC3_DCTL_RUN_STOP);
     d->running = 1; return 0;
 }
+static uint32_t next_event(struct dwc3 *d)
+{
+    uint8_t *p = d->dma_cpu + d->event_offset;
+    sync(d, p, 4, DWC3_FROM_DEVICE);
+    d->event_offset = (d->event_offset + 4) % EVENT_BYTES;
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
 /* wuji: dwc3_poll's loop, also dwc3_stop's. */
 static int serve_events(struct dwc3 *d, unsigned budget)
 {
@@ -599,11 +606,7 @@ static int serve_events(struct dwc3 *d, unsigned budget)
     bytes = rd(d, DWC3_GEVNTCOUNT(0)) & DWC3_GEVNTCOUNT_MASK;
     if (bytes > EVENT_BYTES) { d->failed = -7; return -7; }
     while (bytes >= 4 && done < budget) {
-        uint8_t *p = d->dma_cpu + d->event_offset;
-        sync(d, p, 4, DWC3_FROM_DEVICE);
-        event = (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) |
-                ((uint32_t)p[3] << 24);
-        d->event_offset = (d->event_offset + 4) % EVENT_BYTES;
+        event = next_event(d);
         ret = handle_event(d, event);
         d->events++; d->last_event = event;
         wr(d, DWC3_GEVNTCOUNT(0), 4);
@@ -667,50 +670,63 @@ void dwc3_snapshot(struct dwc3 *d, struct dwc3_snapshot *s)
     s->rx_overflow = d->rx_overflow;
     for (ep = 0; ep < EP_COUNT; ep++) if (d->active[ep]) s->active_endpoints |= 1u << ep;
 }
-/* wuji: an event while stopping: served, or, once the core has failed, only acknowledged: it does not halt before that. */
-static void drain(struct dwc3 *d)
+/* wuji: the events while stopping: served, or, once the core has failed, only acknowledged: it does not halt before that. *fault: the first
+ * failure that is not the one it was stopped for. */
+static void drain(struct dwc3 *d, int *fault)
 {
-    uint32_t bytes;
-    if (!d->failed) { (void)serve_events(d, 256); return; }
-    bytes = rd(d, DWC3_GEVNTCOUNT(0)) & DWC3_GEVNTCOUNT_MASK;
-    if (bytes) wr(d, DWC3_GEVNTCOUNT(0), bytes);
+    uint32_t bytes, left, event;
+    int ret = 0;
+    if (!d->failed) {
+        ret = serve_events(d, 256);
+    } else if ((bytes = rd(d, DWC3_GEVNTCOUNT(0)) & DWC3_GEVNTCOUNT_MASK) > EVENT_BYTES) {
+        ret = -7;
+    } else if (bytes) {
+        for (left = bytes; left >= 4; left -= 4) {
+            event = next_event(d);
+            if ((event & 0xffu) == 1u && (((event >> 8) & 15u) == DWC3_DEVT_EVNTOVERFLOW || ((event >> 8) & 15u) == DWC3_DEVT_ERRTICERR)) ret = -7;
+        }
+        wr(d, DWC3_GEVNTCOUNT(0), bytes);
+    }
+    if (ret < 0 && !*fault) *fault = ret;
 }
 int dwc3_parked(struct dwc3 *d)
 {
     unsigned ep, interrupts;
     if (!d || !d->initialized || (rd(d, DWC3_DCTL) & DWC3_DCTL_RUN_STOP) || !(rd(d, DWC3_DSTS) & DWC3_DSTS_DEVCTRLHLT)) return 0;
     interrupts = (rd(d, DWC3_GHWPARAMS1) >> 15) & 63u;
-    if (!interrupts || interrupts > 32) return 0;
+    if (!interrupts || interrupts > 32 || rd(d, DWC3_DEVTEN) || rd(d, DWC3_DALEPENA)) return 0;
     for (ep = 0; ep < interrupts; ep++)
-        if (!(rd(d, DWC3_GEVNTSIZ(ep)) & (1u << 31)) || (rd(d, DWC3_GEVNTCOUNT(ep)) & DWC3_GEVNTCOUNT_MASK) ||
+        if ((rd(d, DWC3_GEVNTSIZ(ep)) & (1u << 31 | 0xffffu)) != 1u << 31 || (rd(d, DWC3_GEVNTCOUNT(ep)) & DWC3_GEVNTCOUNT_MASK) ||
             rd(d, DWC3_GEVNTADRLO(ep)) || rd(d, DWC3_GEVNTADRHI(ep))) return 0;
     return 1;
 }
-/* wuji: in the order of Linux dwc3_gadget_soft_disconnect and __dwc3_gadget_stop. Not 0: something did not come to its end, and nothing
- * after it was touched. */
+/* wuji: in the order of Linux dwc3_gadget_soft_disconnect and __dwc3_gadget_stop. Not 0: something did not come to its end, or failed on
+ * the way, and nothing after it was touched. A core that had failed before it was told to stop can still stop well. */
 int dwc3_stop(struct dwc3 *d)
 {
     unsigned i, interrupts;
+    int fault = 0;
     if (!d || !d->initialized) return -1;
     /* Nothing new: no data (pump wants a configuration), and a further SETUP is stalled. */
     d->stopping = 1;
     d->dtr = d->configured = 0;
     rx_reset(d);
-    if (end_noncontrol(d)) return -4;
-    /* The control transfer under way gets 500 ms, then dwc3_ep0_reset_state. */
+    /* The control transfer under way gets 500 ms, then dwc3_ep0_reset_state. No other endpoint's transfer is ended before that. */
     for (i = 0; i < 500 && d->control_state != CTRL_SETUP && !d->failed; i++) {
-        drain(d);
+        drain(d, &fault);
         d->io.sleep_ms(d->io.cookie, 1);
     }
     if (d->control_state != CTRL_SETUP && (end_transfer(d, 0) || end_transfer(d, 1) || stall(d))) return -4;
+    if (end_noncontrol(d)) return -4;
     wr(d, DWC3_DCTL, rd(d, DWC3_DCTL) & ~DWC3_DCTL_RUN_STOP);
     for (i = 0;; i++) {
-        drain(d);
+        drain(d, &fault);
         if (!(rd(d, DWC3_DCTL) & DWC3_DCTL_RUN_STOP) && (rd(d, DWC3_DSTS) & DWC3_DSTS_DEVCTRLHLT)) break;
         if (i == 2000) { trace(d, DWC3_TRACE_TIMEOUT, DWC3_DSTS, rd(d, DWC3_DSTS)); return -3; }
         d->io.sleep_ms(d->io.cookie, 1);
     }
     d->running = 0;
+    if (fault) return fault;
     wr(d, DWC3_DEVTEN, 0); wr(d, DWC3_DALEPENA, 0);
     interrupts = (rd(d, DWC3_GHWPARAMS1) >> 15) & 63u;
     if (!interrupts || interrupts > 32) return -2;
