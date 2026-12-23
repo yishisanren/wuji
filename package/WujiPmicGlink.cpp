@@ -291,6 +291,7 @@ unsigned publish() {
 }
 int typecRound() {
     IOLockLock(g.lock);
+    if (g.asked || g.due) {IOLockUnlock(g.lock); return EBUSY;}   // runRound would refuse; the ports known so far stay
     const uint32_t connection = g.connection;
     forget(3);
     g.trial = true;
