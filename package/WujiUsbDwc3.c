@@ -692,15 +692,31 @@ static void drain(struct dwc3 *d, int *fault)
     }
     if (ret < 0 && !*fault) *fault = ret;
 }
+/* wuji: what parking wrote and does not read back, for the log only: how many registers, and the first with its value. */
+static void left(uint32_t *what, uint32_t *value, uint32_t reg, uint32_t is, uint32_t want)
+{
+    if (is == want) return;
+    if (!*what) { *what = reg; *value = is; }
+    *what += 1u << 16;
+}
+/* wuji: no RUN and halted: no event is written and no endpoint moves data any more, whatever the other registers say. The ring that was used
+ * masked: its events do not raise the line xHCI shares. Linux reads nothing else back either, and here something does not (boot 86: -3). */
 int dwc3_parked(struct dwc3 *d)
 {
     unsigned ep, interrupts;
+    uint32_t what = 0, value = 0;
     if (!d || !d->initialized || (rd(d, DWC3_DCTL) & DWC3_DCTL_RUN_STOP) || !(rd(d, DWC3_DSTS) & DWC3_DSTS_DEVCTRLHLT)) return 0;
     interrupts = (rd(d, DWC3_GHWPARAMS1) >> 15) & 63u;
-    if (!interrupts || interrupts > 32 || rd(d, DWC3_DEVTEN) || rd(d, DWC3_DALEPENA)) return 0;
-    for (ep = 0; ep < interrupts; ep++)
-        if ((rd(d, DWC3_GEVNTSIZ(ep)) & (1u << 31 | 0xffffu)) != 1u << 31 || (rd(d, DWC3_GEVNTCOUNT(ep)) & DWC3_GEVNTCOUNT_MASK) ||
-            rd(d, DWC3_GEVNTADRLO(ep)) || rd(d, DWC3_GEVNTADRHI(ep))) return 0;
+    if (!interrupts || interrupts > 32 || !(rd(d, DWC3_GEVNTSIZ(0)) & 1u << 31)) return 0;
+    left(&what, &value, DWC3_DEVTEN, rd(d, DWC3_DEVTEN), 0);
+    left(&what, &value, DWC3_DALEPENA, rd(d, DWC3_DALEPENA), 0);
+    for (ep = 0; ep < interrupts; ep++) {
+        left(&what, &value, DWC3_GEVNTSIZ(ep), rd(d, DWC3_GEVNTSIZ(ep)) & (1u << 31 | 0xffffu), 1u << 31);
+        left(&what, &value, DWC3_GEVNTCOUNT(ep), rd(d, DWC3_GEVNTCOUNT(ep)) & DWC3_GEVNTCOUNT_MASK, 0);
+        left(&what, &value, DWC3_GEVNTADRLO(ep), rd(d, DWC3_GEVNTADRLO(ep)), 0);
+        left(&what, &value, DWC3_GEVNTADRHI(ep), rd(d, DWC3_GEVNTADRHI(ep)), 0);
+    }
+    if (what) trace(d, DWC3_TRACE_LEFT, what, value);
     return 1;
 }
 /* wuji: DCTL as OPPO's enterHostInternal: no RUN, no link state asked for (bits 8:5). */

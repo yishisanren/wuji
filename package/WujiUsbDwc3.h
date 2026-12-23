@@ -34,7 +34,8 @@ enum dwc3_trace {
     DWC3_TRACE_SETUP,
     DWC3_TRACE_UNSUPPORTED,
     DWC3_TRACE_BAD_EVENT,
-    DWC3_TRACE_READY
+    DWC3_TRACE_READY,
+    DWC3_TRACE_LEFT             /* wuji: see dwc3_parked: how many << 16 | the first one, its value */
 };
 
 struct dwc3_platform {
@@ -89,10 +90,9 @@ struct dwc3_snapshot {
 /* Read-only diagnostics, for callers that already own powered MMIO access. */
 void dwc3_snapshot(struct dwc3 *dev, struct dwc3_snapshot *snapshot);
 /* Stops DMA. Do not release mapping until this succeeds. wuji: takes up to about 5 s (sleep_ms); once the core has halted every event
- * ring is masked, its leftover count acknowledged and its address taken away. dwc3_init sets all of it up again. */
+ * ring is told to be masked, its leftover count acknowledged and its address taken away. dwc3_init sets all of it up again. */
 int dwc3_stop(struct dwc3 *dev);
-/* wuji: reads only, after dwc3_stop: 1: the core is halted and none of its event rings points at memory, so its DMA mapping may be
- * changed. */
+/* wuji: reads only, after dwc3_stop: 1: the core is halted and its event ring masked, so its DMA mapping may be changed. */
 int dwc3_parked(struct dwc3 *dev);
 /* wuji: before the core takes the host role and after it has given it back: the device side's reset, which gives the event rings' registers
  * their own values again, and all of them parked as dwc3_stop left them. Only after dwc3_stop. 0, or it has not come out of its reset. */
