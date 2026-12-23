@@ -71,7 +71,7 @@ extern void (*armcpu_sleep_fault_hook)(uint32_t);
 extern volatile struct armcpu_sleep_stats armcpu_sleep_stats;
 extern volatile uint32_t armcpu_sleep_stage[8], armcpu_sleep_on[8], armcpu_sleep_wfi_count;
 extern volatile int32_t armcpu_sleep_off_rc[8], armcpu_sleep_on_rc[8];
-extern volatile uint32_t armcpu_core_timer[8], armcpu_smp_step[8];
+extern volatile uint32_t armcpu_core_timer[8], armcpu_smp_step[8], armcpu_cpu_init_completed;
 int armcpu_sleep_self_ipi(void);
 // xnu: macos-0095, 0096, 0098
 extern int (*wuji_sleep_pm_hook)(int, uint32_t);
@@ -616,7 +616,7 @@ int admission(uint32_t seconds, const char **why) {
     *why = kParts[Cores];
     unsigned up = 1;                                           // the boot core
     for (unsigned c = 0; c < 8; ++c) up += armcpu_smp_step[c] == 7;
-    if (up != 8) return ENXIO;
+    if (up != 8 || !armcpu_cpu_init_completed) return ENXIO;   // the latter: boot-arg armcpu-edge=1, without it IOCPUSleepKernel panics
     if ((*why = needed())) return EBUSY;
     *why = kParts[Usb];
     if (const int err = usbState()) return err;
