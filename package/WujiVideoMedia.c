@@ -88,7 +88,7 @@ static uint32_t header_id, packet_id = 1;       /* the core's counters; what the
 static uint32_t leaving;                        /* so many are on the way out */
 static bool listening;                          /* there is a receiver */
 static bool prepared;                           /* the firmware has its system_properties() */
-static bool several;                            /* there were two or more, and somebody is still there: the log says how they get along */
+static bool several;                            /* there were two or more, or would have been, and somebody is still there: the log tells */
 static uint32_t strays, firmware_lines;         /* messages for nobody; lines of the firmware's log */
 static struct {uint64_t slot, pixels[8], most, told; uint32_t tells;} rate;     /* what was decoded in the last second, by eighths of one */
 
@@ -638,6 +638,7 @@ wuji_media_open(const struct wuji_media_format *f, uint64_t deadline, void (*wak
 		}
 		if (sessions()) {
 			wuji_video_account("one refused");
+			several = true;
 		}
 		wuji_video_unlock();
 		return r;
