@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: MIT
 // Board power transitions and opt-in reset diagnostics. Normal macOS shutdown
 // uses the platform callback; BootLog arguments control diagnostic reset paths.
+#include <kern/clock.h>
 #include <kern/thread.h>
+#include <mach/mach_time.h>
 #include <machine/machine_routines.h>
 #include <string.h>
 #include <IOKit/IOLib.h>
@@ -141,12 +143,15 @@ int boot_reset_mark_bootloader(char *text, unsigned cap) {
 }
 
 // Gunyah accepts watchdog timeouts up to 32000 ms. Firmware hands over an armed 30000 ms timer;
-// this kernel pings it every 10 s until the unattended deadline. A zero deadline keeps it running.
+// this kernel pings it every 10 s until the unattended deadline, in seconds of uptime as wuji-autoreset= counts them: the last resort when the
+// thread that should have reset the tablet by then is stuck. A zero deadline keeps it running.
 _Static_assert(BR_WDT_TIMEOUT_MS <= 32000, "Gunyah watchdog timeout exceeds the hypervisor limit");
-volatile int32_t boot_reset_wdt_stats[4];   // [0] status call result, [1] set-time result, [2] enable result, [3] pings sent
+volatile int32_t boot_reset_wdt_stats[5];   // [0] status call result, [1] set-time result, [2] enable result, [3] pings taken, [4] refused
 static uint32_t wdt_deadline;
 static unsigned wdt_stopped;
 static unsigned wdt_pinging;   // 1 while wdt_thread pings
+// The one way into the reset: a guard that ran out, the low battery, "reset" on the serial port and reboot(2) (all three through
+// wuji_autoreset_note_reboot), the unattended deadline, a panic. Any context, no lock.
 void boot_reset_watchdog_stop(void) {
   __atomic_store_n(&wdt_stopped, 1, __ATOMIC_RELEASE);
 }
@@ -161,29 +166,32 @@ static uint64_t wdt_frequency(void) {
   return f ? f : 19200000;
 }
 static uint64_t guards[BR_GUARDS];
-// One ping, its answer kept: 0 once the hypervisor has taken it. A count alone would not tell a ping that was refused.
+// One ping: 0 once the hypervisor has taken it, and only that counts as one.
 static uint64_t wdt_taken_at;
 static int32_t wdt_ping(void) {
   const int32_t rc = (int32_t)smc2(BR_WDT_PING, 0, 0, NULL);
-  boot_reset_wdt_stats[3] = boot_reset_wdt_stats[3] + 1;
+  const unsigned n = rc ? 4 : 3;
+  boot_reset_wdt_stats[n] = boot_reset_wdt_stats[n] + 1;
   if (!rc) __atomic_store_n(&wdt_taken_at, watchdog_ticks(), __ATOMIC_RELEASE);
   return rc;
 }
+// Seconds since the hypervisor last took a ping, ~0 before the first.
+uint32_t boot_reset_watchdog_ago(void) {
+  const uint64_t at = __atomic_load_n(&wdt_taken_at, __ATOMIC_ACQUIRE);
+  return at ? (uint32_t)((watchdog_ticks() - at) / wdt_frequency()) : ~0u;
+}
 // The watchdog is ours, its thread pings, and the hypervisor has taken a ping within the last S seconds.
 int boot_reset_watchdog_alive(uint32_t s) {
-  const uint64_t at = __atomic_load_n(&wdt_taken_at, __ATOMIC_ACQUIRE);
   return __atomic_load_n(&wdt_pinging, __ATOMIC_ACQUIRE) && !__atomic_load_n(&wdt_stopped, __ATOMIC_ACQUIRE) && !boot_reset_wdt_stats[2] &&
-         at && watchdog_ticks() - at <= s * wdt_frequency();
+         boot_reset_watchdog_ago() < s;
 }
 // Arms one of the guards for so many seconds from now, 0 disarms it; the other guards stay as they are. Any context. The reset comes at most
 // 15 s after the guard has run out (the thread below looks every 10 s, then asks for an orderly one), 40 s if only the watchdog is left.
 // What it returns: BootResetCore.h.
 int boot_reset_guard(unsigned which, uint32_t seconds) {
   if (which >= BR_GUARDS || seconds > 86400) return BR_GUARD_INVALID;
-  if (__atomic_load_n(&wdt_stopped, __ATOMIC_ACQUIRE)) return BR_GUARD_OVER;
-  if (seconds && !__atomic_load_n(&wdt_pinging, __ATOMIC_ACQUIRE)) return BR_GUARD_NOBODY;
-  const uint64_t now = watchdog_ticks();
-  return br_guard_set(guards, which, now, seconds ? now + seconds * wdt_frequency() : 0);
+  if (seconds && !__atomic_load_n(&wdt_pinging, __ATOMIC_ACQUIRE) && !br_guard_over(guards, &wdt_stopped, watchdog_ticks)) return BR_GUARD_NOBODY;
+  return br_guard_set(guards, &wdt_stopped, which, seconds * wdt_frequency(), watchdog_ticks);
 }
 // Seconds left of that guard, 0 for none.
 uint32_t boot_reset_guard_left(unsigned which) {
@@ -191,34 +199,32 @@ uint32_t boot_reset_guard_left(unsigned which) {
   return at > now ? (uint32_t)((at - now) / wdt_frequency()) + 1 : 0;
 }
 extern void wuji_autoreset_note_reboot(void) __attribute__((weak_import));   // kern_xxx.c (patch 0037)
+static uint64_t uptime_s(void) {
+  uint64_t ns = 0;
+  absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+  return ns / 1000000000;
+}
 static void wdt_thread(void *arg, wait_result_t wr) {
   (void)arg; (void)wr;
   thread_set_thread_name(current_thread(), "boot_watchdog");
-  const uint64_t f = wdt_frequency(), start = watchdog_ticks();
   __atomic_store_n(&wdt_pinging, 1, __ATOMIC_RELEASE);
-  int out = 0;
-  while (!__atomic_load_n(&wdt_stopped, __ATOMIC_ACQUIRE) &&
-         (!wdt_deadline || (watchdog_ticks() - start) / f < wdt_deadline)) {
-    // The guards before the ping: one that has run out gets no further 30 s.
-    const unsigned ms = br_guard_sleep_ms(guards, watchdog_ticks(), f);
-    if (!ms) {
-      if ((out = br_guard_out(guards, watchdog_ticks()))) break;
-      continue;   // disarmed just now
-    }
+  // The guards before the ping: one that has run out gets no further 30 s.
+  while (!br_guard_over(guards, &wdt_stopped, watchdog_ticks) && (!wdt_deadline || uptime_s() < wdt_deadline)) {
+    const unsigned ms = br_guard_sleep_ms(guards, watchdog_ticks(), wdt_frequency());
+    if (!ms) continue;   // run out, or disarmed, just now
     wdt_ping();
     IOSleep(ms);
   }
   boot_reset_watchdog_stop();   // no ping from here on, whatever the reason: no guard is armed or disarmed any more
-  if (out && &wuji_autoreset_note_reboot) wuji_autoreset_note_reboot();
+  if (br_guard_first(guards) == BR_GUARD_LATCHED && &wuji_autoreset_note_reboot) wuji_autoreset_note_reboot();
   __atomic_store_n(&wdt_pinging, 0, __ATOMIC_RELEASE);
 }
 // Platform sleep (WujiSleep.cpp, through ArmCpu's board tick every 10 s): the ping wdt_thread cannot send while the system sleeps, sent
 // from the boot core with interrupts masked. Nothing unless that thread is pinging (the watchdog taken over, not stopped, its deadline
 // not passed) and no guard has run out. 0 taken, 1 a guard has run out, 2 nobody pings any more, else the hypervisor's refusal.
 int boot_reset_watchdog_ping(void) {
-  const uint64_t first = br_guard_first(guards);
-  if (first && first <= watchdog_ticks()) return 1;
-  if (!__atomic_load_n(&wdt_pinging, __ATOMIC_ACQUIRE) || __atomic_load_n(&wdt_stopped, __ATOMIC_ACQUIRE)) return 2;
+  if (br_guard_over(guards, &wdt_stopped, watchdog_ticks)) return br_guard_first(guards) == BR_GUARD_LATCHED ? 1 : 2;
+  if (!__atomic_load_n(&wdt_pinging, __ATOMIC_ACQUIRE)) return 2;
   return wdt_ping();
 }
 int boot_reset_watchdog(uint32_t deadline, char *text, unsigned cap) {

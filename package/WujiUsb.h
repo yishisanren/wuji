@@ -26,17 +26,19 @@ void wuji_usb_start(void);
 extern volatile uint32_t wuji_usb_stats[8];
 // kern.wuji_usbhost: one round each time, once. "stop N #ID" takes the serial port off the bus for N (1 to 30) seconds and starts it again;
 // "bank #ID" the same with the controller's SMMU bank switched to the identity map for a second meanwhile; "lane #ID" switches the USB
-// lines to the other port for 3 s, good only if the controller saw them go; "load #ID" loads AppleUSBXHCI and registers our subclass; "0"
+// lines to the other port for 3 s, right after the host has answered "usbh-ack NUMBER mark" to a line that asks for it, good only if the
+// controller saw them go and the host saw the device go within those 3 s; "load #ID" loads AppleUSBXHCI and registers our subclass; "0"
 // ends the running one early, by the normal way back. ID: the asker's own eight digits (0-9a-f), in every line about the round.
+// kern.wuji_guard has to be armed before, by whoever asks, with 30 s more left than the round's own guard, and only they take it away.
 // A round arms a reset (BR_GUARD_USB) before it touches anything. When it is over and the port is there, the log says, every 5 s,
 //   wuji usbh: #ID round N: result R, port started S times, answer usbh-ack NUMBER R
 // and only the host's line "usbh-ack NUMBER R" takes the reset away. NUMBER is a new one after each disconnect or bus reset, the one
 // before is worth nothing then. R: 0, or an errno (ENODEV: not begun, not as the boot loader left it; EAGAIN: not begun, the display is not
-// up; EIO: done, not good). Without a guard nothing is begun, and there is no question: ENXIO nobody pings the watchdog, ETIMEDOUT a
-// reset is on its way.
+// up; EIO: done, not good). Without a guard nothing is begun, and there is no question: EPERM kern.wuji_guard has too little left, ENXIO
+// nobody pings the watchdog, or a reset is on its way (ETIMEDOUT too).
 // Returns 0, or EINVAL, EBUSY (one is running, or was given up), EEXIST (that ID was the last round's), ENXIO (no serial port).
-// text: the last round, "#ID round N: WORD COUNT: STAGE, result R, T ms", for reading; before the first one how the watchdog is, which the
-// guard rests on: "no round yet; watchdog status 0, time 0, enable 0, P pings", P one more every 10 s.
+// text: the last round, "#ID round N: WORD COUNT: STAGE, result R, T ms", or "no round yet; watchdog status 0, time 0, enable 0", each with
+// what the guards rest on: "; pings P taken, F refused, last S s ago", P one more every 10 s, S -1 before the first.
 int wuji_usbhost_command(const char *text);
 void wuji_usbhost_text(char *out, size_t size);
 #ifdef __cplusplus

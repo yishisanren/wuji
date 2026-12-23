@@ -52,7 +52,10 @@ extern uint64_t wuji_log_ring_total;
 
 extern "C" void wuji_autoreset_note_reboot(void) __attribute__((weak_import));   // 0035: reset 5 s later
 extern "C" int boot_reset_guard(unsigned which, uint32_t seconds) __attribute__((weak_import));   // BootReset.c
-extern "C" volatile int32_t boot_reset_wdt_stats[4] __attribute__((weak_import));   // BootReset.c
+extern "C" uint32_t boot_reset_guard_left(unsigned which) __attribute__((weak_import));
+extern "C" int boot_reset_watchdog_alive(uint32_t seconds) __attribute__((weak_import));
+extern "C" uint32_t boot_reset_watchdog_ago(void) __attribute__((weak_import));
+extern "C" volatile int32_t boot_reset_wdt_stats[5] __attribute__((weak_import));
 extern "C" uint32_t wuji_dpu_flags(void) __attribute__((weak_import));   // WujiDpu.h
 extern "C" bool wuji_dpu_ready(void) __attribute__((weak_import));
 
@@ -90,13 +93,15 @@ WUJI_USB_TEXT(kSkipNote, "\n[wuji usb: %llu console bytes skipped]\n");
 // kern.wuji_usbhost
 WUJI_USB_TEXT(kAckKey, "usbh-ack ");
 WUJI_USB_TEXT(kAckFormat, "%08x %d");
+WUJI_USB_TEXT(kMarkFormat, "%08x mark");
 WUJI_USB_TEXT(kWhatSwitch, "TLMM GPIO 30");
 WUJI_USB_TEXT(kCancel, "0");
 WUJI_USB_TEXT(kStop, "stop");
 WUJI_USB_TEXT(kBank, "bank");
 WUJI_USB_TEXT(kLane, "lane");
 WUJI_USB_TEXT(kLoad, "load");
-WUJI_USB_TEXT(kNever, "no round yet; watchdog status %d, time %d, enable %d, %d pings");
+WUJI_USB_TEXT(kNever, "no round yet; watchdog status %d, time %d, enable %d");
+WUJI_USB_TEXT(kPings, "; pings %d taken, %d refused, last %d s ago");
 WUJI_USB_TEXT(kOff, "off");
 WUJI_USB_TEXT(kState, "#%08x round %u: %s %u: %s, result %d, %u ms%s");
 WUJI_USB_TEXT(kCancelled, ", cancelled");
@@ -114,6 +119,7 @@ WUJI_USB_TEXT(kStageHost, "waiting for the host");
 WUJI_USB_TEXT(kStageAck, "waiting for the answer");
 WUJI_USB_TEXT(kStageDone, "done");
 WUJI_USB_TEXT(kStageRefused, "refused, nothing touched");
+WUJI_USB_TEXT(kStageOuter, "refused, nothing touched: kern.wuji_guard has too little left");
 WUJI_USB_TEXT(kStageHeld, "GIVEN UP, waiting for the guard's reset");
 
 struct Window {IOMemoryMap *map; volatile uint32_t *va;};
@@ -265,7 +271,7 @@ struct HostState {
 };
 IOLock *gHostLock;                  // atomic, made before the USB thread is; none: nobody can ask, and the serial port is as ever
 HostState gHost;
-bool gServing, gHeld;   // gHeld: wuji_usb_hold
+bool gServing, gHeld;               // gHeld: wuji_usb_hold
 uint32_t gPosted;                   // atomic: what serve looks at in each pass
 // The USB thread's own.
 uint32_t gRound, gId;               // the round it is in, or was in last; 0: none this boot
@@ -399,14 +405,20 @@ int Serve::pass() {
 // came with it, BR_GUARD_USB is armed. It sits in the watchdog's feeding (BootReset.c) and needs nothing of this file, so whatever goes
 // wrong, or stops this thread for good, ends in a reset. Nothing but that answer disarms it. What cannot be told to be right is left
 // alone from then on (held): no way back is tried on a state nobody knows.
+// Around it is a second one, BR_GUARD_USER: the host has armed kern.wuji_guard before it asked, or nothing begins, and takes it away after
+// it has read the round's end over the port that came back. So the time before this thread takes the request, and the one behind the
+// answer, end in a reset as well.
 // The longest each step may take, in s; a round's guard is their sum and a minute for the host's answer.
 constexpr unsigned kStopMost = 6;       // dwc3_stop: 0.5 s for the control transfer, 2000 sleeps of 1 to 2 ms for the halt
 constexpr unsigned kStartMost = 2;      // startPort: 0.2 s off the bus, 0.2 s of reset
 constexpr unsigned kHostWait = 60;      // from RUN to a SET_CONFIGURATION
 constexpr unsigned kBackWait = 10;      // the same with the port running: the host sees it come back by itself, or never lost it
-constexpr unsigned kLaneHold = 3, kLaneMost = kLaneHold + 2, kBankMost = 4;
+constexpr unsigned kMarkWait = 10;      // for the host's answer right before the lines go over
+constexpr unsigned kLaneHold = 3, kLaneMost = kMarkWait + kLaneHold + 2, kBankMost = 4;
 constexpr unsigned kLoadMost = 60;      // nobody bounds a kext's loading
 constexpr unsigned kGuardRest = 60;
+constexpr unsigned kOuterRest = 30;     // what kern.wuji_guard has to have left beyond the round's own guard
+constexpr uint32_t kFirstBank = 4;      // the one the boot loader gives the stream
 constexpr int kHeld = -1;               // of the steps below: not known to be right, touch nothing more
 
 // The stream still goes the boot loader's way, to a bank that passes it, all as at first: wuji_usb_cdc_init then plans no write to the
@@ -416,7 +428,7 @@ bool routeKept() {
     bzero(&st, sizeof st);
     wuji_usb_cdc_get_status(&st);
     if (gRoute.smr == 0) gRoute = {st.domain_slot, st.domain_bank, (uint32_t)st.domain_last_address, (uint32_t)st.domain_last_expected};
-    if (!st.dma_lease_active && wuji_usb_bank_on(gSmmu.va, &gRoute, nullptr, true) == UsbBankOk) return true;
+    if (!st.dma_lease_active && gRoute.bank == kFirstBank && wuji_usb_bank_on(gSmmu.va, &gRoute, nullptr, true) == UsbBankOk) return true;
     const UsbBank &b = wuji_usb_bank();
     HOST_LOG("SMR %u = %#x S2CR %#x bank %u, fsr %#x, last %#x = %#x for %#x: not the boot loader's %#x %#x\n", b.route.slot, b.route.smr, b.route.s2cr,
              b.route.bank, b.oldFsr, b.at, b.seen, b.wanted, gRoute.smr, gRoute.s2cr);
@@ -443,12 +455,15 @@ bool startPort(Serve &s, uint64_t &runAt) {
     s.links = wuji_usb_cdc_links();
     return up;
 }
+uint32_t number() {                     // for one question to the host
+    static uint32_t numbers;
+    return ++numbers << 24 | ((uint32_t)mach_absolute_time() & 0xffffffu);
+}
 // Asks the host for the result, with a number of its own for each link, until the right answer is in. The host is there while the device is
 // configured, by a SET_CONFIGURATION that `configs` does not count yet. False: the core has failed, or no host within `seconds` of `from`,
 // or none for kHostWait after it was lost. There is no other limit: a host that has configured the device but has no program on the port is
 // no reason to touch the controller, and the guard runs.
 bool waitHost(Serve &s, int result, unsigned starts, uint32_t configs, uint64_t from, unsigned seconds) {
-    static uint32_t numbers;
     uint64_t said = 0;
     bool there = false;
     gAcked = false;
@@ -474,7 +489,7 @@ bool waitHost(Serve &s, int result, unsigned starts, uint32_t configs, uint64_t 
             return false;
         }
         if (there && (!gAck[0] || now - said >= 5000)) {
-            if (!gAck[0]) snprintf(gAck, sizeof gAck, kAckFormat, ++numbers << 24 | ((uint32_t)mach_absolute_time() & 0xffffffu), result);
+            if (!gAck[0]) snprintf(gAck, sizeof gAck, kAckFormat, number(), result);
             said = now;
             HOST_LOG("result %d, port started %u times, answer usbh-ack %s\n", result, starts, gAck);
         }
@@ -529,12 +544,14 @@ bool switchTo(uint32_t bit) {
     return (now & 2u) == bit;
 }
 // DSTS.USBLNKST at high speed: 0 on, 3 suspended (no frame for 3 ms), 4 disconnected.
-bool linkGone() {
-    const uint32_t state = rd(gDwc, 0xc70c) >> 18 & 0xfu;
+bool linkGone(wuji_usb_cdc_link &l) {
+    wuji_usb_cdc_get_link(&l);
+    const uint32_t state = l.dsts >> 18 & 0xfu;
     return state == 3 || state == 4;
 }
 // The port switch to the other port and back, the controller running. 0 only if the controller saw its lines go away meanwhile: with the
-// pin's own value alone a switch that does nothing would pass. configs: once they went away the host has to configure the device again.
+// pin's own value alone a switch that does nothing would pass. A bus that is only suspended looks the same from here: whether the device
+// was gone the host says, by the time since it answered the mark. configs: once they went away the host has to configure the device again.
 int laneTurn(Serve &s, uint32_t &configs) {
     if (!gSwitch.va) {
         if (!mapWindow(gSwitch, kSwitchPin, 0x1000)) return ENOMEM;
@@ -543,16 +560,22 @@ int laneTurn(Serve &s, uint32_t &configs) {
     // TouchProbe.cpp gpio(): function [5:2], output enable [9], shared with another processor [11] and then ours [12].
     const uint32_t control = rd(gSwitch, 0), io = rd(gSwitch, 4);
     wuji_usb_cdc_link l;
-    wuji_usb_cdc_get_link(&l);
-    const bool gone = linkGone();
+    const bool gone = linkGone(l);
     HOST_LOG("GPIO 30 control %#x io %#x, host ready %u, link gone %d\n", control, io, l.ready, gone);
     if ((control >> 2 & 0xfu) || !(control & 1u << 9) || ((control & 1u << 11) && !(control & 1u << 12)) || (io & 2u) || !l.ready || gone) return ENODEV;
+    gAcked = false;
+    snprintf(gAck, sizeof gAck, kMarkFormat, number());
+    for (uint64_t from = uptimeMs(), said = 0, now = from; !gAcked; now = uptimeMs()) {
+        if (now - from >= kMarkWait * 1000) return EIO;
+        if (now - said >= 2000) {said = now; HOST_LOG("lines over next, answer usbh-ack %s\n", gAck);}
+        if (s.pass() < 0) return EIO;
+    }
     const bool over = switchTo(2);
     bool up = true, away = false;
     stage(kStageLane);
     for (const uint64_t from = uptimeMs(); over && up && uptimeMs() - from < kLaneHold * 1000 && !cancelled();) {
         up = s.pass() >= 0;
-        away |= linkGone();
+        away |= linkGone(l);
     }
     if (away) configs = wuji_usb_cdc_configs(nullptr);
     const bool back = switchTo(0) || switchTo(0);
@@ -574,10 +597,11 @@ int loadTurn() {
 #endif
 }
 
-// Reads only: whether the round may begin.
+// Reads only: whether the round may begin. Held: the controller has no power or no clock, and cannot even carry the refusal.
 int mayBegin(const char *what) {
+    if (!wuji_usb_cdc_powered()) return kHeld;
     if (what == kLoad) return 0;
-    if (!wuji_usb_cdc_powered() || !routeKept()) return ENODEV;
+    if (!routeKept()) return ENODEV;
     // The display picks an ASID and turns its bank on without the SMMU's lock, once, a few seconds after the start (WujiDpu.c
     // wuji_dpu_scanout_init). shortcut: a display that has given its bank up is not told from one that is not there yet, and "bank" stays
     // refused; one lock for both picks when that matters.
@@ -605,10 +629,15 @@ bool hostRound(Serve &s) {
     const uint32_t own = what == kStop ? count : what == kLane ? kLaneMost : what == kBank ? kBankMost : kLoadMost;
     const uint32_t guard = own + kBackWait + 2 * (kStopMost + kStartMost + kHostWait) + kGuardRest;
     const uint64_t from = uptimeMs();
-    int result = &boot_reset_guard ? boot_reset_guard(BR_GUARD_USB, guard) : BR_GUARD_NOBODY;
+    uint32_t outer = 0;
+    int result = BR_GUARD_NOBODY;
+    if (&boot_reset_watchdog_alive && boot_reset_watchdog_alive(15)) {      // a ping every 10 s
+        outer = boot_reset_guard_left(BR_GUARD_USER);
+        result = outer < guard + kOuterRest ? EPERM : boot_reset_guard(BR_GUARD_USB, guard);
+    }
     if (result) {           // nobody would reset the tablet, or somebody is about to: nothing is touched, and there is nothing to take away
-        HOST_LOG("%s %u: result %d, no guard, nothing touched\n", what, count, result);
-        ended(kStageRefused, result);
+        HOST_LOG("%s %u: result %d, no guard, nothing touched; kern.wuji_guard has %u s of %u\n", what, count, result, outer, guard + kOuterRest);
+        ended(result == EPERM ? kStageOuter : kStageRefused, result);
         return true;
     }
     HOST_LOG("%s %u, guard %u s\n", what, count, guard);
@@ -633,6 +662,20 @@ bool hostRound(Serve &s) {
     return true;
 }
 
+// No more leave to read the controller (wuji_usb_hold), and the one that is out given back: that is a matter of microseconds.
+bool readersGone() {
+    if (!gHostLock) return true;
+    for (unsigned i = 0; i < 500; i++) {
+        IOLockLock(gHostLock);
+        gServing = false;
+        const bool held = gHeld;
+        IOLockUnlock(gHostLock);
+        if (!held) return true;
+        IOSleep(10);
+    }
+    return false;
+}
+
 // Never returns while the core runs.
 void serve() {
     Serve s;
@@ -643,13 +686,17 @@ void serve() {
     }
     for (;;) {
         if (s.pass() < 0) {
+            // The host may have been told that the last round was good: a tablet that then has no port comes back by itself. Before anything
+            // that can hang.
+            const int armed = gRound && &boot_reset_guard ? boot_reset_guard(BR_GUARD_USB, kGuardRest) : 0;
             fail(10);
-            // The host may have been told that the last round was good: a tablet that then has no port comes back by itself.
-            if (gRound && &boot_reset_guard) {
-                const int armed = boot_reset_guard(BR_GUARD_USB, kGuardRest);
-                HOST_LOG("the port failed afterwards: reset in %u s, %d\n", kGuardRest, armed);
-            }
+            if (gRound) HOST_LOG("the port failed afterwards: reset in %u s, %d\n", kGuardRest, armed);
             status(kFailed);
+            if (!readersGone()) {
+                const int stuck = &boot_reset_guard ? boot_reset_guard(BR_GUARD_USB, kGuardRest) : BR_GUARD_NOBODY;
+                WUJI_LOG("wuji usb: somebody still reads the controller: not stopped, reset in %u s, %d\n", kGuardRest, stuck);
+                break;
+            }
             WUJI_LOG("wuji usb: stop %d\n", wuji_usb_cdc_stop());
             status(kStopped);
             break;
@@ -759,11 +806,11 @@ extern "C" void wuji_usbhost_text(char *out, size_t size) {
     IOLockLock(gHostLock);
     const HostState h = gHost;
     IOLockUnlock(gHostLock);
-    if (!h.round) {     // what a round's guard rests on, to be read before the first one: 0, 0, 0, and pings that go up
-        const volatile int32_t *const w = boot_reset_wdt_stats;
-        snprintf(out, size, kNever, w ? w[0] : -1, w ? w[1] : -1, w ? w[2] : -1, w ? w[3] : 0);
-        return;
-    }
-    snprintf(out, size, kState, h.id, h.round, h.what, h.count, h.stage, h.result, (uint32_t)((h.end ? h.end : uptimeMs()) - h.begin),
-             h.cancel ? kCancelled : kNothing);
+    // What both guards rest on: 0, 0, 0 before the first round, and always pings that were taken, the last one a moment ago.
+    const volatile int32_t *const w = boot_reset_wdt_stats;
+    if (!h.round) snprintf(out, size, kNever, w ? w[0] : -1, w ? w[1] : -1, w ? w[2] : -1);
+    else snprintf(out, size, kState, h.id, h.round, h.what, h.count, h.stage, h.result, (uint32_t)((h.end ? h.end : uptimeMs()) - h.begin),
+                  h.cancel ? kCancelled : kNothing);
+    const size_t n = strlen(out);
+    snprintf(out + n, size - n, kPings, w ? w[3] : 0, w ? w[4] : 0, &boot_reset_watchdog_ago ? (int)boot_reset_watchdog_ago() : -1);
 }
