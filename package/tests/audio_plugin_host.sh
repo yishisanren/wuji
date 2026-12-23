@@ -1,15 +1,19 @@
 #!/bin/bash
-# Host test of hal/ShengAudioPlugIn.c's input (audio_plugin_host.c), with the address and then the thread sanitizer; MUTATE=1: each
-# deliberate defect must make it fail. usage: [MUTATE=1] package/tests/audio_plugin_host.sh
+# Host test of hal/ShengAudioPlugIn.c's input and of the external display's device (audio_plugin_host.c), with the address and then the thread sanitizer,
+# against a service that has the display's sound, three that do not, and beside the plug-in of BASE: the built-in device's every answer is the same, byte
+# for byte. MUTATE=1: each deliberate defect must make it fail. usage: [MUTATE=1] [BASE=<commit>] package/tests/audio_plugin_host.sh
 set -euo pipefail
 R=$(cd "$(dirname "$0")/../.." && pwd); T=$R/package/tests; O=$(mktemp -d); trap 'rm -rf "$O"' EXIT
 CC=${CC:-clang}
-# build <plug-in> <out dir> <sanitizers>
+export ASAN_OPTIONS=detect_leaks=0                    # a monitor's name and UID are never released (checkDisplay)
+JOBS=${JOBS:-6}
+BASE=${BASE:-1e2f08f}
+# build <plug-in> <out dir> <sanitizers> [flags]: the constants are the present plug-in's
 build() {
   mkdir -p "$2"
-  python3 -I - "$1" "$2" <<'PY'
+  python3 -I - "$1" "$2" "$R/hal/ShengAudioPlugIn.c" <<'PY'
 import re, sys
-src, out = sys.argv[1:]; t = open(src).read()
+src, out, new = sys.argv[1:]; t = open(src).read()
 def cut(a, b, put=''):
     global t
     assert t.count(a) == 1 and b in t[t.index(a):], a
@@ -21,14 +25,22 @@ cut('// Records how the audio server schedules its IO thread', 'static inline in
 open(out + '/plugin.inc', 'w').write(t)
 fixed = {'kAudioObjectUnknown': '0', 'kAudioObjectPlugInObject': '1', 'kAudioObjectPropertyScopeInput': "'inpt'",
          'kAudioObjectPropertyScopeOutput': "'outp'", 'kAudioObjectPropertyScopeGlobal': "'glob'"}
-names = sorted(n for n in set(re.findall(r'\bkAudio\w+', t)) if not n.endswith('UUID'))
-open(out + '/constants.inc', 'w').write('enum {' + ', '.join(f'{n} = {fixed.get(n, 1000 + i)}' for i, n in enumerate(names)) + '};\n')
+names = sorted(n for n in set(re.findall(r'\bkAudio\w+', open(new).read())) if not n.endswith('UUID'))
+open(out + '/constants.inc', 'w').write('enum {' + ', '.join(f'{n} = {fixed.get(n, 1000 + i)}' for i, n in enumerate(names)) + f', kConstants = {len(names)}' + '};\n')
 PY
-  $CC -std=gnu11 -O1 -g -Wall -Wextra -Werror -Wno-four-char-constants -Wno-multichar -Wno-unused-function -Wno-unused-variable -Wno-unused-parameter \
+  $CC ${4:-} -std=gnu11 -O1 -g -Wall -Wextra -Werror -Wno-four-char-constants -Wno-multichar -Wno-unused-function -Wno-unused-variable -Wno-unused-parameter \
     -Wno-nonnull -Wno-unreachable-code -Wno-unknown-warning-option -Wno-unused-but-set-variable -fsanitize="$3" -fno-sanitize-recover=all -I"$2" -I"$T" -I"$R/package" -o "$2/t" "$T/audio_plugin_host.c" -lm -lpthread
 }
-build "$R/hal/ShengAudioPlugIn.c" "$O/a" address,undefined & build "$R/hal/ShengAudioPlugIn.c" "$O/b" thread & wait -n; wait
-"$O/a/t" & a=$!; "$O/b/t" & b=$!; wait $a; wait $b
+git -C "$R" show "$BASE:hal/ShengAudioPlugIn.c" > "$O/old.c"
+build "$R/hal/ShengAudioPlugIn.c" "$O/a" address,undefined & a=$!; build "$R/hal/ShengAudioPlugIn.c" "$O/b" thread & b=$!; build "$O/old.c" "$O/o" address,undefined -DOLD_PLUGIN & o=$!
+wait $a; wait $b; wait $o
+"$O/a/t" & a=$!; "$O/b/t" & b=$!; for k in 0 2 3; do "$O/a/t" $k; done; wait $a; wait $b
+same() { # <plug-in's directory>: what the built-in device says and does, as before; 2: with a display on, but for the plug-in's own answers and the trace of what it was asked
+  local k; for k in 0 1 2; do "$1/t" dump $k > "$1/dump.$k"; done
+  cmp "$O/o/dump.0" "$1/dump.0" && cmp "$O/o/dump.0" "$1/dump.1" && cmp <(grep -v "^1 \|^control" "$O/o/dump.0") <(grep -v "^control" "$1/dump.2")
+}
+"$O/o/t" dump 0 > "$O/o/dump.0"; "$O/o/t" dump 1 | cmp "$O/o/dump.0"
+same "$O/a"; echo "the built-in device: $(wc -l < "$O/o/dump.0") answers and results, the same as $BASE with both services"
 [ -n "${MUTATE:-}" ] || exit 0
 n=0
 one() {
@@ -37,10 +49,11 @@ import sys
 s, d, a, b = sys.argv[1:]; t = open(s).read(); assert t.count(a) == 1, (t.count(a), a); open(d, 'w').write(t.replace(a, b))
 PY
   build "$O/$1.c" "$O/$1" address,undefined 2> "$O/$1.err" || { echo "BROKEN $1: $2: $(grep -m1 error "$O/$1.err")"; return; }
-  local why; why=$(timeout 60 "$O/$1/t" 2>&1) && { echo "MISSED $1: $2 -> ${3:-nothing}"; return; }
-  echo "caught $1: $2 -> ${3:-nothing}: $(grep -aoE 'FAILED.*|Assertion.*failed' <<< "$why" | head -1 | cut -c1-120)"
+  local why what="${2:0:110} -> ${3:0:60}"; what=${what//$'\n'/ }
+  why=$(timeout 25 "$O/$1/t" 2>&1 && timeout 25 "$O/$1/t" 0 2>&1 && timeout 25 "$O/$1/t" 2 2>&1 && timeout 25 "$O/$1/t" 3 2>&1 && same "$O/$1" 2>&1) && { echo "MISSED $1: $what"; return; }
+  echo "caught $1: $what: $(grep -aoE 'FAILED.*|Assertion.*failed|runtime error.*|differ.*|不同.*' <<< "$why" | head -1 | cut -c1-120)"
 }
-mutant() { n=$((n + 1)); one "$n" "$@" > "$O/result.$n" & }
+mutant() { n=$((n + 1)); [[ " ${SOME:-$n} " = *" $n "* ]] || { echo "not run: $n" > "$O/result.$n"; return; }; while [ "$(jobs -rp | wc -l)" -ge "$JOBS" ]; do wait -n || true; done; one "$n" "$@" > "$O/result.$n" & }
 mutant '        atomic_store_explicit(&gLastRead, host, memory_order_relaxed);' '        checkInput(NULL);'
 mutant '        atomic_store_explicit(&gLastRead, host, memory_order_relaxed);' '        atomic_store_explicit(&gLastRead, host, memory_order_relaxed); call(ShengAudioStartInput);'
 mutant 'atomic_store_explicit(&gLastRead, 0, memory_order_relaxed);' ''
@@ -53,7 +66,61 @@ mutant 'if (gInputCheck) dispatch_suspend(gInputCheck);' ''
 mutant 'kInputIdle = 2.0' 'kInputIdle = 20.0'
 mutant 'REPLY(UInt32, a->mScope == kAudioObjectPropertyScopeInput ? kInLatency : latencyFrames());' 'REPLY(UInt32, kInLatency);'
 mutant 'REPLY(UInt32, a->mScope == kAudioObjectPropertyScopeInput ? kInSafety :' 'REPLY(UInt32, a->mScope == kAudioObjectPropertyScopeGlobal ? kInSafety :'
+H='        if (++tries > 100) return;                   // half written for that long: the next time
+'
+mutant "$H" ''
+mutant '(seq & 1) || seq != atomic' 'seq != atomic'
+mutant '        gDisplayPlug = was || !gDisplayName' '        gDisplayPlug = !gDisplayName'
+mutant '        gDisplayUsers = 0;
+' ''
+mutant '    if (changed) gHost->PropertiesChanged(gHost, kPlugIn, 2, lists);' '    if (is.plug) gHost->PropertiesChanged(gHost, kPlugIn, 2, lists);'
+mutant '    pthread_mutex_unlock(&gLock);
+    static const AudioObjectPropertyAddress lists' '    if (changed) gHost->PropertiesChanged(gHost, kVolume, 2, NULL);
+    pthread_mutex_unlock(&gLock);
+    static const AudioObjectPropertyAddress lists'
+mutant 'mapType(ShengAudioMemoryDisplayRing, &ring)) return;' 'mapType(ShengAudioMemoryDisplayRing, &ring) > 0) return;'
+mutant 'p->magic != SHENG_AUDIO_DISPLAY_MAGIC || p->version != SHENG_AUDIO_DISPLAY_VERSION ||' ''
+mutant 'kDisplayPlugs = 56' 'kDisplayPlugs = 1'
+mutant 'kDisplayPlugs = 56' 'kDisplayPlugs = 64'
+mutant 'return ofDisplay(o) ? 6 + o % kDisplayIds : o;' 'return o;'
+mutant 'ofDisplay(device) && device == displayDevice()' 'ofDisplay(device)'
+mutant 'const Boolean is = isDisplay(device);' 'const Boolean is = true;'
+mutant 'if (ofDisplay(asked) && asked / kDisplayIds * kDisplayIds != displayDevice()) return kAudioHardwareBadObjectError;' ''
+mutant '*(ofDisplay(asked) ? &gDisplayVolume : &gVolume) =' 'gVolume ='
+mutant 'if (gControl && !ofDisplay(asked)) {' 'if (gControl) {'
+mutant 'gHost->PropertiesChanged(gHost, asked, 2, changed);' 'gHost->PropertiesChanged(gHost, kVolume, 2, changed);'
+mutant 'n < 2 && list[n] && (n + 1)' 'n < 2 && (n + 1)'
+mutant 'n < 2 && list[n] && (n + 1) * sizeof(AudioObjectID) <= inDataSize' 'n < 2 && list[n]'
+for s in 'kAudioObjectPropertyModelName: REPLY(CFStringRef, CFRetain(name));' 'kAudioDevicePropertyModelUID: REPLY_STR("ShengAudioDisplay");'   'kAudioDevicePropertyTransportType: REPLY(UInt32, kAudioDeviceTransportTypeDisplayPort);' 'kAudioDevicePropertyRelatedDevices: REPLY(AudioObjectID, device);'   'kAudioDevicePropertyDeviceIsRunning: REPLY(UInt32, running);' 'kAudioDevicePropertyLatency: REPLY(UInt32, input ? 0 : gDisplay->lead_frames);'   'kAudioDevicePropertySafetyOffset: REPLY(UInt32, input ? 0 : gDisplay->lead_frames + 2 * SHENG_AUDIO_PERIOD_FRAMES);'; do
+  mutant "case $s" "case ${s%%:*}: break;"
+done
+mutant 'kAudioDevicePropertyLatency: REPLY(UInt32, input ? 0 :' 'kAudioDevicePropertyLatency: REPLY(UInt32,'
+mutant '!input && i <' 'i <'
+mutant 'i < (s == kAudioDevicePropertyStreams ? 1 : 2)' 'i < 2'
+mutant 'for (UInt32 i = s == kAudioObjectPropertyControlList;' 'for (UInt32 i = 0;'
+mutant 'if (o != device && s == kAudioObjectPropertyOwner) REPLY(AudioObjectID, device);' ''
+mutant 'if (o == stream && s == kAudioObjectPropertyName) REPLY(CFStringRef, CFRetain(name));' ''
+mutant 'if (o == stream && s == kAudioStreamPropertyTerminalType) REPLY(UInt32, kAudioStreamTerminalTypeDisplayPort);' ''
+mutant 'if (o == volume && s == kAudioLevelControlPropertyScalarValue) REPLY(Float32, gDisplayVolume);' ''
+mutant 'if (o == volume && s == kAudioLevelControlPropertyDecibelValue) REPLY(Float32, toDb(gDisplayVolume));' ''
+mutant '        ((ShengAudioDisplay *)gDisplay)->start = gDisplayPlug;' '        //'
+mutant '    if (!isDisplay(o)) r = kAudioHardwareBadObjectError;' '    if (!gDisplay) r = kAudioHardwareBadObjectError;'
+mutant 'if (call(ShengAudioStartDisplay) != KERN_SUCCESS) r = kAudioHardwareNotRunningError;' 'if (call(ShengAudioStartDisplay) != KERN_SUCCESS) r = 0;'
+mutant '            gDisplayOrigin = originNow();' '            gZeroOrigin = originNow();'
+mutant '            gDisplaySeed++;' ''
+mutant 'if (isDisplay(o) && gDisplayUsers && --gDisplayUsers == 0)' 'if (gDisplayUsers && --gDisplayUsers == 0)'
+mutant 'if (isDisplay(o) && gDisplayUsers && --gDisplayUsers == 0)' 'if (isDisplay(o) && gDisplayUsers--)'
+mutant 'kAudioServerPlugInIOOperationReadInput && !ofDisplay(o));' 'kAudioServerPlugInIOOperationReadInput);'
+mutant 'if (isDisplay(o) && op == kAudioServerPlugInIOOperationWriteMix) writeDisplay' 'if (op == kAudioServerPlugInIOOperationWriteMix) writeDisplay'
+mutant 'toS16((int16_t)(uint16_t)*at / 32767.0f + src[2 * i] * g)' 'toS16(src[2 * i] * g)'
+mutant 'src[2 * i + 1] * g);
+        *at' 'src[2 * i] * g);
+        *at'
+mutant '(uint16_t)l | (uint32_t)(uint16_t)r << 16' '(uint16_t)r | (uint32_t)(uint16_t)l << 16'
+mutant 'const Float32 g = gain(gDisplayVolume);' 'const Float32 g = gain(gVolume);'
+mutant '    if (t > page->written) page->written = t;' '    page->written = t;'
+mutant '    page->written_host = mach_absolute_time();' ''
 wait
 cat $(seq -f "$O/result.%g" "$n")
-echo "$n mutants, $(cat "$O"/result.* | grep -c ^caught) caught"
-[ "$(cat "$O"/result.* | grep -c ^caught)" = "$n" ]
+echo "$n mutants, $(cat "$O"/result.* | grep -c ^caught) caught, $(cat "$O"/result.* | grep -c "^not run") not run"
+! grep -q "^MISSED\|^BROKEN" "$O"/result.*
