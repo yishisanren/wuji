@@ -1,0 +1,442 @@
+The memory outside the managed span on wuji (board.toml owned_memory_outside_ranges):
+- cache_sync_page() knows an adopted page: it cleaned the whole data cache by set and way for each new code page there. A page of an excluded
+  range of the span, which has no mapping, no longer passes for memory.
+- wuji-memcheck=1 maps and probes the pages without giving one of them to the VM; kern.wuji_memcheck=fill and =check write a pattern over
+  them and compare it (osfmk/arm64/outside_check.h, tested by scripts/check-outside-memory-host.py). Its map is 34,560 bytes here, more than
+  Z_NOFAIL may ask for: without memory for it the check says so and neither maps nor adopts a page.
+- One line at boot with the window, the pages adopted, refused (from which address), skipped and excluded, and hw.memsize, which must be their
+  sum. kern.wuji_memcheck gives the counts and the runs too: the early log is often gone when someone can ask.
+
+diff --git a/bsd/kern/kern_sysctl.c b/bsd/kern/kern_sysctl.c
+index 83f1b7c..3473983 100644
+--- a/bsd/kern/kern_sysctl.c
++++ b/bsd/kern/kern_sysctl.c
+@@ -7247,4 +7247,35 @@ sysctl_boot_payload_memory SYSCTL_HANDLER_ARGS
+ }
+ SYSCTL_PROC(_kern, OID_AUTO, boot_payload_memory, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_KERN | CTLFLAG_LOCKED,
+     0, 0, sysctl_boot_payload_memory, "A", "memory of the loader's image by piece, and what was given back");
++
++extern bool ml_outside_check_run(bool fill);
++extern void ml_outside_check_text(char *text, size_t size);
++
++/* The memory outside the managed span: what became of it, and with wuji-memcheck=1 its write check ("fill", later "check"). */
++static int
++sysctl_wuji_memcheck SYSCTL_HANDLER_ARGS
++{
++#pragma unused(oidp, arg1, arg2)
++	const size_t size = 2048;       /* the counts and 64 runs of 22 characters */
++	char *text = kalloc_data(size, Z_WAITOK | Z_ZERO);
++	int changed = 0;
++	int error;
++
++	if (text == NULL) {
++		return ENOMEM;
++	}
++	ml_outside_check_text(text, size);
++	error = sysctl_io_string(req, text, size, 0, &changed);
++	if (!error && changed) {
++		if (strcmp(text, "fill") != 0 && strcmp(text, "check") != 0) {
++			error = EINVAL;
++		} else if (!ml_outside_check_run(text[0] == 'f')) {
++			error = ENOTSUP;
++		}
++	}
++	kfree_data(text, size);
++	return error;
++}
++SYSCTL_PROC(_kern, OID_AUTO, wuji_memcheck, CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_KERN | CTLFLAG_LOCKED,
++    0, 0, sysctl_wuji_memcheck, "A", "the memory outside the managed span, and its write check");
+ #endif /* defined(__arm64__) */
+diff --git a/osfmk/arm/caches.c b/osfmk/arm/caches.c
+index cf04544..9cbb6e5 100644
+--- a/osfmk/arm/caches.c
++++ b/osfmk/arm/caches.c
+@@ -67,6 +67,18 @@ arm64_icache_check_cpu_ctr(void)
+ }
+ #endif
+ 
++/*
++ * Whether cache_sync_page() finds the page in the physical aperture: a managed page, which one adopted outside the span is and one of an
++ * excluded range is not. Before the pmap knows its pages, the span answers.
++ */
++static bool
++cache_sync_page_mapped(ppnum_t pp)
++{
++	extern pmap_paddr_t vm_last_phys;
++
++	return (vm_last_phys != 0) ? pmap_valid_page(pp) : isphysmem(ptoa(pp));
++}
++
+ /*
+  * dcache_incoherent_io_flush64() dcache_incoherent_io_store64() result info
+  */
+@@ -314,7 +326,7 @@ cache_sync_page(
+ {
+ 	pmap_paddr_t    paddr = ptoa(pp);
+ 
+-	if (isphysmem(paddr)) {
++	if (cache_sync_page_mapped(pp)) {
+ 		vm_offset_t     vaddr = phystokv(paddr);
+ 		InvalidatePoU_IcacheRegion(vaddr, PAGE_SIZE);
+ 	} else {
+@@ -493,7 +505,7 @@ cache_sync_page(
+ {
+ 	pmap_paddr_t    paddr = ptoa(pp);
+ 
+-	if (isphysmem(paddr)) {
++	if (cache_sync_page_mapped(pp)) {
+ 		vm_offset_t     vaddr = phystokv(paddr);
+ 		InvalidatePoU_IcacheRegion(vaddr, PAGE_SIZE);
+ 	}
+diff --git a/osfmk/arm/pmap/pmap.c b/osfmk/arm/pmap/pmap.c
+index 39bd68b..ff37bf2 100644
+--- a/osfmk/arm/pmap/pmap.c
++++ b/osfmk/arm/pmap/pmap.c
+@@ -7954,10 +7954,11 @@ pmap_has_managed_page(ppnum_t first, ppnum_t last)
+ /*
+  * Make one page of the memory outside the managed span a kernel-managed page: map it in the physical aperture, as
+  * the span's own pages are (kernel read-write, never executable), then mark it. The caller owns the page: nothing
+- * maps it, and it is not handed to the VM before this returns. Not for pages the firmware keeps.
++ * maps it, and it is not handed to the VM before this returns. Not for pages the firmware keeps. A page that is not
++ * to be managed is mapped and probed the same way and stays unknown to the pmap: for the write check, once a page.
+  */
+ kern_return_t
+-pmap_adopt_outside_page(ppnum_t pn)
++pmap_adopt_outside_page(ppnum_t pn, bool managed)
+ {
+ 	const pmap_paddr_t pa = ptoa(pn);
+ 
+@@ -7996,7 +7997,9 @@ pmap_adopt_outside_page(ppnum_t pn)
+ 		flush_mmu_tlb_region(va, PAGE_SIZE);
+ 		return KERN_PROTECTION_FAILURE;
+ 	}
+-	os_atomic_or(&vm_outside_valid[page / 64], bit, release);
++	if (managed) {
++		os_atomic_or(&vm_outside_valid[page / 64], bit, release);
++	}
+ 	return KERN_SUCCESS;
+ }
+ 
+diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
+index 7e9286e..cd29475 100644
+--- a/osfmk/arm64/machine_routines.c
++++ b/osfmk/arm64/machine_routines.c
+@@ -2281,11 +2281,17 @@ ml_static_mfree_prepare(vm_offset_t vaddr, vm_size_t size)
+  * The free memory outside the managed span (arm_vm_init.c, arm_vm_outside_base: a DRAM bank below the span) becomes
+  * VM pages, as pages below the page array do when ml_static_mfree returns them: each is mapped in the physical
+  * aperture and marked managed in the pmap, then gets a vm_page and goes to the free list. The pages were never
+- * wired or counted, so only the memory sizes grow. vm.outside_memory reports the pages adopted and the pages the
+- * pmap refused.
++ * wired or counted, so only the memory sizes grow. kern.wuji_memcheck reports the pages adopted, the pages another
++ * owner's protection refused and the pages skipped for another reason.
++ *
++ * wuji-memcheck=1 adopts nothing: the pages are mapped and probed the same way, remembered in a map of the check's own,
++ * and no memory size grows. kern.wuji_memcheck=fill then writes a pattern over them and =check compares it, after
++ * whatever may have written there in between (modem, audio, video, sleep).
+  */
+ uint32_t ml_outside_memory_pages;
+ uint32_t ml_outside_memory_refused;
++uint32_t ml_outside_memory_skipped;
++static uint64_t ml_outside_memory_first_refused;
+ 
+ /*
+  * Whether a read-only load at a kernel address completes. Memory the firmware's map calls free can belong to
+@@ -2332,27 +2338,152 @@ ml_memory_probe(vm_offset_t va)
+ }
+ 
+ extern bool arm_vm_outside_range(unsigned int index, pmap_paddr_t *base, pmap_paddr_t *end);
++extern pmap_paddr_t arm_vm_outside_base, arm_vm_outside_end;
++
++#define OUTSIDE_CHECK_PAGE(pa)          phystokv(pa)
++#define OUTSIDE_CHECK_FLUSH(address)    FlushPoC_DcacheRegion((vm_offset_t)(address), PAGE_SIZE)
++#include <arm64/outside_check.h>
++
++static TUNABLE(bool, ml_outside_check_only, "wuji-memcheck", false);
++static struct outside_check ml_outside_check;
++static LCK_GRP_DECLARE(ml_outside_check_grp, "outside_check");
++static LCK_MTX_DECLARE(ml_outside_check_lock, &ml_outside_check_grp);
++
++/* fill: write the next pattern over every page of the map; otherwise compare. False without the boot argument or before the first fill. */
++bool
++ml_outside_check_run(bool fill)
++{
++	struct outside_check * const check = &ml_outside_check;
++	pmap_paddr_t base, end;
++	bool done = false;
++
++	lck_mtx_lock(&ml_outside_check_lock);
++	if (check->mapped == 0 || (!fill && check->round == 0)) {
++		goto out;
++	}
++	check->compared = check->bad = 0;
++	check->first_bad = 0;
++	if (fill) {
++		check->round = 0;       /* nothing to compare with until every run is written */
++	}
++	for (unsigned int i = 0; arm_vm_outside_range(i, &base, &end); i++) {
++		if (fill) {
++			/* A write the system refuses can end the kernel: the line leaves before it. */
++			printf("memcheck: writing 0x%llx-0x%llx\n", (uint64_t)base, (uint64_t)end);
++			delay_for_interval(20, NSEC_PER_MSEC);
++			outside_check_fill(check, base, end, check->fills + 1);
++		} else {
++			outside_check_compare(check, base, end);
++		}
++	}
++	if (fill) {
++		check->round = ++check->fills;
++		check->checks = 0;
++	} else {
++		check->checks++;
++	}
++	done = true;
++out:
++	lck_mtx_unlock(&ml_outside_check_lock);
++	return done;
++}
++
++/* The boot's account, the check's result, and the runs both are about: the early log is gone by the time anyone can ask. */
++void
++ml_outside_check_text(char *text, size_t size)
++{
++	const struct outside_check * const check = &ml_outside_check;
++	pmap_paddr_t base, end;
++	size_t at;
++
++	lck_mtx_lock(&ml_outside_check_lock);
++	if (!ml_outside_check_only) {
++		at = scnprintf(text, size, "off: adopted %u", ml_outside_memory_pages);
++	} else {
++		at = scnprintf(text, size, "%s: listed %u mapped %u adopted %u fill %u check %u compared %u bad %u first 0x%llx",
++		    outside_check_good(check) ? "GOOD" : check->bad ? "BAD" : "not good", check->listed, check->mapped,
++		    ml_outside_memory_pages, check->round, check->checks, check->compared, check->bad, check->first_bad);
++	}
++	at += scnprintf(text + at, size - at, " refused %u from 0x%llx skipped %u runs", ml_outside_memory_refused,
++	    ml_outside_memory_first_refused, ml_outside_memory_skipped);
++	for (unsigned int i = 0; arm_vm_outside_range(i, &base, &end); i++) {
++		at += scnprintf(text + at, size - at, " 0x%llx-0x%llx", (uint64_t)base, (uint64_t)end);
++	}
++	lck_mtx_unlock(&ml_outside_check_lock);
++}
++
++/* The runs of memory outside the span, mapped for the write check in place of ml_adopt_outside_memory(). */
++__startup_func
++static void
++ml_outside_check_map(void)
++{
++	struct outside_check * const check = &ml_outside_check;
++	pmap_paddr_t base, end;
++
++	if (PAGE_SIZE != OUTSIDE_CHECK_PAGE_SIZE) {
++		return;         /* nothing listed: the check cannot come out good */
++	}
++	check->base = arm_vm_outside_base;
++	check->pages = (uint32_t)atop(arm_vm_outside_end - arm_vm_outside_base);
++	/* Not Z_NOFAIL: that panics above 32 KiB, a span of 1 GiB. */
++	check->map = kalloc_data((check->pages + 63) / 64 * sizeof(uint64_t), Z_WAITOK | Z_ZERO);
++	if (check->map == NULL) {
++		printf("memory outside the span: *** NO MEMORY FOR THE CHECK'S MAP, nothing is mapped or adopted ***\n");
++		return;
++	}
++	for (unsigned int i = 0; arm_vm_outside_range(i, &base, &end); i++) {
++		check->listed += (uint32_t)atop(end - base);
++		for (pmap_paddr_t pa = base; pa < end; pa += PAGE_SIZE) {
++			const kern_return_t kr = outside_check_has(check, pa) ? KERN_ALREADY_IN_SET :
++			    pmap_adopt_outside_page((ppnum_t)atop(pa), false);
++
++			if (kr == KERN_PROTECTION_FAILURE) {
++				check->refused += (uint32_t)atop(end - pa);
++				check->first_refused = check->first_refused ?: pa;
++				break;
++			}
++			if (kr != KERN_SUCCESS) {
++				check->skipped++;
++				continue;
++			}
++			outside_check_add(check, pa);
++		}
++	}
++}
+ 
+ __startup_func
+ static void
+ ml_adopt_outside_memory(void)
+ {
++	const boot_args * const args = (const boot_args *)PE_state.bootArgs;
++	const uint64_t usable = args->memSizeActual ? args->memSizeActual : args->memSize;
++	extern uint32_t vm_page_excluded_pages;
+ 	pmap_paddr_t base, end;
+-	uint32_t adopted = 0, refused = 0;
++	uint32_t adopted = 0, refused = 0, skipped = 0;
++	uint64_t first_refused = 0;
++
++	if (ml_outside_check_only && arm_vm_outside_end != 0) {
++		ml_outside_check_map();
++		refused = ml_outside_check.refused;
++		first_refused = ml_outside_check.first_refused;
++		skipped = ml_outside_check.skipped;
++		goto report;
++	}
+ 
+ 	for (unsigned int i = 0; arm_vm_outside_range(i, &base, &end); i++) {
+ 		for (pmap_paddr_t pa = base; pa < end; pa += PAGE_SIZE) {
+ 			const ppnum_t pn = (ppnum_t)atop(pa);
+ 
+-			const kern_return_t kr = pmap_adopt_outside_page(pn);
++			const kern_return_t kr = pmap_adopt_outside_page(pn, true);
+ 
+ 			if (kr == KERN_PROTECTION_FAILURE) {
+ 				/* Another owner's memory: the rest of the run is left alone, so a run costs one refused load. */
+ 				refused += (uint32_t)atop(end - pa);
++				first_refused = first_refused ?: pa;
+ 				break;
+ 			}
+ 			if (kr != KERN_SUCCESS) {
+-				refused++;
++				skipped++;
+ 				continue;
+ 			}
+ 			vm_page_create_canonical(pn);
+@@ -2368,9 +2499,18 @@ ml_adopt_outside_memory(void)
+ 		sane_size += bytes;
+ 		machine_info.max_mem += bytes;
+ 	}
++report:
+ 	ml_outside_memory_pages = adopted;
+ 	ml_outside_memory_refused = refused;
+-	printf("memory outside the span: %u pages adopted, %u refused\n", adopted, refused);
++	ml_outside_memory_first_refused = first_refused;
++	ml_outside_memory_skipped = skipped;
++	printf("memory outside the span: %u pages adopted, %u refused from 0x%llx, %u skipped; check: %u of %u pages mapped; "
++	    "window 0x%llx+0x%llx usable 0x%llx image 0x%llx, %u pages excluded; hw.memsize %llu\n", adopted, refused, first_refused, skipped,
++	    ml_outside_check.mapped, ml_outside_check.listed, args->physBase, args->memSize, usable, args->topOfKernelData - args->physBase,
++	    vm_page_excluded_pages, max_mem_actual);
++	if (max_mem_actual != usable + ptoa_64(adopted)) {
++		printf("memory outside the span: *** hw.memsize IS NOT usable + adopted (%llu) ***\n", usable + ptoa_64(adopted));
++	}
+ }
+ STARTUP(EARLY_BOOT, STARTUP_RANK_MIDDLE, ml_adopt_outside_memory);
+ 
+diff --git a/osfmk/arm64/outside_check.h b/osfmk/arm64/outside_check.h
+new file mode 100644
+index 0000000..df32ea5
+--- /dev/null
++++ b/osfmk/arm64/outside_check.h
+@@ -0,0 +1,102 @@
++/*
++ * The write check of the memory outside the managed span (wuji-memcheck=1, ml_adopt_outside_memory): what is written, what is compared and
++ * what is counted, apart from the kernel so that a host can test it. The includer defines OUTSIDE_CHECK_PAGE(pa), the address a page is
++ * mapped at, and OUTSIDE_CHECK_FLUSH(address), which cleans and invalidates the page's lines down to memory.
++ */
++#ifndef _ARM64_OUTSIDE_CHECK_H_
++#define _ARM64_OUTSIDE_CHECK_H_
++
++#include <stdint.h>
++#include <stdbool.h>
++
++#define OUTSIDE_CHECK_PAGE_SIZE 4096
++#define OUTSIDE_CHECK_WORDS     (OUTSIDE_CHECK_PAGE_SIZE / 8)
++
++struct outside_check {
++	uint64_t  base;         /* the span the map covers */
++	uint32_t  pages;
++	uint64_t *map;          /* one bit for each page of a listed run that is mapped and answered a read; no other page is touched */
++	uint32_t  listed;       /* pages of the runs */
++	uint32_t  mapped;
++	uint32_t  refused;      /* another owner's, by the read; with the rest of their run */
++	uint64_t  first_refused;
++	uint32_t  skipped;      /* not mapped for another reason */
++	uint32_t  round;        /* the pattern that is written over every page of the map: odd, by address; even, its complement; 0, none */
++	uint32_t  fills;
++	uint32_t  checks;       /* comparisons since that pattern was written: an answer with the number of the one before is that one's */
++	uint32_t  compared;
++	uint32_t  bad;          /* pages that differ */
++	uint64_t  first_bad;    /* the address of the first word that differs */
++};
++
++/* A different word at every address, so that two addresses of one cell are seen too. */
++static inline uint64_t
++outside_check_word(uint64_t pa, uint32_t round)
++{
++	const uint64_t word = pa * 0x9e3779b97f4a7c15ULL;
++
++	return (round & 1) ? word : ~word;
++}
++
++/* Is the page in the map? An address below the span is a page number past its end. */
++static inline bool
++outside_check_has(const struct outside_check *check, uint64_t pa)
++{
++	const uint64_t page = (pa - check->base) / OUTSIDE_CHECK_PAGE_SIZE;
++
++	return page < check->pages && ((check->map[page / 64] >> (page % 64)) & 1);
++}
++
++static inline void
++outside_check_add(struct outside_check *check, uint64_t pa)
++{
++	const uint64_t page = (pa - check->base) / OUTSIDE_CHECK_PAGE_SIZE;
++
++	check->map[page / 64] |= 1ULL << (page % 64);
++	check->mapped++;
++}
++
++static inline void
++outside_check_fill(const struct outside_check *check, uint64_t base, uint64_t end, uint32_t round)
++{
++	for (uint64_t pa = base; pa < end; pa += OUTSIDE_CHECK_PAGE_SIZE) {
++		if (!outside_check_has(check, pa)) {
++			continue;
++		}
++		volatile uint64_t *words = (volatile uint64_t *)OUTSIDE_CHECK_PAGE(pa);
++		for (unsigned int i = 0; i < OUTSIDE_CHECK_WORDS; i++) {
++			words[i] = outside_check_word(pa + 8 * i, round);
++		}
++		OUTSIDE_CHECK_FLUSH(words);
++	}
++}
++
++static inline void
++outside_check_compare(struct outside_check *check, uint64_t base, uint64_t end)
++{
++	for (uint64_t pa = base; pa < end; pa += OUTSIDE_CHECK_PAGE_SIZE) {
++		if (!outside_check_has(check, pa)) {
++			continue;
++		}
++		const volatile uint64_t *words = (const volatile uint64_t *)OUTSIDE_CHECK_PAGE(pa);
++		OUTSIDE_CHECK_FLUSH(words);
++		check->compared++;
++		for (unsigned int i = 0; i < OUTSIDE_CHECK_WORDS; i++) {
++			if (words[i] != outside_check_word(pa + 8 * i, check->round)) {
++				if (check->bad++ == 0) {
++					check->first_bad = pa + 8 * i;
++				}
++				break;
++			}
++		}
++	}
++}
++
++/* Every page of every run was mapped (so none was refused or skipped), written and found as written. */
++static inline bool
++outside_check_good(const struct outside_check *check)
++{
++	return check->mapped != 0 && check->mapped == check->listed && check->compared == check->mapped && check->bad == 0;
++}
++
++#endif /* _ARM64_OUTSIDE_CHECK_H_ */
+diff --git a/osfmk/vm/pmap.h b/osfmk/vm/pmap.h
+index 8b6f647..6e90cba 100644
+--- a/osfmk/vm/pmap.h
++++ b/osfmk/vm/pmap.h
+@@ -126,8 +126,8 @@ extern kern_return_t    copypv(
+ 
+ extern boolean_t pmap_has_managed_page(ppnum_t first, ppnum_t last);
+ #if defined(__arm64__)
+-/* A page of DRAM outside the managed span becomes a managed page, mapped in the physical aperture. */
+-extern kern_return_t pmap_adopt_outside_page(ppnum_t pn);
++/* A page of DRAM outside the managed span becomes a managed page, mapped in the physical aperture; or, not managed, is mapped there only. */
++extern kern_return_t pmap_adopt_outside_page(ppnum_t pn, bool managed);
+ #endif /* defined(__arm64__) */
+ 
+ #if HAS_MTE
