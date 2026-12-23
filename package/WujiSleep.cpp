@@ -2,8 +2,8 @@
 // The whole machine's timed sleep: kern.wuji_sleep, only with the boot-arg wuji-sleep=1 or 2. "N" (5..7200) puts the system to sleep for N
 // seconds; the hypervisor's timer wakes it. "hang" is the same sleep, 10 s of it, without that timer: does the hypervisor's watchdog still end
 // it, when no core runs? The power key ends a sleep as well. "key 1" or "key 2" (2 from the start with wuji-sleep=2): the machine sleeps by itself once the
-// display is dark (autoSleep), until the key is pressed or kAutoS is over, and then again; with 1 the computer has to confirm each round like any
-// other, with 2 the round does so itself, for a tablet in use has no computer beside it. "key 3" only says when it would. "key 0": never.
+// display is dark (autoSleep), until the key is pressed or kAutoS is over (kLowS with little charge), and then again; with 1 the computer has to confirm
+// each round like any other, with 2 the round does so itself, for a tablet in use has no computer beside it. "key 3" only says when it would. "key 0": never.
 // The rules are WujiSleepCore.h's; this file is who calls whom.
 //   the sysctl's writer     checks that nothing needs the machine, arms the reset (BR_GUARD_SLEEP), hands the request to the root domain
 //   sleepWake               the root domain's last word to kernel clients: answered once the worker has stopped the drivers
@@ -143,7 +143,7 @@ constexpr char kStages[WslStages][12] SL_CONST = {"idle", "queued", "quieting", 
 constexpr uint16_t kStopMs[Parts] SL_CONST = {2000, 5000, 3000, 1000, 2500, 3000, 2500, 5000, 1000, 500, 0};
 constexpr uint32_t stopAllMs() {uint32_t all = 0; for (const uint16_t ms : kStopMs) all += ms; return all;}
 // By itself (autoSleep): so long after the display went dark, for so long, and after a round that came to nothing or was refused no sooner than that.
-constexpr uint32_t kAskedMs = 5000, kDarkMs = 60000, kAutoS = 3600, kAgainMs = 300000, kThriceMs = 1800000, kRefusedMs = 10000;
+constexpr uint32_t kAskedMs = 5000, kDarkMs = 60000, kAutoS = 3600, kLowS = 600, kAgainMs = 300000, kThriceMs = 1800000, kRefusedMs = 10000;
 constexpr uint32_t kAckUs = 28000000, kDiskMs = 3000, kUsbRestartMs = 10000;
 static_assert(stopAllMs() + 2000 < kAckUs / 1000, "the root domain would not wait for the last part");
 static_assert(WSL_QUEUE_MS + stopAllMs() + WSL_QUIET_MS + WSL_GUARD_ENTER_S * 1000 < WSL_GUARD_S * 1000, "a round that takes all of its time would not sleep");
@@ -713,14 +713,15 @@ const char *arrived() {
     const uint64_t most = (nowMs() - s->began) * kBusy / 1000;
     return stopped(Wifi) == -1 && wuji_wifi_bytes() - s->bytes >= (most > 16384 ? most : 16384) ? SC("traffic") : nullptr;
 }
-// Nobody looks after the battery meanwhile: 20 % or a charger, and under 45 degrees. A minute and more needs a reading no older than so many
-// seconds, and the 20 % in any case: the charger may be pulled. Where there is a battery, a short one needs a reading too.
-bool batteryBad(uint32_t seconds, int32_t oldest) {
+// How many of these seconds the battery may be left to itself, 0: none. On a charger too, which may be pulled. Not while it is low: rounds a few
+// seconds apart would keep the low-battery guard from ever getting to its end. Without a battery a short one.
+uint32_t batteryLasts(uint32_t seconds) {
     struct wuji_cell cell = {};
     const int32_t age = wuji_battery_cell(&cell);
-    const bool lasts = seconds >= 60;
-    if (age < 0) return lasts || age != -1;
-    return (lasts && age > oldest) || (cell.percent < 20 && (lasts || !cell.external)) || cell.temperature > 4500;
+    if (age == -1) return seconds < 60 ? seconds : 0;
+    if (age < 0 || age > 90 || cell.low || cell.temperature > 4500 || cell.percent < 20) return 0;
+    const uint32_t most = cell.percent > 40 ? kAutoS : kLowS;
+    return seconds < most ? seconds : most;
 }
 // The key is up and nobody has pressed it since it was cleared: now, or as it was released.
 int keyQuiet(bool clear) {
@@ -741,7 +742,11 @@ int lastLooks() {
     s->diskHeld = true;
     // Last of all, for all of this took its time. A shutdown that has come meanwhile waits for this round to end.
     if (IOPMRootDomainGetWillShutdown()) {because(SC("shutdown")); return ECANCELED;}
-    if (batteryBad(s->w.seconds, 150)) {because(kParts[Battery]); return EBUSY;}
+    const uint32_t lasts = batteryLasts(s->w.seconds);
+    if (!lasts || (!s->alone && lasts < s->w.seconds)) {because(kParts[Battery]); return EBUSY;}
+    IOLockLock(s->lock);
+    s->w.seconds = lasts;                                      // it may have come down to fewer since
+    IOLockUnlock(s->lock);
     if (const int key = keyQuiet(false)) {because(SC("key")); return key;}   // from here on it is the wait that finds it
     armcpu_sleep_stats.last_reason = 0;                        // the last round's
     if (armcpu_sleep_set_seconds(s->hang ? kNever : s->w.seconds) || (s->hang && armcpu_sleep_register(&kHang))) {because(kParts[Cores]); return ENXIO;}
@@ -821,7 +826,7 @@ int admission(uint32_t seconds, bool alone, bool own, const char **why) {
     *why = kParts[Disk];
     if (!diskFree()) return EIO;                               // a round could only end in the reset
     *why = kParts[Battery];
-    if (batteryBad(seconds, 90)) return EBUSY;
+    if (batteryLasts(seconds) < seconds) return EBUSY;
     // The last: from here on a press is kept until somebody looks. autoSleep has cleared it, and what came since is a new one.
     *why = SC("key");
     if (const int err = keyQuiet(!alone)) return err;
@@ -906,8 +911,10 @@ int confirm(uint32_t round, uint32_t number) {
 void autoSleep() {
     State *s = gS;
     IOLockLock(s->lock);
-    const uint32_t mode = s->keyOff ? 0 : s->keyMode, most = s->keyMost, seconds = most ? most : kAutoS;
+    const uint32_t mode = s->keyOff ? 0 : s->keyMode, most = s->keyMost;
     IOLockUnlock(s->lock);
+    uint32_t seconds = most ? most : kAutoS;
+    if (const uint32_t lasts = batteryLasts(seconds)) seconds = lasts;
     Dark d = s->dark;
     const char *const was = d.why;
     const uint32_t spell = __atomic_load_n(&wuji_dark_spell, __ATOMIC_ACQUIRE), inputs = __atomic_load_n(&wuji_inputs, __ATOMIC_ACQUIRE);

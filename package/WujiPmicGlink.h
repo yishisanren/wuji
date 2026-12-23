@@ -55,14 +55,15 @@ void wuji_pmic_sent(void *context, uint32_t ticket, int result);
 void wuji_pmic_lost(void *context);
 
 /* WujiSleep.cpp. idle: no command is on, nothing of ours is in a queue, and no answer is due. ask: a reading of a cycle that begins now;
- * answered: 1 it is in, with charge, temperature and outer power, all of this connection; -1 it is in, but not whole; 0 not yet. ask gives 0
+ * answered: 1 it is in, with charge, voltage, temperature and outer power, all of this connection; -1 it is in, but not whole; 0 not yet. ask gives 0
  * without a battery channel. */
 bool wuji_pmic_idle(void);
 uint32_t wuji_pmic_ask(void);
 int wuji_pmic_answered(uint32_t number);
-/* The battery's last cycle: charge (%), temperature (0.01 C) and outer power, all three read in it, and its age in seconds. -1: no battery on this
- * image; -2: that cycle lacked one of them, or there was none on this connection yet; the values say nothing then. */
-struct wuji_cell {int32_t percent, temperature; bool external;};
+/* The battery's last cycle: charge (%) and temperature (0.01 C), both read in it as were voltage and outer power, and its age in seconds. low: under
+ * 3.6 V in it, or the low-battery guard is at work now. -1: no battery on this image; -2: that cycle lacked one of the four, or there was none on this
+ * connection yet; the values say nothing then. */
+struct wuji_cell {int32_t percent, temperature; bool low;};
 int32_t wuji_battery_cell(struct wuji_cell *cell);
 
 /* BootDiagExport.c: kern.wuji_typec, kern.wuji_dp. The commands wait for what they started; errno. EBUSY of kern.wuji_typec: another
