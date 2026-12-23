@@ -28,9 +28,10 @@ struct wuji_dpout_tick {
 	bool free;                                   /* what was shown last is on the screen; the next one can be shown */
 };
 bool wuji_dpout_tick(struct wuji_dpout_tick *);  /* false: no scanout */
-/* Copies the picture (BGRA, as large as the mode, 8-byte aligned) and has it fetched from the next frame on. 0, ENXIO no scanout, EBUSY not free. */
-int wuji_dpout_show(const uint32_t *picture);
-int wuji_dpout_mode(uint32_t index);             /* macOS wants another mode of those plugged in with. The display goes and comes back with it */
+/* Copies the picture (BGRA, w x h, 8-byte aligned) and has it fetched from the next frame on. 0, ENXIO no scanout or not one of that size, EBUSY not free. */
+int wuji_dpout_show(const uint32_t *picture, uint32_t w, uint32_t h);
+/* The display has another mode of those plugged in with. Its scanout is the one of before for a moment, then there is none, then the new one. */
+void wuji_dpout_mode(uint32_t index);
 
 /* WujiExtDisplay.cpp, for WujiDp.cpp's thread. */
 struct ext_mode;
@@ -44,6 +45,7 @@ struct wuji_ext_monitor {
 int wuji_extdisp_plug(const struct wuji_ext_monitor *);
 int wuji_extdisp_unplug(void);                   /* no picture is given to wuji_dpout_show any more, and macOS has been told */
 bool wuji_extdisp_plugged(void);                 /* still: WindowServer's exit and kern.wuji_extdisp=0 take it out as well */
+bool wuji_extdisp_refuses(void);                 /* macOS sends frames, and for a while not one that fits the display */
 void wuji_extdisp_repaint(void);                 /* the scanout is new: show the last picture again */
 #ifdef __cplusplus
 }
