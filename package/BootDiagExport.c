@@ -148,6 +148,22 @@ static const char d_awdl_diag[] __attribute__((section("__DATA_CONST,__const")))
 SYSCTL_PROC(_kern, OID_AUTO, unixnu_awdl_diag, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, unixnu_awdl_diag, "A",
             d_awdl_diag);
 
+// The requests that do not count as somebody using AWDL (awdl=1 only): a bit per row of kShengAwdlUse (WifiAwdlCore.h), 0 until root
+// sets it, until the next boot. It takes effect at once: awdl0's schedule stops when nothing that counts is left.
+extern int sheng_wifi_awdl_demand(int set, int rows) __attribute__((weak_import));
+static int unixnu_awdl_demand SYSCTL_HANDLER_ARGS {
+#pragma unused(arg1, arg2)
+  unsigned awdl = 0;
+  if (!&sheng_wifi_awdl_demand || !PE_parse_boot_argn("awdl", &awdl, sizeof awdl) || awdl != 1) return ENOTSUP;
+  int value = sheng_wifi_awdl_demand(0, 0);
+  if (value < 0) return ENOENT;
+  const int result = sysctl_handle_int(oidp, &value, 0, req);
+  if (result || !req->newptr) return result;
+  return sheng_wifi_awdl_demand(1, value) < 0 ? EINVAL : 0;
+}
+static const char d_awdl_demand[] __attribute__((section("__DATA_CONST,__const"))) = "AWDL requests that do not count, bit by bit";
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_awdl_demand, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, unixnu_awdl_demand, "I", d_awdl_demand);
+
 // The tablet's sensors (WujiSns.c, WujiSensors.c, wuji-f 0x40). kern.wuji_orientation: the display rotation the tablet is held for,
 // 0/90/180/270, -1 unknown (off, no samples, flat since the start); polled by wuji-rotated. kern.wuji_accel: "x y z samples", mm/s^2 in
 // the display frame. kern.wuji_sns: reads the step reached (negative: failed in it), root writes a command (WujiSns.h wuji_sns_command).
