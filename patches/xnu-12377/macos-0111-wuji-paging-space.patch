@@ -8,39 +8,68 @@ seconds (launchd starts them again at once), and tablet 137, without that kill, 
 - The pool counts the swapped segments too (freezer_incore_cseg_acct), as without CONFIG_FREEZE. 13 GiB: the same address space as before, when
   5 GiB of swap space were added to the 8 GiB in memory. Twice as many pages may go into it, as macOS has it for 8 to 32 GiB of RAM. The
   swapper goes on near its end.
-- The pool nearly full, less than 4 % of the pages left or the pageout thread starved: the first memorystatus thread takes the process with the
-  largest footprint and looks again a second later. An application is suspended and the user asked first; it ends only if the memory still runs
-  out five seconds after that. launchd, loginwindow and WindowServer are left out by their band. A thread call ends the pause, so nothing waits for
-  the next event.
-- Nobody with 1 % of the memory: the user is asked, and without pages the kill in priority order remains.
+- The pool nearly full, less than 4 % of the pages left or the pageout thread starved: the first memorystatus thread purges the kernel's caches
+  and has loginwindow ask the user. If that was not enough, it ends the process with the largest footprint and looks again a second later: at
+  once when the pool is full, after a second of too few pages, after a second of a nearly full pool. In the last case an application is left to
+  the user. A thread call ends every pause, so nothing waits for the next event, and an urgent shortage does not wait for the end of a
+  pause that was meant for the user.
+- Left out: launchd, loginwindow and WindowServer by their band, processes whose exit panics (POSIX_SPAWN_PANIC_ON_*), those in exec(), on their
+  way out or stopped for a debugger. The same process object is chosen, checked again and ended.
+- Nobody with 1 % of the memory: the largest of the small ones, still one a second. There is no kill in priority order for these causes.
+- Ten minutes of memory pressure are no reason: that kill went through all bands, WindowServer included.
 - Neither a soft limit nor less than 8 % of the pages wakes the thread. A full swap space alone is no reason while the pool has room.
 - The file cache keeps its share until the pool takes nothing more, as on macOS, not only until it is nearly full.
 
 scripts/check-paging-space-host.py runs the policy, the sizing, the choice of the process and the action as they are in the patched tree.
 
 diff --git a/bsd/kern/kern_memorystatus.c b/bsd/kern/kern_memorystatus.c
-index 036855a..8cf84b5 100644
+index 036855a..669d575 100644
 --- a/bsd/kern/kern_memorystatus.c
 +++ b/bsd/kern/kern_memorystatus.c
-@@ -1163,6 +1163,17 @@ TUNABLE(bool, jetsam_kill_on_low_swap, "jetsam_kill_on_low_swap", false);
+@@ -1163,6 +1163,42 @@ TUNABLE(bool, jetsam_kill_on_low_swap, "jetsam_kill_on_low_swap", false);
   */
  TUNABLE_WRITEABLE(bool, fast_jetsam_enabled, "fast_jetsam_enabled", true);
  
 +#if XNU_TARGET_OS_OSX
-+/* No other shortage action before this time (MAS); memstat_shortage_call wakes the memorystatus thread then. */
-+_Atomic uint64_t memstat_shortage_pause_until = 0;
++/* When this shortage was first seen (MAS), or 0. The first memorystatus thread's own. */
++uint64_t memstat_shortage_since = 0;
++/*
++ * No other shortage action before these times (MAS); memstat_shortage_call wakes the memorystatus thread then. The second
++ * is for an urgent one (no pages, a full pool), which does not wait while the user is asked about a nearly full pool.
++ */
++static _Atomic uint64_t memstat_shortage_pause_until[2];
 +static thread_call_t memstat_shortage_call;
++
 +static void
 +memstat_shortage_pause_over(__unused thread_call_param_t p0, __unused thread_call_param_t p1)
 +{
 +	memorystatus_thread_wake();
++}
++
++static void
++memstat_shortage_pause(uint32_t ms, bool urgent_too)
++{
++	uint64_t until;
++
++	clock_interval_to_deadline(ms, NSEC_PER_MSEC, &until);
++	os_atomic_store(&memstat_shortage_pause_until[false], until, relaxed);
++	if (urgent_too) {
++		os_atomic_store(&memstat_shortage_pause_until[true], until, relaxed);
++	}
++	thread_call_enter_delayed(memstat_shortage_call, until);
++}
++
++bool
++memstat_shortage_is_paused(bool urgent)
++{
++	return mach_absolute_time() < os_atomic_load(&memstat_shortage_pause_until[urgent], relaxed);
 +}
 +#endif /* XNU_TARGET_OS_OSX */
 +
  #else /* !CONFIG_JETSAM */
  
  /*
-@@ -2021,6 +2032,9 @@ memorystatus_init(void)
+@@ -2021,6 +2057,9 @@ memorystatus_init(void)
  		memstat_bucket[i].relaunch_high_count = 0;
  	}
  	memorystatus_idle_demotion_call = thread_call_allocate((thread_call_func_t)memorystatus_perform_idle_demotion, NULL);
@@ -50,19 +79,19 @@ index 036855a..8cf84b5 100644
  
  	nanoseconds_to_absolutetime(memstat_idle_deferral_time_s * NSEC_PER_SEC, &memorystatus_sysprocs_idle_delay_time);
  	nanoseconds_to_absolutetime(memstat_idle_deferral_time_s * NSEC_PER_SEC, &memorystatus_apps_idle_delay_time);
-@@ -4172,6 +4186,11 @@ void
+@@ -4172,6 +4211,11 @@ void
  memorystatus_respond_to_compressor_exhaustion(void)
  {
  #if CONFIG_JETSAM
 +#if XNU_TARGET_OS_OSX
-+	if (mach_absolute_time() < os_atomic_load(&memstat_shortage_pause_until, relaxed)) {
++	if (memstat_shortage_is_paused(vm_compressor_out_of_space())) {
 +		return; /* memstat_shortage_call comes at the end of the pause */
 +	}
 +#endif /* XNU_TARGET_OS_OSX */
  	memorystatus_thread_wake();
  #else /* !CONFIG_JETSAM */
  	if (kill_on_no_paging_space) {
-@@ -4396,8 +4415,10 @@ memstat_evaluate_page_shortage(
+@@ -4396,8 +4440,10 @@ memstat_evaluate_page_shortage(
  		 * Only wake the jetsam thread if there are hwm violators to
  		 * kill
  		 */
@@ -73,7 +102,7 @@ index 036855a..8cf84b5 100644
  		if (should_enforce_memlimits) {
  			*should_enforce_memlimits = true;
  		}
-@@ -4442,6 +4463,12 @@ memstat_evaluate_page_shortage(
+@@ -4442,6 +4488,12 @@ memstat_evaluate_page_shortage(
  			}
  		}
  	}
@@ -86,7 +115,7 @@ index 036855a..8cf84b5 100644
  	if (available_page_count < memorystatus_get_idle_exit_page_shortage_threshold()) {
  		/*
  		 * Only wake the jetsam thread if there are idle processes that
-@@ -4454,11 +4481,17 @@ memstat_evaluate_page_shortage(
+@@ -4454,11 +4506,16 @@ memstat_evaluate_page_shortage(
  			*should_idle_exit = true;
  		}
  	}
@@ -96,106 +125,176 @@ index 036855a..8cf84b5 100644
  			*should_jetsam = true;
  		}
 +#if XNU_TARGET_OS_OSX
-+		requires_action = requires_action ||
-+		    mach_absolute_time() >= os_atomic_load(&memstat_shortage_pause_until, relaxed);
++		requires_action = requires_action || !memstat_shortage_is_paused(true);
 +#else /* XNU_TARGET_OS_OSX */
  		requires_action = true;
 +#endif /* XNU_TARGET_OS_OSX */
  	}
  #endif /* CONFIG_JETSAM */
  	return requires_action;
-@@ -4903,6 +4936,98 @@ memstat_do_priority_kill(jetsam_state_t state,
+@@ -4903,6 +4960,169 @@ memstat_do_priority_kill(jetsam_state_t state,
  	return killed;
  }
  
 +#if CONFIG_JETSAM && XNU_TARGET_OS_OSX
 +/*
-+ * The process with the largest footprint, with a reference; PROC_NULL if nobody has at least 1 % of the memory. Leaves
-+ * out launchd and the kernel, whoever is on its way out, and the bands above the applications: loginwindow (HOME) and
-+ * WindowServer (EXECUTIVE) are the login session. DEFAULT is above those two, but it is also where every process
-+ * started from a shell is.
++ * Whether a memory shortage may end this process. Not launchd, not one whose exit panics (POSIX_SPAWN_PANIC_ON_*), and
++ * not the bands above the applications: loginwindow (HOME) and WindowServer (EXECUTIVE) are the login session. DEFAULT
++ * is above those two, but it is also where every process started from a shell is.
++ * With the proc_list_lock. P_LEXIT and sigwait (stopped for a debugger, where exit_with_reason() would wait) belong to
++ * the proc lock; an old value costs one more look at most.
 + */
++static bool
++memstat_shortage_may_end_locked(proc_t p)
++{
++	int32_t band = p->p_memstat_effectivepriority;
++
++	return p != initproc && p->p_crash_behavior == 0 && !proc_is_shadow(p) && !(p->p_lflag & P_LEXIT) && !p->sigwait &&
++	       !(p->p_memstat_state & (P_MEMSTAT_INTERNAL | P_MEMSTAT_ERROR | P_MEMSTAT_SKIP | P_MEMSTAT_LOCKED |
++	       P_MEMSTAT_TERMINATED)) && (band < JETSAM_PRIORITY_HOME || band == JETSAM_PRIORITY_DEFAULT);
++}
++
++/* The process with the largest footprint above this size that may be ended, with a reference. */
 +static proc_t
-+memstat_largest_process(void)
++memstat_largest_process(uint64_t above)
 +{
 +	proc_t p, largest = PROC_NULL;
-+	uint64_t size, largest_size = max_mem / 100;
 +
 +	proc_list_lock();
-+	ALLPROC_FOREACH(p) {
-+		int32_t band = p->p_memstat_effectivepriority;
++	for (int tries = 0; largest == PROC_NULL && tries < 8; tries++) {
++		uint64_t size, largest_size = above;
++		unsigned int band = 0;
 +
-+		if (p == kernproc || p == initproc || p->p_stat == SIDL || p->p_stat == SZOMB || proc_is_shadow(p) ||
-+		    (p->p_memstat_state & (P_MEMSTAT_INTERNAL | P_MEMSTAT_ERROR | P_MEMSTAT_SKIP | P_MEMSTAT_LOCKED |
-+		    P_MEMSTAT_TERMINATED)) || (band >= JETSAM_PRIORITY_HOME && band != JETSAM_PRIORITY_DEFAULT)) {
-+			continue;
++		for (p = memorystatus_get_first_proc_locked(&band, TRUE); p != PROC_NULL;
++		    p = memorystatus_get_next_proc_locked(&band, p, TRUE)) {
++			if (!memstat_shortage_may_end_locked(p) || proc_task(p) == TASK_NULL ||
++			    (os_atomic_load(&p->p_refcount, relaxed) & (P_REF_WILL_EXEC | P_REF_IN_EXEC))) {
++				continue;
++			}
++			size = get_task_phys_footprint(proc_task(p));
++			if (size > largest_size) {
++				largest_size = size;
++				largest = p;
++			}
 +		}
-+		size = get_task_phys_footprint(proc_task(p));
-+		if (size > largest_size) {
-+			largest_size = size;
-+			largest = p;
++		if (largest == PROC_NULL) {
++			break;
 +		}
-+	}
-+	if (largest != PROC_NULL) {
++		/*
++		 * PROC_NULL if it is gone already. This can give up the lock and wait for an exec(), which leaves a shadow:
++		 * memstat_shortage_end looks again.
++		 */
 +		largest = proc_ref(largest, true);
 +	}
 +	proc_list_unlock();
 +	return largest;
 +}
 +
++/* End this process, or only purge what it can do without if that is enough (state->memory_reclaimed). */
++static bool
++memstat_shortage_end(jetsam_state_t state, proc_t p, memorystatus_kill_cause_t cause)
++{
++	os_reason_t jetsam_reason;
++	bool killed = false;
++
++	proc_list_lock();
++	if (!memstat_shortage_may_end_locked(p)) {
++		state->errors++;
++		proc_list_unlock();
++		return false;
++	}
++	p->p_memstat_state |= P_MEMSTAT_TERMINATED;
++	if (memorystatus_jetsam_snapshot_count == 0) {
++		memorystatus_init_jetsam_snapshot_locked(NULL, 0);
++	}
++	proc_list_unlock();
++
++	memorystatus_log("memorystatus: ending the largest process, %s [%d], %llu MB\n",
++	    proc_best_name(p), proc_getpid(p), get_task_phys_footprint(proc_task(p)) >> 20);
++	jetsam_reason = create_jetsam_reason(cause);
++	bool freed = memorystatus_kill_proc(p, cause, jetsam_reason, &killed, &state->memory_reclaimed);
++	os_reason_free(jetsam_reason);
++	if (killed) {
++		state->post_snapshot = true;
++		return true;
++	}
++
++	proc_list_lock();
++	p->p_memstat_state &= ~P_MEMSTAT_TERMINATED;
++	if (!freed) {
++		/* Pass it over until this thread sleeps. */
++		p->p_memstat_state |= P_MEMSTAT_ERROR;
++		state->errors++;
++	}
++	proc_list_unlock();
++	return false;
++}
++
 +/*
 + * Answer a full compressor or a critical page shortage under a macOS userspace; see memorystatus_pick_action.
-+ * One process is dealt with at a time: the largest. An application (it has a pcontrol setting) is suspended first, and
-+ * loginwindow asks the user what to quit; it is killed only if the memory still runs out after that. A kill has freed the
-+ * memory when it returns, so one second is enough to see what it did; the user gets five.
++ * First what costs nobody anything: purge caches and have loginwindow ask the user what to quit. If that was not enough, end
++ * one process, the largest, and look again a second later.
++ *   - The pool is full: at once.
++ *   - Few pages, room in the pool: once that has lasted a second. The compressor is only catching up most of the time.
++ *   - The pool is nearly full: a second after the first look. An application (it has a pcontrol setting) is left to the user.
++ *   - The pageout thread starved: if it does so again.
 + */
 +static bool
 +memstat_perform_shortage_action(jetsam_state_t state, memorystatus_kill_cause_t cause)
 +{
-+	bool is_pool = cause == kMemorystatusKilledVMCompressorSpaceShortage;
-+	bool is_running_out = !is_pool || vm_compressor_out_of_space();
++	static uint64_t urgent_since;
++	/* The pageout thread sets it again if this does not help. */
++	bool starved = os_atomic_xchg(&memorystatus_pageout_starved, false, acq_rel);
++	bool pool_full = vm_compressor_out_of_space();
++	bool urgent = pool_full || cause == kMemorystatusKilledVMPageShortage;
++	bool first_look = memstat_shortage_since == 0;
 +	bool killed = false;
-+	uint64_t pause, pause_until;
-+	proc_t p = memstat_largest_process();
++	uint64_t now = mach_absolute_time(), age;
++	uint32_t errors = state->errors;
++	proc_t p;
 +
-+	/* Whoever set it does so again if this did not help. */
-+	os_atomic_store(&memorystatus_pageout_starved, false, release);
-+
-+	if (p == PROC_NULL && !is_pool) {
-+		/* Many small ones, or the kernel itself: all that is left is what iPadOS does. */
-+		killed = memstat_do_priority_kill(state, cause, JETSAM_PRIORITY_MAX, 0);
-+		if (killed) {
-+			return true;
-+		}
-+	} else if (p != PROC_NULL && (PROC_CONTROL_STATE(p) == 0 || PROC_CONTROL_STATE(p) == P_PCKILL ||
-+	    (is_running_out && PROC_ACTION_STATE(p) != 0))) {
-+		memorystatus_log("memorystatus: killing the largest process, %s [%d], %llu MB\n",
-+		    proc_best_name(p), proc_getpid(p), get_task_phys_footprint(proc_task(p)) >> 20);
-+		killed = memstat_kill_process_sync(proc_getpid(p), cause, create_jetsam_reason(cause));
-+		if (!killed) {
-+			/* Pass it over until this thread sleeps again, and try the next one at once. */
-+			proc_list_lock();
-+			p->p_memstat_state |= P_MEMSTAT_ERROR;
-+			proc_list_unlock();
-+			state->errors = true;
-+			proc_rele(p);
-+			return false;
-+		}
-+	} else {
-+		if (p != PROC_NULL) {
-+			proc_dopcontrol(p, cause);
++	if (!urgent) {
++		urgent_since = 0;
++	} else if (first_look || urgent_since == 0) {
++		urgent_since = now;
++	}
++	if (first_look) {
++		memstat_shortage_since = now;
++		absolutetime_to_nanoseconds(now - memstat_last_cache_purge_ts, &age);
++		if (memstat_last_cache_purge_ts == 0 || age >= memstat_cache_purge_backoff_ns) {
++			memstat_last_cache_purge_ts = now;
++			memstat_purge_caches(state);
 +		}
 +		memorystatus_log("memorystatus: sending out-of-application memory knote\n");
 +		memorystatus_send_low_swap_note();
 +	}
++	absolutetime_to_nanoseconds(now - urgent_since, &age);
++	if (first_look ? !pool_full : (urgent && !pool_full && age < NSEC_PER_SEC)) {
++		memstat_shortage_pause(urgent ? 250 : 1000, urgent);
++		return false;
++	}
++	if (first_look) {
++		return false; /* see what the purge did, and go on if it was not enough */
++	}
++	urgent = urgent || starved;
++
++	p = memstat_largest_process(max_mem / 100);
++	if (p == PROC_NULL && urgent) {
++		p = memstat_largest_process(0);
++	}
 +	if (p != PROC_NULL) {
++		if (urgent || PROC_CONTROL_STATE(p) == 0 || PROC_CONTROL_STATE(p) == P_PCKILL) {
++			killed = memstat_shortage_end(state, p, cause);
++		}
 +		proc_rele(p);
 +	}
-+
-+	nanoseconds_to_absolutetime((killed ? 1 : 5) * NSEC_PER_SEC, &pause);
-+	pause_until = mach_absolute_time() + pause;
-+	os_atomic_store(&memstat_shortage_pause_until, pause_until, relaxed);
-+	thread_call_enter_delayed(memstat_shortage_call, pause_until);
++	if (starved && !killed) {
++		os_atomic_store(&memorystatus_pageout_starved, true, release);
++	}
++	if (state->errors != errors && state->errors < 8) {
++		return false; /* it could not be ended now: the next one, if it is still necessary */
++	}
++	memstat_shortage_pause(killed || urgent ? 1000 : 5000, killed || urgent);
 +	return killed;
 +}
 +#else /* CONFIG_JETSAM && XNU_TARGET_OS_OSX */
@@ -203,7 +302,7 @@ index 036855a..8cf84b5 100644
  static bool
  memstat_perform_no_paging_space_action(memorystatus_kill_cause_t cause)
  {
-@@ -4926,6 +5051,7 @@ memstat_perform_no_paging_space_action(memorystatus_kill_cause_t cause)
+@@ -4926,6 +5146,7 @@ memstat_perform_no_paging_space_action(memorystatus_kill_cause_t cause)
  	panic("No-Paging-Space Action unsupported on this platform");
  #endif /* !CONFIG_JETSAM */
  }
@@ -211,7 +310,7 @@ index 036855a..8cf84b5 100644
  
  static bool
  memorystatus_do_action(jetsam_state_t state, memorystatus_action_t action, memorystatus_kill_cause_t kill_cause)
-@@ -4971,7 +5097,11 @@ memorystatus_do_action(jetsam_state_t state, memorystatus_action_t action, memor
+@@ -4971,7 +5192,11 @@ memorystatus_do_action(jetsam_state_t state, memorystatus_action_t action, memor
  		killed = memstat_do_priority_kill(state, kill_cause, JETSAM_PRIORITY_IDLE, MEMSTAT_ONLY_LONG_IDLE);
  		break;
  	case MEMORYSTATUS_NO_PAGING_SPACE:
@@ -223,23 +322,64 @@ index 036855a..8cf84b5 100644
  		break;
  	case MEMORYSTATUS_PURGE_CACHES:
  		memstat_purge_caches(state);
+@@ -5165,8 +5390,10 @@ memorystatus_thread_internal(jetsam_state_t state)
+ #endif /* CONFIG_JETSAM */
+ 		} else if (killed && is_reason_zone_map_exhaustion(cause)) {
+ 			os_atomic_store(&memorystatus_zone_map_is_exhausted, false, release);
++#if !XNU_TARGET_OS_OSX /* memstat_perform_shortage_action has taken it; one that came during the kill is new */
+ 		} else if (killed && cause == kMemorystatusKilledVMPageoutStarvation) {
+ 			os_atomic_store(&memorystatus_pageout_starved, false, release);
++#endif /* !XNU_TARGET_OS_OSX */
+ 		}
+ 	}
+ 
 diff --git a/bsd/kern/kern_memorystatus_internal.h b/bsd/kern/kern_memorystatus_internal.h
-index 8c9d6b2..17b0b33 100644
+index 8c9d6b2..dc2967e 100644
 --- a/bsd/kern/kern_memorystatus_internal.h
 +++ b/bsd/kern/kern_memorystatus_internal.h
-@@ -214,6 +214,7 @@ extern int       jld_idle_kill_candidates;
+@@ -214,6 +214,10 @@ extern int       jld_idle_kill_candidates;
  #pragma mark No Paging Space Globals
  
  extern _Atomic uint64_t last_no_space_action_ts;
-+extern _Atomic uint64_t memstat_shortage_pause_until;
++#if CONFIG_JETSAM && XNU_TARGET_OS_OSX
++extern uint64_t memstat_shortage_since;
++extern bool memstat_shortage_is_paused(bool urgent);
++#endif /* CONFIG_JETSAM && XNU_TARGET_OS_OSX */
  extern uint64_t no_paging_space_action_throttle_delay_ns;
  
  #pragma mark Pressure Response Globals
+diff --git a/bsd/kern/kern_memorystatus_notify.c b/bsd/kern/kern_memorystatus_notify.c
+index 9e793cf..1b1f527 100644
+--- a/bsd/kern/kern_memorystatus_notify.c
++++ b/bsd/kern/kern_memorystatus_notify.c
+@@ -1297,7 +1297,13 @@ TUNABLE_DEV_WRITEABLE(unsigned int, memstat_sustained_pressure_max_pri, "memstat
+ SYSCTL_UINT(_kern_memorystatus, OID_AUTO, sustained_pressure_max_pri, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, &memstat_sustained_pressure_max_pri, 0, "");
+ #endif /* DEVELOPMENT || DEBUG */
+ 
+-#if CONFIG_JETSAM
++#if CONFIG_JETSAM && XNU_TARGET_OS_OSX
++/*
++ * A macOS userspace on the jetsam configuration: nothing from this thread. After ten minutes of pressure the sustained kill
++ * goes through all bands here, WindowServer included; memstat_perform_shortage_action has rules for that.
++ */
++#define MEMSTAT_PRESSURE_CONFIG_DEFAULT (0)
++#elif CONFIG_JETSAM
+ #define MEMSTAT_PRESSURE_CONFIG_DEFAULT (MEMSTAT_WARNING_KILL_SUSTAINED)
+ #else
+ #define MEMSTAT_PRESSURE_CONFIG_DEFAULT (MEMSTAT_WARNING_KILL_IDLE_THROTTLED | MEMSTAT_CRITICAL_PURGE_CACHES)
 diff --git a/bsd/kern/kern_memorystatus_policy.c b/bsd/kern/kern_memorystatus_policy.c
-index 2811a74..c806b43 100644
+index 2811a74..60351cf 100644
 --- a/bsd/kern/kern_memorystatus_policy.c
 +++ b/bsd/kern/kern_memorystatus_policy.c
-@@ -93,7 +93,7 @@ memstat_evaluate_health_conditions(memorystatus_system_health_t status)
+@@ -40,6 +40,7 @@
+ #include <sys/kern_memorystatus.h>
+ #include <vm/vm_protos.h>
+ #include <vm/vm_compressor_xnu.h>
++#include <vm/vm_page.h>
+ 
+ #include <kern/kern_memorystatus_internal.h>
+ 
+@@ -93,7 +94,7 @@ memstat_evaluate_health_conditions(memorystatus_system_health_t status)
  	 * A macOS userspace on the jetsam configuration. Apple's arm64 macOS kernel runs no thrashing detection
  	 * (compressor_needs_to_swap) and its policy below has no thrashing kill: the compressor swaps instead. A
  	 * thrashing kill takes the first process of the idle band, which under macOS is a small clean daemon
@@ -248,7 +388,21 @@ index 2811a74..c806b43 100644
  	 */
  	status->msh_compressor_is_thrashing = false;
  #else /* XNU_TARGET_OS_OSX */
-@@ -330,6 +330,30 @@ memorystatus_pick_action(jetsam_state_t state,
+@@ -110,6 +111,13 @@ memstat_evaluate_health_conditions(memorystatus_system_health_t status)
+ 		status->msh_filecache_is_thrashing = true;
+ 	}
+ 	status->msh_pageout_starved = os_atomic_load(&memorystatus_pageout_starved, relaxed);
++#if XNU_TARGET_OS_OSX
++	if (status->msh_pageout_starved && vm_page_free_count >= vm_page_free_target) {
++		/* The pageout thread got there after all. */
++		os_atomic_store(&memorystatus_pageout_starved, false, release);
++		status->msh_pageout_starved = false;
++	}
++#endif /* XNU_TARGET_OS_OSX */
+ 	status->msh_swappable_compressor_segments_over_limit = memorystatus_swap_over_trigger(100);
+ 	status->msh_swapin_queue_over_limit = memorystatus_swapin_over_trigger();
+ #else /* !CONFIG_JETSAM */
+@@ -330,6 +338,32 @@ memorystatus_pick_action(jetsam_state_t state,
  	bool is_system_healthy = memstat_check_system_health(&status);
  
  #if CONFIG_JETSAM
@@ -263,8 +417,8 @@ index 2811a74..c806b43 100644
 +	 */
 +	if (status.msh_compressor_exhausted || status.msh_compressor_low_on_space ||
 +	    status.msh_available_pages_below_critical || status.msh_pageout_starved) {
-+		if (!state->limit_to_low_bands &&
-+		    mach_absolute_time() >= os_atomic_load(&memstat_shortage_pause_until, relaxed)) {
++		if (!state->limit_to_low_bands && !memstat_shortage_is_paused(status.msh_compressor_exhausted ||
++		    status.msh_available_pages_below_critical)) {
 +			*kill_cause = status.msh_available_pages_below_critical ? kMemorystatusKilledVMPageShortage :
 +			    status.msh_pageout_starved ? kMemorystatusKilledVMPageoutStarvation :
 +			    kMemorystatusKilledVMCompressorSpaceShortage;
@@ -274,37 +428,13 @@ index 2811a74..c806b43 100644
 +		status.msh_compressor_exhausted = status.msh_compressor_low_on_space = false;
 +		status.msh_available_pages_below_critical = status.msh_pageout_starved = false;
 +		is_system_healthy = memstat_is_system_healthy(&status);
++	} else if (!state->limit_to_low_bands && !memstat_shortage_is_paused(false)) {
++		memstat_shortage_since = 0; /* still nothing at the end of the pause: it is over */
 +	}
 +#endif /* XNU_TARGET_OS_OSX */
  	if (status.msh_available_pages_below_soft || !is_system_healthy) {
  		/*
  		 * If swap is enabled, first check if we're running low or are out of swap space.
-diff --git a/bsd/kern/kern_proc.c b/bsd/kern/kern_proc.c
-index 4d8b252..3653243 100644
---- a/bsd/kern/kern_proc.c
-+++ b/bsd/kern/kern_proc.c
-@@ -4916,7 +4916,7 @@ proc_getpcontrol(int pid, int * pcontrolp)
- 	return 0;
- }
- 
--static int
-+int
- proc_dopcontrol(proc_t p, memorystatus_kill_cause_t cause)
- {
- 	int pcontrol;
-diff --git a/bsd/sys/proc_internal.h b/bsd/sys/proc_internal.h
-index 6ae914f..b20ea40 100644
---- a/bsd/sys/proc_internal.h
-+++ b/bsd/sys/proc_internal.h
-@@ -1159,5 +1159,8 @@ bool proc_ignores_node_permissions(proc_t proc);
-  */
- extern bool no_paging_space_action(uint32_t cause);
- 
-+/* Apply the pcontrol setting of the process (throttle, suspend, kill), once. */
-+extern int proc_dopcontrol(proc_t p, uint32_t cause);
-+
- __exported_pop
- #endif  /* !_SYS_PROC_INTERNAL_H_ */
 diff --git a/osfmk/vm/vm_compressor.c b/osfmk/vm/vm_compressor.c
 index 93dadd3..a921550 100644
 --- a/osfmk/vm/vm_compressor.c
