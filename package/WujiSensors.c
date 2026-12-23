@@ -14,7 +14,8 @@
  *
  * This file is the last step: WujiSns.c hands it service 400 (wuji_sensors_attach / wuji_sensors_receive, both non-blocking); it looks
  * up the default accelerometer, streams it at 10 Hz, keeps the newest sample in wuji_sensors_accel, derives the device orientation, and
- * passes every change to a sink (wuji_sensors_set_sink), for a HID device where one exists. */
+ * passes every change to a sink (wuji_sensors_set_sink), for a HID device where one exists. The light sensor (stk3a5x) reports changes
+ * only; its newest level is kern.wuji_lux. */
 #include <stdint.h>
 #include <string.h>
 #include <pexpert/pexpert.h>
@@ -29,9 +30,9 @@ static const char kWujiF[] __attribute__((section("__DATA_CONST,__const"))) = "w
  * [3] requests sent, [4] sends refused, [5] responses with an error, [6] SUID events, [7] accel samples, [8] light samples,
  * [9] orientation changes, [10] the last QMI result (result << 16 | error), [11] the last sample status, [12] unknown events */
 volatile int32_t wuji_sensors_stats[16];
-/* newest accelerometer sample in mm/s^2 in the display frame (x, y, z) and its count; newest light level in milli-lux */
+/* newest accelerometer sample in mm/s^2 in the display frame (x, y, z) and its count; newest light level in milli-lux and its count */
 volatile int32_t wuji_sensors_accel[4];
-volatile int32_t wuji_sensors_lux_milli;
+volatile int32_t wuji_sensors_lux[2];
 volatile uint32_t wuji_sensors_orientation;   /* WSN_ORIENT_* */
 
 
@@ -42,7 +43,7 @@ typedef struct {
     uint8_t wanted;          /* looked up and enabled; the others stay off until a consumer exists (power) */
 } SensorKind;
 static const SensorKind kKinds[kSensors] __attribute__((section("__DATA_CONST,__const"))) = {
-    {"accel", 0, 1}, {"ambient_light", 1, 0}, {"gyro", 0, 0},
+    {"accel", 0, 1}, {"ambient_light", 1, 1}, {"gyro", 0, 0},
 };
 /* The sensor frame -> display frame. Identity until the hardware says otherwise: the registry's lsm6dsv_0_platform.orient suggests that
  * the DSP already reports the device frame, so the tablet held portrait should read y about +9807. kern.wuji_sns 16..23 tries others. */
@@ -152,8 +153,9 @@ static void lightSample(const WsnEvent *e)
         wuji_sensors_stats[2] = wuji_sensors_stats[2] + 1;
         return;
     }
-    wuji_sensors_lux_milli = lux[0];
-    if (++wuji_sensors_stats[8] == 1) WUJI_LOG("sns: first light sample %d milli-lux\n", lux[0]);
+    wuji_sensors_lux[0] = lux[0];
+    wuji_sensors_lux[1] = wuji_sensors_lux[1] + 1;
+    if (++wuji_sensors_stats[8] == 1) WUJI_LOG("sns: first light sample %d milli-lux status %u\n", lux[0], status);
 }
 
 /* ---- the owner's side ---- */
@@ -232,7 +234,7 @@ void wuji_sensors_detach(void)
 {
     if (!gS.attached) return;
     gS.attached = 0;
-    gS.streaming[kAccel] = 0;
+    for (unsigned k = 0; k < kSensors; ++k) gS.streaming[k] = 0;
     forgetOrientation();
     __atomic_store_n(&gS.send, (WujiSensorsSend)0, __ATOMIC_RELEASE);
     if (gS.enabled) WUJI_LOG("sns: service 400 detached\n");

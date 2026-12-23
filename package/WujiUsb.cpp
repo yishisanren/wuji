@@ -130,6 +130,7 @@ WUJI_USB_TEXT(kEndAsked, "asked to");
 WUJI_USB_TEXT(kEndGone, "unplugged");
 WUJI_USB_TEXT(kEndOther, "a device in the other port");
 WUJI_USB_TEXT(kEndEmpty, "nothing on the bus");
+WUJI_USB_TEXT(kNobody, "no computer in the middle port any more");
 WUJI_USB_TEXT(kEndGuard, "the guard cannot be renewed");
 WUJI_USB_TEXT(kEndFailed, "failed");
 WUJI_USB_TEXT(kEndNone, "never");
@@ -140,8 +141,8 @@ WUJI_USB_TEXT(kSerial, "serial");
 WUJI_USB_TEXT(kUnknown, "unknown");
 WUJI_USB_TEXT(kEmpty, "no device");
 WUJI_USB_TEXT(kDevice, "device");
-WUJI_USB_TEXT(kRole, "; role %s, port %s, auto %s, middle %s, tail %s, typec %d, PORTSC %08x %08x, devices %u hid %u disks %u, last error %d "
-              "at %s, returned: %s");
+WUJI_USB_TEXT(kRole, "; role %s, port %s, auto %s, middle %s, tail %s, typec %d, PORTSC %08x %08x, devices %u hid %u disks %u, seen %d, "
+              "last error %d at %s, returned: %s");
 #endif
 WUJI_USB_TEXT(kStageStart, "port starting");
 WUJI_USB_TEXT(kStageHost, "waiting for the host");
@@ -666,10 +667,14 @@ void ended(const char *name, int result) {
 // From the OPPO Pad Mini port's Opd2515Usb.cpp enterHostInternal, leaveHostInternal and xhciHaltResetNoLock (387e4f2), USB 2.0 only. Not
 // taken: its 5 V boost, its charger and its repeater writes: wuji's PMIC feeds the port by itself, and the boot loader leaves the repeater
 // ready. One thread, one way in, and one way back from whatever step was reached. BR_GUARD_USB is armed from before the first step until the
-// serial port runs again, renewed while the role is held; no answer of the host is asked for. What is not known to be right is held, as above.
-constexpr unsigned kGuardEnter = kLoadMost + 60, kGuardHost = 60;      // s; the latter also for the way back: 5 s for the driver, 9 for the rest
+// serial port runs again, renewed while the role is held; no answer of the host is asked for, only that a computer that had configured the
+// port does so again. What is not known to be right is held, as above.
+constexpr unsigned kGuardEnter = kLoadMost + 60, kGuardHost = 60;      // s; the latter also for the way back: 14 s for the driver, 9 for the rest
 constexpr uint64_t kGuardEvery = 10000, kLookEvery = 50, kPowerEvery = 250;     // ms
 constexpr uint64_t kEmptyMost = 15000;  // by itself: that long with nothing on the bus, a display say, and the serial port is worth more
+constexpr uint64_t kAskAgain = 60000;   // by itself: ports that are known are read again
+constexpr unsigned kAgainMost = 20;     // s the computer has to configure the port anew, twice at most: with the start in between inside kGuardHost
+constexpr uint64_t kAskAfter = 3000;    // of these: most have by then, and no reading (34 s at most) is needed
 constexpr uint32_t kGctl = 0xc110, kGuctl1 = 0xc11c, kUsb2Phy = 0xc200, kUsb3Pipe = 0xc2c0;
 constexpr uint32_t kGeneral = 0xf8808, kHsPhy = 0xf8810, kSsPhy = 0xf8830;      // QSCRATCH
 constexpr uint32_t kSaved[] = {kGctl, kGuctl1, kUsb2Phy, kUsb3Pipe, kHsPhy, kSsPhy, kGeneral};
@@ -680,10 +685,11 @@ struct RoleState {                      // for the text, under gHostLock
     const char *errorAt, *ended;
     int32_t error, typec;               // typec: what kern.wuji_typec=2 said last
     int8_t port;                        // -1: serial
-    bool used, watching;                // used: anybody has asked for the role; watching: typecWatch runs
+    bool used, watching, doubt, seen;   // used: anybody has asked for the role; watching: typecWatch runs; doubt: see plugs; seen: see onBus
+    uint32_t question, nobody;          // the last one configuredAgain has, 0 none; the one that was answered: no computer there
     uint32_t asked, portsc[2];          // asked: how many times "auto" was
     WujiXhciState xhci;
-} gRole = {kNothing, kEndNone, 0, 0, -1, false, false, 0, {0, 0}, {}};
+} gRole = {kNothing, kEndNone, 0, 0, -1, false, false, false, false, 0, 0, 0, {0, 0}, {}};
 UsbRole gPlugs;                         // these three the USB thread's own
 uint32_t gPlugsAsked, gHostRegisters[kSavedCount];
 uint32_t gHostPin;
@@ -693,11 +699,15 @@ int deviceAt(unsigned port) {
     struct wuji_typec t;
     return wuji_typec_state(port, &t) ? -1 : usbRoleDevice(t.connected, t.partner);
 }
-// The port to be host on, or -1. host: the one that is now, or -1.
-int plugs(uint64_t now, int host) {
-    const int seen[2] = {deviceAt(0), deviceAt(1)};
+// The port to be host on, or -1. host: the one that is now, or -1; connected: something is on its bus.
+int plugs(uint64_t now, int host, bool connected) {
+    int seen[2] = {deviceAt(0), deviceAt(1)};
+    // Something on the bus is there, whatever the plug says or does not: a disk may be in use. Empty by the plug: the ports are read again.
+    const bool used = host >= 0 && connected, doubt = used && !seen[host];
+    if (used) seen[host] = 1;
     IOLockLock(gHostLock);
     const uint32_t asked = gRole.asked;
+    gRole.doubt = doubt;
     IOLockUnlock(gHostLock);
     if (asked != gPlugsAsked) {         // a new "auto" tries again what has failed; what is in use goes on
         gPlugsAsked = asked;
@@ -708,36 +718,65 @@ int plugs(uint64_t now, int host) {
     return usbRoleWants(gPlugs, host);
 }
 
-// With "auto": somebody has to read the ports, and again after each notice (WujiPmicGlink.h: ENODATA from then on), which takes seconds.
+// With "auto": somebody has to read the ports, and again after each notice (WujiPmicGlink.h: ENODATA from then on), which takes seconds. Also
+// when the bus says otherwise, and, for a notice that got lost, once a minute while there is no host or that is still so. And for a question
+// of configuredAgain's, which only a reading that began after it answers.
 void typecWatch(void *, wait_result_t) {
     unsigned unread = 0;
+    uint32_t answered = 0;
+    uint64_t last = uptimeMs();
+    bool doubted = false;
     for (int error = 0;;) {
         IOSleep(250);
         IOLockLock(gHostLock);
         gRole.typec = error;
         // EPERM: the power has changed over a command once, and WujiPmicGlink.cpp sends none any more before the next start.
-        if (!(__atomic_load_n(&gPosted, __ATOMIC_RELAXED) & kPostedAuto) || error == EPERM) gRole.watching = false;
-        const bool on = gRole.watching;
+        const uint32_t question = gRole.question;
+        if (!((__atomic_load_n(&gPosted, __ATOMIC_RELAXED) & kPostedAuto) || question) || error == EPERM) gRole.watching = false;
+        const bool on = gRole.watching, doubt = gRole.doubt, first = doubt && !doubted, idle = gRole.port < 0 || doubt;
         IOLockUnlock(gHostLock);
         if (!on) break;
+        doubted = doubt;
         unread = deviceAt(0) < 0 || deviceAt(1) < 0 ? unread + 1 : 0;
-        if (unread < 4) continue;       // a second: a plug's notices come in a row
+        // Four: a second, a plug's notices come in a row.
+        if (unread < 4 && !first && (!question || question == answered) && (!idle || uptimeMs() - last < kAskAgain)) continue;
         error = wuji_typec_command(2);  // EBUSY at once while an answer is due, maybe for good: asked again every 4 s
         unread = 0;
-        if (error || deviceAt(0) < 0 || deviceAt(1) < 0) IOSleep(3000);
+        last = uptimeMs();
+        struct wuji_typec t;
+        // Empty, or a device: no computer. 1: a computer or a charger. Anything else says nothing: asked again.
+        if (!error && !wuji_typec_state(0, &t) && (!t.connected || t.role_known)) {
+            answered = question;
+            IOLockLock(gHostLock);
+            if (t.partner != 1) gRole.nobody = question;
+            IOLockUnlock(gHostLock);
+        }
+        if (error || answered != question || deviceAt(0) < 0 || deviceAt(1) < 0) IOSleep(3000);
     }
     thread_terminate(current_thread());
+}
+// typecWatch runs, for what has been asked for before. False: it does not, and "auto" is off.
+bool watched() {
+    IOLockLock(gHostLock);
+    const bool start = !gRole.watching;
+    gRole.watching = true;
+    IOLockUnlock(gHostLock);
+    thread_t thread = nullptr;
+    if (!start) return true;
+    if (kernel_thread_start(typecWatch, nullptr, &thread) == KERN_SUCCESS) {thread_deallocate(thread); return true;}
+    IOLockLock(gHostLock);
+    gRole.watching = false;
+    __atomic_fetch_and(&gPosted, ~kPostedAuto, __ATOMIC_RELEASE);
+    IOLockUnlock(gHostLock);
+    return false;
 }
 int setAuto(bool on) {
     IOLockLock(gHostLock);
     const bool possible = gServing || !on;
-    bool start = false;
     if (possible) {
         gRole.used = true;
         if (on) {
             gRole.asked++;
-            start = !gRole.watching;
-            gRole.watching = true;
             __atomic_fetch_or(&gPosted, kPostedAuto, __ATOMIC_RELEASE);
         } else {
             __atomic_fetch_and(&gPosted, ~kPostedAuto, __ATOMIC_RELEASE);
@@ -747,13 +786,7 @@ int setAuto(bool on) {
     IOLockUnlock(gHostLock);
     if (!possible) return ENXIO;
     WUJI_LOG("wuji usbh: auto %s\n", on ? kOn : kOff);
-    thread_t thread = nullptr;
-    if (!start) return 0;
-    if (kernel_thread_start(typecWatch, nullptr, &thread) == KERN_SUCCESS) {thread_deallocate(thread); return 0;}
-    IOLockLock(gHostLock);
-    gRole.watching = false;
-    IOLockUnlock(gHostLock);
-    return ENOMEM;
+    return !on || watched() ? 0 : ENOMEM;
 }
 
 void change(uint32_t off, uint32_t clear, uint32_t set) {wr(gDwc, off, (rd(gDwc, off) & ~clear) | set);}
@@ -773,9 +806,20 @@ bool hostIdle() {                       // under the SMMU lock, after hostHalt: 
     const uint32_t op = wuji_usb_cdc_powered() ? operational() : 0;
     return op && !(rd(gDwc, op) & 3u) && (rd(gDwc, op + 4) & 1u);
 }
+// PORTSC of the two root ports, 0x400 and 0x410. Whether something is on the bus (bit 0, CCS), which is kept until the next round begins.
+bool onBus(uint32_t op, uint32_t (&portsc)[2]) {
+    for (unsigned i = 0; i < 2; i++) portsc[i] = rd(gDwc, op + 0x400 + 0x10 * i);
+    const bool here = (portsc[0] | portsc[1]) & 1u;
+    IOLockLock(gHostLock);
+    gRole.seen |= here;
+    IOLockUnlock(gHostLock);
+    return here;
+}
 bool hostHalt() {
     const uint32_t op = wuji_usb_cdc_powered() ? operational() : 0;
+    uint32_t portsc[2];
     if (!op) return false;
+    (void)onBus(op, portsc);                                // since the last look, while the driver went
     change(op, 1u, 0);                                      // USBCMD.RUN
     for (unsigned i = 0; i < 50 && !(rd(gDwc, op + 4) & 1u); i++) IOSleep(1);      // USBSTS.HCH: 16 ms at most, says xHCI
     if (rd(gDwc, op + 4) & 1u) {
@@ -816,6 +860,7 @@ int enterHost(unsigned port, HostStep &reached) {
     before = true;
     if (!wuji_usb_cdc_powered()) return kHeld;              // asked after each sleep, up to the role
     for (unsigned i = 0; i < kSavedCount; i++) gHostRegisters[i] = rd(gDwc, kSaved[i]);
+    if (gHostRegisters[kSavedCount - 1] & 1u << 8) return ENODEV;      // the PIPE clock is off already: somebody else changes it
     if (!wuji_usb_cdc_repark()) return kHeld;
     IOSleep(50);
     if (!wuji_usb_cdc_powered()) return kHeld;
@@ -827,13 +872,17 @@ int enterHost(unsigned port, HostStep &reached) {
     change(kGuctl1, 0, 1u << 10);                           // resume of a high-speed device
     change(kHsPhy, 1u << 20 | 1u << 28, 0);                 // the device role's VBUS
     change(kSsPhy, 1u << 24, 0);
+    const uint32_t clock = rd(gDwc, kGeneral) & (1u << 8 | 1u << 3 | 1u << 0), role = rd(gDwc, kGctl) >> 12 & 3u;
+    if (clock != (1u << 3 | 1u << 0) || role != 1) {HOST_LOG("not taken: GENERAL_CFG bits %#x role %u\n", clock, role); return role != 1 ? kHeld : EIO;}
     const uint32_t op = operational();
     if (!op || !waitClear(op + 4, 1u << 11, 100)) return EIO;
+    uint32_t portsc[2];
+    (void)onBus(op, portsc);
     HOST_LOG("host role: GCTL %#x GENERAL_CFG %#x USBSTS %#x PORTSC %#x %#x\n", rd(gDwc, kGctl), rd(gDwc, kGeneral), rd(gDwc, op + 4),
-             rd(gDwc, op + 0x400), rd(gDwc, op + 0x410));
+             portsc[0], portsc[1]);
     stage(kStageDriver);
     const int driver = wuji_xhci_enter();
-    if (driver) {HOST_LOG("AppleUSBXHCI not started, step %d\n", driver); return EIO;}
+    if (driver) {HOST_LOG("AppleUSBXHCI not started, step %d\n", driver); return driver > 0 ? kHeld : EIO;}
     reached = kStepDriver;
     return 0;
 }
@@ -873,7 +922,8 @@ const char *stayHost(int port, uint32_t seconds, bool &again) {
             if (boot_reset_guard(BR_GUARD_USB, kGuardHost) != BR_GUARD_DONE) return kEndGuard;
             fed = now;
         }
-        const uint32_t portsc[2] = {rd(gDwc, op + 0x400), rd(gDwc, op + 0x410)}, here = (portsc[0] | portsc[1]) & 1u;
+        uint32_t portsc[2];
+        const uint32_t here = onBus(op, portsc);
         if (here) there = now;
         if (now - powered >= kPowerEvery) {
             powered = now;
@@ -890,7 +940,7 @@ const char *stayHost(int port, uint32_t seconds, bool &again) {
             }
             connected = here;
         }
-        const int wanted = plugs(now, port), wants = seconds ? port : wanted;
+        const int wanted = plugs(now, port, here), wants = seconds ? port : wanted;
         if (cancelled()) {again = false; return kEndAsked;}
         if (seconds && now - from >= seconds * 1000ull) return kEndTime;
         if (wants != port) return wants < 0 ? kEndGone : kEndOther;
@@ -901,7 +951,36 @@ const char *stayHost(int port, uint32_t seconds, bool &again) {
         }
     }
 }
-// One session, from the guard to the port running again. seconds: 0 as long as the port has a device. False: held.
+// The port runs again since `from`, and `configs` counts no SET_CONFIGURATION since: the computer that had configured it before has to do so
+// anew, if need be after one more start from a clean stop. Or it is not in the middle port any more, by a reading of the ports that began
+// after the port ran again: what was known before may be a notice behind. False: held.
+bool configuredAgain(Serve &s, uint32_t configs, uint64_t from) {
+    static uint32_t questions;
+    const uint32_t question = ++questions;
+    bool asked = false;
+    stage(kStageHost);
+    for (bool second = false;; second = true) {
+        while (uptimeMs() - from < kAgainMost * 1000ull) {
+            if (s.pass() < 0) {status(kFailed); return false;}
+            uint32_t configured = 0;
+            if (wuji_usb_cdc_configs(&configured) != configs && configured) {HOST_LOG("configured, %llu ms\n", uptimeMs() - from); return true;}
+            const bool ask = !asked && uptimeMs() - from >= kAskAfter;
+            IOLockLock(gHostLock);
+            if (ask) gRole.question = question;
+            const bool nobody = gRole.nobody == question;
+            IOLockUnlock(gHostLock);
+            if (nobody) {HOST_LOG("%s\n", kNobody); return true;}
+            if (ask) asked = watched();
+        }
+        HOST_LOG("no SET_CONFIGURATION in %u s\n", kAgainMost);
+        if (second || !stopPort()) return false;
+        configs = wuji_usb_cdc_configs(nullptr);
+        if (!startPort(s, from)) return false;
+        stage(kStageHost);
+    }
+}
+// One session, from the guard to the port running again, and configured if it was before. seconds: 0 as long as the port has a device.
+// False: held.
 bool hostSession(Serve &s, int port, uint32_t seconds) {
     static bool loaded;
     const uint64_t from = uptimeMs();
@@ -912,9 +991,12 @@ bool hostSession(Serve &s, int port, uint32_t seconds) {
     int result = BR_GUARD_NOBODY;
     if (&boot_reset_watchdog_alive && boot_reset_watchdog_alive(15)) result = displayComing() ? EAGAIN : boot_reset_guard(BR_GUARD_USB, kGuardEnter);
     const bool guarded = !result;
-    HOST_LOG("host, %s port, %u s: guard %d\n", port ? kTail : kMiddle, seconds, result);
+    wuji_usb_cdc_link link;             // a computer that was unplugged has configured the port, too, and one that sleeps looks the same
+    const bool computer = guarded && wuji_usb_cdc_powered() && !linkGone(link) && link.configured;
+    HOST_LOG("host, %s port, %u s: guard %d, computer %d\n", port ? kTail : kMiddle, seconds, result, computer);
     IOLockLock(gHostLock);
     gRole.used = true;
+    gRole.seen = false;
     if (guarded) gRole.port = (int8_t)port;
     IOLockUnlock(gHostLock);
     if (guarded) {
@@ -933,13 +1015,19 @@ bool hostSession(Serve &s, int port, uint32_t seconds) {
         HOST_LOG("%s\n", why);
     }
     IOLockLock(gHostLock);
-    const char *const at = gHost.stage;
+    const char *at = gHost.stage;
     IOLockUnlock(gHostLock);
     bool back = result != kHeld;
     if (reached != kStepNone) {
         uint64_t runAt;
         stage(kStageLeaving);
-        back = back && boot_reset_guard(BR_GUARD_USB, kGuardHost) == BR_GUARD_DONE && leaveHost(reached, fault) && startPort(s, runAt);
+        back = back && boot_reset_guard(BR_GUARD_USB, kGuardHost) == BR_GUARD_DONE && leaveHost(reached, fault);
+        const uint32_t configs = wuji_usb_cdc_configs(nullptr);
+        back = back && startPort(s, runAt);
+        if (back && computer) {
+            back = boot_reset_guard(BR_GUARD_USB, kGuardHost) == BR_GUARD_DONE && configuredAgain(s, configs, runAt);
+            if (!back) at = kStageHost;
+        }
         if (back) wuji_usb_stats[0] = 3;
     }
     if (fault && !result) result = EIO;
@@ -953,9 +1041,11 @@ bool hostSession(Serve &s, int port, uint32_t seconds) {
     if (back) gRole.port = -1;
     gRole.portsc[0] = gRole.portsc[1] = 0;
     gRole.xhci = {};
+    gRole.question = 0;
+    const bool seen = gRole.seen;
     IOLockUnlock(gHostLock);
     ended(name, result);
-    HOST_LOG("%s, %s, result %d, %llu ms\n", name, why, result, uptimeMs() - from);
+    HOST_LOG("%s, %s, result %d, seen %d, %llu ms\n", name, why, result, seen, uptimeMs() - from);
     return back;
 }
 // Between two passes, with "auto".
@@ -964,11 +1054,11 @@ bool autoTurn(Serve &s) {
     const uint64_t now = uptimeMs();
     if (now - looked < kLookEvery) return true;
     looked = now;
-    const int port = plugs(now, -1);
+    const int port = plugs(now, -1, false);
     // Not yet, and no failure: the display is on its way, or nobody pings the watchdog.
     if (port < 0 || displayComing() || !&boot_reset_watchdog_alive || !boot_reset_watchdog_alive(15)) return true;
     IOLockLock(gHostLock);
-    const bool mine = !gHost.busy && !gHeld && !wuji_sleep_holds();
+    const bool mine = !gHost.busy && !gHeld && !wuji_sleep_holds() && (__atomic_load_n(&gPosted, __ATOMIC_RELAXED) & kPostedAuto);      // "off" may have come meanwhile
     if (mine) {
         gHost = {kHost, kStagePosted, 0, gHost.round + 1, 0, 0, now, 0, true, false, false};
         gRound = gHost.round;
@@ -1104,7 +1194,7 @@ void serve() {
         const uint32_t posted = __atomic_load_n(&gPosted, __ATOMIC_ACQUIRE);
         if ((posted & kPostedRound) && !hostRound(s)) break;
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
-        if ((posted & kPostedAuto) && !autoTurn(s)) break;
+        if ((__atomic_load_n(&gPosted, __ATOMIC_ACQUIRE) & kPostedAuto) && !autoTurn(s)) break;      // as it is behind the round
 #endif
         if (!restartTurn(s, false)) break;
     }
@@ -1256,7 +1346,7 @@ extern "C" void wuji_usbhost_text(char *out, size_t size) {
     const auto port = [](int seen) {return seen < 0 ? kUnknown : seen ? kDevice : kEmpty;};
     n = strlen(out);
     snprintf(out + n, size - n, kRole, r.port < 0 ? kSerial : kHost, r.port < 0 ? kOff : r.port ? kTail : kMiddle, on ? kOn : kOff,
-             port(deviceAt(0)), port(deviceAt(1)), r.typec, r.portsc[0], r.portsc[1], r.xhci.devices, r.xhci.hid, r.xhci.disks, r.error, r.errorAt,
-             r.ended);
+             port(deviceAt(0)), port(deviceAt(1)), r.typec, r.portsc[0], r.portsc[1], r.xhci.devices, r.xhci.hid, r.xhci.disks, r.seen, r.error,
+             r.errorAt, r.ended);
 #endif
 }

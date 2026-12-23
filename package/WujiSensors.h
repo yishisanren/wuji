@@ -43,7 +43,7 @@ void wuji_sensors_set_sink(WujiSensorsSink sink, void *context);
 
 extern volatile int32_t wuji_sensors_stats[16];
 extern volatile int32_t wuji_sensors_accel[4];
-extern volatile int32_t wuji_sensors_lux_milli;
+extern volatile int32_t wuji_sensors_lux[2];
 extern volatile uint32_t wuji_sensors_orientation;
 
 #ifdef __cplusplus

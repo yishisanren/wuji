@@ -833,6 +833,11 @@ wifi_objects = [Path(line.split(' ', 1)[1]) for line in subprocess.check_output(
     ['python3', str(ROOT / 'scripts/build-ath12k-wifi.py'), str(WIFI), str(OUT / 'ath12k-wifi'), '--patches', str(WIFI_PATCHES)],
     text=True).splitlines() if line.startswith('OBJ ')]
 require(len(wifi_objects) > 100, 'Ath12kWifi objects')
+if MACOS:   # the two with the most literals, 53 KB: the kernel's __TEXT had 4.6 KB left in its hole, __DATA_CONST 109 KB
+    literal_heavy = [obj for obj in wifi_objects if obj.name in ('ath12k_wmi.o', 'ath12k_mac.o')]
+    require(len(literal_heavy) == 2, 'the two Ath12kWifi objects whose literals move')
+    for obj in literal_heavy:
+        data_const_strings(obj)
 input_objects += [OUT / 'WujiWifi.o', OUT / 'WujiWifiProbe.o', OUT / 'WifiNet.late.o', *wifi_objects]
 if MACOS:   # awdl0 (AirDrop): UniXNU-sheng 639d6a0 package/WifiAwdl.cpp (but nw_wifi_country_get), on ShengEthernet.cpp's second controller; no classes
     compile_cpp(ROOT / 'kits/wuji/WifiAwdl.cpp', OUT / 'WifiAwdl.o', ('-I', str(WIFI / 'include')))
@@ -1003,6 +1008,10 @@ if MACOS:
     xhci_raw = (XHCI_OUT / 'WujiXhciHost.o').read_bytes()
     xhci_found = object_symbols(xhci_raw)
     xhci_slots = [(int(t, 16), int(d, 16)) for t, d in xhci_abi['slots']]
+    # The three numbers in patches/xnu-12377/macos-0102-wuji-usb-host-pm.patch.
+    for slot, name in ((263, '_ZN9IOService22powerStateWillChangeToEmmPS_'), (264, '_ZN9IOService21powerStateDidChangeToEmmPS_'),
+                       (271, '_ZN9IOService15powerChangeDoneEm')):
+        require(slot < BASE and xhci_slots[slot][1] == discriminator(name), f'{name}: slot {slot} of the original IOService')
     xhci_pure = int(xhci_abi['pure_target'], 16)
     xhci_bindings = {n: int(v, 16) + slide for n, v in xhci_abi['bindings'].items()}
     xhci_used = {n for n, _, k in xhci_found if k == 1 and '12AppleUSBXHCI' in n}

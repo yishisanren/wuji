@@ -375,7 +375,7 @@ static void routerMessage(const uint8_t *m, uint32_t length)
     if (type != 1) return;
     assert(rd32(m + 24) == 5 && rd32(m + 28) == 77 && rd32(m + 12) == SensorPort && length > 60);
     const uint8_t *q = m + 32;
-    bool find = false, stop = false;
+    bool find = false, stop = false, light = false;
     for (uint32_t i = 0; i + 5 <= length - 32; ++i) stop |= q[i] == 0x15 && rd32(q + i + 1) == WSN_MSGID_CLIENT_DISABLE;
     if (stop) {
         gDsp.stops++;
@@ -388,7 +388,8 @@ static void routerMessage(const uint8_t *m, uint32_t length)
         if (!gDsp.stopSays) gSampleAt = 0;
         return;
     }
-    for (uint32_t i = 0; i + 5 <= length - 32; ++i) find |= !memcmp(q + i, "accel", 5);
+    for (uint32_t i = 0; i + 5 <= length - 32; ++i) {find |= !memcmp(q + i, "accel", 5); light |= !memcmp(q + i, "ambient_light", 5);}
+    if (light) return;                                                          /* no such sensor here */
     if (!find) {gDsp.streams++; gSampleAt = gNow + 100; return;}
     gDsp.lookups++;
     if (gDsp.never || (gDsp.requests < 5 && !gDsp.late)) return;                 /* it does not know the sensor before it has read the registry */

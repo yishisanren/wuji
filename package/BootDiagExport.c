@@ -166,6 +166,17 @@ static int wuji_accel SYSCTL_HANDLER_ARGS {
 }
 SNS_TEXT(d_accel, "Accelerometer: x y z in mm/s^2, sample count");
 SYSCTL_PROC(_kern, OID_AUTO, wuji_accel, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, wuji_accel, "A", d_accel);
+extern volatile int32_t wuji_sensors_lux[2] __attribute__((weak_import));
+static int wuji_lux SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+  SNS_TEXT(format, "%d %d");
+  if (!&wuji_sensors_lux) return ENOTSUP;
+  char text[28];
+  const int n = scnprintf(text, sizeof text, format, wuji_sensors_lux[0], wuji_sensors_lux[1]);
+  return SYSCTL_OUT(req, text, (size_t)n + 1);
+}
+SNS_TEXT(d_lux, "Light sensor: milli-lux, sample count");
+SYSCTL_PROC(_kern, OID_AUTO, wuji_lux, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, wuji_lux, "A", d_lux);
 static int wuji_sns SYSCTL_HANDLER_ARGS {
 #pragma unused(arg1, arg2)
   int value = 0;

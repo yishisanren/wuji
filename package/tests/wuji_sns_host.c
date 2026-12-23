@@ -476,7 +476,7 @@ static void report(const uint64_t suid[2], uint32_t id, const uint8_t *payload, 
     memcpy(q + 12, m, n);
     wuji_sensors_receive(q, n + 12);
 }
-static const uint64_t kLookup[2] = {WSN_SUID_LOOKUP_WORD, WSN_SUID_LOOKUP_WORD}, kImu[2] = {0x1111, 0x2222};
+static const uint64_t kLookup[2] = {WSN_SUID_LOOKUP_WORD, WSN_SUID_LOOKUP_WORD}, kImu[2] = {0x1111, 0x2222}, kLux[2] = {0x3333, 0x4444};
 static void sample(float x, float y, float z)
 {
     const float v[3] = {x, y, z};
@@ -485,11 +485,19 @@ static void sample(float x, float y, float z)
     report(kImu, WSN_MSGID_STD_SENSOR_EVENT, p, 14);
 }
 static void samples(unsigned n, float x, float y, float z) {while (n--) sample(x, y, z);}
-static void findAccel(void)
+static void find(const char *type, const uint64_t suid[2])
 {
-    uint8_t p[40], s[18];
-    const uint32_t n = field(s, field(s, 0, 0x09, &kImu[0], 8), 0x11, &kImu[1], 8);
-    report(kLookup, WSN_MSGID_SUID_EVENT, p, field(p, field(p, 0, 0x0a, "accel", 5), 0x12, s, n));
+    uint8_t p[48], s[18];
+    const uint32_t n = field(s, field(s, 0, 0x09, &suid[0], 8), 0x11, &suid[1], 8);
+    report(kLookup, WSN_MSGID_SUID_EVENT, p, field(p, field(p, 0, 0x0a, type, (uint32_t)strlen(type)), 0x12, s, n));
+}
+static void findAccel(void) {find("accel", kImu);}
+static void light(float lux, float raw)
+{
+    const float v[2] = {lux, raw};   /* the driver adds its raw count behind the level */
+    uint8_t p[12] = {0x0a, 8};
+    memcpy(p + 2, v, 8);
+    report(kLux, WSN_MSGID_STD_SENSOR_EVENT, p, 10);
 }
 /* The DSP's answer to our request number transaction. */
 static void response(uint16_t transaction, uint16_t result)
@@ -517,13 +525,19 @@ static void testQuiet(void)
 static void testOrientation(void)
 {
     assert(wuji_sensors_degrees() == -1 && !wuji_sensors_streaming());
-    assert(!wuji_sensors_attach(qmiSend, 0) && gRequestCount == 1);        /* accel only: no light sensor */
+    assert(!wuji_sensors_attach(qmiSend, 0) && gRequestCount == 2);        /* accel and light */
     wuji_sensors_lookup();
-    assert(gRequestCount == 2);
+    assert(gRequestCount == 4);
     findAccel();
-    assert(gRequestCount == 3 && wuji_sensors_streaming());
+    assert(gRequestCount == 5 && wuji_sensors_streaming());
     wuji_sensors_lookup();
-    assert(gRequestCount == 3);                                             /* found: nothing more to ask */
+    assert(gRequestCount == 6);                                             /* only the light sensor is still asked for */
+    light(1, 1); assert(!wuji_sensors_lux[1]);                              /* not ours yet */
+    find("ambient_light", kLux); assert(gRequestCount == 7);
+    light(123.4f, 9); assert(wuji_sensors_lux[0] == 123400 && wuji_sensors_lux[1] == 1 && !wuji_sensors_accel[3]);
+    light(0, 0); assert(!wuji_sensors_lux[0] && wuji_sensors_lux[1] == 2);
+    wuji_sensors_lookup();
+    assert(gRequestCount == 7);                                             /* found: nothing more to ask */
     /* flat since the start: unknown; then three upright samples in a row, not two */
     samples(10, 0.1f, 0.2f, 9.8f); assert(wuji_sensors_degrees() == -1);
     samples(2, 0, 9.8f, 0.5f); assert(wuji_sensors_degrees() == -1);
@@ -550,9 +564,10 @@ static void testOrientation(void)
     assert(!wsn_stream_stale(&f, seen + 1, 10999, 5000) && wsn_stream_stale(&f, seen + 1, 11000, 5000));
     wuji_sensors_detach(); assert(wuji_sensors_degrees() == -1 && !wuji_sensors_streaming());
     samples(5, 0, 9.8f, 0); assert(wuji_sensors_degrees() == -1);           /* a late message changes nothing */
-    assert(!wuji_sensors_attach(qmiSend, 0) && gRequestCount == 4);
+    assert(!wuji_sensors_attach(qmiSend, 0) && gRequestCount == 9);
+    light(5, 5); assert(wuji_sensors_lux[1] == 2);
     findAccel(); samples(3, 0, 9.8f, 0); assert(wuji_sensors_degrees() == 0);
-    PASS("orientation: three samples in a row, flat keeps, shaking and diagonals ignored, axes, timeout gives -1, recovery");
+    PASS("orientation: three samples in a row, flat keeps, shaking and diagonals ignored, axes, timeout gives -1, recovery; light level");
 }
 
 int main(int argc, char **argv)

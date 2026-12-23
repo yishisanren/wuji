@@ -102,6 +102,5 @@ macos-0102-wuji-usb-host-pm.patch
 macos-0103-wuji-idle-hold.patch
 macos-0104-wuji-panic-no-ping.patch
 macos-0105-wuji-timed-reset-no-snapshot.patch
-macos-0106-oppo-system-data-pair.patch
-macos-0107-oppo-one-volume-group.patch
-macos-0108-wuji-no-resource-reports.patch
+macos-0106-oppo-volume-group.patch
+macos-0107-wuji-sysextd-not-copied.patch
