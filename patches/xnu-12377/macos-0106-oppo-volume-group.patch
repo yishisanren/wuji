@@ -1,4 +1,4 @@
-# From OPPO-Pad-Mini-macOS-Release, board/opd2515/patches/xnu/0030 (BSD-2-Clause-Patent), two parts of its three: IOKit gives the system volume and Data, which are in two APFS containers here, the roles and the volume group they would have in one, and "/" reports the space of Data. The installer takes "/" for a read-only disk otherwise and refuses every .pkg. Left out: 0022 (inode numbers as in a volume group), and /Library/Apple made a directory: Install.framework asks for neither.
+# From OPPO-Pad-Mini-macOS-Release, board/opd2515/patches/xnu/0030 (BSD-2-Clause-Patent), two parts of its three: the system volume and Data, which are in two APFS containers here, have in IOKit the roles and the volume group they would have in one, and "/" reports the space of Data. The installer takes "/" for a read-only disk otherwise and refuses every .pkg: Install.framework asks for the role, PackageKit finds Data by the group among the children of the system volume's container (both through IASUtilitiesCore). Ours: only the processes that install packages see the group. Left out: 0022 (inode numbers as in a volume group), and /Library/Apple made a directory.
 diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 index e124094..6a95cf8 100644
 --- a/bsd/kern/kern_exec.c
@@ -405,7 +405,7 @@ index c99094c..e98be88 100644
  		sfs.f_owner = sfsp->f_owner;
  		vfs_getfstypename(mp, sfs.f_fstypename, MFSNAMELEN);
 diff --git a/iokit/Kernel/IOUserClient.cpp b/iokit/Kernel/IOUserClient.cpp
-index f256633..94fbfe0 100644
+index f256633..f439b78 100644
 --- a/iokit/Kernel/IOUserClient.cpp
 +++ b/iokit/Kernel/IOUserClient.cpp
 @@ -53,6 +53,10 @@
@@ -419,7 +419,7 @@ index f256633..94fbfe0 100644
  
  #include <libkern/amfi/amfi.h>
  
-@@ -3648,6 +3652,297 @@ is_io_registry_entry_get_registry_entry_id(
+@@ -3648,6 +3652,302 @@ is_io_registry_entry_get_registry_entry_id(
  }
  
  
@@ -430,23 +430,28 @@ index f256633..94fbfe0 100644
 +static uint32_t g_rosv_vg_state = 0; /* 0 = uninit, 1 = computing, 2 = ready */
 +static char g_rosv_vg_uuid[37];
 +
++/*
++ * Whom the two volumes are shown to as one group: what installs packages, and nothing else. Found that way from its container, a volume
++ * is in two containers while its parent is one, and whoever lists every disk would count it twice.
++ */
 +static bool
-+native_rosv_volgroup_excluded_proc(void)
++native_rosv_installs_packages(void)
 +{
++	static const char * const names[] = {
++		"Installer", "installer", "installd", "system_installd", "appinstalld", "uninstalld",
++		"package_script_service", "shove", "pkgutil",
++	};
 +	proc_t p = current_proc();
-+	if (!p) {
-+		return true;
-+	}
-+	const char *name = proc_best_name(p);
-+	if (!name || name[0] == '\0') {
++	const char *name = p ? proc_best_name(p) : NULL;
++	if (!name) {
 +		return false;
 +	}
-+	return strcmp(name, "diskutil") == 0 ||
-+	       strcmp(name, "storagekitd") == 0 ||
-+	       strcmp(name, "diskarbitrationd") == 0 ||
-+	       strcmp(name, "apfsd") == 0 ||
-+	       strcmp(name, "APFSUserAgent") == 0 ||
-+	       strcmp(name, "Disk Utility") == 0;
++	for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
++		if (strcmp(name, names[i]) == 0) {
++			return true;
++		}
++	}
++	return false;
 +}
 +
 +static bool
@@ -609,7 +614,7 @@ index f256633..94fbfe0 100644
 +	if (!want_role_val && !want_role && !want_vg_uuid) {
 +		return NULL;
 +	}
-+	if (!entry->metaCast("AppleAPFSVolume") || native_rosv_volgroup_excluded_proc()) {
++	if (!entry->metaCast("AppleAPFSVolume") || !native_rosv_installs_packages()) {
 +		return NULL;
 +	}
 +	char sys_bsd[32], data_bsd[32];
@@ -655,7 +660,7 @@ index f256633..94fbfe0 100644
 +{
 +	if (!iter || !entry || plane != gIOServicePlane ||
 +	    !entry->metaCast("AppleAPFSContainer") ||
-+	    native_rosv_volgroup_excluded_proc()) {
++	    !native_rosv_installs_packages()) {
 +		return iter;
 +	}
 +	char sys_bsd[32], data_bsd[32];
@@ -717,7 +722,7 @@ index f256633..94fbfe0 100644
  static OSObject *
  IOCopyPropertyCompatible(IORegistryEntry * regEntry, const char * name)
  {
-@@ -3655,6 +3950,13 @@ IOCopyPropertyCompatible(IORegistryEntry * regEntry, const char * name)
+@@ -3655,6 +3955,13 @@ IOCopyPropertyCompatible(IORegistryEntry * regEntry, const char * name)
  	OSObject     * compatProperties;
  	OSDictionary * props;
  
@@ -731,7 +736,7 @@ index f256633..94fbfe0 100644
  	obj = regEntry->copyProperty(name);
  	if (obj) {
  		return obj;
-@@ -3820,6 +4122,10 @@ is_io_registry_entry_get_property_recursively(
+@@ -3820,6 +4127,10 @@ is_io_registry_entry_get_property_recursively(
  	}
  #endif
  
@@ -742,7 +747,7 @@ index f256633..94fbfe0 100644
  	obj = entry->copyProperty( property_name,
  	    IORegistryEntry::getPlane( plane ), options );
  	if (!obj) {
-@@ -4228,8 +4534,12 @@ is_io_registry_entry_get_child_iterator(
+@@ -4228,8 +4539,12 @@ is_io_registry_entry_get_child_iterator(
  {
  	CHECK( IORegistryEntry, registry_entry, entry );
  
