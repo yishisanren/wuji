@@ -237,22 +237,14 @@ qmp_kick(void *ctx)
 /*
  * WujiGpu.c opened this channel at boot for its ACD message: the AOP's link and channel words are up already, and the handshake
  * below finds its acknowledgements in place (pandora_adsp.c qmp_send opens the same way). The GPU sends once, long before the Data
- * volume this thread waits for; all others take wuji_aoss_lock, from the handshake to the answer (WujiMpss.c too).
+ * volume this thread waits for; all others take wuji_aoss_lock, from the handshake to the answer (WujiMpss.c too), and not for the pause
+ * before the first access.
  */
 LCK_MTX_DECLARE(wuji_aoss_lock, &wa_scm_grp);
 
 static int
 qmp_send_locked(const char *msg)
 {
-	if (!wa_qmp) {
-		WUJI_LOG("audio: next: AOSS QMP %#x, IPCC %#x\n", AD_QMP_PA, AD_IPCC_PA);
-		IOSleep(AD_NEXT_PAUSE_MS);
-		wa_qmp = ml_io_map(AD_QMP_PA, 0x1000);
-		wa_ipcc = ml_io_map(AD_IPCC_PA, 0x1000);
-		if (!wa_qmp || !wa_ipcc) {
-			return ENOMEM;
-		}
-	}
 	int st = QcomQmpOpen;
 	if (!wa_qmp_open) {
 		qcom_qmp_init(&wa_q, (volatile uint32_t *)wa_qmp, 0x400, qmp_kick, NULL);
@@ -274,9 +266,19 @@ qmp_send_locked(const char *msg)
 	return 0;
 }
 
+/* The thread that starts the DSP only. */
 static int
 qmp_send(const char *msg)
 {
+	if (!wa_qmp || !wa_ipcc) {
+		WUJI_LOG("audio: next: AOSS QMP %#x, IPCC %#x\n", AD_QMP_PA, AD_IPCC_PA);
+		IOSleep(AD_NEXT_PAUSE_MS);
+		wa_qmp = ml_io_map(AD_QMP_PA, 0x1000);
+		wa_ipcc = ml_io_map(AD_IPCC_PA, 0x1000);
+		if (!wa_qmp || !wa_ipcc) {
+			return ENOMEM;
+		}
+	}
 	lck_mtx_lock(&wuji_aoss_lock);
 	const int err = qmp_send_locked(msg);
 	lck_mtx_unlock(&wuji_aoss_lock);
@@ -287,7 +289,10 @@ qmp_send(const char *msg)
 int
 wuji_aoss_send(const char *msg)
 {
-	return wa_qmp_open ? qmp_send(msg) : EAGAIN;
+	lck_mtx_lock(&wuji_aoss_lock);
+	const int err = wa_qmp_open ? qmp_send_locked(msg) : EAGAIN;
+	lck_mtx_unlock(&wuji_aoss_lock);
+	return err;
 }
 
 /* ---- files (WujiSoccpStart.c:268-299 fw_read: UniXNU-sheng WifiFirmware.c, with the directory as a parameter) ------------- */

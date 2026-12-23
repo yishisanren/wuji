@@ -52,6 +52,7 @@ cell_net gNet;                  // gLock, as all below: the session; address 0: 
 bool gLoop;                     // the session is the self test's
 mbuf_t gHead, gTail;            // what the stack sent and nobody took yet, oldest first; only the thread that set gDraining takes from it
 uint32_t gQueued, gRooms;
+uint32_t gTurn;                 // so many sessions have begun or ended: what was sent in one is not for the next
 bool gDraining, gStalled;       // gStalled: the modem side said ENOBUFS; until wuji_cell_room()
 
 struct { uint32_t sent, answered, dropped, tooLong, full, received, bad, idle, noBuffer; } gCount;
@@ -155,8 +156,9 @@ void answer(const uint8_t *frame, size_t length)
     count(gCount.answered);
 }
 
-// One frame of the stack's; the caller has set gDraining and keeps the mbuf. ENOBUFS: again later; anything else: done with it.
-int pass(const cell_net &net, bool loop, mbuf_t packet)
+// One frame of the stack's; the caller has set gDraining and keeps the mbuf. ENOBUFS: again later; anything else: done with it. turn: the
+// session it was sent in; one that ends within wuji_cell_transmit() has let it go.
+int pass(const cell_net &net, bool loop, uint32_t turn, mbuf_t packet)
 {
     static uint8_t frame[CELL_FRAME_MAX], reply[CELL_REPLY_MAX];
     uint8_t *ip = frame + CELL_ETHER;
@@ -175,7 +177,7 @@ int pass(const cell_net &net, bool loop, mbuf_t packet)
             answer(frame, CELL_ETHER + size);
             return 0;
         }
-    } else if (verdict == CELL_SEND) {
+    } else if (verdict == CELL_SEND && turn == __atomic_load_n(&gTurn, __ATOMIC_RELAXED)) {
         error = wuji_cell_transmit(ip, size);
     }
     if (!error) count(gCount.sent);
@@ -193,11 +195,11 @@ void drain()
             mbuf_t m = gHead;
             const cell_net net = gNet;
             const bool loop = gLoop;
-            const uint32_t rooms = gRooms;
+            const uint32_t rooms = gRooms, turn = gTurn;
             IOLockUnlock(gLock);
-            const int error = pass(net, loop, m);
+            const int error = pass(net, loop, turn, m);
             IOLockLock(gLock);
-            if (error == ENOBUFS) {
+            if (error == ENOBUFS && turn == gTurn) {
                 gStalled = rooms == gRooms;   // the room may have come between the answer and here
                 continue;
             }
@@ -288,15 +290,32 @@ void change(const struct wuji_cell_session *s, bool loop)
     const cell_net net = cell_net_of(s);
     IOLockLock(gLock);
     const bool same = !memcmp(&net, &gNet, sizeof net) && loop == gLoop, had = gNet.address != 0;
+    mbuf_t old = nullptr;           // what waits was for this session; the first one is drain()'s while a thread is at it
     if (!same) {
         gNet = cell_net();
         gLoop = gStalled = false;
         gRooms++;
+        __atomic_fetch_add(&gTurn, 1u, __ATOMIC_RELAXED);
+        if (gDraining && gHead) {
+            old = mbuf_nextpkt(gHead);
+            mbuf_setnextpkt(gHead, nullptr);
+            gTail = gHead;
+            gQueued = 1;
+        } else {
+            old = gHead;
+            gHead = gTail = nullptr;
+            gQueued = 0;
+        }
     }
     IOLockUnlock(gLock);
     if (same) return;
+    while (mbuf_t m = old) {
+        old = mbuf_nextpkt(m);
+        mbuf_setnextpkt(m, nullptr);
+        mbuf_freem(m);
+        count(gCount.dropped);
+    }
     if (had) {
-        drain();                    // without a session: drops what waits. Whoever is at it already has one packet left
         gCell->link();
         WUJI_LOG("cell: down; %u sent, %u answered here, %u not carried, %u too long, %u with the queue full; %u received, %u bad, %u with the "
                  "interface off, %u without a buffer\n", gCount.sent, gCount.answered, gCount.dropped, gCount.tooLong, gCount.full,
@@ -307,7 +326,7 @@ void change(const struct wuji_cell_session *s, bool loop)
     // keep the old address.
     if (had) IOSleep(500);
     IOLockLock(gLock);
-    // By now that one is gone, too. Should the stack keep its thread, the packets behind it are the new session's: the network drops them.
+    // By now the thread that was at it is done, too. Should the stack keep it longer, it has that one packet and no other of the old session's.
     for (unsigned ms = 0; gDraining && ms < 1000; ms++) {
         IOLockUnlock(gLock);
         IOSleep(1);
