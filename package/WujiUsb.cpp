@@ -1210,8 +1210,8 @@ bool restartTurn(Serve &s, bool failed) {
     const char *const was = gHost.stage;
     IOLockUnlock(gHostLock);
     uint64_t at = 0;
-    if (gRound) (void)boot_reset_guard(BR_GUARD_USB, kGuardRest);
-    const bool up = stopPort() && startPort(s, at) && (!gRound || boot_reset_guard(BR_GUARD_USB, 0) == BR_GUARD_DONE);
+    const bool held = !gRound || boot_reset_guard(BR_GUARD_USB, kGuardRest) == BR_GUARD_DONE;       // not: a reset is on its way
+    const bool up = held && stopPort() && startPort(s, at) && (!gRound || boot_reset_guard(BR_GUARD_USB, 0) == BR_GUARD_DONE);
     IOLockLock(gHostLock);
     gHost.stage = was;                  // the last round's, not this one's
     IOLockUnlock(gHostLock);
@@ -1233,7 +1233,7 @@ void serve() {
         IOLockUnlock(gHostLock);
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
         (void)watched();
-        if (kAutoAtStart) (void)setAuto(true);
+        if (kAutoAtStart && !gRole.used) (void)setAuto(true);       // nobody said "off" before
 #endif
     }
     for (;;) {
