@@ -14,9 +14,10 @@ static unsigned g_checks;
 #define EQ(a, b) do { long long a_ = (long long)(a), b_ = (long long)(b); g_checks++; \
   if (a_ != b_) { fprintf(stderr, "FAIL line %d: %s is %lld, not %s = %lld\n", __LINE__, #a, a_, #b, b_); exit(1); } } while (0)
 
-static int g_configured = -1;
+static int g_configured = -1;       // what the radio's side was last told; -1: nothing yet
 static int configure(void *, int on, uint32_t, const uint8_t *) { g_configured = on; return 0; }
-static sheng_awdl_ops make() { sheng_awdl_ops o{}; o.configure = configure; return o; }
+static void quiesce(void *) { if (g_configured == 1) g_configured = 0; }
+static sheng_awdl_ops make() { sheng_awdl_ops o{}; o.configure = configure; o.sleep_quiesce = quiesce; return o; }
 static const sheng_awdl_ops kOps = make();
 static const sheng_awdl_errnos kErr = [] { sheng_awdl_errnos e{}; e.err_inval = EINVAL; e.err_opnotsupp = EOPNOTSUPP; return e; }();
 static sheng_awdl_ioctl_state g_st;
@@ -24,6 +25,7 @@ static sheng_awdl_notes g_notes;
 static uint64_t g_now = 1000;
 static char g_line[128];
 static int g_logged, g_did, g_rc;
+static uint32_t g_unsure;
 
 static void request(int type, const uint8_t *buf, uint32_t len, const char *who = "wifip2pd", int client = 1) {
   uint8_t copy[512] = {}; int32_t val = 0; uint32_t out = len;
@@ -36,6 +38,7 @@ static void request(int type, const uint8_t *buf, uint32_t len, const char *who 
   const sheng_awdl_counts after = sheng_awdl_counts_of(&g_st);
   g_logged = sheng_awdl_note_request(&g_notes, row, g_did, g_rc, client, sheng_awdl_who(who), &before, &after, g_now, g_line, sizeof g_line);
   if (g_logged) CHECK(strlen(g_line) <= 100);
+  g_unsure = sheng_awdl_newly_unsure(&g_st);
 }
 static void word(int type, uint32_t len, uint32_t at, uint32_t v) { uint8_t b[64] = {}; memcpy(b + at, &v, 4); request(type, b, len); }
 // a local service record, or one for a peer
@@ -130,9 +133,100 @@ static void notes() {
   EQ(sheng_awdl_notes_text(&g_notes, &g_st, g_now, small, sizeof small), sizeof small - 1); EQ(strlen(small), sizeof small - 1);
 }
 
+// Whether the schedule ran before there was a table (WifiAwdlCore.h until then), with what is left out counted as absent.
+static int ran_before(const sheng_awdl_ioctl_state &s, uint32_t out = 0) {
+  auto on = [&](int row, uint32_t n) { return (out >> row & 1) ? 0u : n; };
+  uint32_t kinds[SHENG_AWDL_KIND_N];
+  if (!s.power_on || s.sleeping || s.oper_mode == SHENG_AWDL_OPER_MODE_SUSPENDED) return 0;
+  sheng_awdl_svc_kinds(&g_st, kinds);
+  if (!out) EQ(kinds[0] + kinds[1] + kinds[2], s.active_service_count);
+  const uint32_t services = on(2, kinds[0]) + on(3, kinds[1]) + on(4, kinds[2]);
+  if (on(0, s.sync_requested) || on(1, s.explicit_awdl_active) || services || on(5, s.userspace_service_count)) return 1;
+  if (s.infra_airplay_active) return 0;
+  return on(6, s.peer_traffic_active - s.explicit_awdl_active) || on(7, s.active_advertiser_count);
+}
+// One request that turns row `row` of the table on or off.
+static void source(int row, bool on) {
+  switch (row) {
+  case SHENG_AWDL_BY_SYNC: word(117, 12, 8, on); break;
+  case SHENG_AWDL_BY_TRANSFER: traffic("com.apple.airdrop", on); break;
+  case SHENG_AWDL_BY_LOOK: airdrop(true, !on); break;
+  case SHENG_AWDL_BY_OFFER: airdrop(false, !on); break;
+  case SHENG_AWDL_BY_OTHER: airdrop(false, !on, 'q'); break;
+  case SHENG_AWDL_BY_COUNT: word(395, 8, 4, on); break;
+  case SHENG_AWDL_BY_HINT: traffic("Fast AWDL Discovery", on); break;
+  case SHENG_AWDL_BY_ADVERT: advert(!on); break;
+  }
+}
+
+static void demand() {
+  // every combination of power, sleep, mode, AirPlay and the eight sources: what ran before runs now, and nothing else does
+  for (unsigned kinds = 0; kinds < 8; kinds++) {
+    fresh();
+    for (int k = 0; k < 3; k++) if (kinds >> k & 1) source(SHENG_AWDL_BY_LOOK + k, true);
+    for (unsigned c = 0; c < 768; c++) {
+      g_st.power_on = c & 1; g_st.sleeping = c >> 1 & 1; g_st.sync_requested = c >> 2 & 1; g_st.explicit_awdl_active = c >> 3 & 1;
+      g_st.peer_traffic_active = (c >> 3 & 1) + (c >> 4 & 1); g_st.userspace_service_count = c >> 5 & 1;
+      g_st.infra_airplay_active = c >> 6 & 1; g_st.active_advertiser_count = c >> 7 & 1; g_st.oper_mode = c >> 8;
+      EQ(sheng_awdl_want_active(&g_st), ran_before(g_st));
+    }
+  }
+
+  // each source by itself: starts it, is named once if unsure, and once left out neither keeps it on nor starts it again
+  char l[128];
+  uint32_t surely = 0;
+  for (int i = 0; i < SHENG_AWDL_BY_N; i++) {
+    fresh(); EQ(kShengAwdlUse[i].type, kShengAwdlNoteType[sheng_awdl_note_row(kShengAwdlUse[i].type)]);
+    const bool sure = i == SHENG_AWDL_BY_SYNC || i == SHENG_AWDL_BY_TRANSFER;
+    if (sure) surely |= 1u << i;
+    source(i, true); EQ(g_rc, 0); EQ(sheng_awdl_in_use(&g_st), 1u << i); EQ(g_configured, 1); EQ(g_unsure, sure ? 0u : 1u << i);
+    source(i, true); EQ(g_unsure, 0); source(i, false); EQ(g_configured, 0); EQ(sheng_awdl_in_use(&g_st), 0);
+    source(i, true); EQ(g_configured, 1); EQ(g_unsure, 0);
+    EQ(sheng_awdl_leave_out(&g_st, &kOps, 0xff & ~(1 << i)), 0); EQ(g_configured, 1);
+    EQ(sheng_awdl_leave_out(&g_st, &kOps, 1 << i), 0); EQ(g_configured, 0);
+    EQ(sheng_awdl_leave_out(&g_st, &kOps, 0x100), -1); EQ(sheng_awdl_leave_out(&g_st, &kOps, -1), -1); EQ(g_st.use_left_out, 1u << i);
+    source(i, false); source(i, true); EQ(g_configured, 0);
+    EQ(sheng_awdl_leave_out(&g_st, &kOps, 0), 0); EQ(g_configured, 1);
+  }
+  // while something sure keeps it on, an unsure one is not named; afterwards it is
+  fresh(); source(SHENG_AWDL_BY_TRANSFER, true); source(SHENG_AWDL_BY_LOOK, true); EQ(g_unsure, 0);
+  source(SHENG_AWDL_BY_TRANSFER, false); EQ(g_unsure, 1u << SHENG_AWDL_BY_LOOK);
+  sheng_awdl_note_unsure(g_unsure, l, sizeof l); CHECK(!strcmp(l, "wifi-awdl: runs, maybe unused: 120 look"));
+  sheng_awdl_note_unsure(0xffu & ~surely, l, sizeof l); CHECK(strlen(l) <= 100 && strstr(l, " 120 other 395 count 164 hint 229 advert"));
+  char t[2048]; sheng_awdl_notes_text(&g_notes, &g_st, g_now, t, sizeof t);
+  CHECK(strstr(t, "\nruns for 0x4 left out 0x0 of sync transfer look offer other count hint advert\n"));
+
+  // nobody asks: the radio's side hears nothing at all, whatever else comes in
+  fresh();
+  word(217, 8, 4, 2); word(217, 8, 4, 0); word(19, 12, 8, 0); word(19, 12, 8, 1); word(117, 12, 8, 0); word(395, 8, 4, 0);
+  service('a', false, true); service('a', true, false); service('a', true, false, true); advert(true);
+  traffic("com.apple.airdrop", false); traffic("Media Playing", true);
+  sheng_awdl_system_sleep(&g_st, &kOps); sheng_awdl_handle_wake(&g_st, &kOps); EQ(g_configured, -1);
+
+  // any order: a removal before its addition, two additions and one removal, a clear in between, sleep and power at any time
+  srand(128);
+  for (int run = 0; run < 40; run++) {
+    fresh();
+    const uint32_t out = run & 1 ? (uint32_t)rand() & 0xffu : 0u;
+    sheng_awdl_leave_out(&g_st, &kOps, (int)out);
+    for (int step = 0; step < 250; step++) {
+      const int r = rand() % 24;
+      if (r < 18) source(r % SHENG_AWDL_BY_N, rand() % 5 > 1);
+      else if (r == 18) service('a', true, false, true);
+      else if (r == 19) traffic("Media Playing", rand() & 1);
+      else if (r == 20) word(217, 8, 4, rand() & 1 ? 2 : 0);
+      else if (r == 21) word(19, 12, 8, rand() & 1);
+      else if (r == 22) sheng_awdl_system_sleep(&g_st, &kOps);
+      else sheng_awdl_handle_wake(&g_st, &kOps);
+      EQ(g_configured == 1, ran_before(g_st, out));
+    }
+  }
+}
+
 int main(int argc, char **argv) {
   const std::string which = argc > 1 ? argv[1] : "";
   if (which == "notes") notes();
+  else if (which == "demand") demand();
   else return 2;
   printf("PASS: awdl requests %s (%u checks)\n", which.c_str(), g_checks);
 }

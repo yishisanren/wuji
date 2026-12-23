@@ -1,0 +1,351 @@
+ath12k: the monitor destination ring is always walked to its end
+
+A stay reads this ring in the same thread as everything else of the radio, so an entry that is not left behind stops Wi-Fi for good:
+- a buffer without a frame, a second time the same buffer, an empty entry or a failed allocation left the loop over an MPDU's link
+  descriptors where it was, and the link descriptor went back to the idle list once more each time round;
+- an entry whose PPDU id was already seen was tried again without an end.
+Now each link descriptor is looked at as a whole before anything of it is touched: every buffer it names has to be out, at the address it
+names, and named once. If not, it is not clear whose it is: the MPDU ends there, the link descriptor is neither returned nor followed, and
+its buffers stay as they are. What was taken before that is freed, and returned once.
+An MPDU that is not whole goes nowhere: the count of its MSDUs is not used up, an MSDU is not finished, more than 64 link descriptors, or a
+buffer that cannot take its length. After an MSDU of several buffers the next one has its own length again.
+The record of an MPDU is on the stack, it cannot fail any more. What a ring without such entries gives is the same as before, frame by frame.
+For the AWDL diagnostics each used entry is told once, by what became of it: AWDL's own, given back to the normal path, or dropped.
+
+diff --git a/wifi7/dp_mon.c b/wifi7/dp_mon.c
+--- a/wifi7/dp_mon.c
++++ b/wifi7/dp_mon.c
+@@ -2546,6 +2546,7 @@ ath12k_wifi7_dp_mon_rx_deliver(struct ath12k_pdev_dp *dp_pdev,
+ 			u16 reinject_seq_ctrl = 0;
+ 			u8 reinject_tid = 0;
+ 			struct sk_buff *cur, *next_skb, *last_skb = head;
++			int fate = 0;	/* nw_awdl_diag_mpdu() */
+ 			u32 freq = 0;
+ 			s8 rssi = -55;
+ 
+@@ -2625,11 +2626,13 @@ ath12k_wifi7_dp_mon_rx_deliver(struct ath12k_pdev_dp *dp_pdev,
+ 							extern void nw_awdl_mon_dbg(u32 idx, u32 val);
+ 							if (nw_awdl_diag_gate(4, head->data + hdr_off, plen, freq)) {
+ 								nw_awdl_mon_dbg(12, 1);
++								fate = 1;
+ 								nw_awdl_mgmt_rx_hook(head->data + hdr_off, plen,
+ 										     freq, rssi,
+ 										     ktime_get_ns() / 1000ULL);
+ 							} else if (nw_awdl_is_data_frame(head->data + hdr_off, plen)) {
+ 								nw_awdl_mon_dbg(13, 1);
++								fate = 1;
+ 								nw_awdl_data_rx_hook(head->data + hdr_off, plen,
+ 										     freq, rssi);
+ 							} else {
+@@ -2657,6 +2660,7 @@ ath12k_wifi7_dp_mon_rx_deliver(struct ath12k_pdev_dp *dp_pdev,
+ 								if (rx_info.decap_type == DP_RX_DECAP_TYPE_RAW &&
+ 								    rlen > FCS_LEN)
+ 									rlen -= FCS_LEN;
++								fate = 1;
+ 								if (nw_awdl_diag_gate(5, reasm, rlen, freq))
+ 									nw_awdl_mgmt_rx_hook(reasm, rlen, freq, rssi,
+ 											     ktime_get_ns() / 1000ULL);
+@@ -2684,6 +2688,7 @@ ath12k_wifi7_dp_mon_rx_deliver(struct ath12k_pdev_dp *dp_pdev,
+ 				extern int ath12k_wifi7_dp_rx_awdl_reinject(struct ath12k_pdev_dp *dp_pdev,
+ 									    struct napi_struct *napi,
+ 									    struct sk_buff *msdu);
++				fate = 0;
+ 				if (decap_seen == DP_RX_DECAP_TYPE_RAW) {
+ 					nw_awdl_mon_dbg(34, 1);
+ 				} else if (nw_awdl_rxcfg_reinject()) {
+@@ -2698,7 +2703,11 @@ ath12k_wifi7_dp_mon_rx_deliver(struct ath12k_pdev_dp *dp_pdev,
+ 						for (cur = head; cur; cur = next_skb) {
+ 							next_skb = cur->next;
+ 							cur->next = NULL;
+-							nw_awdl_mon_dbg(ath12k_wifi7_dp_rx_awdl_reinject(dp_pdev, napi, cur) ? 33 : 32, 1);
++							bool lost = ath12k_wifi7_dp_rx_awdl_reinject(dp_pdev, napi, cur);
++
++							nw_awdl_mon_dbg(lost ? 33 : 32, 1);
++							if (!lost)
++								fate = 2;
+ 						}
+ 						head = NULL;
+ 					}
+@@ -2716,7 +2725,7 @@ ath12k_wifi7_dp_mon_rx_deliver(struct ath12k_pdev_dp *dp_pdev,
+ 			}
+ 			mon_mpdu->head = NULL;
+ 			mon_mpdu->tail = NULL;
+-			return 0;
++			return fate;
+ 		}
+ 	}
+ 
+@@ -2860,6 +2869,49 @@ ath12k_wifi7_dp_mon_next_link_desc_get(struct ath12k_base *ab,
+ 	*pp_buf_addr_info = buf_addr_info;
+ }
+ 
++/* An MPDU has 255 MSDUs at most, six to a link descriptor. A chain longer
++ * than that leads back into itself.
++ */
++#define MON_MPDU_MAX_LINKS 64
++
++/* Whether the hardware holds each buffer of a link descriptor, at the address
++ * told, and tells it once. If not, the entry is an old one told again, or none
++ * of ours, and what is there now may belong to another MPDU.
++ * shortcut: an old entry whose buffer has gone out again at the same address is
++ * not told apart, look at the hardware's sequence if that is ever seen.
++ */
++static bool
++ath12k_wifi7_dp_mon_link_is_whole(struct ath12k *ar, struct ath12k_mon_data *pmon,
++				  const struct hal_rx_msdu_list *list, u16 num_msdus)
++{
++	extern void nw_awdl_mon_dbg(u32 idx, u32 val);
++	struct ath12k_rx_desc_info *desc_info;
++	u16 i, j;
++
++	for (i = 0; i < num_msdus; i++) {
++		if (ar->monitor_started &&
++		    pmon->mon_last_buf_cookie == list->sw_cookie[i]) {
++			pmon->rx_mon_stats.dup_mon_buf_cnt++;
++			return false;
++		}
++
++		desc_info = ath12k_dp_get_rx_desc(ar->ab->dp, list->sw_cookie[i]);
++		if (!desc_info || !desc_info->skb) {
++			nw_awdl_mon_dbg(4, 1);
++			return false;
++		}
++
++		for (j = 0; j < i && list->sw_cookie[j] != list->sw_cookie[i]; j++)
++			;
++		if (j < i || ATH12K_SKB_RXCB(desc_info->skb)->paddr != list->paddr[i]) {
++			nw_awdl_mon_dbg(8, 1);
++			return false;
++		}
++	}
++
++	return true;
++}
++
+ static u32
+ ath12k_wifi7_dp_rx_mon_mpdu_pop(struct ath12k *ar, int mac_id,
+ 				void *ring_entry, struct sk_buff **head_msdu,
+@@ -2873,12 +2925,12 @@ ath12k_wifi7_dp_rx_mon_mpdu_pop(struct ath12k *ar, int mac_id,
+ 	struct ath12k_buffer_addr *p_buf_addr_info, *p_last_buf_addr_info;
+ 	u32 msdu_ppdu_id = 0, msdu_cnt = 0, total_len = 0, frag_len = 0;
+ 	u32 rx_buf_size, rx_pkt_offset, sw_cookie;
+-	bool is_frag, is_first_msdu, drop_mpdu = false;
++	bool is_frag, is_first_msdu, drop_mpdu = false, cut = false;
+ 	struct hal_reo_entrance_ring *ent_desc =
+ 		(struct hal_reo_entrance_ring *)ring_entry;
+-	u32 rx_bufs_used = 0, i = 0, desc_bank = 0;
++	u32 rx_bufs_used = 0, i = 0, desc_bank = 0, links = 0;
+ 	struct hal_rx_desc *rx_desc, *tail_rx_desc;
+-	struct hal_rx_msdu_link *msdu_link_desc;
++	struct hal_rx_msdu_link *msdu_link_desc = NULL;
+ 	struct sk_buff *msdu = NULL, *last = NULL;
+ 	struct ath12k_rx_desc_info *desc_info;
+ 	struct ath12k_buffer_addr buf_info;
+@@ -2921,64 +2973,49 @@ ath12k_wifi7_dp_rx_mon_mpdu_pop(struct ath12k *ar, int mac_id,
+ 		if (pmon->mon_last_linkdesc_paddr == paddr) {
+ 			pmon->rx_mon_stats.dup_mon_linkdesc_cnt++;
+ 			{ extern void nw_awdl_mon_dbg(u32 idx, u32 val); nw_awdl_mon_dbg(2, 1); }
+-			spin_unlock_bh(&pmon->mon_lock);
+-			return rx_bufs_used;
++			drop_mpdu = true;
++			break;
+ 		}
+ 
+ 		desc_bank = u32_get_bits(sw_cookie, DP_LINK_DESC_BANK_MASK);
+-		msdu_link_desc =
+-			dp->link_desc_banks[desc_bank].vaddr +
+-			(paddr - dp->link_desc_banks[desc_bank].paddr);
+-
+-		ath12k_wifi7_hal_rx_msdu_list_get(ar, msdu_link_desc, &msdu_list,
+-						  &num_msdus);
++		num_msdus = 0;
++		/* No descriptor of ours: an entry without one, or a cleared ring. */
++		if (paddr >= dp->link_desc_banks[desc_bank].paddr &&
++		    paddr - dp->link_desc_banks[desc_bank].paddr <
++		    dp->link_desc_banks[desc_bank].size) {
++			msdu_link_desc =
++				dp->link_desc_banks[desc_bank].vaddr +
++				(paddr - dp->link_desc_banks[desc_bank].paddr);
++
++			ath12k_wifi7_hal_rx_msdu_list_get(ar, msdu_link_desc,
++							  &msdu_list,
++							  &num_msdus);
++		}
++		/* It is not clear whose this is: the MPDU is given up here.
++		 * The link descriptor is not returned and not followed, its
++		 * buffers are left alone. One lost is better than one the
++		 * hardware has twice.
++		 */
+ 		if (!num_msdus) {
+ 			{ extern void nw_awdl_mon_dbg(u32 idx, u32 val); nw_awdl_mon_dbg(3, 1); }
+-			spin_unlock_bh(&pmon->mon_lock);
+-			return rx_bufs_used;
++			drop_mpdu = true;
++			break;
++		}
++		if (!ath12k_wifi7_dp_mon_link_is_whole(ar, pmon, &msdu_list, num_msdus)) {
++			drop_mpdu = true;
++			break;
+ 		}
+ 		desc_info = ath12k_dp_get_rx_desc(ar->ab->dp,
+ 						  msdu_list.sw_cookie[num_msdus - 1]);
+-		if (!desc_info || !desc_info->skb) {
+-			{ extern void nw_awdl_mon_dbg(u32 idx, u32 val); nw_awdl_mon_dbg(4, 1); }
+-			spin_unlock_bh(&pmon->mon_lock);
+-			return rx_bufs_used;
+-		}
+ 		tail_rx_desc = (struct hal_rx_desc *)(desc_info->skb)->data;
+ 
+ 		for (i = 0; i < num_msdus; i++) {
+ 			u32 l2_hdr_offset;
+ 
+-			if (ar->monitor_started &&
+-			    pmon->mon_last_buf_cookie == msdu_list.sw_cookie[i]) {
+-				ath12k_dbg(ar->ab, ATH12K_DBG_DATA,
+-					   "i %d last_cookie %d is same\n",
+-					   i, pmon->mon_last_buf_cookie);
+-				drop_mpdu = true;
+-				pmon->rx_mon_stats.dup_mon_buf_cnt++;
+-				continue;
+-			}
+-
+ 			desc_info =
+ 				ath12k_dp_get_rx_desc(ar->ab->dp, msdu_list.sw_cookie[i]);
+ 			msdu = desc_info->skb;
+-
+-			if (!msdu) {
+-				ath12k_dbg(ar->ab, ATH12K_DBG_DATA,
+-					   "msdu_pop: invalid msdu (%d/%d)\n",
+-					   i + 1, num_msdus);
+-				goto next_msdu;
+-			}
+ 			rxcb = ATH12K_SKB_RXCB(msdu);
+-			if (rxcb->paddr != msdu_list.paddr[i]) {
+-				{ extern void nw_awdl_mon_dbg(u32 idx, u32 val); nw_awdl_mon_dbg(8, 1); }
+-				ath12k_dbg(ar->ab, ATH12K_DBG_DATA,
+-					   "i %d paddr %lx != %lx\n",
+-					   i, (unsigned long)rxcb->paddr,
+-					   (unsigned long)msdu_list.paddr[i]);
+-				drop_mpdu = true;
+-				continue;
+-			}
+ 			if (!rxcb->unmapped) {
+ 				dma_unmap_single(ar->ab->dev, rxcb->paddr,
+ 						 msdu->len +
+@@ -3029,9 +3066,16 @@ ath12k_wifi7_dp_rx_mon_mpdu_pop(struct ath12k *ar, int mac_id,
+ 							&is_frag, &total_len,
+ 							&frag_len, &msdu_cnt);
+ 			rx_buf_size = rx_pkt_offset + l2_hdr_offset + frag_len;
++			/* the next one is not a part of this one */
++			if (!(msdu_list.msdu_info[i].msdu_flags &
++			      RX_MSDU_DESC_INFO0_MSDU_CONTINUATION)) {
++				is_frag = false;
++				total_len = 0;
++			}
+ 
+ 			if (ath12k_dp_pkt_set_pktlen(msdu, rx_buf_size)) {
+ 				dev_kfree_skb_any(msdu);
++				cut = true;
+ 				goto next_msdu;
+ 			}
+ 
+@@ -3061,13 +3105,29 @@ next_msdu:
+ 
+ 		p_last_buf_addr_info = p_buf_addr_info;
+ 
+-	} while (paddr && msdu_cnt);
++	} while (paddr && msdu_cnt && ++links < MON_MPDU_MAX_LINKS);
+ 
+ 	spin_unlock_bh(&pmon->mon_lock);
+ 
+ 	if (last)
+ 		last->next = NULL;
+ 
++	/* A part of an MPDU is none: the chain ends before the count does, or
++	 * within an MSDU, or one was lost on the way.
++	 */
++	if (!drop_mpdu && (msdu_cnt || is_frag || cut)) {
++		{ extern void nw_awdl_mon_dbg(u32 idx, u32 val); nw_awdl_mon_dbg(3, 1); }
++		drop_mpdu = true;
++	}
++
++	/* Given up: what was taken so far belongs to nobody else. */
++	while (drop_mpdu && *head_msdu) {
++		msdu = *head_msdu;
++		*head_msdu = msdu->next;
++		msdu->next = NULL;
++		dev_kfree_skb_any(msdu);
++	}
++
+ 	*tail_msdu = msdu;
+ 
+ 	if (msdu_cnt == 0)
+@@ -3093,7 +3153,6 @@ ath12k_wifi7_dp_rx_mon_dest_process(struct ath12k *ar, int mac_id,
+ 	struct ath12k_base *ab = ar->ab;
+ 	struct ath12k_dp *dp = ath12k_ab_to_dp(ab);
+ 	void *ring_entry, *mon_dst_srng;
+-	struct dp_mon_mpdu *tmp_mpdu;
+ 	LIST_HEAD(rx_desc_used_list);
+ 	struct hal_srng *srng;
+ 
+@@ -3118,6 +3177,7 @@ ath12k_wifi7_dp_rx_mon_dest_process(struct ath12k *ar, int mac_id,
+ 
+ 	while ((ring_entry = ath12k_hal_srng_dst_peek(ar->ab, mon_dst_srng))) {
+ 		struct sk_buff *head_msdu, *tail_msdu;
++		int fate = 0;
+ 
+ 		if (!ar->monitor_started && quota && mpdus_reaped >= quota)
+ 			break;
+@@ -3150,7 +3210,12 @@ ath12k_wifi7_dp_rx_mon_dest_process(struct ath12k *ar, int mac_id,
+ 			{ extern void nw_awdl_mon_dbg(u32 idx, u32 val); nw_awdl_mon_dbg(1, 1); }
+ 		}
+ 
+-		if (dp->mon_dest_ring_stuck_cnt > MON_DEST_RING_STUCK_MAX_CNT) {
++		/* The same entry once more only for its new PPDU id. One that
++		 * gives nothing for any other reason never will, and this
++		 * loop holds the ring's lock: go past it.
++		 */
++		if (dp->mon_dest_ring_stuck_cnt > MON_DEST_RING_STUCK_MAX_CNT &&
++		    ppdu_id != pmon->mon_ppdu_info.ppdu_id) {
+ 			rx_mon_stats->dest_mon_stuck++;
+ 			{ extern void nw_awdl_mon_dbg(u32 idx, u32 val); nw_awdl_mon_dbg(9, 1); }
+ 			ath12k_dbg(ar->ab, ATH12K_DBG_DATA,
+@@ -3179,25 +3244,27 @@ ath12k_wifi7_dp_rx_mon_dest_process(struct ath12k *ar, int mac_id,
+ 		}
+ 
+ 		if (head_msdu && tail_msdu) {
+-			tmp_mpdu = kzalloc_obj(*tmp_mpdu, GFP_ATOMIC);
+-			if (!tmp_mpdu)
+-				break;
+-
+-			tmp_mpdu->head = head_msdu;
+-			tmp_mpdu->tail = tail_msdu;
+-			tmp_mpdu->err_bitmap = pmon->err_bitmap;
+-			tmp_mpdu->decap_format = pmon->decap_format;
++			/* Not from the heap: the entry is used up already. */
++			struct dp_mon_mpdu mpdu = {
++				.head = head_msdu,
++				.tail = tail_msdu,
++				.err_bitmap = pmon->err_bitmap,
++				.decap_format = pmon->decap_format,
++			};
++
+ 			{ extern void nw_awdl_mon_dbg(u32 idx, u32 val); nw_awdl_mon_dbg(11, 1); }
+-			ath12k_wifi7_dp_mon_rx_deliver(&ar->dp, tmp_mpdu,
+-						       &pmon->mon_ppdu_info, napi);
++			fate = ath12k_wifi7_dp_mon_rx_deliver(&ar->dp, &mpdu,
++							      &pmon->mon_ppdu_info, napi);
+ 			rx_mon_stats->dest_mpdu_done++;
+-			kfree(tmp_mpdu);
+ 		}
+ 
+ 		ring_entry = ath12k_hal_srng_dst_get_next_entry(ar->ab,
+ 								mon_dst_srng);
+ 		mpdus_reaped++;
+ 		if (!ar->monitor_started) {
++			extern void nw_awdl_diag_mpdu(int fate);
++
++			nw_awdl_diag_mpdu(fate);
+ 			spin_lock_bh(&pmon->mon_lock);
+ 			pmon->mon_last_linkdesc_paddr = 0;
+ 			spin_unlock_bh(&pmon->mon_lock);

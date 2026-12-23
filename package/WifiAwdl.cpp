@@ -17,6 +17,7 @@
 #include <sys/errno.h>
 #include <sys/kern_event.h>
 #include <sys/kpi_mbuf.h>
+#include <sys/sysctl.h>
 #include <sys/systm.h>
 #include <net/kpi_interface.h>
 #include <net/if_dl.h>
@@ -47,6 +48,8 @@ extern "C" int sheng_awdl_kev_post(struct kev_msg *) __asm__("_kev_post_msg");
 extern "C" void sheng_bt_set_awdl_coex(int active) __attribute__((weak_import));
 extern "C" size_t nw_wifi_awdl_diag_text(char *out, size_t cap);   // patches/Ath12kWifi/src-0001
 extern "C" void nw_wifi_awdl_admin(int up);                         // patches/Ath12kWifi/src-0002
+extern "C" int nw_awdl_diag_try(int set, int value);                // patches/Ath12kWifi/src-0003
+SYSCTL_DECL(_kern);
 extern "C" void proc_selfname(char *buf, int size);
 // KERNEL_PRIVATE in <net/kpi_interface.h>; signatures as in bsd/net/kpi_interface.c.
 extern "C" errno_t ifnet_notice_node_presence(ifnet_t ifp, struct sockaddr *sa, int32_t rssi, int lqm, int npm,
@@ -461,6 +464,7 @@ int dispatchAwdlRequest(unsigned long cmd, apple80211req_awdl *rq, void *kernelB
   const uint8_t noteWho = noteRow >= 0 ? awdlCaller() : 0;
   char noteLine[128];
   int noted = 0;
+  uint32_t unsure = 0;
 
   IOLockLock(gAwdlLock);
   const sheng_awdl_counts before = noteRow >= 0 ? sheng_awdl_counts_of(gAwdlState) : sheng_awdl_counts{};
@@ -471,6 +475,7 @@ int dispatchAwdlRequest(unsigned long cmd, apple80211req_awdl *rq, void *kernelB
     const sheng_awdl_counts after = sheng_awdl_counts_of(gAwdlState);
     noted = sheng_awdl_note_request(&gAwdlNotes, noteRow, did, rc, kernelBuf != nullptr, noteWho, &before, &after, awdlNowMs(),
                                     noteLine, sizeof noteLine);
+    unsure = sheng_awdl_newly_unsure(gAwdlState);
   }
   if (isKeyCtrlSet && gAwdlCtrlLogCount < kAwdlDiagLogLimit) {
     gAwdlCtrlLogCount++;
@@ -491,6 +496,10 @@ int dispatchAwdlRequest(unsigned long cmd, apple80211req_awdl *rq, void *kernelB
   if (scratch) IOFreeData(scratch, cap);
 
   if (noted) awdlLog(6, "%s", noteLine);
+  if (unsure) {
+    sheng_awdl_note_unsure(unsure, noteLine, sizeof noteLine);
+    awdlLog(6, "%s", noteLine);
+  }
   const int type = rq->req_type;
   const bool first = type >= 0 && type < 1024 && !(gAwdlLogged[type / 32] & (1u << (type % 32)));
   if (type >= 0 && type < 1024) gAwdlLogged[type / 32] |= 1u << (type % 32);
@@ -533,6 +542,19 @@ IOReturn awdlSleepInterest(void *, void *, natural_t message, IOService *, void 
   return kIOReturnSuccess;
 }
 
+// kern.unixnu_awdl_try: what is tried against the frames en0 loses while awdl0 is up (NW_AWDL_TRY_* in nw_awdl_bridge.h). Only there with
+// awdl=1, 0 after a boot, written by root. The WiFi thread looks at it before each stay: a write only wakes it.
+int awdlTry(struct sysctl_oid *oid, void *, int, struct sysctl_req *req) {
+  int value = nw_awdl_diag_try(0, 0);
+  if (value < 0) return ENOENT;
+  const int error = sysctl_handle_int(oid, &value, 0, req);
+  if (error || !req->newptr) return error;
+  if (nw_awdl_diag_try(1, value) < 0) return EINVAL;
+  sheng_wifi_wake();
+  return 0;
+}
+struct sysctl_oid gAwdlTryOid;
+
 }  // namespace
 
 // awdl0 went up or down (ShengEthernet.cpp, one call at a time). Takes no lock: the caller may be inside a request that holds gAwdlLock.
@@ -554,6 +576,18 @@ extern "C" size_t sheng_wifi_awdl_diag_text(char *out, size_t cap) {
   const size_t n = sheng_awdl_notes_text(&gAwdlNotes, gAwdlState, awdlNowMs(), out, cap);
   IOLockUnlock(gAwdlLock);
   return n + nw_wifi_awdl_diag_text(out + n, cap - n);
+}
+
+// kern.unixnu_awdl_demand (BootDiagExport.c): the rows of kShengAwdlUse left out, a bit each. -1: no awdl0 yet, or no such row.
+extern "C" int sheng_wifi_awdl_demand(int set, int rows) {
+  if (!__atomic_load_n(&gAwdlStarted, __ATOMIC_ACQUIRE)) return -1;
+  IOLockLock(gAwdlLock);
+  const int rc = set ? sheng_awdl_leave_out(gAwdlState, &kAwdlOps, rows) : 0;
+  rows = static_cast<int>(gAwdlState->use_left_out);
+  const uint32_t by = sheng_awdl_in_use(gAwdlState);
+  IOLockUnlock(gAwdlLock);
+  if (set && rc == 0) awdlLog(6, "wifi-awdl: demand leaves out 0x%x, runs for 0x%x", static_cast<unsigned>(rows), by);
+  return rc ? rc : rows;
 }
 
 extern "C" bool sheng_awdl_get_is_public(int type) { return sheng_awdl_public_get(type) != 0; }
@@ -639,6 +673,15 @@ extern "C" void sheng_wifi_awdl_start(const uint8_t primary_mac[6]) {
   }
   catchUpWithRadio();
   nw_wifi_awdl_set_events(&kAwdlDriverEvents);
+  gAwdlTryOid.oid_parent = &sysctl__kern_children;
+  gAwdlTryOid.oid_number = OID_AUTO;
+  gAwdlTryOid.oid_kind = CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2;
+  gAwdlTryOid.oid_name = "unixnu_awdl_try";
+  gAwdlTryOid.oid_handler = awdlTry;
+  gAwdlTryOid.oid_fmt = "I";
+  gAwdlTryOid.oid_descr = "";
+  gAwdlTryOid.oid_version = SYSCTL_OID_VERSION;
+  sysctl_register_oid(&gAwdlTryOid);
   if (!sheng_ethernet_awdl_attach(awdlOutput, awdlIoctlRequest, awdlKernelRequest)) {
     awdlLog(3, "wifi-awdl: attach refused");
     return;

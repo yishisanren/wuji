@@ -38,14 +38,22 @@ BROKEN = [
     (DIAG, 'bad_fcs ? AWDL_WHY_FCS : AWDL_WHY_DECAP', 'bad_shape ? AWDL_WHY_DECAP : AWDL_WHY_FCS', 'gates'),
     (BRIDGE, '  awdl_diag_ended(reason);\n', '', 'rocs'),
     (BRIDGE, '  awdl_diag_filter(mode, rc);\n', '', 'rocs'),
-    (BRIDGE, '    awdl_diag_refused(rc);\n', '', 'rocs'),
-    (BRIDGE, 'awdl_diag_begin(desc->freq_mhz, rt->last_home_freq_mhz, dwell)', 'awdl_diag_begin(desc->freq_mhz, 0u, dwell)', 'rocs'),
-    (DIAG, '      d->late++;\n', '', 'rocs'),
-    (DIAG, ' r->fw = 2u; r->reason = (uint8_t)reason; ', ' ', 'rocs'),
+    (BRIDGE, '    awdl_diag_refused(rc, g_awdl_radio.roc_n != sent);\n', '', 'rocs'),
+    (BRIDGE, 'awdl_diag_refused(rc, g_awdl_radio.roc_n != sent)', 'awdl_diag_refused(rc, false)', 'timeout'),
+    (BRIDGE, 'awdl_diag_begin(desc->freq_mhz, rt->last_home_freq_mhz, dwell, ', 'awdl_diag_begin(desc->freq_mhz, 0u, dwell, ', 'rocs'),
+    (DIAG, '    if (!waits) d->late++;\n', '', 'rocs'),
+    (DIAG, 'r->fw = waits ? 1u : 2u;', 'r->fw = 1u;', 'rocs'),
+    (DIAG, 'd->open && r->end == NW_ROC_END_NONE && r->fw == 0u;', 'd->open && r->fw == 0u;', 'timeout'),
+    (DIAG, 'const bool ours = scan_id ? scan_id == d->id : ', 'const bool ours = scan_id ? true : ', 'timeout'),
+    (DIAG, ' : !g_awdl_radio.there && !g_awdl_radio.ended;', ' : true;', 'timeout'),
+    (DIAG, ' : !g_awdl_radio.there && !g_awdl_radio.ended;', ' : false;', 'noid'),
     (DIAG, '  d->rocs--;\n', '', 'rocs'),
-    (DIAG, 'd->end_ms && r->beacon == AWDL_DIAG_NEVER)', 'd->end_ms)', 'rocs'),
-    (DIAG, 'd->end_ms && r->data == AWDL_DIAG_NEVER)', 'd->end_ms)', 'rocs'),
-    (DIAG, 'uint64_t left = d->exit_ms ? d->exit_ms : now;', 'uint64_t left = now + 1u;', 'rocs'),
+    (DIAG, 'd->left_ms && r->beacon == AWDL_DIAG_NEVER)', 'd->left_ms)', 'rocs'),
+    (DIAG, 'd->left_ms && r->data == AWDL_DIAG_NEVER)', 'd->left_ms)', 'rocs'),
+    (DIAG, 'r->dwell = awdl_diag_ms(d->ready_ms, now);', 'r->dwell = awdl_diag_ms(d->ready_ms, now + 1u);', 'rocs'),
+    (DIAG, '    if (d->open && d->ready_ms) awdl_diag_left_locked(d, r, now);\n', '', 'ways'),
+    (DIAG, '  if (d->left_ms) return;\n', '', 'ways'),
+    (DIAG, ' r->told = awdl_diag_ms(d->left_ms, now);', '', 'ways'),
     (DIAG, '  d->cur = g;\n', '', 'runtimes'),
     (DIAG, '  memset(g, 0, sizeof(*g));\n', '', 'runtimes'),
     (DIAG, '  lx_shared_spin_lock(&g_awdl_lock);\n  d->cur = &d->gen[AWDL_DIAG_GENS];\n  lx_shared_spin_unlock(&g_awdl_lock);\n', '', 'runtimes'),
@@ -160,12 +168,60 @@ BROKEN = [
     (BRIDGE, '  } else if (state > 0) {\n    g_awdl_rescue.quiet_ms', '  } else {\n    g_awdl_rescue.quiet_ms', 'roams'),
     (BRIDGE, '  if (g_awdl_rescue.seen < 20u || g_awdl_rescue.quiet_ms < NW_AWDL_QUIET_MS) return;', '  if (g_awdl_rescue.quiet_ms < NW_AWDL_QUIET_MS) return;', 'roams'),
     (BRIDGE, '  if (state < 0) g_awdl_rescue.back_ms = 0u; ', '  ', 'roams'),
+    # kern.unixnu_awdl_try: each thing on its own, and only for en0's channel
+    (BRIDGE, 'own_seldom = (rt->tried & NW_AWDL_TRY_RATE) && ', 'own_seldom = ', 'rate'),
+    (BRIDGE, 'NW_AWDL_TRY_RATE) && coex.connected && target_freq == coex.home_freq_mhz &&', 'NW_AWDL_TRY_RATE) && coex.connected &&', 'rate'),
+    (BRIDGE, 'peer_count == 0u && !escalated && !discovery_boost && !has_pending_tx && !af_waits;', '!escalated && !discovery_boost && !has_pending_tx && !af_waits;', 'rate'),
+    (BRIDGE, '!escalated && !discovery_boost && !has_pending_tx && !af_waits;', '!escalated && !has_pending_tx && !af_waits;', 'rate'),
+    (BRIDGE, '!escalated && !discovery_boost && !has_pending_tx && !af_waits;', '!escalated && !discovery_boost && !af_waits;', 'rate'),
+    (BRIDGE, '!escalated && !discovery_boost && !has_pending_tx && !af_waits;', '!escalated && !discovery_boost && !has_pending_tx;', 'rate'),
+    (BRIDGE, '          if (own_seldom && req_dwell > NW_AWDL_MIN_ROC_DWELL) req_dwell = NW_AWDL_MIN_ROC_DWELL;\n', '', 'rate'),
+    (BRIDGE, 'roc_n != sent && target_freq == coex.home_freq_mhz) rt', 'roc_n != sent) rt', 'rate'),
+    (BRIDGE, 'if (g_awdl_radio.roc_n != sent && target_freq', 'if (rc == 0 && target_freq', 'rate'),
+    (BRIDGE, 'if (g_awdl_radio.roc_n != sent && target_freq', 'if (target_freq', 'rate'),
+    (BRIDGE, 'rt->last_own_roc_ms = g_awdl_radio.roc_ms;', 'rt->last_own_roc_ms = lx_now_ms();', 'rate'),
+    (BRIDGE, 'rt->roc_try = desc->freq_mhz == rt->last_home_freq_mhz ? ', 'rt->roc_try = true ? ', 'filters'),
+    (BRIDGE, ' ? rt->tried & NW_AWDL_TRY_NO_FILTER : 0;', ' ? g_awdl_try & NW_AWDL_TRY_NO_FILTER : 0;', 'filters'),
+    (BRIDGE, ', dwell, rt->tried);', ', dwell, g_awdl_try);', 'filters'),
+    (BRIDGE, '      if (!(rt->roc_try & NW_AWDL_TRY_NO_FILTER)) rt->rx_filter_mode = -1;', '      rt->rx_filter_mode = -1;', 'filters'),
+    (BRIDGE, '|| (rt->roc_try & NW_AWDL_TRY_NO_FILTER)) return', '|| (g_awdl_try & NW_AWDL_TRY_NO_FILTER)) return', 'filters'),
+    (BRIDGE, '|| (rt->roc_try & NW_AWDL_TRY_NO_FILTER)) return', ') return', 'filters'),
+    (BRIDGE, '  if (set && (value & ~(NW_AWDL_TRY_RATE | NW_AWDL_TRY_NO_FILTER))) return -EINVAL;\n', '', 'rate'),
+    # where the frames for en0 went
+    (DIAG, 'const unsigned first = f[at + 4u] & 0xfeu;', 'const unsigned first = 0u;', 'ways'),
+    (DIAG, 'byte - first < len - 3u &&', '1 &&', 'ways'),
+    (DIAG, '    if (at + 2u + len > n) return AWDL_TIM_CUT;\n', '', 'ways'),
+    (DIAG, 'if (len < 4u || !aid) return AWDL_TIM_CUT;', '', 'ways'),
+    (DIAG, '  if (fate != 1) d->mon', '  d->mon', 'ways'),
+    (DIAG, 'fate == 2 ? AWDL_RX_BACK', 'fate ? AWDL_RX_BACK', 'ways'),
+    (DIAG, ' awdl_diag_mark(d, r, 0u); }', ' }', 'ways'),
+    (DIAG, '  awdl_diag_mark(d, r, 1u);\n', '', 'ways'),
+    (DIAG, ' awdl_diag_mark(d, r, 2u); }', ' }', 'ways'),
+    (DIAG, '    to[i]->miss[r->home] += r->data == AWDL_DIAG_NEVER;\n', '', 'ways'),
+    (DIAG, 'to[i]->rx[r->home][k] += r->rx[0][k];', 'to[i]->rx[0][k] += r->rx[0][k];', 'ways'),
+    (DIAG, '.home ? 3u : 2u;', '.home ? 2u : 3u;', 'ways'),
+    (DIAG, '!d->open || !d->ready_ms || d->left_ms ? 1u', '!d->open || !d->ready_ms ? 1u', 'ways'),
+    (DIAG, '  if (!d || when - 1u > 2u) return;', '  if (!d) return;', 'ways'),
+    (DIAG, 'd->seen.wait <= 0 || d->seen.n[AWDL_RX_TAKEN] != taken)', 'd->seen.wait <= 0)', 'ways'),
+    (DIAG, '        if (tim != AWDL_TIM_SET) d->tim_since = 0u;\n        else if', '        if', 'ways'),
     (DIAG, 'quiet = now - (d->data_ms > busy ? d->data_ms : busy);', 'quiet = now - d->data_ms; (void)busy;', 'roams'),
     (DIAG, 'g_awdl_rescue.seen < 20u ? ", no rescue" : ""', '""', 'not-ours'),
     (DIAG, 'if (d->connected && memcmp(frame + 16u, d->bssid, sizeof(d->bssid)) == 0) {', 'if (d->connected) {', 'not-ours'),
     (DIAG, 'if (d->connected && memcmp(frame + 16u, d->bssid, sizeof(d->bssid)) == 0) {', 'if (d->connected && freq_mhz == 5180u && memcmp(frame + 16u, d->bssid, sizeof(d->bssid)) == 0) {', 'not-ours'),
     (CORE, 'if (tlv[0] == 0x01u) {\n      n[', 'if (tlv[0] == 0x06u) {\n      n[', 'notes'),
     (CORE, ' == SHENG_AWDL_SVC_QUEUED &&\n               sheng_awdl_svc_allowed(st->svc_name, name_len)) {', ' == SHENG_AWDL_SVC_QUEUED) {', 'notes'),
+    # who counts as using it
+    (CORE, 'SHENG_AWDL_USE_UNSURE, 1u, "look" }', 'SHENG_AWDL_USE_NO, 1u, "look" }', 'demand'),
+    (CORE, 'SHENG_AWDL_USE_UNSURE, 0u, "hint" }', 'SHENG_AWDL_USE_UNSURE, 1u, "hint" }', 'demand'),
+    (CORE, 'SHENG_AWDL_USE_UNSURE, 1u, "other" }', 'SHENG_AWDL_USE_YES, 1u, "other" }', 'demand'),
+    (CORE, 'SHENG_AWDL_USE_YES,    1u, "transfer" }', 'SHENG_AWDL_USE_UNSURE, 1u, "transfer" }', 'demand'),
+    (CORE, 'st->peer_traffic_active - st->explicit_awdl_active, st->active', 'st->peer_traffic_active, st->active', 'demand'),
+    (CORE, ' || (st->use_left_out & (1u << i))) continue;', ') continue;', 'demand'),
+    (CORE, '  st->use_left_out = (uint32_t)rows;\n  sheng_awdl_sync_hardware(st, ops);\n', '  st->use_left_out = (uint32_t)rows;\n  (void)ops;\n', 'demand'),
+    (CORE, '  if (rows < 0 || rows >> SHENG_AWDL_BY_N) return -1;\n', '', 'demand'),
+    (CORE, '  st->use_told |= by;\n', '', 'demand'),
+    (CORE, ' && kShengAwdlUse[i].verdict == SHENG_AWDL_USE_YES) return 0u;', ' && i > 31u) return 0u;', 'demand'),
+    (CORE, '  if (!st->power_on || st->sleeping || st->oper_mode == SHENG_AWDL_OPER_MODE_SUSPENDED) return 0u;\n', '  if (!st->power_on || st->sleeping) return 0u;\n', 'demand'),
     (BOARD, '  if (rc) did = SHENG_AWDL_DID_FAIL;', '  (void)rc;', 'notes'),
     (BOARD, 'return buf[16] | buf[17] ? SHENG_AWDL_DID_DEL : SHENG_AWDL_DID_CLEAR;', 'return SHENG_AWDL_DID_DEL;', 'notes'),
     (BOARD, 'return sheng_awdl_is_zero_mac(buf + 4) ? SHENG_AWDL_DID_ADD : SHENG_AWDL_DID_PEER;', 'return SHENG_AWDL_DID_ADD;', 'notes'),
@@ -242,10 +298,17 @@ WMI = ('static void ath12k_wmi_event_scan_started(', 'static void ath12k_wmi_eve
 RINGS = tuple(f'static int ath12k_dp_rxdma_rings_{c}(struct ath12k_base *ab, int *any)\n{{' for c in ('wcn7850', 'qcc2072'))
 FILTER = ('int ath12k_dp_rxdma_ring_sel_config_wcn7850(', 'int ath12k_dp_rxdma_ring_sel_config_wcn7850_awdl(', 'int ath12k_dp_rxdma_ring_sel_config_qcc2072(')
 SCAN, RX_FILTER, DP_RX = 'awdl_scan_events_host', 'awdl_rx_filter_host', 'wifi7/dp_rx.c'
+RING, DP_MON, MON = 'awdl_mon_ring_host', 'wifi7/dp_mon.c', 'dp_mon.c'
+RING_WALK = ('static bool\nath12k_wifi7_dp_mon_link_is_whole(', 'static void\nath12k_wifi7_dp_mon_get_buf_len(', 'static void\nath12k_wifi7_dp_mon_next_link_desc_get(', 'static u32\nath12k_wifi7_dp_rx_mon_mpdu_pop(',
+             'static u32\nath12k_wifi7_dp_rx_mon_dest_process(')
+SOURCES = ('wmi.c', 'mac.c', DP_RX, DP_MON, MON)
+TEST_OF = {DP_RX: RX_FILTER, DP_MON: RING}
 # the same for the driver: file, text, what it becomes
 DRIVER_BROKEN = [
     ('wmi.c', 'if (!ar || ar->scan.is_roc) {', 'if (ar && ar->scan.is_roc) {'),
     ('wmi.c', 'if (!ar || ar->scan.is_roc) {', 'if (1) {'),
+    ('wmi.c', 'numbered ? scan_id : 0);', 'scan_id);'),
+    ('wmi.c', 'numbered ? scan_id : 0);', '0);'),
     ('wmi.c', '\tif (numbered)\n\t\tnw_awdl_roc_event(le32_to_cpu(scan_ev.event_type), scan_id,\n\t\t\t\t  le32_to_cpu(scan_ev.vdev_id));\n', ''),
     ('wmi.c', 'scan_id,\n\t\t\t\t  le32_to_cpu(scan_ev.vdev_id));\n', 'scan_id,\n\t\t\t\t  1);\n'),
     ('mac.c', 'nw_awdl_roc_submit(arg->vdev_id, fw_dwell)', 'nw_awdl_roc_submit(0, fw_dwell)'),
@@ -266,6 +329,30 @@ DRIVER_BROKEN = [
     (DP_RX, '\t\t\tif (err)\n\t\t\t\tret = err;\n', '\t\t\t(void)err;\n'),
     (DP_RX, 'ath12k_dp_rxdma_rings_qcc2072(ab, &ret);', 'ret = ath12k_dp_rxdma_rings_qcc2072(ab, NULL);'),
     (DP_RX, 'ath12k_dp_rxdma_rings_wcn7850(ab, &ret);', 'ret = ath12k_dp_rxdma_rings_wcn7850(ab, NULL);'),
+    (DP_MON, 'nw_awdl_mon_dbg(2, 1); }\n\t\t\tdrop_mpdu = true;\n\t\t\tbreak;', 'nw_awdl_mon_dbg(2, 1); }\n\t\t\tspin_unlock_bh(&pmon->mon_lock);\n\t\t\treturn rx_bufs_used;'),
+    (DP_MON, 'nw_awdl_mon_dbg(3, 1); }\n\t\t\tdrop_mpdu = true;\n\t\t\tbreak;', 'nw_awdl_mon_dbg(3, 1); }\n\t\t\tspin_unlock_bh(&pmon->mon_lock);\n\t\t\treturn rx_bufs_used;'),
+    (DP_MON, '&msdu_list, num_msdus)) {\n\t\t\tdrop_mpdu = true;\n\t\t\tbreak;', '&msdu_list, num_msdus)) {\n\t\t\tspin_unlock_bh(&pmon->mon_lock);\n\t\t\treturn rx_bufs_used;'),
+    (DP_MON, 'if (!desc_info || !desc_info->skb) {', 'if (!desc_info) {'),
+    (DP_MON, 'if (!desc_info || !desc_info->skb) {', 'if (!desc_info->skb) {'),
+    (DP_MON, 'if (j < i || ATH12K_SKB_RXCB(desc_info->skb)->paddr != list->paddr[i]) {', 'if (j < i) {'),
+    (DP_MON, 'if (j < i || ATH12K_SKB_RXCB', 'if (ATH12K_SKB_RXCB'),
+    (DP_MON, '\tfor (i = 0; i < num_msdus; i++) {\n\t\tif (ar->monitor_started &&', '\tfor (i = 1; i < num_msdus; i++) {\n\t\tif (ar->monitor_started &&'),
+    (DP_MON, '\t\tif (paddr >= dp->link_desc_banks[desc_bank].paddr &&\n\t\t    paddr - dp->link_desc_banks[desc_bank].paddr <\n\t\t    dp->link_desc_banks[desc_bank].size) {\n', '\t\tif (1) {\n'),
+    (DP_MON, 'if (!drop_mpdu && (msdu_cnt || is_frag || cut)) {', 'if (!drop_mpdu && (is_frag || cut)) {'),
+    (DP_MON, 'if (!drop_mpdu && (msdu_cnt || is_frag || cut)) {', 'if (!drop_mpdu && (msdu_cnt || cut)) {'),
+    (DP_MON, 'if (!drop_mpdu && (msdu_cnt || is_frag || cut)) {', 'if (!drop_mpdu && (msdu_cnt || is_frag || (cut && 0))) {'),
+    (DP_MON, '\t\t\t\tis_frag = false;\n\t\t\t\ttotal_len = 0;\n', '\t\t\t\ttotal_len = 0;\n'),
+    (DP_MON, '\t\t\t\tis_frag = false;\n\t\t\t\ttotal_len = 0;\n', '\t\t\t\tis_frag = false;\n'),
+    (DP_MON, ' && ++links < MON_MPDU_MAX_LINKS);', ' && ++links <= MON_MPDU_MAX_LINKS);'),
+    (DP_MON, ' && ++links < MON_MPDU_MAX_LINKS);', ' && ++links < MON_MPDU_MAX_LINKS - 1);'),
+    (DP_MON, ' && ++links < MON_MPDU_MAX_LINKS);', ' && ++links < 1000 * MON_MPDU_MAX_LINKS);'),
+    (DP_MON, '\twhile (drop_mpdu && *head_msdu) {', '\twhile (0) {'),
+    (DP_MON, 'nw_awdl_diag_mpdu(fate);\n', 'nw_awdl_diag_mpdu(fate && 0);\n'),
+    (DP_MON, '\t\t\t\t\t\t\tif (!lost)\n\t\t\t\t\t\t\t\tfate = 2;', '\t\t\t\t\t\t\tfate = lost ? 0 : 2;'),
+    (DP_MON, '\t\t\t\tfate = 0;\n\t\t\t\tif (decap_seen', '\t\t\t\tif (decap_seen'),
+    (DP_MON, 'nw_awdl_mon_dbg(12, 1);\n\t\t\t\t\t\t\t\tfate = 1;\n', 'nw_awdl_mon_dbg(12, 1);\n'),
+    (DP_MON, 'nw_awdl_mon_dbg(13, 1);\n\t\t\t\t\t\t\t\tfate = 1;\n', 'nw_awdl_mon_dbg(13, 1);\n'),
+    (DP_MON, ' &&\n\t\t    ppdu_id != pmon->mon_ppdu_info.ppdu_id) {', ') {'),
     (DP_RX, '\treturn ath12k_dp_rxdma_rings_qcc2072(ab, NULL);\n', '\tint any = 0;\n\n\tath12k_dp_rxdma_rings_qcc2072(ab, &any);\n\treturn any;\n'),
     (DP_RX, '\treturn ath12k_dp_rxdma_rings_wcn7850(ab, NULL);\n', '\tint any = 0;\n\n\tath12k_dp_rxdma_rings_wcn7850(ab, &any);\n\treturn any;\n'),
 ]
@@ -273,13 +360,13 @@ DRIVER_BROKEN = [
 
 def without_awdl(where):
     """The driver's files without the patches for AWDL: 0010 and what comes after it taken back."""
-    series = [n for n in (ROOT / 'patches/Ath12kWifi/series').read_text().split('\n') if n.startswith('00') and 'awdl' in n and n >= '0010']
-    for f in ('wmi.c', 'mac.c', DP_RX):
+    series = [n for n in (ROOT / 'patches/Ath12kWifi/series').read_text().split('\n') if n.startswith('00') and n >= '0010']
+    for f in SOURCES:
         write(where / f, (ATH12K / f).read_text())
     for name in reversed(series):
-        must(['git', 'apply', '-R', '-p1', *(f'--include={f}' for f in ('wmi.c', 'mac.c', DP_RX)), ROOT / 'patches/Ath12kWifi' / name], cwd=where,
+        must(['git', 'apply', '-R', '-p1', *(f'--include={f}' for f in SOURCES), ROOT / 'patches/Ath12kWifi' / name], cwd=where,
              env=dict(os.environ, GIT_CEILING_DIRECTORIES=str(where.parent)))
-    return {f: (where / f).read_text() for f in ('wmi.c', 'mac.c', DP_RX)}
+    return {f: (where / f).read_text() for f in SOURCES}
 
 
 def driver(test, src, where, plain=False):
@@ -287,6 +374,11 @@ def driver(test, src, where, plain=False):
     if test == SCAN:
         write(where / 'mac_scan.inc', '\n'.join(function(src['mac.c'], p) for p in MAC))
         write(where / 'wmi_scan.inc', '\n'.join(function(src['wmi.c'], p) for p in WMI))
+    elif test == RING:
+        sizes = ''.join(re.findall(r'^#define MON_\w+ +\d+\n', src[DP_MON], re.M)) + '#define DP_NOT_PPDU_ID_WRAP_AROUND 20000\n#define MON_DEST_RING_STUCK_MAX_CNT 16\n'
+        write(where / 'mon_ring.inc', sizes + function(src[MON], 'u32 ath12k_dp_mon_comp_ppduid(') + ''.join(function(src[DP_MON], p) for p in RING_WALK if p in src[DP_MON]))      # the first only since 0013
+        deliver = function(src[DP_MON], 'static int\nath12k_wifi7_dp_mon_rx_deliver(').replace('ath12k_wifi7_dp_mon_rx_deliver(', 'deliver_for_real(')
+        write(where / 'mon_deliver.inc', deliver[:deliver.index('\n\tmon_skb = ath12k_dp_mon_rx_merg_msdus(')] + '\n\treturn -22;\n}\n')
     else:
         text = '\n'.join(function(src[DP_RX], p) for p in (*RINGS, *FILTER) if p in FILTER or p in src[DP_RX])
         write(where / 'rx_filter.inc', text)
@@ -310,10 +402,10 @@ def main():
     texts = {DIAG: (patched / DIAG).read_text(), BRIDGE: (patched / BRIDGE).read_text(), **{f: (ROOT / f).read_text() for f in (BOARD, CORE, ASKED)}}
     for src in (plain, patched):
         coex_window(src, OUT / 'coex' / src.name)
-    flags = ['-DWUJI_DIAG', '-DWUJI_STOP']
+    flags = ['-DWUJI_DIAG', '-DWUJI_STOP', '-DWUJI_TRY']
     must(bridge(OUT / 'bridge', patched, flags)); must(bridge(OUT / 'bridge-plain', plain)); must(requests(OUT / 'requests')); must(asked(OUT / 'asked', patched, flags))
     cases = [(OUT / 'bridge', c) for c in ('off', 'gates', 'rocs', 'runtimes', 'stall', 'text', 'stop', 'down-first', 'quick', 'late', 'whose', 'lost', 'noid', 'power', 'filter', 'midway', 'gate', 'orders',
-                                       'match', 'gone', 'owed', 'restore', 'held', 'marked', 'rescue', 'heals', 'user', 'roams', 'often', 'not-ours')] + [(OUT / 'asked', 'asked')] + [(OUT / 'requests', 'notes')]
+                                       'match', 'gone', 'owed', 'restore', 'held', 'marked', 'rescue', 'heals', 'user', 'roams', 'often', 'not-ours', 'timeout', 'ways', 'rate', 'filters')] + [(OUT / 'asked', 'asked')] + [(OUT / 'requests', c) for c in ('notes', 'demand')]
     exe_of = {case: exe for exe, case in cases}
     with ThreadPoolExecutor(max_workers=min(8, os.cpu_count() or 2)) as pool:
         for exe, case, result in pool.map(lambda c: (*c, run([*c])), cases):
@@ -333,10 +425,10 @@ def main():
         print(f'PASS: the bridge is told the same about en0 ({len((OUT / "bridge.trace.coex").read_text().splitlines())} questions)')
         print(f'PASS: the hardware is told the same with and without the diagnostics ({len((OUT / "bridge.trace").read_text().splitlines())} calls)')
 
-        src = {f: (ATH12K / f).read_text() if (ATH12K / f).is_file() else '' for f in ('wmi.c', 'mac.c', DP_RX)}
+        src = {f: (ATH12K / f).read_text() if (ATH12K / f).is_file() else '' for f in SOURCES}
         if 'nw_awdl_roc_event' in src['wmi.c']:
             before = without_awdl(OUT / 'driver-before/src')
-            for test in (SCAN, RX_FILTER):
+            for test in (SCAN, RX_FILTER, RING):
                 was, now = driver(test, before, OUT / 'driver-before', plain=True), driver(test, src, OUT / 'driver', plain=True)
                 if was != now:
                     raise SystemExit(f'FAIL: without awdl=1 the driver does something else than before the patches ({test}.plain in {OUT}/driver, driver-before)')
@@ -350,7 +442,7 @@ def main():
                 i, (f, old, new) = numbered
                 if src[f].count(old) != 1:
                     return f'{f}: {src[f].count(old)} times, not once: {old!r}'
-                test, changed = RX_FILTER if f == DP_RX else SCAN, {**src, f: src[f].replace(old, new)}
+                test, changed = TEST_OF.get(f, SCAN), {**src, f: src[f].replace(old, new)}
                 if driver(test, changed, OUT / f'driver{i}').returncode or driver(test, changed, OUT / f'driver{i}', plain=True) != driver(test, src, OUT / f'driver{i}', plain=True):
                     return None
                 return f'{f}: still passes with {new!r} for {old!r}'
