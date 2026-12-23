@@ -138,6 +138,7 @@ constexpr char kStages[WslStages][12] SL_CONST = {"idle", "queued", "quieting", 
 // How long each part may take to stop, ms: 21 s together, under the 28 s asked of the root domain (it gives at most 30).
 constexpr uint16_t kStopMs[Parts] SL_CONST = {2000, 3000, 1000, 2500, 3000, 2500, 5000, 1000, 500, 0};
 constexpr uint32_t kAckUs = 28000000, kDiskMs = 3000, kUsbRestartMs = 10000;
+static_assert(WSL_QUEUE_MS + 21000 + WSL_QUIET_MS + WSL_GUARD_ENTER_S * 1000 < WSL_GUARD_S * 1000, "a round that takes all of its time would not sleep");
 // And to work again. They start together, so they all have until the same moment, kBackMs after that: a tablet that is reset without need is worse
 // than one that stays stuck a little longer, which the power key held down ends as well. What is good, what brings the reset, what is only noted:
 //   cores     each has signalled itself and all eight     one does not                                -
@@ -155,7 +156,7 @@ constexpr uint32_t kAckUs = 28000000, kDiskMs = 3000, kUsbRestartMs = 10000;
 //   disk      no command is lost or still out             one is                                      -
 // kStuckMs counts for one and the same copy or submission, from its own beginning, and is on top of kBackMs; so is the USB's restart.
 constexpr uint32_t kBackMs = 60000, kFedMs = 5000, kStuckMs = 5000, kFilesMs = 10000;
-static_assert(kBackMs + 2 * kUsbRestartMs + 2 * kStuckMs + kFilesMs < WSL_GUARD_AWAKE_S * 1000, "the reset would come before the last look");
+static_assert(kBackMs + 2 * kUsbRestartMs + 4 * kStuckMs + kFilesMs < WSL_GUARD_AWAKE_S * 1000, "the reset would come before the last look");
 
 struct Clocks {uint64_t counter, mach, continuous;};
 struct Ping {uint32_t at_ms; int32_t rc;};
@@ -348,6 +349,15 @@ bool copyStuck() {
     const uint64_t now = mach_absolute_time(), since = native_legacy_copying();
     return since && now > since && absMs(now - since) >= kStuckMs;
 }
+// Pictures may come one behind the other: only the copy under way now has to end.
+int copyEnds() {
+    const uint64_t copy = native_legacy_copying();
+    while (copy && native_legacy_copying() == copy) {
+        if (copyStuck()) return ETIMEDOUT;
+        IOSleep(20);
+    }
+    return 0;
+}
 int stopPart(unsigned part, uint32_t limit) {
     switch (part) {
     case Cores: return crossed(nowMs() + limit);
@@ -409,14 +419,8 @@ int partBack(unsigned part, uint64_t until) {
     switch (part) {
     case Cores: return crossed(until);
     case Display: {
-        if (const int err = waitFor(until, wuji_display_shown)) return err;
-        // Pictures may come one behind the other: only the copy under way now has to end.
-        const uint64_t copy = native_legacy_copying();
-        while (copy && native_legacy_copying() == copy) {
-            if (copyStuck()) return ETIMEDOUT;
-            IOSleep(20);
-        }
-        return 0;
+        const int err = waitFor(until, wuji_display_shown);
+        return err ? err : copyEnds();
     }
     case Touch: return waitWoke(until, wuji_touch_woke);
     case Sensors: return waitWoke(until, wuji_sns_woke);
@@ -425,7 +429,11 @@ int partBack(unsigned part, uint64_t until) {
     case Files: return waitFor(until, filesBack);
     case Disk: return waitFor(until, diskFree);
     // No fault says nothing of a GPU that stands still, and a copy may be the CPU's.
-    case Gpu: return !wuji_gpu_woke() ? EIO : waitFor(nowMs() + kStuckMs, wuji_gpu_worked);
+    case Gpu: {
+        if (!wuji_gpu_woke()) return EIO;
+        const int err = waitFor(nowMs() + kStuckMs, wuji_gpu_worked);
+        return err ? err : wuji_gpu_woke() ? 0 : EIO;          // what is done takes no fault away
+    }
     case Usb: {
         int err = waitFor(until, usbKnown);                    // a broken controller does not mend itself: no waiting for that
         if (usbBack()) return 0;
@@ -483,8 +491,8 @@ void startAgain() {
         (void)onThread(&gSyncBusy, syncThread, nowMs() + kFilesMs);
     }
     // The display and the GPU late, to see as much of what they do as can be; the disk last, when the files' own writes are over: nothing comes between
-    // its answer and the guard.
-    static const uint8_t order[] SL_CONST = {Cores, Usb, Touch, Battery, Sensors, Audio, Files, Display, Gpu, Disk};
+    // its answer and the guard. The display again after the GPU: another copy may be under way by now, and the reset may go away right here.
+    static const uint8_t order[] SL_CONST = {Cores, Usb, Touch, Battery, Sensors, Audio, Files, Display, Gpu, Display, Disk};
     bool good = fed;
     for (const uint8_t part : order) {
         if (!asked(part)) continue;
@@ -507,7 +515,10 @@ void startAgain() {
     IOLockLock(s->lock);
     good = good && !faults() && !__atomic_load_n(&gSyncBusy, __ATOMIC_ACQUIRE) && !__atomic_load_n(&gCrossBusy, __ATOMIC_ACQUIRE);
     // The machine never stopped: nothing for the computer to judge. A reset that has run out stays, and so does the round.
-    if (good && !s->slept) good = !boot_reset_guard(BR_GUARD_SLEEP, 0);
+    if (good) {
+        good = s->slept ? boot_reset_guard_left(BR_GUARD_SLEEP) != 0 : !boot_reset_guard(BR_GUARD_SLEEP, 0);
+        if (!good && !s->why) s->why = SC("time");
+    }
     wsl_restored(&s->w, s->slept, good, nowMs());
     const wsl w = s->w;
     if (w.stage == WslAwake) {
@@ -666,7 +677,7 @@ int keyQuiet(bool clear) {
 int lastLooks() {
     State *s = gS;
     if (!boot_reset_watchdog_alive(15)) {because(SC("watchdog")); return ENXIO;}
-    if (boot_reset_guard_left(BR_GUARD_SLEEP) < s->w.seconds + 30 || resetWithin(s->w.seconds + WSL_GUARD_ENTER_S)) {because(SC("time")); return ETIMEDOUT;}
+    if (boot_reset_guard_left(BR_GUARD_SLEEP) < s->w.seconds + WSL_GUARD_ENTER_S || resetWithin(s->w.seconds + WSL_GUARD_ENTER_S)) {because(SC("time")); return ETIMEDOUT;}
     if (const char *what = needed()) {because(what); return EBUSY;}
     if (waitFor(nowMs() + 500, wuji_gpu_quiet)) {because(kParts[Gpu]); return EBUSY;}
     if (const int err = usbNeeded()) {because(kParts[Usb]); return err;}
@@ -819,9 +830,10 @@ int begin(uint32_t seconds, bool hang, uint32_t key) {         // key: 0 the com
 }
 int confirm(uint32_t round, uint32_t number) {
     State *s = gS;
+    (void)copyEnds();                                          // the one under way: it ends, or is stuck below
     IOLockLock(s->lock);
     int err = wsl_confirm(&s->w, round, number == s->number, faults(), boot_reset_guard_left(BR_GUARD_SLEEP));
-    const int lost = err ? Parts : !diskFree() ? Disk : copyStuck() ? Display : Parts;
+    const int lost = err ? Parts : !diskFree() ? Disk : !wuji_gpu_woke() ? Gpu : copyStuck() ? Display : Parts;
     if (lost != Parts) {                                       // since startAgain: the reset stays
         err = EIO;
         if (!s->why) s->why = kParts[lost];

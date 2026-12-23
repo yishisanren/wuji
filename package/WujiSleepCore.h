@@ -23,7 +23,7 @@ enum wsl_turn {WslNothing, WslStop, WslGiveUp, WslStart};
 #define WSL_TICK_S 10u
 #define WSL_QUEUE_MS 60000u      /* the display goes off and the programs answer before the drivers are asked */
 #define WSL_QUIET_MS 60000u      /* the last looks before the drop */
-#define WSL_GUARD_S 180u         /* on top of the sleep: queueing, stopping, starting, and the computer's answer */
+#define WSL_GUARD_S 280u         /* on top of the sleep: queueing, stopping and the last looks at their longest, and WSL_GUARD_ENTER_S after them */
 #define WSL_GUARD_ENTER_S 130u   /* on top of the sleep, once the cores stop */
 #define WSL_GUARD_AWAKE_S 120u   /* from the end of the wait to the computer's answer */
 #define WSL_LATE_S 5u            /* a wait this much over its length gets no more pings */

@@ -363,6 +363,19 @@ void standbyWorkerThread(void *arg, wait_result_t) {
         uint32_t action = SHENG_DISP_ACTION_NONE;
 
         for (;;) {
+            // Before anything else: macOS may want it dark again by now, and that stays asked for.
+            if (st->frozen && !st->held && (st->state == SHENG_DISP_STATE_AWAKE || st->state == SHENG_DISP_STATE_FAULTED)) {
+                IOLockUnlock(st->lock);
+                native_legacy_thaw();       // lit again: the picture that waited comes now
+                IOLockLock(st->lock);
+                st->frozen = false;         // shown from here on, not before: whoever sees that finds the copy that waited with the GPU
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+                IOLockUnlock(st->lock);
+                native_legacy_redraw();     // and a new one, if anybody listens
+                IOLockLock(st->lock);
+#endif
+                continue;
+            }
             const bool targetSleep = st->wantOff || st->inSystemSleep;
             const struct sheng_disp_standby_decision d = sheng_disp_standby_plan(
                 st->mode, st->state, st->wantOff ? 1 : 0, st->inSystemSleep ? 1 : 0, st->audit.consec_timeouts);
@@ -424,18 +437,6 @@ void standbyWorkerThread(void *arg, wait_result_t) {
                 IOLockLock(st->lock);
                 st->still = st->held && still;
                 thread_wakeup(reinterpret_cast<event_t>(&st->awakeEvent));
-                continue;
-            }
-            if (st->frozen && !st->held && (st->state == SHENG_DISP_STATE_AWAKE || st->state == SHENG_DISP_STATE_FAULTED)) {
-                IOLockUnlock(st->lock);
-                native_legacy_thaw();       // lit again: the picture that waited comes now
-                IOLockLock(st->lock);
-                st->frozen = false;         // shown from here on, not before: whoever sees that finds the copy that waited with the GPU
-#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
-                IOLockUnlock(st->lock);
-                native_legacy_redraw();     // and a new one, if anybody listens
-                IOLockLock(st->lock);
-#endif
                 continue;
             }
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
