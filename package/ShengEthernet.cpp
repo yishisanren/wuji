@@ -103,7 +103,8 @@ static_assert(sizeof(sheng_awdl_iouc_event_meta) == 0x30u, "IO80211 event pipe m
 static_assert(sizeof(sheng_awdl_iouc_ring_state) == 8u, "IO80211 event pipe ring state size");
 
 extern "C" void sheng_wifi_net_client_opened(void);   // WifiNet.cpp
-extern "C" void sheng_wifi_awdl_interface(bool up);      // WifiAwdl.cpp: awdl0 went up or down
+extern "C" void sheng_wifi_awdl_interface(bool up);      // WifiAwdl.cpp: awdl0 went up or down (the record)
+extern "C" void sheng_wifi_awdl_admin(bool up);          // WifiAwdl.cpp: its schedule may run, or stops
 extern "C" bool sheng_awdl_get_is_public(int type);      // WifiAwdl.cpp: a request on awdl0 that tells nothing about who is near
 extern "C" uint32_t wuji_wifi_board_flags(void);         // WujiWifi.c: wuji-f
 class ShengWifiUserClient;
@@ -600,13 +601,13 @@ public:
     }
     IOReturn enable(IONetworkInterface *) override {
         enabled = true;
-        if (isAwdl) sheng_wifi_awdl_interface(true);
+        if (isAwdl) { sheng_wifi_awdl_interface(true); syncAdmin(); }
         syncLink();
         return kIOReturnSuccess;
     }
     IOReturn disable(IONetworkInterface *) override {
         enabled = false;
-        if (isAwdl) sheng_wifi_awdl_interface(false);
+        if (isAwdl) { sheng_wifi_awdl_interface(false); syncAdmin(); }
         syncLink();
         return kIOReturnSuccess;
     }
@@ -638,6 +639,12 @@ public:
     void syncLink() {
         bool up;
         do { __atomic_thread_fence(__ATOMIC_SEQ_CST); up = wantLink(); link(up); __atomic_thread_fence(__ATOMIC_SEQ_CST); } while (up != wantLink());
+    }
+    // Tells awdl0's schedule whether awdl0 is up, from the attach on: down takes the radio back to en0's channel (WifiAwdl.cpp). enable(), disable() and
+    // the attach run in different threads here too.
+    void syncAdmin() {
+        bool up;
+        do { __atomic_thread_fence(__ATOMIC_SEQ_CST); if (!gAwdlOutput) return; up = enabled; sheng_wifi_awdl_admin(up); __atomic_thread_fence(__ATOMIC_SEQ_CST); } while (up != enabled);
     }
     void updateSpeed(uint64_t bps) {
         const uint64_t clamped = bps > 1000ULL * 1000 * 1000 ? bps : 1000ULL * 1000 * 1000;
@@ -784,6 +791,7 @@ extern "C" bool sheng_ethernet_awdl_attach(int (*output)(mbuf_t), int (*request)
     gAwdlLink = false;
     // The output function first: the link counts only with it. From the first request on, awdl0 is in use.
     __atomic_store_n(&gAwdlOutput, output, __ATOMIC_RELEASE);
+    controller->syncAdmin();
     __atomic_store_n(&gAwdlRequest, request, __ATOMIC_RELEASE);
     __atomic_store_n(&gAwdlKernelRequest, kernelRequest, __ATOMIC_RELEASE);
     if (controller->enabled) controller->syncLink();

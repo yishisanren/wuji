@@ -46,6 +46,7 @@ extern "C" void sheng_wifi_wake(void);
 extern "C" int sheng_awdl_kev_post(struct kev_msg *) __asm__("_kev_post_msg");
 extern "C" void sheng_bt_set_awdl_coex(int active) __attribute__((weak_import));
 extern "C" size_t nw_wifi_awdl_diag_text(char *out, size_t cap);   // patches/Ath12kWifi/src-0001
+extern "C" void nw_wifi_awdl_admin(int up);                         // patches/Ath12kWifi/src-0002
 extern "C" void proc_selfname(char *buf, int size);
 // KERNEL_PRIVATE in <net/kpi_interface.h>; signatures as in bsd/net/kpi_interface.c.
 extern "C" errno_t ifnet_notice_node_presence(ifnet_t ifp, struct sockaddr *sa, int32_t rssi, int lqm, int npm,
@@ -76,7 +77,7 @@ sheng_awdl_nodes *gAwdlNodes;
 uint32_t gAwdlNodeLogCount;
 constexpr uint32_t kAwdlDiagLogLimit = 64u;
 uint32_t gAwdlLogged[1024 / 32];
-uint32_t gAwdlCtrlLogCount;
+uint32_t gAwdlCtrlLogCount, gAwdlErrLogCount;
 uint32_t gAwdlStateLogCount;
 uint32_t gAwdlTxCount, gAwdlTxDrop, gAwdlRxCount, gAwdlRxDrop;
 uint32_t gAwdlAfRxCount, gAwdlAfRxDrop;
@@ -187,7 +188,15 @@ void opsWakeWorker(void *) {
   sheng_wifi_wake();
 }
 int opsTxAction(void *, const uint8_t *dst_mac, uint32_t freq_mhz, const uint8_t *action_body, size_t len) {
-  return nw_wifi_awdl_tx_action(dst_mac, freq_mhz, action_body, len);
+  // Linux's numbers in, Darwin's out. 0 only if the frame was taken: whoever asked hears of anything else.
+  switch (nw_wifi_awdl_tx_action(dst_mac, freq_mhz, action_body, len)) {
+    case 0: return 0;
+    case -11: return EAGAIN;     // no stay goes out just now, for en0's sake
+    case -22: return EINVAL;
+    case -90: return EMSGSIZE;
+    case -100: return ENETDOWN;  // there is no runtime, or it is on its way out
+    default: return ENOBUFS;
+  }
 }
 int opsSetServiceTlvs(void *, const uint8_t *tlvs, size_t len) {
   return nw_wifi_awdl_set_service_tlvs(tlvs, len);
@@ -495,7 +504,9 @@ int dispatchAwdlRequest(unsigned long cmd, apple80211req_awdl *rq, void *kernelB
               kernelBuf ? "uc" : "ioctl", type, static_cast<unsigned>(reqLen), rc,
               static_cast<int>(rq->req_val));
     }
-  } else if (first || (rc != 0 && rc != EOPNOTSUPP)) {
+  } else if (first || (rc != 0 && rc != EOPNOTSUPP && __atomic_load_n(&gAwdlErrLogCount, __ATOMIC_RELAXED) < kAwdlDiagLogLimit &&
+                       __atomic_fetch_add(&gAwdlErrLogCount, 1u, __ATOMIC_RELAXED) < kAwdlDiagLogLimit)) {
+    // shortcut: 64 failures in a start, tried again and again as they are; a budget that fills up again if a later one is ever missed
     awdlLog(6, "wifi-awdl: %s type %d %s len %u -> %d (out %u val %d)",
             kernelBuf ? "uc" : "ioctl", type, isSet ? "set" : "get", reqLen, rc, rq->req_len, rq->req_val);
   }
@@ -528,6 +539,12 @@ IOReturn awdlSleepInterest(void *, void *, natural_t message, IOService *, void 
 extern "C" void sheng_wifi_awdl_interface(bool up) {
   char line[96];
   if (sheng_awdl_note_interface(&gAwdlNotes, up, awdlCaller(), awdlNowMs(), line, sizeof line)) awdlLog(6, "%s", line);
+}
+
+// While awdl0 is down its schedule does not run, whatever is asked for. No lock here either.
+extern "C" void sheng_wifi_awdl_admin(bool up) {
+  nw_wifi_awdl_admin(up);
+  sheng_wifi_wake();
 }
 
 // kern.unixnu_awdl_diag (BootDiagExport.c): the requests here, then what the module did with the radio.

@@ -42,7 +42,7 @@ struct MockDriver {
   int sleep_quiesce_calls = 0;
   int wake_calls = 0;
   int link_up = 0;
-  int tx_action_calls = 0;
+  int tx_action_calls = 0, tx_action_rc = 0;
   uint8_t last_tx_dst[6] = {};
   uint32_t last_tx_freq = 0;
   std::vector<uint8_t> last_tx_body;
@@ -126,7 +126,7 @@ static int m_tx_action(void *ctx, const uint8_t *dst_mac, uint32_t freq_mhz,
   else memset(d->last_tx_dst, 0, 6);
   d->last_tx_freq = freq_mhz;
   d->last_tx_body.assign(action_body, action_body + len);
-  return 0;
+  return d->tx_action_rc;
 }
 
 static int m_set_service_tlvs(void *ctx, const uint8_t *tlvs, size_t len) {
@@ -573,6 +573,9 @@ int main() {
     CHECK(drv.last_tx_body[0] == 0x7fu && drv.last_tx_body[1] == 0x00u && drv.last_tx_body[2] == 0x17u &&
           drv.last_tx_body[3] == 0xf2u && drv.last_tx_body[4] == 0x08u && drv.last_tx_body[5] == 0x10u);
     CHECK(memcmp(drv.last_tx_dst, unicast_peer, 6) == 0 && drv.last_tx_freq == 0u && st.active_service_count == 2u);
+    drv.tx_action_rc = EAGAIN;      /* not taken: the caller hears of it */
+    CHECK(sheng_awdl_handle_ioctl(&st, &ops, &err, 1, SHENG_A80211_AWDL_PEER_SVC_REQ, &val, &len, buf, sizeof(buf)) == EAGAIN && st.active_service_count == 2u);
+    drv.tx_action_rc = 0;
 
     // cd88n regression: push 478 B of rapportd/mDNS TLVs followed by 293 B of _airdrop._tcp TLVs -> ZERO truncation!
     const uint16_t rec_lens[] = { 38u, 37u, 81u, 49u, 43u, 144u, 86u, 55u, 140u, 98u };
@@ -633,6 +636,12 @@ int main() {
     CHECK(drv.tx_action_calls == tx0 + 2);
     CHECK(sheng_awdl_handle_ioctl(&st, &ops, &err, 1, SHENG_A80211_AWDL_OOB_SEC_PAYLOAD, &val, &len, buf, sizeof(buf)) == 0);
     CHECK(drv.tx_action_calls == tx0 + 3);
+    drv.tx_action_rc = EAGAIN;
+    for (uint32_t type : { SHENG_A80211_AWDL_OOB_REQ, SHENG_A80211_AWDL_OOB_AUTO_REQ, SHENG_A80211_AWDL_OOB_SEC_PAYLOAD, SHENG_A80211_AWDL_SERVICES }) {
+      const int wakes = drv.wake_calls;
+      CHECK(sheng_awdl_handle_ioctl(&st, &ops, &err, 1, type, &val, &len, buf, sizeof(buf)) == EAGAIN && drv.wake_calls == wakes);
+    }
+    drv.tx_action_rc = 0;
   }
 
   // SYNC_FRAME_TEMPLATE (151): stores template & extracts embedded service TLVs after 16-byte AF header.
@@ -1332,6 +1341,8 @@ static int (*volatile gAwdlKernelRequest)(unsigned long, void *, void *, uint32_
 static volatile bool gWifiLink, gAwdlLink;
 static void pause(unsigned &seed) { seed = seed * 1103515245u + 12345u; if (seed >> 28 < 4) sched_yield(); else for (volatile unsigned i = 0; i < (seed >> 20 & 255); ++i) {} }
 static std::atomic<int> gUps, gDowns; static void sheng_wifi_awdl_interface(bool up) { (up ? gUps : gDowns)++; }
+static void (*gMeanwhile)();
+static std::atomic<int> gAdmin, gAsked; static void sheng_wifi_awdl_admin(bool up) { if (gMeanwhile) { auto now = gMeanwhile; gMeanwhile = nullptr; now(); } static std::atomic<unsigned> next{7}; static thread_local unsigned seed = next.fetch_add(2654435761u); pause(seed); gAdmin = up; pause(seed); }
 #define override
 struct ShengEthernet {
     bool isAwdl = false; volatile bool enabled = false; std::atomic<int> told{-1};
@@ -1344,20 +1355,27 @@ static int out(mbuf_t) { return 0; }
 static int req(unsigned long, void *) { return 0; }
 static int kreq(unsigned long, void *, void *, uint32_t) { return 0; }
 int main() {
+    { // awdl0 goes down while the attach tells the schedule that it is up
+        static ShengEthernet c; c.isAwdl = c.enabled = true; gAwdlController = &c; gMeanwhile = [] { c.enabled = false; };
+        sheng_ethernet_awdl_attach(out, req, kreq);
+        if (gAdmin != 0) { fprintf(stderr, "FAIL link order: awdl0 went down meanwhile: the schedule was told %d\n", gAdmin.load()); return 1; }
+    }
     for (unsigned round = 0; round < 6000; ++round) {
         const bool awdl = round & 1;
         ShengEthernet c; c.isAwdl = awdl;
         gWifiOutput = gAwdlOutput = nullptr; gWifiRequest = gAwdlRequest = nullptr; gWifiKernelRequest = gAwdlKernelRequest = nullptr;
-        gWifiLink = gAwdlLink = false; gController = gAwdlController = &c;
+        gWifiLink = gAwdlLink = false; gController = gAwdlController = &c; gAdmin = gAsked = -1;
         if (round & 2) c.enable(nullptr);
         std::thread a([&] { awdl ? sheng_ethernet_awdl_attach(out, req, kreq) : sheng_ethernet_wifi_attach(out, req, kreq); });
-        std::thread b([&] { while (!(awdl ? gAwdlKernelRequest : gWifiKernelRequest)) {} awdl ? sheng_ethernet_awdl_link(true) : sheng_ethernet_wifi_link(true); });
+        std::thread b([&] { while (!(awdl ? gAwdlKernelRequest : gWifiKernelRequest)) {} gAsked = gAdmin.load(); awdl ? sheng_ethernet_awdl_link(true) : sheng_ethernet_wifi_link(true); });
         std::thread d([&] { if (!(round & 2)) c.enable(nullptr); });
         a.join(); b.join(); d.join();
+        if (gAdmin != (awdl ? 1 : -1) || (awdl && gAsked == -1)) { fprintf(stderr, "FAIL link order: round %u, awdl0 up: the schedule was told %d, and %d by the first request\n", round, gAdmin.load(), gAsked.load()); return 1; }
         if (c.told != 1) { fprintf(stderr, "FAIL link order: round %u, %s ends down\n", round, awdl ? "awdl0" : "en0"); return 1; }
         // disabled while the module reports the link up once more
         std::thread e([&] { awdl ? sheng_ethernet_awdl_link(true) : sheng_ethernet_wifi_link(true); });
         c.disable(nullptr); e.join();
+        if (gAdmin != (awdl ? 0 : -1)) { fprintf(stderr, "FAIL link order: round %u, awdl0 down: the schedule was told %d\n", round, gAdmin.load()); return 1; }
         if (c.told != 0) { fprintf(stderr, "FAIL link order: round %u, %s disabled and up\n", round, awdl ? "awdl0" : "en0"); return 1; }
     }
     if (gUps != 3000 || gDowns != 3000) { fprintf(stderr, "FAIL link order: awdl0 noted up %d and down %d times in 3000 rounds\n", gUps.load(), gDowns.load()); return 1; }
@@ -1409,7 +1427,7 @@ def body_of(text, start):   # from the line that has start to the closing brace 
 def link_source(text, change=lambda part: part):
     def body(start):
         return body_of(text, start)
-    inside = "".join(body(s) for s in ("IOReturn enable(IONetworkInterface *)", "IOReturn disable(IONetworkInterface *)", "void syncLink()"))
+    inside = "".join(body(s) for s in ("IOReturn enable(IONetworkInterface *)", "IOReturn disable(IONetworkInterface *)", "void syncLink()", "void syncAdmin()"))
     want = re.search(r"^ *bool wantLink\(\) const .*\n", text, re.M).group(0)
     free = "".join(body(s) for s in ('bool sheng_ethernet_wifi_attach(int (*output)', "void sheng_ethernet_wifi_link(bool up)",
                                      'bool sheng_ethernet_awdl_attach(int (*output)', "void sheng_ethernet_awdl_link(bool up)"))
@@ -1456,7 +1474,10 @@ def main():
     with tempfile.TemporaryDirectory(prefix="wuji-link-test-") as td:
         text = (ROOT / "package/ShengEthernet.cpp").read_text()
         for name, change, good in (("link", lambda part: part, True),
-                                   ("old", lambda part: part.replace("if (controller->enabled) controller->syncLink();", "if (controller->enabled) controller->link(false);"), False)):
+                                   ("old", lambda part: part.replace("if (controller->enabled) controller->syncLink();", "if (controller->enabled) controller->link(false);"), False),
+                                   ("no-attach", lambda part: part.replace("    controller->syncAdmin();\n", ""), False),
+                                   ("stale-admin", lambda part: part.replace("while (up != enabled);", "while (0);"), False),
+                                   ("no-disable", lambda part: part.replace("sheng_wifi_awdl_interface(false); syncAdmin();", "sheng_wifi_awdl_interface(false);"), False)):
             src, exe = Path(td) / f"{name}.cpp", Path(td) / name
             src.write_text(link_source(text, change))
             subprocess.run([compiler, "-std=c++17", "-O1", "-pthread", "-Wall", "-Wno-unused-variable", str(src), "-o", str(exe)], check=True)
@@ -1516,6 +1537,9 @@ def main():
         raise SystemExit("FAIL: WifiAwdl.cpp opsCountryGet must inspect 802.11d Country IEs from cached BSSes")
     if "sheng_ethernet_awdl_post_event(code, payload, length);" not in awdl_src:
         raise SystemExit("FAIL: WifiAwdl.cpp postAwdlEvent must push events to the awdl0 IOUC event pipe")
+    # what opsTxAction() answers for each refusal is run in scripts/check-awdl-bridge-host.py, case "asked"
+    if "__atomic_fetch_add(&gAwdlErrLogCount, 1u, __ATOMIC_RELAXED) < kAwdlDiagLogLimit" not in awdl_src:
+        raise SystemExit("FAIL: WifiAwdl.cpp must bound the lines about requests that fail: they are tried again and again")
     for bridge_sym in ("onAwdlActionRx", "nw_wifi_awdl_tx_action", "nw_wifi_awdl_set_service_tlvs", "SHENG_A80211_EV_AWDL_AF_RX"):
         if bridge_sym not in awdl_src:
             raise SystemExit(f"FAIL: WifiAwdl.cpp must wire {bridge_sym}")

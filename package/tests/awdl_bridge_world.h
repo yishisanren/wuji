@@ -1,7 +1,8 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 /* As much of the kernel, cfg80211 and the ath12k firmware as Ath12kWifi's src/nw_awdl_bridge.c uses, for awdl_bridge_host.c.
  * The driver part keeps ath12k's own rules for a remain-on-channel scan (wmi.c ath12k_wmi_event_scan_*, mac.c ath12k_scan_stop): a
- * stop waits 150 ms at most for the firmware's word, then the driver goes on without it, and a word that comes later finds it idle. */
+ * stop waits 150 ms at most for the firmware's word, then the driver goes on without it, and a word that comes later finds it idle, or,
+ * with patches/Ath12kWifi/0011, is known by its scan id. */
 #ifndef AWDL_BRIDGE_WORLD_H
 #define AWDL_BRIDGE_WORLD_H
 #include <errno.h>
@@ -32,7 +33,9 @@ int g_line;                              /* the test's line, for a failure in he
 
 /* ---- memory, lock, clock, log ---- */
 unsigned g_allocs; int g_live;
-static inline void *kzalloc(size_t n, int f) { (void)f; g_allocs++; g_live++; return calloc(1, n); }
+static inline void turn(void (**who)(void)) { void (*f)(void) = *who; *who = NULL; if (f) f(); }     /* another thread's, once */
+void (*g_allocating)(void);
+static inline void *kzalloc(size_t n, int f) { (void)f; turn(&g_allocating); g_allocs++; g_live++; return calloc(1, n); }
 static inline void *kmalloc(size_t n, int f) { (void)f; g_allocs++; g_live++; return malloc(n); }
 static inline void kfree(const void *p) { if (p) { g_live--; free((void *)p); } }
 typedef struct { int held; } spinlock_t;
@@ -71,20 +74,32 @@ struct {
   /* how it answers */
   unsigned ready_ms, stop_ms;            /* request to foreign channel; stop to completed */
   bool mute_stop, no_ready, dequeues;    /* never says the end of a stopped scan; never gets there; ends one with DEQUEUED */
+  bool no_id;                            /* does not return the id of a scan */
+  uint32_t on_vdev;                      /* the interface its events name */
+  bool no_start;                         /* the next request gets no answer in ath12k's 150 ms, nor does stopping it */
   int refuse, filter_rc;                 /* error of the next request / of filter changes, 0 = fine */
   /* ath12k */
-  int state; uint32_t freq; uint64_t cookie; bool is_roc;
+  int state; uint32_t freq, id; uint64_t cookie; bool is_roc;
   /* the firmware: up to 8 scans in its hands, the oldest first */
-  struct scan { uint32_t freq; uint64_t ready_at, end_at; unsigned reason; bool away; } scan[8]; unsigned scans;
-  int filter;
+  struct scan { uint32_t freq, id; uint64_t ready_at, end_at; unsigned reason; bool away; } scan[8]; unsigned scans;
+  int filter, asked_filter;              /* as set now / as it was when the last request came */
   unsigned requests, cancels, filters, tx, late;
   uint64_t last_request, last_ready, last_back;
-} hw = { .ready_ms = 5, .stop_ms = 3 };
+  /* another thread's turn on the way to a request: when the bridge picks the channel; when it has the locks and the wiphy's works run;
+   * when ath12k makes its vdev; when it has its scan id but is not sent yet; and when it has just gone out */
+  void (*preparing)(void), (*flushing)(void), (*vdev)(void), (*submitted)(void), (*sent)(void);
+} hw = { .ready_ms = 5, .stop_ms = 3, .on_vdev = 1 };
 static inline bool radio_away(void) { for (unsigned i = 0; i < hw.scans; i++) if (hw.scan[i].away) return true; return false; }
 
-static inline void drv_event(unsigned type, unsigned reason, uint32_t freq) {   /* wmi.c ath12k_scan_event() */
+static inline void drv_event(unsigned type, unsigned reason, uint32_t freq, uint32_t id) {   /* wmi.c ath12k_scan_event() */
 #ifdef WUJI_DIAG
   if (hw.is_roc) nw_awdl_scan_fw_event(type, reason, freq);
+#endif
+#ifdef WUJI_STOP
+  const bool numbered = id > 0xa000u && id <= 0xafffu;          /* without a number: another interface's, unless the firmware returns none */
+  if (hw.no_id) id = 0u;
+  if (numbered || hw.no_id) nw_awdl_roc_event(type, id, hw.on_vdev);
+  if (hw.on_vdev != 1u || (!hw.no_id && id != hw.id)) { hw.late++; return; }
 #endif
   if (type == EV_COMPLETED) {
     if (hw.state == DRV_RUNNING || hw.state == DRV_ABORTING) { hw.state = DRV_IDLE; nw_awdl_scan_event_hook(hw.freq, 0, 1, 0); }
@@ -98,12 +113,12 @@ static inline void drv_event(unsigned type, unsigned reason, uint32_t freq) {   
 static inline void fw_tick(void) {       /* what is due now */
   for (unsigned i = 0; i < hw.scans;) {
     struct scan *s = &hw.scan[i];
-    if (s->ready_at && g_now >= s->ready_at) { s->ready_at = 0; s->away = true; hw.last_ready = g_now; drv_event(EV_FOREIGN, 0, s->freq); }
+    if (s->ready_at && g_now >= s->ready_at) { s->ready_at = 0; s->away = true; hw.last_ready = g_now; drv_event(EV_FOREIGN, 0, s->freq, s->id); }
     if (s->end_at && g_now >= s->end_at) {
-      unsigned reason = s->reason; uint32_t freq = s->freq;
+      unsigned reason = s->reason; uint32_t freq = s->freq, id = s->id;
       memmove(s, s + 1, (size_t)(--hw.scans - i) * sizeof(*s));
       hw.last_back = g_now; trace("back %u", freq);
-      drv_event(hw.dequeues ? EV_DEQUEUED : EV_COMPLETED, reason, freq);
+      drv_event(hw.dequeues ? EV_DEQUEUED : EV_COMPLETED, reason, freq, id);
       continue;
     }
     i++;
@@ -118,7 +133,9 @@ static inline uint64_t fw_next(void) {   /* when it speaks next */
   return at;
 }
 
+static inline bool en0_runs(void);
 static inline int hw_filter(void *ctx, int mode) {       /* what nw_awdl_bridge_register_rx_filter() gets from the driver */
+  if (!en0_runs()) FAIL("a command to a radio that is off");
   (void)ctx; hw.filters++; trace("filter %d rc %d", mode, hw.filter_rc);
   if (!hw.filter_rc) hw.filter = mode;
   return hw.filter_rc;
@@ -130,7 +147,7 @@ static inline int hw_filter(void *ctx, int mode) {       /* what nw_awdl_bridge_
 struct mutex_like { int unused; };
 struct wiphy { u32 interface_modes; };
 struct wireless_dev { struct wiphy *wiphy; u8 address[6]; bool is_running; };
-struct net_device { struct wireless_dev *ieee80211_ptr; };
+struct net_device { struct wireless_dev *ieee80211_ptr; bool running; };
 struct ieee80211_channel { u32 center_freq, flags; };
 struct vif_params { u8 macaddr[6]; };
 struct cfg80211_mgmt_tx_params { struct ieee80211_channel *chan; bool offchan, no_cck, dont_wait_for_ack; unsigned wait; const u8 *buf; size_t len; int link_id; };
@@ -139,13 +156,15 @@ struct cfg80211_registered_device { struct wiphy wiphy; const struct cfg80211_op
 static const struct cfg80211_ops g_ops = { 1, 1, 1, 1, 1, 1 };
 struct cfg80211_registered_device g_rdev = { .wiphy = { BIT(NL80211_IFTYPE_P2P_DEVICE) }, .ops = &g_ops };
 struct wireless_dev g_sta = { .wiphy = &g_rdev.wiphy }, g_p2p;
-struct net_device g_dev = { &g_sta };
+struct net_device g_dev = { &g_sta, true };
+static inline bool netif_running(const struct net_device *d) { return d->running; }
+static inline bool en0_runs(void) { return g_dev.running; }
 bool g_no_dev;
 #define wiphy_to_rdev(w) (&g_rdev)
 struct net_device *nw_cfg80211_primary(void) { return g_no_dev ? NULL : &g_dev; }
 static inline void rtnl_lock(void) {} static inline void rtnl_unlock(void) {}
 static inline void wiphy_lock(struct wiphy *w) { (void)w; } static inline void wiphy_unlock(struct wiphy *w) { (void)w; }
-static inline void wiphy_work_flush(struct wiphy *w, void *work) { (void)w; (void)work; }
+static inline void wiphy_work_flush(struct wiphy *w, void *work) { (void)w; (void)work; turn(&hw.flushing); }
 static inline struct wireless_dev *rdev_add_virtual_intf(struct cfg80211_registered_device *r, const char *n, unsigned char t, int type, struct vif_params *p) {
   (void)n; (void)t; (void)type; memset(&g_p2p, 0, sizeof(g_p2p)); g_p2p.wiphy = &r->wiphy; memcpy(g_p2p.address, p->macaddr, 6); trace("vif add"); return &g_p2p; }
 static inline void cfg80211_init_wdev(struct wireless_dev *w) { (void)w; }
@@ -154,16 +173,30 @@ static inline int rdev_start_p2p_device(struct cfg80211_registered_device *r, st
 static inline void cfg80211_stop_p2p_device(struct cfg80211_registered_device *r, struct wireless_dev *w) { r->opencount--; w->is_running = false; }
 static inline int rdev_del_virtual_intf(struct cfg80211_registered_device *r, struct wireless_dev *w) { (void)r; (void)w; trace("vif del"); return 0; }
 static inline struct ieee80211_channel *ieee80211_get_channel(struct wiphy *w, u32 freq) {
-  static struct ieee80211_channel c; (void)w; c.center_freq = freq; return &c; }
+  static struct ieee80211_channel c; (void)w; c.center_freq = freq; turn(&hw.preparing); return &c; }
 static inline int rdev_remain_on_channel(struct cfg80211_registered_device *r, struct wireless_dev *w, struct ieee80211_channel *c, unsigned ms, u64 *cookie) {
   (void)r; (void)w;
   if (hw.refuse) { int rc = hw.refuse; hw.refuse = 0; trace("roc %u %u refused", c->center_freq, ms); return rc; }
   if (hw.state != DRV_IDLE) FAIL("a request while ath12k is busy");
   if (hw.scans == 8) FAIL("the firmware holds too many scans");
-  hw.requests++; hw.last_request = g_now;
+  turn(&hw.vdev);
+#ifdef WUJI_STOP
+  { const uint32_t id = nw_awdl_roc_submit(1u, ms); if (!id) return -ENETDOWN; hw.id = id; }
+  turn(&hw.submitted);
+#else
+  hw.id++;
+#endif
+  hw.requests++; hw.last_request = g_now; hw.asked_filter = hw.filter;
   hw.state = DRV_RUNNING; hw.is_roc = true; hw.freq = c->center_freq; *cookie = ++hw.cookie;
-  hw.scan[hw.scans++] = (struct scan){ .freq = c->center_freq, .ready_at = hw.no_ready ? 0 : g_now + hw.ready_ms, .end_at = hw.no_ready ? 0 : g_now + hw.ready_ms + ms };
+  hw.scan[hw.scans++] = (struct scan){ .freq = c->center_freq, .id = hw.id, .ready_at = hw.no_ready ? 0 : g_now + hw.ready_ms, .end_at = hw.no_ready ? 0 : g_now + hw.ready_ms + ms };
   trace("roc %u %u", c->center_freq, ms);
+  turn(&hw.sent);
+  if (hw.no_start) {                     /* ath12k_start_scan(), then ath12k_scan_stop(): 150 ms each. The firmware gets to it afterwards */
+    struct scan *s = &hw.scan[hw.scans - 1u];
+    s->ready_at = g_now + 320u; s->end_at = g_now + 500u;
+    hw.no_start = false; g_now += 300u; hw.state = DRV_IDLE;
+    return -ETIMEDOUT;
+  }
   return 0;
 }
 static inline int rdev_cancel_remain_on_channel(struct cfg80211_registered_device *r, struct wireless_dev *w, u64 cookie) {
@@ -193,7 +226,7 @@ struct nw_roc_engine *nw_mainline_p2p_roc(void) { return &g_roc; }
 /* en0, and how busy it is: the code that decides that is nw_mainline.c's own, cut out of it by scripts/check-awdl-bridge-host.py. Each
  * question moves its 250 ms window, so a question more or less can change the next answers. */
 struct nw_wifi_status status = { .state = NW_STA_UP, .freq_mhz = 5180, .mac = { 2, 0, 0, 0, 0, 1 } };
-static struct { bool pending, enabled; } radio = { .enabled = true };
+static struct { bool pending, enabled; unsigned revision; } radio = { .enabled = true };
 static struct { unsigned operation; } ui;
 static bool scan_waiting, join_waiting, teardown_active, stopping;
 static spinlock_t boundary_lock;
@@ -202,6 +235,16 @@ static struct nw_sta_coex_state p2p_coex;
 #define nw_mainline_p2p_coex_get coex_get
 #include "coex_window.inc"
 #undef nw_mainline_p2p_coex_get
+#ifdef WUJI_STOP                         /* which join en0 is on, and the end of one that hears nothing: nw_mainline.c's own as well */
+#define WLAN_REASON_DISASSOC_DUE_TO_INACTIVITY 4
+#define memzero_explicit(p, n) memset(p, 0, n)
+#define p2p_roc g_roc
+static struct { unsigned operation; } queued_scan;
+static struct { void (*link_lost)(int reason); } nw_events;
+static unsigned links, epoch; static enum nw_roc_end_reason p2p_preempt_reason;
+#include "link.inc"
+#undef p2p_roc
+#endif
 unsigned g_coex_asked; FILE *g_coex_out;
 void nw_mainline_p2p_coex_get(struct nw_sta_coex_state *out) {
   coex_get(out); g_coex_asked++;

@@ -1366,7 +1366,7 @@ static inline uint32_t sheng_awdl_default_tx_freq(const struct sheng_awdl_ioctl_
 
 /* Forward an outbound AWDL Action Frame found inside an OOB/CTL IOCTL buffer.
  * Supports raw action body starting with 0x7f 00 17 f2 08 OR prefixed with an
- * OOB request header (dst_mac at +4, channel u16 at +20). Returns 1 if sent. */
+ * OOB request header (dst_mac at +4, channel u16 at +20). Returns what tx_action says. */
 static inline SHENG_AWDL_NOINLINE int sheng_awdl_try_tx_oob_payload(const struct sheng_awdl_ioctl_state *st,
                                                 const struct sheng_awdl_ops *ops,
                                                 const uint8_t *buf, size_t len) {
@@ -1390,8 +1390,7 @@ static inline SHENG_AWDL_NOINLINE int sheng_awdl_try_tx_oob_payload(const struct
           if (f) freq = f;
         }
       }
-      (void)ops->tx_action(ops->ctx, dst, freq, buf + pos, len - pos);
-      return 1;
+      return ops->tx_action(ops->ctx, dst, freq, buf + pos, len - pos);
     }
   }
   return 0;
@@ -1441,9 +1440,9 @@ static inline SHENG_AWDL_NOINLINE int sheng_awdl_handle_ioctl(struct sheng_awdl_
         return 0;
       }
       if (req_type == SHENG_A80211_AWDL_OOB_SEC_PAYLOAD) {
-        if (buf && len > 0u) (void)sheng_awdl_try_tx_oob_payload(st, ops, buf, len);
-        if (ops->wake_worker) ops->wake_worker(ops->ctx);
-        return 0;
+        const int rc = sheng_awdl_try_tx_oob_payload(st, ops, buf, len);
+        if (rc == 0 && ops->wake_worker) ops->wake_worker(ops->ctx);
+        return rc;
       }
       if (req_type == SHENG_A80211_USERSPACE_P2P_OPTIONS) {
         if (!buf || len < 16u) return err->err_inval;
@@ -1673,8 +1672,8 @@ static inline SHENG_AWDL_NOINLINE int sheng_awdl_handle_ioctl(struct sheng_awdl_
         }
         if (has_response) st->service_sui++;
         sheng_awdl_push_service_tlvs(st, ops);
+        sheng_awdl_sync_hardware(st, ops);
       }
-      sheng_awdl_sync_hardware(st, ops);
 
       /* Forward unicast peer service requests immediately (freq=0u -> next active social ROC)
        * using st->service_tlvs_scratch (zero stack usage); local service records are broadcast
@@ -1686,8 +1685,9 @@ static inline SHENG_AWDL_NOINLINE int sheng_awdl_handle_ioctl(struct sheng_awdl_
         af[0] = 0x7fu; af[1] = 0x00u; af[2] = 0x17u; af[3] = 0xf2u;
         af[4] = 0x08u; af[5] = 0x10u; af[6] = 0x03u; af[7] = 0x00u;
         memcpy(af + 16u, tlv_data, data_len);
-        (void)ops->tx_action(ops->ctx, peer, 0u, af, 16u + (size_t)data_len);
-        if (ops->wake_worker) ops->wake_worker(ops->ctx);
+        const int rc = ops->tx_action(ops->ctx, peer, 0u, af, 16u + (size_t)data_len);
+        if (rc == 0 && ops->wake_worker) ops->wake_worker(ops->ctx);
+        return rc;
       }
       return 0;
     }
@@ -1723,11 +1723,9 @@ static inline SHENG_AWDL_NOINLINE int sheng_awdl_handle_ioctl(struct sheng_awdl_
     }
     case SHENG_A80211_AWDL_OOB_REQ:
     case SHENG_A80211_AWDL_OOB_AUTO_REQ: {
-      if (buf && len > 0u) {
-        (void)sheng_awdl_try_tx_oob_payload(st, ops, buf, len);
-      }
-      if (ops->wake_worker) ops->wake_worker(ops->ctx);
-      return 0;
+      const int rc = sheng_awdl_try_tx_oob_payload(st, ops, buf, len);
+      if (rc == 0 && ops->wake_worker) ops->wake_worker(ops->ctx);
+      return rc;
     }
     case SHENG_A80211_AWDL_SYNC_TEMPLATE: {
       if (buf && len > 0u) {
@@ -1765,11 +1763,9 @@ static inline SHENG_AWDL_NOINLINE int sheng_awdl_handle_ioctl(struct sheng_awdl_
       return 0;
     }
     case SHENG_A80211_AWDL_SERVICES: {
-      if (buf && len >= 16u && len <= 1500u) {
-        (void)sheng_awdl_try_tx_oob_payload(st, ops, buf, len);
-      }
-      if (ops->wake_worker) ops->wake_worker(ops->ctx);
-      return 0;
+      const int rc = len <= 1500u ? sheng_awdl_try_tx_oob_payload(st, ops, buf, len) : 0;
+      if (rc == 0 && ops->wake_worker) ops->wake_worker(ops->ctx);
+      return rc;
     }
     case SHENG_A80211_AWDL_ELECTION_ID:
       st->election_id = (uint32_t)(*req_val);
