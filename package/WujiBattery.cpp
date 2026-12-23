@@ -277,11 +277,22 @@ class WujiBattery : public IOPMPowerSource {
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
     // For the machine's sleep: charge, temperature, outer power and time of one and the same cycle, or nothing. The snapshot's external_known may be
     // an earlier cycle's. After a drop nothing, as in stamp.
+    bool whole(const ShengBatterySnapshot &s) const {
+        return s.charge_known && s.temperature_valid && ((bm.valid >> BmUsbOnline) & 1) && cellSure();
+    }
     void keepCell(const ShengBatterySnapshot &s) {
-        const bool whole = s.charge_known && s.temperature_valid && ((bm.valid >> BmUsbOnline) & 1) && cellSure();
         IOSimpleLockLock(ringLock);
         cell = {s.percent, s.temperature, s.external != 0};
-        cellAt = whole && !__atomic_load_n(&channelLost, __ATOMIC_ACQUIRE) ? mach_absolute_time() : 0;
+        cellAt = whole(s) && !__atomic_load_n(&channelLost, __ATOMIC_ACQUIRE) ? mach_absolute_time() : 0;
+        IOSimpleLockUnlock(ringLock);
+    }
+    // One of them got no answer, or none that will do: the last cycle's are over at once, not only when this one ends. The sleep may stop it before.
+    void dropCell() {
+        ShengBatterySnapshot s;
+        sheng_battmgr_snapshot(&bm, &s);
+        if (whole(s)) return;
+        IOSimpleLockLock(ringLock);
+        cellAt = 0;
         IOSimpleLockUnlock(ringLock);
     }
 #endif
@@ -521,10 +532,10 @@ class WujiBattery : public IOPMPowerSource {
             valid |= (uint32_t)have << i;
             v[i] = have ? bm.value[fields[i]] : 0;
         }
-        ShengBatterySnapshot cell;
-        sheng_battmgr_snapshot(&bm, &cell);
+        ShengBatterySnapshot s;
+        sheng_battmgr_snapshot(&bm, &s);
         // The current as the snapshot has it: positive while the cell takes charge.
-        const struct wuji_power p = {gAskDone, bm.cycles_done, valid, v[0] / 1000, -v[1] / 1000, v[2], v[3], v[4], v[5] / 1000, v[6] / 1000, cell.charge_known && cell.temperature_valid && cellSure(),
+        const struct wuji_power p = {gAskDone, bm.cycles_done, valid, v[0] / 1000, -v[1] / 1000, v[2], v[3], v[4], v[5] / 1000, v[6] / 1000, s.charge_known && s.temperature_valid && cellSure(),
                                      connection};
         wuji_pmic_power(&p);
     }
@@ -538,6 +549,9 @@ class WujiBattery : public IOPMPowerSource {
     }
 #endif
     void handle(int result) {
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+        dropCell();                             // before pump, which tells the sleep that nothing is out any more
+#endif
         if (result == BmCycleDone) publish();
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
         if (result == BmCycleDone) tellPower();
