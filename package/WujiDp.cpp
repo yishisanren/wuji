@@ -379,7 +379,7 @@ int sample() {
     if (!landed()) return EIO;
     const int error = wuji_redriver_read(r);
     if (error) { WUJI_LOG("wuji dp: out: level 1: FAILED: redriver: error %d (%s)\n", error, error == EBUSY ? "bus in use" : error == ENXIO ? "lines low, no power?" :
-                          error == ENOENT ? "no answer at 0x1c" : error == EIO ? "no clock, or bus error" : "bus"); told([](Told &t) { t.passed &= ~L1; }); return error; }
+                          error == ENOENT ? "no answer at 0x1c" : error == ETIMEDOUT ? "a chip holds the clock" : "bus"); told([](Told &t) { t.passed &= ~L1; }); return error; }
     const int known = wuji_redriver_known(r, nullptr);
     WUJI_LOG("wuji dp: out: level 1: good: redriver 00: %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x 17: %02x 18: %02x %02x %02x %02x %02x %02x %02x %02x: %s\n", r[0], r[1], r[2], r[3], r[4],
              r[5], r[6], r[7], r[8], r[9], r[0x17], r[0x18], r[0x19], r[0x1a], r[0x1b], r[0x1c], r[0x1d], r[0x1e], r[0x1f], known ? "tuned as by Android" : "NOT known, kern.wuji_dpout=10 lets it be written over");
