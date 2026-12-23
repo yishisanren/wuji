@@ -1,4 +1,4 @@
-// The kernel as far as WujiAudio.cpp and WujiMic.c use it, for wuji_mic_host.cpp (C and C++). The kernel's own headers are empty files
+// The kernel as far as WujiAudio.cpp, WujiMic.c and WujiDpAudio.c use it, for wuji_mic_host.cpp and wuji_dpaudio_host.cpp (C and C++). The kernel's own headers are empty files
 // there (wuji_mic_host.sh); this one is included before everything.
 #ifndef MIC_HOST_KERNEL_H
 #define MIC_HOST_KERNEL_H
@@ -30,20 +30,29 @@ void hostLog(const char *format, ...) __attribute__((format(printf, 1, 2)));
 typedef struct {int unused;} lck_mtx_t;
 #define LCK_GRP_DECLARE(id, text) static int id
 #define LCK_MTX_DECLARE(id, group) static struct {int held, *of;} id = {0, group}
-#define lck_mtx_lock(m) ((void)++(m)->held)
+#define lck_mtx_lock(m) ((m)->held++ ? __builtin_trap() : (void)0)     // there is one thread here: it would wait for ever
 #define lck_mtx_unlock(m) ((void)--(m)->held)
 #define lck_mtx_try_lock(m) (!(m)->held && ++(m)->held)
 
 struct sysctl_oid;
 struct sysctl_oid_list {int unused;};
-struct sysctl_req {const void *newptr; bool root;};
+struct sysctl_req {const void *newptr; bool root; size_t newlen; char *out;};
+#define SYSCTL_OUT(r, from, n) (memcpy((r)->out, (from), (n)), 0)
+#define bzero(p, n) memset((p), 0, (n))
+extern bool hostRoot;
+#define kauth_cred_get() 0
+#define kauth_cred_issuser(c) (hostRoot)
+int scnprintf(char *to, size_t room, const char *format, ...) __attribute__((format(printf, 3, 4)));
+void nanoseconds_to_absolutetime(uint64_t ns, uint64_t *t);
 #define SYSCTL_IN(r, to, n) (memcpy((to), (r)->newptr, (n)), 0)
 #define SYSCTL_DECL(x) static struct sysctl_oid_list sysctl_##x##_children
 #define sysctl__kern_children sysctl__kern_children
 #define OID_AUTO (-1)
 #define CTLTYPE_INT 2
+#define CTLTYPE_STRING 3
 #define CTLFLAG_RD 0x80000000u
 #define CTLFLAG_WR 0x40000000u
+#define CTLFLAG_RW (CTLFLAG_RD | CTLFLAG_WR)
 #define CTLFLAG_ANYBODY 0x10000000u
 #define CTLFLAG_LOCKED 0x00800000u
 #define CTLFLAG_OID2 0x00400000u
@@ -72,7 +81,6 @@ typedef kmod_info kmod_info_t;
 #define THREAD_CONTINUE_NULL nullptr
 #define KERN_SUCCESS 0
 #define kMillisecondScale 1000000
-void nanoseconds_to_absolutetime(uint64_t ns, uint64_t *t);
 void clock_timebase_info(mach_timebase_info_data_t *t);
 void IODelay(unsigned us);
 void assert_wait_timeout(event_t e, int interruptible, uint32_t ms, uint32_t scale);
@@ -101,6 +109,7 @@ struct IOBufferMemoryDescriptor {
     static IOBufferMemoryDescriptor *inTaskWithOptions(task_t, IOOptionBits, size_t n, size_t);
     void *getBytesNoCopy() {return bytes;}
     void retain() {}
+    void release() {}
 };
 struct OSMetaClass {static void *preModLoad(const char *) {return &kernel_task;} static int postModLoad(void *) {return 0;}};
 #endif

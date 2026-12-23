@@ -10,6 +10,7 @@
 extern "C" {
 #endif
 
+#define WUJI_MIC_END 0xbc00u         /* of the DSP's buffer: behind it is WujiDpAudio.c's part */
 typedef struct {
 	const volatile uint8_t *buffer;  /* the DSP's 64 KB buffer as mapped here; playback uses its first 15360 bytes */
 	uint64_t dsp;                    /* its address at the DSP, and the DSP's map handle */

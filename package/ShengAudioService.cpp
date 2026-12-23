@@ -69,6 +69,13 @@ static IOReturn setHostClock(task_t task, uint64_t address) {
     return r;
 }
 
+// The external display's requests, macOS only.
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+static bool forDisplay(uint32_t selector) {return selector == ShengAudioStartDisplay || selector == ShengAudioStopDisplay;}
+#else
+static bool forDisplay(uint32_t) {return false;}
+#endif
+
 class ShengAudio : public IOService {
     OSDeclareDefaultStructors(ShengAudio)
 public:
@@ -106,6 +113,7 @@ public:
         // The plug-in's process went away or closed: nothing plays from its rings any more.
         sheng_audio_request(ShengAudioStopOutput);
         sheng_audio_request(ShengAudioStopInput);
+        if (forDisplay(ShengAudioStopDisplay)) sheng_audio_request(ShengAudioStopDisplay);
         native_audio_service[2] = native_audio_service[2] + 1;
         terminate();
         return kIOReturnSuccess;
@@ -122,7 +130,7 @@ public:
                             void *reference) override {
         if (selector == ShengAudioSetHostClock && args->scalarInputCount == 1 && !args->structureInputSize)
             return setHostClock(owner, args->scalarInput[0]);
-        if (selector > ShengAudioStopInput || args->scalarInputCount || args->structureInputSize) return kIOReturnBadArgument;
+        if ((selector > ShengAudioStopInput && !forDisplay(selector)) || args->scalarInputCount || args->structureInputSize) return kIOReturnBadArgument;
         native_audio_service[3] = native_audio_service[3] + 1;
         if (sheng_audio_request(selector)) {native_audio_service[4] = native_audio_service[4] + 1; return kIOReturnNotReady;}
         return kIOReturnSuccess;
