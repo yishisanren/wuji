@@ -1,0 +1,48 @@
+wuji: a guess at a workloop's owner is not a wake-up (EVFILT_WORKLOOP fflag 0x200 of macOS 27)
+
+27.3's libdispatch (1605.60.4, _dispatch_lane_push_waiter and _dispatch_event_loop_wait_for_ownership) tells the kernel who holds a queue above
+the one a dispatch_sync waits for: SYNC_WAKE | DISCOVER_OWNER | IGNORE_ESTALE | 0x200, ident the holder. 27.3's own kernel (xnu-13432.60.57) uses
+it to push that thread's priority, only while the workloop has neither owner nor servicer, and keeps no knote. This kernel (xnu-12377) does not
+know 0x200 and does not refuse it: a SYNC_WAKE knote stayed for that thread, its next SYNC_WAIT there came back at once, and two threads were
+inside one serial queue, the second one's stack frame still in the queue's list. locationd died of it at almost every boot, mds_stores and others
+now and then. The hint is dropped here. What goes missing is the push, which macOS 26 does not have either.
+
+diff --git a/bsd/kern/kern_event.c b/bsd/kern/kern_event.c
+--- a/bsd/kern/kern_event.c
++++ b/bsd/kern/kern_event.c
+@@ -2413,6 +2413,13 @@
+ 	return error;
+ }
+ 
++/*
++ * 0109: macOS 27's libdispatch sends one more SYNC_WAKE, about a thread that holds a queue above this workloop and has not come to the workloop
++ * itself. It is a guess at the owner, for priority alone: 27's kernel never wakes anybody for it and never keeps a knote. Taken for a wake-up,
++ * the knote stays, and that thread's own SYNC_WAIT later returns at once, before its turn.
++ */
++#define NOTE_WL_OWNER_HINT      0x00000200
++
+ static int
+ filt_wlattach(struct knote *kn, struct kevent_qos_s *kev)
+ {
+@@ -2426,6 +2433,11 @@
+ 		goto out;
+ 	}
+ 
++	if (kn->kn_sfflags & NOTE_WL_OWNER_HINT) {
++		knote_set_error(kn, 0);         /* nothing attached, no error: like an ESTALE that is ignored */
++		return 0;
++	}
++
+ 	uint32_t command = (kn->kn_sfflags & NOTE_WL_COMMANDS_MASK);
+ 	switch (command) {
+ 	case NOTE_WL_THREAD_REQUEST:
+@@ -2718,6 +2730,9 @@
+ 	if (error) {
+ 		goto out;
+ 	}
++	if (kev->fflags & NOTE_WL_OWNER_HINT) {
++		return result;
++	}
+ 
+ 	uint32_t command = kev->fflags & NOTE_WL_COMMANDS_MASK;
+ 	if (command == NOTE_WL_SYNC_IPC) {
