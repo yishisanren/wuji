@@ -32,6 +32,7 @@
 #include "WujiLog.h"
 #endif
 #include "BootResetCore.h"
+#include "WujiDp.h"
 #include "WujiPmicGlink.h"
 #include "WujiSleep.h"
 #include "WujiSleepCore.h"
@@ -513,8 +514,8 @@ bool needWifi() {return !wuji_wifi_idle();}
 bool needTypec() {return !wuji_pmic_idle();}
 struct Need {char name[8]; bool (*on)();};
 constexpr Need kNeeds[] SL_CONST = {{"modem", wuji_mpss_busy}, {"camera", wuji_cam_busy}, {"video", wuji_video_busy}, {"audio", needAudio},
-                                    {"usbhost", needUsbHost}, {"screen2", wuji_ext_busy}, {"wifi", needWifi}, {"awdl", wuji_awdl_there},
-                                    {"typec", needTypec}, {"sensors", needSensors}, {"scanout", wuji_dpu_scanout_on}};
+                                    {"usbhost", needUsbHost}, {"screen2", wuji_ext_busy}, {"dpout", wuji_dpout_busy}, {"wifi", needWifi},
+                                    {"awdl", wuji_awdl_there}, {"typec", needTypec}, {"sensors", needSensors}, {"scanout", wuji_dpu_scanout_on}};
 const char *needed() {
     for (const Need &n : kNeeds) if (n.on()) return n.name;
     return nullptr;

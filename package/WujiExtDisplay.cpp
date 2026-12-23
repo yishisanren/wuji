@@ -1,16 +1,18 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// macOS: the second display, before there is hardware for it. A second subclass of the original IOMobileFramebufferLegacy beside
+// macOS: the second display, a monitor (WujiDp.cpp) or none but in memory. A second subclass of the original IOMobileFramebufferLegacy beside
 // NativeLegacyDisplay (GopFramebuffer), which stays as it is: the two share the original family and no line of code or state of ours. This one's
-// frames go into ordinary memory (compose()), which is the part a real output replaces, and are reported done at 60 Hz.
+// frames go into ordinary memory (compose()). Without a monitor that is all, and they are reported done at 60 Hz; with one the picture then goes
+// to its scanout, and is reported done once that has taken it, by its own frames.
 //
 // Boot-arg wuji-dp=2 makes it, unplugged; without it nothing here runs, not even the class's registration.
 // kern.wuji_extdisp (root): 1 plugs a 1920 x 1080 display in, 2 a 2560 x 1440 one, 0 takes it out; read: state and counters. A change is made
 // on the display's own workloop; the writer waits for it, 2 s at most, and what it asked for goes on without it. 1 and 2 are EAGAIN until
 // makeMonitor's thread is through, so that nothing slow is left for a write. When WindowServer exits with the display plugged in or on its
 // way in (wuji_extdisp_windowserver_exit, patches/xnu-12377/macos-0092) it is taken out and stays out for the rest of the boot, so that a
-// display WindowServer cannot take does not send it into a loop.
+// display WindowServer cannot take does not send it into a loop. A monitor is plugged in and out the same way, by WujiDp.cpp's thread
+// (wuji_extdisp_plug, wuji_extdisp_unplug), one display at a time.
 //
-// gLock: gExt, gCtl and gStat. Taken inside the workloop's gate, so nobody waits for the gate with it held.
+// gLock: gExt, gCtl, gStat, gMonitor and gRepaint. Taken inside the workloop's gate, so nobody waits for the gate with it held.
 //
 // How a frame gets here (26C5035r, work/t114d/host/family-order.py): swap_begin gives a request its ID in the gate; swap_submit then asks
 // validateSwap() on the submitter's thread, outside the gate, and in a gated action of its own, which can fail for reasons of the family's,
@@ -47,6 +49,7 @@
 #include "WujiLog.h"
 #include "WujiSleep.h"
 #include "WujiExtDisplayCore.h"
+#include "WujiDp.h"
 
 static_assert(kRequestSwapID != 0 && kLegacyLastSwapID != 0, "not in legacy-display-26C5035r.json");
 SYSCTL_DECL(_kern);
@@ -91,15 +94,22 @@ enum : uint32_t {
     kLogged = 4,                // of each kind of bad frame, a plug
     kRetireTries = 60,          // refreshes; then only a new frame tries again, or the family's 5 s limit clears its queue. After an unplug: the next write
 };
-const char kUuid[] = "57554A49-4558-5444-8053-500000000001";   // IOMFBUUID; without one QuartzCore makes one up at every plug
+const char kUuid[] = "57554A49-4558-5444-8053-500000000001";   // IOMFBUUID; without one QuartzCore makes one up at every plug. A monitor: its own
+struct Monitor {                                 // EXT_REAL: what is known of it
+    struct ext_mode mode[2];
+    uint32_t modes, now, edidBytes;
+    uint8_t edid[256];
+};
 
 IOLock *gLock;
 WujiExtDisplay *gExt;
 ext_ctl gCtl;
+Monitor gMonitor;                                // of the EXT_REAL asked for last; plug() takes it over
+bool gRepaint;                                   // the monitor's scanout is a new one
 // Of one connection, the one that is or the last one. A frame received ends as one of copied, same, dropped and cut (it still waited at the
 // unplug); lost: those that did not, known once the queue is empty. missed: never received, begun before the plug or sent after the unplug.
 // overrun: how often there were more frames in the queue than are kept track of. Only cut and missed may be other than 0 when all is well.
-struct Stat { uint32_t mode, connection, received, copied, same, dropped, cut, missed, refused, overrun, lost, buffers, gateUs, gateOver; uint64_t digest; } gStat;
+struct Stat { uint32_t mode, width, height, connection, received, copied, same, dropped, cut, missed, refused, overrun, lost, buffers, gateUs, gateOver; uint64_t digest; } gStat;
 template <typename F> void stat(F change) { IOLockLock(gLock); change(gStat); IOLockUnlock(gLock); }
 Stat statNow() { Stat now; stat([&now](Stat &s) { now = s; }); return now; }
 void count(uint32_t Stat::*field) { stat([field](Stat &s) { ++(s.*field); }); }
@@ -141,6 +151,10 @@ class WujiExtDisplay : public IOMobileFramebufferLegacy {
     uint32_t mode;                               // EXT_*; 0: unplugged, no memory is held, and the timer runs only for what is left (drain). gStat has it for validateSwap()
     uint32_t connection, before;                 // counts the plugs; the last swap ID given out before this one, or when frames went out of sight
     uint64_t period, next;                       // of the refresh; next: the coming one, while the timer is set
+    Monitor real;                                // EXT_REAL's
+    uint32_t frame;                              // of the monitor's scanout, the last one seen
+    bool owed;                                   // that frame has begun, but what was shown last was not on it yet
+    bool repaint;                                // the picture on show is not the monitor's yet
     bool armed;
     bool crowded;                                // more frames in the queue than there are records
     vm_offset_t buffers[2];                      // the picture on show, and the one being made
@@ -157,12 +171,13 @@ class WujiExtDisplay : public IOMobileFramebufferLegacy {
     } accepted[8];                               // the first eight, in the queue's order
     bool waiting;                                // the next frame, for the GPU
     bool ticking;                                // the frame on show is being finished; the next one is looked at after that
-    uint32_t published;                          // the mode the properties describe, plugged in or not
+    uint32_t published;                          // the EXT_* the properties describe, plugged in or not
     uint32_t late, failures, drains, colorRemap; // failures: of retire(), in a row; drains: tries since the unplug
     uint64_t retiredAt, retiredAtContinuous;
     struct SwapInfo { uint32_t swapID, pad; uint64_t words[5]; } swapInfo[6];
     unsigned swapInfoRead, swapInfoWrite;
 
+    const struct ext_mode *shape(uint32_t state) const { return state == EXT_REAL ? &real.mode[real.now] : ext_mode(state); }
     static uint32_t swapID(Request r) { uint32_t id; memcpy(&id, reinterpret_cast<const uint8_t *>(r) + kRequestSwapID, sizeof id); return id; }
     Taken *taken(Request r) {
         for (Taken &a : accepted) if (r && a.r == r && a.id == swapID(r)) return &a;
@@ -201,7 +216,7 @@ class WujiExtDisplay : public IOMobileFramebufferLegacy {
     bool ours(Request r) const {
         uint32_t dims[2];
         memcpy(dims, reinterpret_cast<const uint8_t *>(r) + kRequestDims, sizeof dims);
-        return static_cast<int32_t>(swapID(r) - before) > 0 && dims[0] == ext_mode(mode)->w && dims[1] == ext_mode(mode)->h;
+        return static_cast<int32_t>(swapID(r) - before) > 0 && dims[0] == shape(mode)->w && dims[1] == shape(mode)->h;
     }
     bool showing() { const Taken *t = taken(pendingSwapRequest()); return t && t->seen && failures <= kRetireTries; }
     bool left() const {                          // of the display before: in the family's queue, or being finished by it
@@ -217,27 +232,41 @@ class WujiExtDisplay : public IOMobileFramebufferLegacy {
     }
     void arm() {
         if (!mode || !timer) return;
-        if (!showing() && !waiting && !vsyncWanted()) { armed = false; return; }
+        if (!showing() && !waiting && !repaint && !vsyncWanted()) { armed = false; return; }
         const uint64_t now = mach_absolute_time();
-        if (!armed && next <= now) next = now + period;
+        if (!armed && next <= now) {
+            struct wuji_dpout_tick t;
+            next = now + (scanout(&t) ? ticks(t.next_ns) : period);
+        }
         const uint64_t poll = now + ticks(kGpuPollUs * 1000ull);
         armed = true;
-        timer->wakeAtTime(waiting && poll < next ? poll : next);
+        timer->wakeAtTime((waiting || owed) && poll < next ? poll : next);
     }
+    bool scanout(struct wuji_dpout_tick *t) const { return mode == EXT_REAL && wuji_dpout_tick(t); }
     void refresh() {
         armed = false;
         if (!mode) { drain(); return; }
         const uint64_t now = mach_absolute_time(), continuous = mach_continuous_time();
-        if (now >= next) {
+        struct wuji_dpout_tick t;
+        const bool live = scanout(&t), begun = live ? t.frame != frame : now >= next;
+        if (live) {                              // the monitor's own frames, whenever the timer comes
+            frame = t.frame;
+            next = now + ticks(t.next_ns);
+        } else if (begun) {                      // also for a monitor whose scanout is away for a while
             next += period;
             if (next <= now) next = now + period;
-            if (showing()) {
+        }
+        if (begun || owed) {
+            owed = live && !t.free;
+            if (!owed && showing()) {
                 ticking = true;
                 retire(pendingSwapRequest());
                 ticking = false;
             }
-            if (vsyncWanted()) native_legacy_vsync_notify(this, now, continuous, period);
+            if (begun && vsyncWanted()) native_legacy_vsync_notify(this, now, continuous, period);
         }
+        if (repaint && !live) repaint = false;   // the next scanout asks again
+        if (repaint && t.free) show();
         armed = true;                            // next is good
         present();
         arm();
@@ -292,6 +321,7 @@ class WujiExtDisplay : public IOMobileFramebufferLegacy {
     void present() {
         track();
         waiting = false;
+        struct wuji_dpout_tick scan;
         if (failures > kRetireTries) return;
         Taken *t = taken(pendingSwapRequest());
         if (!t || t->seen) return;
@@ -300,6 +330,7 @@ class WujiExtDisplay : public IOMobileFramebufferLegacy {
             count(&Stat::missed);
             return;
         }
+        if (scanout(&scan) && !scan.free) { waiting = true; return; }   // both of its pages are in use
         bool good = true;
 #ifndef WUJI_NO_GPU
         if (const int error = t->drawn ? pandora_gpu_wait(t->fence, 0) : 0) {
@@ -311,12 +342,14 @@ class WujiExtDisplay : public IOMobileFramebufferLegacy {
         t->seen = true;                          // shown or not: it must not hold up those after it
         if (!good || !compose(t->r)) count(&Stat::dropped);
     }
-    // The frame's way to where it is shown. A real output takes this function's place (and memoryUp's).
+    // The picture on show to the monitor. No page free: again at the next refresh. No scanout: the next one asks for it (gRepaint).
+    void show() { repaint = wuji_dpout_show(reinterpret_cast<const uint32_t *>(buffers[front])) == EBUSY; }
+    // The frame's way to where it is shown.
     // shortcut: the surface is mapped for every frame and read by the CPU, good for 1440p at 60 Hz; a larger or faster display needs the
     // GPU or the display controller to fetch it.
     bool compose(Request r) {
         const uint8_t *q = reinterpret_cast<const uint8_t *>(r);
-        const struct ext_mode *m = ext_mode(mode);
+        const struct ext_mode *m = shape(mode);
         ext_frame f = {};
         f.width = m->w;
         f.height = m->h;
@@ -340,10 +373,11 @@ class WujiExtDisplay : public IOMobileFramebufferLegacy {
             // Lines of the frame before, in a surface the GPU wrote (NativeLegacyDisplay's copy does the same).
             flush_dcache64(static_cast<addr64_t>(map->getVirtualAddress()), static_cast<unsigned>(map->getLength()), false);
         }
-        uint64_t digest;
-        if (ext_compose(&f, reinterpret_cast<uint32_t *>(buffers[!front]), shown ? reinterpret_cast<uint32_t *>(buffers[front]) : nullptr, &digest)) {
+        uint64_t digest = 0;                     // not of a monitor's: nobody compares it, and every frame would pay for it
+        if (ext_compose(&f, reinterpret_cast<uint32_t *>(buffers[!front]), shown ? reinterpret_cast<uint32_t *>(buffers[front]) : nullptr, mode == EXT_REAL ? nullptr : &digest)) {
             front = !front;
             shown = true;
+            if (mode == EXT_REAL) show();
             stat([&](Stat &s) { s.digest = digest; ++s.copied; });
         } else {
             count(&Stat::same);
@@ -384,17 +418,23 @@ class WujiExtDisplay : public IOMobileFramebufferLegacy {
         }
         if (half) IOFreeData(half, 32768);
         half = nullptr;
-        shown = false;
+        shown = repaint = owed = false;
         front = 0;
     }
 
     int plug(uint32_t to) {
-        const struct ext_mode *m = ext_mode(to);
         if (left()) return EBUSY;                // drain() has just tried
+        if (to == EXT_REAL) {
+            if (published == EXT_REAL) published = EXT_1080P;   // the monitor before is gone, and what is known of it now
+            IOLockLock(gLock);
+            real = gMonitor;
+            IOLockUnlock(gLock);
+        }
+        const struct ext_mode *m = shape(to);
         if (!memoryUp(m)) { memoryDown(); return ENOMEM; }
         installBootDimensions(m->w, m->h);
         if (!publishMode(to)) {                  // as it was before
-            const struct ext_mode *was = ext_mode(published);
+            const struct ext_mode *was = shape(published);
             installBootDimensions(was->w, was->h);
             if (!publishMode(published)) WUJI_LOG("wuji dp: nor can the properties of before be set\n");
             memoryDown();
@@ -408,7 +448,7 @@ class WujiExtDisplay : public IOMobileFramebufferLegacy {
         before = lastSwapID();
         if (!++connection) ++connection;
         mode = to;
-        stat([this](Stat &s) { s = {}; s.mode = mode; s.connection = connection; s.buffers = 2; });   // here only: the queue is empty, and nothing was taken before
+        stat([this, m](Stat &s) { s = {}; s.mode = mode; s.width = m->w; s.height = m->h; s.connection = connection; s.buffers = 2; });   // here only: the queue is empty, and nothing was taken before
         native_legacy_set_refresh_properties(this);
         native_legacy_hotplug_notify(this, 1);
         arm();
@@ -433,6 +473,7 @@ class WujiExtDisplay : public IOMobileFramebufferLegacy {
         uint32_t to;
         if (!mode) drain();                      // so that a 0 finds out whether something is still left, and a 1 or 2 has another try
         IOLockLock(gLock);
+        if (gRepaint) { gRepaint = false; repaint = shown && mode == EXT_REAL; }
         while (gExt == this && ext_next(&gCtl, &to)) {
             IOLockUnlock(gLock);
             int error = 0;
@@ -443,56 +484,73 @@ class WujiExtDisplay : public IOMobileFramebufferLegacy {
         }
         IOLockWakeup(gLock, &gCtl, false);
         IOLockUnlock(gLock);
+        if (repaint) arm();
     }
     static void timerFired(OSObject *me, IOTimerEventSource *) { static_cast<WujiExtDisplay *>(me)->refresh(); }
     static void doorbellRung(OSObject *me, IOInterruptEventSource *, int) { static_cast<WujiExtDisplay *>(me)->serve(); }
 
     // What CoreDisplay reads of the monitor, and read back: half of it would be another display.
-    static bool identify(IOService *monitor, uint32_t to) {
-        const struct ext_mode *m = ext_mode(to);
-        uint8_t raw[128];
-        ext_edid(m, raw);
-        OSData *edid = OSData::withBytes(raw, sizeof raw);
-        const bool set = edid && monitor->setProperty("IODisplayEDID", edid) && monitor->setProperty("DisplayVendorID", EXT_VENDOR, 32) &&
-                         monitor->setProperty("DisplayProductID", m->product, 32);
+    static bool identify(IOService *monitor, const uint8_t *raw, uint32_t bytes) {
+        const uint32_t maker = raw[8] << 8 | raw[9], model = raw[10] | raw[11] << 8;
+        OSData *edid = OSData::withBytes(raw, bytes);
+        const bool set = edid && monitor->setProperty("IODisplayEDID", edid) && monitor->setProperty("DisplayVendorID", maker, 32) &&
+                         monitor->setProperty("DisplayProductID", model, 32);
         OSSafeReleaseNULL(edid);
         const OSData *has = OSDynamicCast(OSData, monitor->getProperty("IODisplayEDID"));
         const OSNumber *vendor = OSDynamicCast(OSNumber, monitor->getProperty("DisplayVendorID")), *product = OSDynamicCast(OSNumber, monitor->getProperty("DisplayProductID"));
-        return set && has && has->isEqualTo(raw, sizeof raw) && vendor && vendor->unsigned32BitValue() == EXT_VENDOR && product && product->unsigned32BitValue() == m->product;
+        return set && has && has->isEqualTo(raw, bytes) && vendor && vendor->unsigned32BitValue() == maker && product && product->unsigned32BitValue() == model;
     }
-    // The display as macOS reads it: the properties of NativeLegacyDisplay::publishDisplayAttributes, for an external display.
-    bool publishMode(uint32_t to) {
-        const struct ext_mode *m = ext_mode(to);
+    static OSObject *timingOf(const struct ext_mode *m) {
         uint32_t timingData[20] = {};
         timingData[1] = ext_htotal(m); timingData[2] = m->w; timingData[3] = m->hsync; timingData[4] = m->hback; timingData[5] = m->hfront;
         timingData[7] = 1;
         timingData[9] = ext_vtotal(m); timingData[10] = m->h; timingData[11] = m->vsync; timingData[12] = m->vback; timingData[13] = m->vfront;
         timingData[14] = ext_hz_16_16(m);
         timingData[17] = m->clock;
-        OSObject *timing = native_legacy_ioav_timing(timingData, 2, 4), *color = native_legacy_ioav_color(2, 8, 0, 0, 0, 0, false, nullptr, nullptr, nullptr, nullptr);
+        return native_legacy_ioav_timing(timingData, 2, 4);
+    }
+    // The display as macOS reads it: the properties of NativeLegacyDisplay::publishDisplayAttributes, for an external display.
+    bool publishMode(uint32_t to) {
+        const bool isReal = to == EXT_REAL;
+        const struct ext_mode *m = shape(to), *native = isReal ? &real.mode[real.modes - 1] : m;   // the last one is what the monitor prefers
+        uint8_t made[128];
+        if (!isReal) ext_edid(m, made);
+        const uint8_t *edid = isReal ? real.edid : made;
+        const uint32_t maker = edid[8] << 8 | edid[9];
+        const char makerName[4] = { static_cast<char>('@' + (maker >> 10 & 31)), static_cast<char>('@' + (maker >> 5 & 31)), static_cast<char>('@' + (maker & 31)), 0 };
+        char uuid[sizeof kUuid];
+        memcpy(uuid, kUuid, sizeof uuid);
+        if (isReal) snprintf(uuid + 28, 9, "%04X%04X", maker, m->product);
+        OSObject *color = native_legacy_ioav_color(2, 8, 0, 0, 0, 0, false, nullptr, nullptr, nullptr, nullptr);
         OSDictionary *attributes = OSDictionary::withCapacity(16), *product = OSDictionary::withCapacity(4), *chromaticity = OSDictionary::withCapacity(3);
         OSDictionary *white = OSDictionary::withCapacity(3), *transport = OSDictionary::withCapacity(2), *source = OSDictionary::withCapacity(5);
         OSDictionary *scaling = OSDictionary::withCapacity(2), *layers = OSDictionary::withCapacity(1);
-        OSArray *colors = OSArray::withCapacity(1), *timings = OSArray::withCapacity(1);
+        OSArray *colors = OSArray::withCapacity(1), *timings = OSArray::withCapacity(2);
         bool ok = false;
-        if (timing && color && attributes && product && chromaticity && white && transport && source && scaling && layers && colors && timings) {
+        if (color && attributes && product && chromaticity && white && transport && source && scaling && layers && colors && timings) {
             auto ident = [](OSObject *element, uint64_t id, uint32_t score) {   // IOAVElement: its ID at 16, its score at 24
                 memcpy(reinterpret_cast<uint8_t *>(element) + 16, &id, sizeof id);
                 memcpy(reinterpret_cast<uint8_t *>(element) + 24, &score, sizeof score);
             };
             ident(color, kColorID, kColorID);
-            ident(timing, kTimingID + to, 3000);
-            ok = colors->setObject(color) && timings->setObject(timing);
-            if (ok) native_legacy_ioav_timing_colors(timing, colors);
-            ok = ok && putString(product, "ManufacturerID", "WUJ") && putNumber(product, "ProductID", m->product) && putNumber(product, "SerialNumber", 0) &&
+            ok = colors->setObject(color);
+            for (uint32_t k = 0; ok && k < (isReal ? real.modes : 1); ++k) {   // the one it runs at scores highest: macOS takes it unless it knows better
+                OSObject *timing = timingOf(isReal ? &real.mode[k] : m);
+                ok = timing;
+                if (ok) ident(timing, kTimingID + to + k, !isReal || k == real.now ? 3000 : 2000);
+                ok = ok && timings->setObject(timing);
+                if (ok) native_legacy_ioav_timing_colors(timing, colors);
+                OSSafeReleaseNULL(timing);
+            }
+            ok = ok && putString(product, "ManufacturerID", makerName) && putNumber(product, "LegacyManufacturerID", maker) && putNumber(product, "ProductID", m->product) && putNumber(product, "SerialNumber", 0) &&
                  putString(product, "ProductName", m->name) &&
                  putPoint(chromaticity, "Red", 41943, 21627) && putPoint(chromaticity, "Green", 19661, 39322) && putPoint(chromaticity, "Blue", 9830, 3932) &&
                  putNumber(white, "X", 20493) && putNumber(white, "Y", 21561) && putNumber(white, "Gamma", 144179) &&
                  attributes->setObject("SupportsPQEOTF", kOSBooleanFalse) && attributes->setObject("ProductAttributes", product) &&
                  attributes->setObject("Chromaticity", chromaticity) && attributes->setObject("DefaultColorSpaceIsSRGB", kOSBooleanTrue) &&
                  attributes->setObject("DefaultWhitePoint", white) && attributes->setObject("SupportsStandby", kOSBooleanTrue) &&
-                 putNumber(attributes, "ContinuousFrequencySupport", 3) && putNumber(attributes, "NativeFormatHorizontalPixels", m->w) &&
-                 putNumber(attributes, "NativeFormatVerticalPixels", m->h) && putNumber(attributes, "PreciseAspectRatio", (static_cast<uint64_t>(m->w) << 16) / m->h) &&
+                 putNumber(attributes, "ContinuousFrequencySupport", 3) && putNumber(attributes, "NativeFormatHorizontalPixels", native->w) &&
+                 putNumber(attributes, "NativeFormatVerticalPixels", native->h) && putNumber(attributes, "PreciseAspectRatio", (static_cast<uint64_t>(native->w) << 16) / native->h) &&
                  putNumber(attributes, "MaxHorizontalImageSize", m->cmw) && putNumber(attributes, "MaxVerticalImageSize", m->cmh) &&
                  putString(transport, "Upstream", "DP") && putString(transport, "Downstream", "DP") &&
                  putNumber(source, "MaxSrcBufferWidth", 16384) && putNumber(source, "MaxSrcBufferHeight", 16384) && putNumber(source, "MaxSrcRectWidth", 8192) &&
@@ -500,10 +558,10 @@ class WujiExtDisplay : public IOMobileFramebufferLegacy {
                  putNumber(scaling, "RGBLayer_MinScaleFraction", 1) && putNumber(scaling, "RGBLayer_MaxScale", 1) && putNumber(layers, "MaxNumLayers", 1) &&
                  setProperty("DisplayAttributes", attributes) && setProperty("Transport", transport) && setProperty("ColorElements", colors) &&
                  setProperty("TimingElements", timings) && setProperty("IOMFBMaxSrcPixels", source) && setProperty("IOMFBScalingLimits", scaling) &&
-                 setProperty("IOMFBNumLayers", layers) && setProperty("IOMFBUUID", kUuid);
-            ok = ok && (!monitor || identify(monitor, to));
+                 setProperty("IOMFBNumLayers", layers) && setProperty("IOMFBUUID", uuid);
+            ok = ok && (!monitor || identify(monitor, edid, isReal ? real.edidBytes : sizeof made));
         }
-        OSSafeReleaseNULL(timing); OSSafeReleaseNULL(color); OSSafeReleaseNULL(attributes); OSSafeReleaseNULL(product); OSSafeReleaseNULL(chromaticity);
+        OSSafeReleaseNULL(color); OSSafeReleaseNULL(attributes); OSSafeReleaseNULL(product); OSSafeReleaseNULL(chromaticity);
         OSSafeReleaseNULL(white); OSSafeReleaseNULL(transport); OSSafeReleaseNULL(source); OSSafeReleaseNULL(scaling); OSSafeReleaseNULL(layers);
         OSSafeReleaseNULL(colors); OSSafeReleaseNULL(timings);
         return ok;
@@ -522,8 +580,10 @@ public:
         IOService *display = OSDynamicCast(IOService, object);
         const char *failed = !display ? "class" : !display->init() ? "init" : nullptr;
         if (!failed) {
+            uint8_t edid[128];
+            ext_edid(ext_mode(EXT_1080P), edid);
             display->setName("WujiExtMonitor");
-            failed = !identify(display, EXT_1080P) ? "EDID" : !display->attach(d) ? "attach" : nullptr;
+            failed = !identify(display, edid, sizeof edid) ? "EDID" : !display->attach(d) ? "attach" : nullptr;
         }
         const bool made = !failed;
         IOLockLock(gLock);
@@ -623,14 +683,14 @@ public:
     // One fixed rate: the interval in 32.32 seconds and in mach time, shortest and longest.
     bool getRefreshAttributes(uint64_t *words, bool fixed) override {
         if (!IOMobileFramebufferLegacy::getRefreshAttributes(words, fixed) || !words) return false;
-        const uint64_t ns = ext_period_ns(ext_mode(mode));
+        const uint64_t ns = ext_period_ns(shape(mode));
         words[0] = words[2] = (ns << 32) / 1000000000ull;
         words[1] = words[3] = ticks(ns);
         return true;
     }
     IOReturn getDotPitch(uint32_t *pitch) override {
         if (!pitch) return kIOReturnBadArgument;
-        const struct ext_mode *m = ext_mode(mode);
+        const struct ext_mode *m = shape(mode);
         *pitch = m->w * 254u / (m->cmw * 100u);
         return kIOReturnSuccess;
     }
@@ -648,7 +708,7 @@ public:
     bool validateSwap(Request r) override {
         const Stat now = statNow();
         if (!now.mode) { count(&Stat::missed); return false; }   // WindowServer has not heard of the unplug yet
-        const uint32_t width = ext_mode(now.mode)->w, height = ext_mode(now.mode)->h;
+        const uint32_t width = now.width, height = now.height;
         const uint8_t *q = reinterpret_cast<const uint8_t *>(r);
         auto word = [q](unsigned at) { uint32_t v; memcpy(&v, q + at, sizeof v); return v; };
         uint32_t from[4] = {}, to[4] = {};
@@ -765,8 +825,11 @@ public:
     IOReturn executeFactoryConfigurations() override { return kIOReturnUnsupported; }
     IOReturn notifyCrcReady(uint32_t) override { return kIOReturnSuccess; }
     IOReturn setDigitalOutMode(uint32_t colorID, uint32_t timingID) override {
-        if (colorID != kColorID || timingID != kTimingID + (mode ? mode : EXT_1080P)) return kIOReturnBadArgument;
-        const struct ext_mode *m = ext_mode(mode);
+        const uint32_t first = kTimingID + (mode ? mode : EXT_1080P), now = first + (mode == EXT_REAL ? real.now : 0);
+        if (colorID != kColorID || timingID < first || timingID >= first + (mode == EXT_REAL ? real.modes : 1)) return kIOReturnBadArgument;
+        // Another mode of the monitor: the display goes, and comes back with that one as its own.
+        if (timingID != now) return wuji_dpout_mode(timingID - first) ? kIOReturnNotReady : kIOReturnSuccess;
+        const struct ext_mode *m = shape(mode);
         setProperty("DisplayWidth", m->w, 32);
         setProperty("DisplayHeight", m->h, 32);
         setProperty("DPTimingModeId", timingID, 32);
@@ -785,13 +848,20 @@ public:
 OSDefineMetaClassAndStructors(WujiExtDisplay, IOMobileFramebufferLegacy)
 
 namespace {
-int extAsk(uint32_t to) {
+int extAsk(uint32_t to, const struct wuji_ext_monitor *monitor = nullptr) {
     uint64_t deadline;
     clock_interval_to_deadline(kWaitMs, NSEC_PER_MSEC, &deadline);
     uint32_t ticket = 0;
     IOLockLock(gLock);
-    int error = to && wuji_sleep_holds() ? EBUSY : gExt ? ext_ask(&gCtl, to, &ticket) : ENXIO;
+    int error = to && wuji_sleep_holds() ? EBUSY : !gExt ? ENXIO : to == EXT_REAL && gCtl.now == EXT_REAL ? EBUSY : ext_ask(&gCtl, to, &ticket);
     if (!error) {
+        if (monitor) {
+            gMonitor.modes = monitor->modes;
+            gMonitor.now = monitor->now;
+            gMonitor.edidBytes = monitor->edid_bytes;
+            memcpy(gMonitor.mode, monitor->mode, monitor->modes * sizeof *monitor->mode);
+            memcpy(gMonitor.edid, monitor->edid, monitor->edid_bytes);
+        }
         gExt->ring();
         for (bool late = false; (error = ext_result(&gCtl, to, ticket)) == EINPROGRESS; ) {
             if (late) { ext_leave(&gCtl, to); error = ETIMEDOUT; break; }
@@ -810,7 +880,7 @@ int extSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
     if (req->newptr) {
         if (req->newlen != 1 && req->newlen != 2) return EINVAL;   // a digit, with or without its NUL
         const int error = SYSCTL_IN(req, text, 1);
-        return error ? error : text[0] < '0' ? EINVAL : extAsk(static_cast<uint32_t>(text[0] - '0'));
+        return error ? error : text[0] < '0' || text[0] > '0' + EXT_1440P ? EINVAL : extAsk(static_cast<uint32_t>(text[0] - '0'));
     }
     IOLockLock(gLock);
     const char *state = ext_state(&gCtl);
@@ -831,6 +901,29 @@ void wuji_extdisp_windowserver_exit(void) {
     if (locked) gExt->ring();
     IOLockUnlock(gLock);
     if (locked) WUJI_LOG("wuji dp: WindowServer exited with the display plugged in: out, until the next boot\n");
+}
+
+int wuji_extdisp_plug(const struct wuji_ext_monitor *m) {
+    if (!m->modes || m->modes > 2 || m->now >= m->modes || (m->edid_bytes != 128 && m->edid_bytes != 256)) return EINVAL;
+    return extAsk(EXT_REAL, m);
+}
+int wuji_extdisp_unplug(void) {
+    IOLockLock(gLock);
+    const bool ours = gCtl.now == EXT_REAL || gCtl.want == EXT_REAL || gCtl.plugging == EXT_REAL;
+    IOLockUnlock(gLock);
+    return ours ? extAsk(EXT_OFF) : 0;
+}
+bool wuji_extdisp_plugged(void) {
+    IOLockLock(gLock);
+    const bool in = gCtl.now == EXT_REAL && gCtl.want == EXT_REAL;
+    IOLockUnlock(gLock);
+    return in;
+}
+void wuji_extdisp_repaint(void) {
+    IOLockLock(gLock);
+    gRepaint = true;
+    if (gExt) gExt->ring();
+    IOLockUnlock(gLock);
 }
 
 void wuji_extdisp_start(void) {
@@ -884,6 +977,7 @@ void wuji_extdisp_start(void) {
         gOid.oid_descr = "";
         gOid.oid_version = SYSCTL_OID_VERSION;
         sysctl_register_oid(&gOid);
+        wuji_dpout_start();
     } else {
         WUJI_LOG("wuji dp: NO second display: %s\n", step);
         if (attached) display->detach(nub);

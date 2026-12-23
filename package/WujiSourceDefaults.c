@@ -16,6 +16,7 @@ WEAK uint64_t cs_native4k_chunk_ticks, cs_native4k_record_ticks;
 WEAK volatile uint32_t sheng_idle_sigp_cleared, sheng_idle_sigp_refused, sheng_idle_enter[8], sheng_idle_disallowed[8];
 WEAK volatile uint32_t vt_host_sessions, vt_host_frames_in, vt_host_frames_out, vt_host_frames_dropped, vt_host_errors,
     vt_host_error_stage;
+WEAK volatile uint32_t wuji_sleep_hold;     // the machine's sleep, BootDiagExport.c once it is there
 WEAK volatile uint32_t vt_paravirt_stage, vt_paravirt_opens, vt_paravirt_messages, vt_paravirt_refused;
 
 // NativeHidInput.cpp (ShengHidInput, linked by build-wuji-legacy-display-27.py for the buttons): its count of touch reports.

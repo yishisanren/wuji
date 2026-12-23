@@ -1153,6 +1153,13 @@ if MACOS:
     compile_cpp(ROOT / 'kits/wuji/WujiPmicGlink.cpp', OUT / 'WujiPmicGlink.o', ['-fno-jump-tables'])
     data_const_strings(OUT / 'WujiPmicGlink.o')
     input_objects.append(OUT / 'WujiPmicGlink.o')
+    # The second display's output (kits/wuji/WujiDp.cpp with WujiDpHw.h, boot-arg wuji-dp=2): kern.wuji_dpout. The middle port's redriver, and its bus.
+    compile_cpp(ROOT / 'kits/wuji/WujiDp.cpp', OUT / 'WujiDp.o', ['-fno-jump-tables'])
+    for stem in ('WujiSe5', 'WujiRedriver'):
+        compile_c(ROOT / f'kits/wuji/{stem}.c', OUT / f'{stem}.o', 'bsd/DEVELOPMENT/wuji_ufs.o.json', ['-fno-jump-tables'])
+    for stem in ('WujiDp', 'WujiSe5', 'WujiRedriver'):
+        data_const_strings(OUT / f'{stem}.o')
+        input_objects.append(OUT / f'{stem}.o')
 # Panel standby (kits/wuji/WujiDisplayStandby.cpp, disp-standby=1/2): GopFramebuffer's display power hooks, as UniXNU-sheng PR #183.
 compile_cpp(ROOT / 'kits/wuji/WujiDisplayStandby.cpp', OUT / 'WujiDisplayStandby.o')
 input_objects.append(OUT / 'WujiDisplayStandby.o')
@@ -1207,7 +1214,8 @@ sources = [
     WIFI / 'tools/source-lock.json', *sorted(WIFI_PATCHES.glob('*.patch')),
 ]
 if MACOS:
-    sources += [ROOT / f'kits/wuji/{name}' for name in ('WujiPmicGlink.cpp', 'WujiPmicGlink.h', 'WujiPmicGlinkCore.h')]
+    sources += [ROOT / f'kits/wuji/{name}' for name in ('WujiPmicGlink.cpp', 'WujiPmicGlink.h', 'WujiPmicGlinkCore.h', 'WujiDp.cpp', 'WujiDp.h', 'WujiDpHw.h', 'WujiDpProto.h',
+                                                      'WujiSe5.c', 'WujiSe5.h', 'WujiRedriver.c', 'WujiRedriver.h')]
     sources += [*(ROOT / f'kits/wuji/{name}' for name in ('WujiSleep.cpp', 'WujiSleep.h', 'WujiSleepCore.h', 'WujiPark.h')),
                 ROOT / 'kits/wuji/ShengEthernet.cpp', ROOT / 'kits/wuji/WifiAwdlIoucRing.h',
                 ROOT / 'kits/wuji/WifiAwdl.cpp', ROOT / 'kits/wuji/WifiAwdl.h', ROOT / 'kits/wuji/WifiAwdlCore.h',

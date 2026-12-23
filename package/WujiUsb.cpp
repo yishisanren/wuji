@@ -693,6 +693,7 @@ struct RoleState {                      // for the text, under gHostLock
 UsbRole gPlugs;                         // these three the USB thread's own
 uint32_t gPlugsAsked, gHostRegisters[kSavedCount];
 uint32_t gHostPin;
+bool gPipeGone;                         // wuji_usb_pipe_utmi: the QMP PHY has no PIPE clock any more
 
 // 1 a device, 0 none, -1 not known now.
 int deviceAt(unsigned port) {
@@ -838,6 +839,13 @@ void pipeClock(uint32_t clear, uint32_t set) {
     IODelay(100);
     change(kGeneral, 1u << 8, 0);
 }
+// The middle port against the display (WujiPmicGlink.h), only while the role and the PIPE clock change over: 50 to 150 ms. Never under gHostLock.
+struct Port0 {
+    bool mine;
+    explicit Port0(uint32_t ms) : mine(!wuji_port0_take(ms)) {}
+    ~Port0() {give();}
+    void give() {if (mine) wuji_port0_give(); mine = false;}
+};
 // 0, an errno: come back from `reached`, or kHeld.
 int enterHost(unsigned port, HostStep &reached) {
     static bool before;
@@ -858,6 +866,8 @@ int enterHost(unsigned port, HostStep &reached) {
     stage(kStageRole);
     if (!before) IOSleep(1200);
     before = true;
+    Port0 mine(3000);
+    if (!mine.mine) return EAGAIN;
     if (!wuji_usb_cdc_powered()) return kHeld;              // asked after each sleep, up to the role
     for (unsigned i = 0; i < kSavedCount; i++) gHostRegisters[i] = rd(gDwc, kSaved[i]);
     if (gHostRegisters[kSavedCount - 1] & 1u << 8) return ENODEV;      // the PIPE clock is off already: somebody else changes it
@@ -880,6 +890,7 @@ int enterHost(unsigned port, HostStep &reached) {
     (void)onBus(op, portsc);
     HOST_LOG("host role: GCTL %#x GENERAL_CFG %#x USBSTS %#x PORTSC %#x %#x\n", rd(gDwc, kGctl), rd(gDwc, kGeneral), rd(gDwc, op + 4),
              portsc[0], portsc[1]);
+    mine.give();
     stage(kStageDriver);
     const int driver = wuji_xhci_enter();
     if (driver) {HOST_LOG("AppleUSBXHCI not started, step %d\n", driver); return driver > 0 ? kHeld : EIO;}
@@ -900,7 +911,10 @@ bool leaveHost(HostStep reached, uint32_t &fault) {
         fault = b.fsr & USB_BANK_FAULT;
     }
     if (reached >= kStepRole) {
-        pipeClock(1u << 0 | 1u << 3, gHostRegisters[kSavedCount - 1] & (1u << 0 | 1u << 3));
+        const uint32_t utmi = 1u << 0 | 1u << 3;
+        const Port0 mine(20000);        // the display needs 1.2 s at most; without it the round's guard ends this
+        if (!mine.mine) {HOST_LOG("the display does not let go of the port\n"); return false;}
+        pipeClock(utmi, __atomic_load_n(&gPipeGone, __ATOMIC_ACQUIRE) ? utmi : gHostRegisters[kSavedCount - 1] & utmi);
         for (unsigned i = kSavedCount - 1; i-- > 0;) wr(gDwc, kSaved[i], gHostRegisters[i]);       // GCTL, the role, last
         if (!wuji_usb_cdc_repark()) {HOST_LOG("the controller does not come back to the device role\n"); return false;}
     }
@@ -1322,6 +1336,19 @@ extern "C" int wuji_usb_restart(uint32_t limit) {
         IOSleep(20);
     }
     return __atomic_load_n(&gRestart, __ATOMIC_ACQUIRE) == RestartGood ? 0 : EIO;
+}
+// The lock keeps the port served, the caller's port the role as it is, for some 200 us. In the host role the clock is the UTMI side's already.
+// Asked of the hardware and not of gHost.busy: a round is busy as a device too, for up to 40 s. survey()'s conditions, against a port that has
+// just lost its power and still counts as served.
+extern "C" void wuji_usb_pipe_utmi(void) {
+    if (!__atomic_load_n(&gHostLock, __ATOMIC_ACQUIRE)) return;
+    IOLockLock(gHostLock);
+    const bool now = gServing && !((rd(gGcc, 0x018) | rd(gGcc, 0x090)) & kClkOff) && rd(gGcc, 0x004) >> 31 && (rd(gGcc, 0x008) & 1u << 16) &&
+                     !(rd(gGcc, 0x000) & 1u) && (rd(gDwc, kGeneral) & 9u) != 9u;
+    if (now) pipeClock(0, 1u << 0 | 1u << 3);
+    __atomic_store_n(&gPipeGone, true, __ATOMIC_RELEASE);
+    IOLockUnlock(gHostLock);
+    if (now) WUJI_LOG("wuji usb: the PIPE clock comes from the UTMI side from now on: the display takes the QMP PHY\n");
 }
 extern "C" uint32_t wuji_usb_read(uint32_t at) {return at < kDwc ? rd(gGcc, (uint32_t)(at - kGcc)) : rd(gDwc, (uint32_t)(at - kDwc));}
 #endif

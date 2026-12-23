@@ -1,0 +1,50 @@
+/* SPDX-License-Identifier: BSD-2-Clause-Patent */
+/* The external display's output (WujiDp.cpp, macOS builds, boot-arg wuji-dp=2): DisplayPort over the middle USB-C port. */
+#ifndef WUJI_DP_H
+#define WUJI_DP_H
+#include <stdbool.h>
+#include <stdint.h>
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* WujiExtDisplay.cpp, once the second display is there: makes kern.wuji_dpout, and nothing else before somebody writes to it. */
+void wuji_dpout_start(void);
+
+/* Whoever stops the built-in display's clocks (WujiDisplayStandby.cpp) first has the output stop: no new use begins, and 0 means that no
+ * register of it is used any more, until resume. ETIMEDOUT: it has not stopped, nothing is held, and the clocks must stay on. */
+int wuji_dpout_quiesce(uint32_t ms);
+void wuji_dpout_resume(void);
+/* The output's hardware is in use, or a kern.wuji_dpout is under way. For the machine's sleep (WujiSleep.cpp: refuse) and for whoever
+ * wants the combo PHY or the middle port (WujiUsb.cpp's host rounds: EBUSY). Any thread, no lock needed. */
+bool wuji_dpout_busy(void);
+
+/* WujiExtDisplay.cpp's workloop. The scanout is there between the display's plug and unplug, except while the screen is off, the link is trained
+ * again or the monitor has just gone: then tick and show say so and the display goes on without it. */
+struct wuji_dpout_tick {
+	uint32_t frame;                              /* the display controller's count */
+	uint32_t next_ns;                            /* until the one after it has begun, a little more */
+	bool free;                                   /* what was shown last is on the screen; the next one can be shown */
+};
+bool wuji_dpout_tick(struct wuji_dpout_tick *);  /* false: no scanout */
+/* Copies the picture (BGRA, as large as the mode, 8-byte aligned) and has it fetched from the next frame on. 0, ENXIO no scanout, EBUSY not free. */
+int wuji_dpout_show(const uint32_t *picture);
+int wuji_dpout_mode(uint32_t index);             /* macOS wants another mode of those plugged in with. The display goes and comes back with it */
+
+/* WujiExtDisplay.cpp, for WujiDp.cpp's thread. */
+struct ext_mode;
+struct wuji_ext_monitor {
+	const struct ext_mode *mode;                 /* `modes` of them, 1 or 2; `now` is the one it runs at */
+	uint32_t modes, now;
+	const uint8_t *edid;                         /* 128 or 256 bytes, checked */
+	uint32_t edid_bytes;
+};
+/* 0; EBUSY another display is plugged in, or what is left of one; EAGAIN not ready yet; EPERM WindowServer has exited with a display once. */
+int wuji_extdisp_plug(const struct wuji_ext_monitor *);
+int wuji_extdisp_unplug(void);                   /* no picture is given to wuji_dpout_show any more, and macOS has been told */
+bool wuji_extdisp_plugged(void);                 /* still: WindowServer's exit and kern.wuji_extdisp=0 take it out as well */
+void wuji_extdisp_repaint(void);                 /* the scanout is new: show the last picture again */
+#ifdef __cplusplus
+}
+#endif
+#endif

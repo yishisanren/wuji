@@ -51,6 +51,9 @@ extern volatile uint32_t wuji_usb_stats[8];
 // asked for also "; role host|serial, port ..., auto on|off, middle ..., tail ..., typec E, PORTSC A B, devices N hid H disks D, last error E at
 // STAGE, returned: WHY": what kern.wuji_typec knows of each port and said last, the controller's two ports, what macOS has made of it.
 int wuji_usbhost_command(const char *text);
+/* macOS. For who resets the QMP PHY's common part (the display with four lanes), just before it and with wuji_port0_take held: nobody starts the
+ * PHY's USB 3 half again, so the controller takes its PIPE clock from the UTMI side from here on, until the next boot, whatever its role. */
+void wuji_usb_pipe_utmi(void);
 void wuji_usbhost_text(char *out, size_t size);
 #ifdef __cplusplus
 }

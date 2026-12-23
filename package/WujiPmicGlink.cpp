@@ -65,6 +65,9 @@ struct Pmic {
     struct wuji_typec port[kPorts];
     bool known[kPorts];
     Ucsi look;                    // the last buffer read
+    Ucsi told;                    // the last full round, if it was good (ucsiStart)
+    uint32_t toldOn;              // its connection
+    uint32_t news[6], newsCount;  // the CCIs that told of a port since a full round was last logged
     // DisplayPort
     uint32_t enabling;            // PAN_EN's ticket in the send queue
     bool wanted;                  // again on the next connection
@@ -264,7 +267,7 @@ Ucsi runRound(bool full, uint32_t connection) {
     if (g.asked || g.due) {IOLockUnlock(g.lock); return Ucsi{};}
     g.rounds++;
     g.roundUntil = inMs(kRoundMs);
-    const uint32_t length = ucsiStart(g.round, full, out);
+    const uint32_t length = ucsiStart(g.round, full, full && g.told.why == WhyGood && g.toldOn == connection ? &g.told : nullptr, out);
     if (g.connection != connection) ucsiEnd(g.round, WhyDown); else request(out, length);
     while (ucsiRunning(g.round) || g.asked) {
         const uint64_t now = mach_absolute_time();
@@ -278,11 +281,20 @@ Ucsi runRound(bool full, uint32_t connection) {
     const Ucsi u = g.round;
     if (u.looked) g.look = u;
     if (u.why == WhyGood) g.good++;
+    uint32_t news[6], newsCount = 0;
+    if (full) {
+        g.told = u; g.toldOn = connection;
+        if (!u.brief && u.more != WhyGood) g.told.why = WhyRunning;
+        memcpy(news, g.news, sizeof news); newsCount = g.newsCount;
+        memset(g.news, 0, sizeof g.news); g.newsCount = 0;
+    }
     IOLockUnlock(g.lock);
     WUJI_LOG("wuji typec: %s %s at step %u: version %04x length %u cci %08x returned %u connectors %u features %x message %08x %08x %08x %08x\n",
-             full ? "round" : "buffer", whyText(u.why), u.step, u.version, u.bytes ? u.bytes + 16 : 0, u.cci, u.returned, u.ports, u.has,
+             u.brief ? "short round" : full ? "round" : "buffer", whyText(u.why), u.step, u.version, u.bytes ? u.bytes + 16 : 0, u.cci, u.returned, u.ports, u.has,
              u.message[0], u.message[1], u.message[2], u.message[3]);
-    if (full && u.why == WhyGood) WUJI_LOG("wuji typec: besides (more notifications, PDOs; the ports do not depend on it): %s\n", whyText(u.more));
+    if (full) WUJI_LOG("wuji typec: status %08x %08x read %u %u; told of a port %u times: %08x %08x %08x %08x %08x %08x\n", u.at[0].status, u.at[1].status,
+                       u.at[0].read, u.at[1].read, newsCount, news[0], news[1], news[2], news[3], news[4], news[5]);
+    if (full && u.why == WhyGood && u.more != WhyRunning) WUJI_LOG("wuji typec: besides (more notifications, PDOs; the ports do not depend on it): %s\n", whyText(u.more));
     for (unsigned i = 0; full && i < kPorts; ++i)
         if (u.at[i].pdos) WUJI_LOG("wuji typec: port%u partner's PDOs %08x %08x %08x %08x\n", i, u.at[i].pdo[0], u.at[i].pdo[1],
                                    u.at[i].pdo[2], u.at[i].pdo[3]);
@@ -482,6 +494,18 @@ extern "C" int wuji_clocks_take(uint32_t ms) {
 }
 extern "C" void wuji_clocks_give(void) {__atomic_sub_fetch(&gTaken, 1u, __ATOMIC_SEQ_CST);}
 
+// ---- for whoever switches the middle port over ----
+static uint32_t gPort0;
+extern "C" int wuji_port0_take(uint32_t ms) {
+    const uint64_t until = inMs(ms);
+    while (__atomic_exchange_n(&gPort0, 1u, __ATOMIC_ACQUIRE)) {
+        if (mach_absolute_time() >= until) return ETIMEDOUT;
+        IOSleep(10);
+    }
+    return 0;
+}
+extern "C" void wuji_port0_give(void) {__atomic_store_n(&gPort0, 0u, __ATOMIC_RELEASE);}
+
 // ---- from WujiBattery.cpp ----
 extern "C" void wuji_pmic_start(void) {
     if (g.lock || !(g.lock = IOLockAlloc())) return;
@@ -522,6 +546,7 @@ extern "C" void wuji_pmic_lost(void *) {
     IOLockLock(g.lock);
     // It may have been the answer, or the news of a port, or of the display. What is due stays due: nobody can tell whether it was that.
     stopRound(WhyLost);
+    g.told.why = WhyLost;
     changed(3);
     distrust();
     IOLockUnlock(g.lock);
@@ -571,7 +596,12 @@ extern "C" bool wuji_pmic_receive(const uint8_t *m, uint32_t length) {
         if (!good) odd(g.ucsi, m, length);
         const uint32_t cci = good ? get32(m + kHeader) : 0;
         // The policy manager also tells that a command of ours is done; without that, and without a port that is ours, it may be either.
-        if (cciPorts(cci)) changed(cciPorts(cci));
+        if (cci & kCciReset) g.told.why = WhyReset;
+        if (cciPorts(cci)) {
+            if (g.newsCount < 6) g.news[g.newsCount] = cci;
+            g.newsCount++;
+            changed(cciPorts(cci));
+        }
         else if (!g.trial || !(cci & kCciFlags)) changed(3);
     } else if (owner == kOwnerUcsi) {
         uint8_t out[kLargest];
