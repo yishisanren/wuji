@@ -13,7 +13,11 @@
 // 1 to 3 answer when they are through. 4 needs 1 and 2, 5 needs 3 too. A reading tells the state, the levels passed and the first error.
 //
 // A reservation arms a reset (BR_GUARD_DPOUT) before it touches anything, and keeps it until the computer is back on the serial port: the cable is
-// out meanwhile and nobody could help. If nobody comes, it ends before the hardware was touched, and the reset is taken back.
+// out meanwhile and nobody could help. If nobody comes, it ends before the hardware was touched, and the reset is taken back. If something did
+// not stop (sealed), the reset is left to come: a minute after the computer is back, or at the end of a level's own minute.
+//
+// USB may use the same port at the same time, as host of what else is on a dock. Only while the PHY and the redriver are switched over is the port
+// ours alone (wuji_port0_take).
 //
 // One thread owns the hardware (gOut.out). `flip` is for the few registers of the running scanout the display's workloop uses: they are only there
 // while `scanning`. `lock` is for everything asked and told. Neither is held while the other is taken, nor while anything is waited for.
@@ -45,6 +49,7 @@ uint32_t boot_log_ask(void) __attribute__((weak_import));             // BootLog
 int boot_log_landed(uint32_t) __attribute__((weak_import));
 boolean_t pmap_valid_page(ppnum_t);                                   // also memory adopted from below the span
 bool wuji_dpu_ready(void) __attribute__((weak_import));               // WujiDpu.c, which is not in a build without the GPU's firmware
+extern volatile uint32_t wuji_sleep_hold __attribute__((weak_import)); // WujiSleep.h, once it is there: a round of the machine's sleep is on
 }
 // A monitor lights up whenever it is plugged in, without a reservation, a guard or a level before it. For when all of them have passed.
 #ifndef WUJI_DP_AUTO
@@ -55,6 +60,8 @@ namespace {
 using namespace wuji_dp;
 enum : uint32_t {
     kPlugS = 300, kLevelsS = 60, kDeskS = 600, kBackS = 120,       // of a reservation: until the plug, for the levels, the desktop, the computer's return
+    kSealedS = 60,                                                 // for the log to get out, then the reset
+    kPortMs = 500,
     kSteadyMs = 300,                                               // a plug counts once it has been the same for so long
     kPatternMs = 5000, kBarsMs = 3000,
     kWatchMs = 100, kStuckMs = 200, kLinkMs = 1000,
@@ -172,10 +179,12 @@ bool mark(Mark m) {
 
 namespace {
 // ---- the display's power ----
+// Under our lock: the sleep sets its word first and asks wuji_dpout_busy() then, so one of the two sees the other.
+bool machineSleeps() { return &wuji_sleep_hold && __atomic_load_n(&wuji_sleep_hold, __ATOMIC_SEQ_CST); }
 // From here to letGo() the standby waits for us.
 bool take() {
     IOLockLock(gOut->lock);
-    const bool may = !gOut->quiet && !gOut->cancel && !gOut->sealed;
+    const bool may = !gOut->quiet && !gOut->cancel && !gOut->sealed && !machineSleeps();
     if (may) gOut->busy = true;
     IOLockUnlock(gOut->lock);
     if (may && wuji_display_on()) return true;
@@ -299,11 +308,16 @@ void scan(bool on) {
 // The hardware back as it was. false: not all of it is.
 bool down() {
     Out &o = gOut->out;
-    o.off();
-    if (gOut->amplified && !o.stuck) {
-        const int error = wuji_redriver_back(gOut->was);
-        if (error) WUJI_LOG("wuji dp: out: the redriver is NOT as it was: error %d\n", error);
-        gOut->amplified = error;                 // light() tries again
+    o.quietOff();
+    if ((o.stages || gOut->amplified) && !o.stuck) {
+        for (bool said = false; wuji_port0_take(kPortMs); said = true) if (!said) WUJI_LOG("wuji dp: out: the PHY goes back once USB is through with the port\n");
+        o.phyOff();
+        if (gOut->amplified && !o.stuck) {
+            const int error = wuji_redriver_back(gOut->was);
+            if (error) WUJI_LOG("wuji dp: out: the redriver is NOT as it was: error %d\n", error);
+            gOut->amplified = error;             // lead() tries again
+        }
+        wuji_port0_give();
     }
     if (o.stuck) WUJI_LOG("wuji dp: out: NOT ALL STOPPED, nothing is touched any more in this boot: %s (%x %x %x)\n", o.why, o.detail[0], o.detail[1], o.detail[2]);
     if (o.wrong) WUJI_LOG("wuji dp: out: %u registers are not as they were, the first: window %u + %#x is %08x, was %08x\n", o.wrong, o.wrongAt >> 24, o.wrongAt & 0xffffff, o.wrongIs, o.wrongWas);
@@ -317,13 +331,27 @@ void failed(const char *level) {
     WUJI_LOG("wuji dp: out: level %s: FAILED: %s (%x %x %x)\n", level, why, o.detail[0], o.detail[1], o.detail[2]);
     told([&](Told &t) { t.error = why; memcpy(t.detail, o.detail, sizeof t.detail); });
 }
+// The port, then the display's power. What is in the way, or nothing.
+const char *enter() {
+    if (wuji_port0_take(kPortMs)) return "USB is switching the port over";
+    if (take()) return nullptr;
+    wuji_port0_give();
+    return "dark, as the built-in screen";
+}
+// With the port: four lanes reset the PHY's part that USB 3 shares.
+bool phy(bool four, bool reversed) {
+    if (four) wuji_usb_pipe_utmi();
+    return gOut->out.phyOn(four, reversed);
+}
 int lanes(bool four, bool reversed) {
     fresh();
     if (const int error = windows()) return error;
-    if (!take()) return EAGAIN;
+    if (enter()) return EAGAIN;
     Out &o = gOut->out;
     const uint8_t n = four ? 4 : 2;
-    bool good = o.phyOn(four, reversed) && o.controllerOn() && o.begin();
+    bool good = phy(four, reversed);
+    wuji_port0_give();
+    good = good && o.controllerOn() && o.begin();
     for (int rate = 0; good && rate < 4; ++rate) {
         if (rate) o.pllOff();
         good = o.pllOn(rate, n) && o.linkClocksOn();
@@ -351,7 +379,7 @@ int sample() {
     if (!landed()) return EIO;
     const int error = wuji_redriver_read(r);
     if (error) { WUJI_LOG("wuji dp: out: level 1: FAILED: redriver: error %d (%s)\n", error, error == EBUSY ? "bus in use" : error == ENXIO ? "lines low, no power?" :
-                          error == ENOENT ? "no answer at 0x1c" : error == EIO ? "no clock, or bus error" : "bus"); return error; }
+                          error == ENOENT ? "no answer at 0x1c" : error == EIO ? "no clock, or bus error" : "bus"); told([](Told &t) { t.passed &= ~L1; }); return error; }
     const int known = wuji_redriver_known(r, nullptr);
     WUJI_LOG("wuji dp: out: level 1: good: redriver 00: %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x 17: %02x 18: %02x %02x %02x %02x %02x %02x %02x %02x: %s\n", r[0], r[1], r[2], r[3], r[4],
              r[5], r[6], r[7], r[8], r[9], r[0x17], r[0x18], r[0x19], r[0x1a], r[0x1b], r[0x1c], r[0x1d], r[0x1e], r[0x1f], known ? "tuned as by Android" : "NOT known, kern.wuji_dpout=10 lets it be written over");
@@ -414,13 +442,11 @@ void readMonitor() {
         t.modes = gOut->modes;
     });
 }
-// From nothing to the test pattern (4) and on to the display controller's picture (5). `first`: with the levels' pictures and their verdicts.
-bool light(uint32_t level, unsigned index, bool first) {
+// The PHY and the redriver turned to the monitor, with the port.
+bool lead() {
     Out &o = gOut->out;
     const struct wuji_dp_link &l = gOut->link;
     const bool four = l.lanes == 4;
-    gOut->doing = first ? "4" : "5, again";
-    state("lighting up");
     if (gOut->amplified && wuji_redriver_back(gOut->was)) return o.fail("the redriver does not go back");
     gOut->amplified = false;
     uint8_t known[REDRIVER_REGS];
@@ -428,11 +454,20 @@ bool light(uint32_t level, unsigned index, bool first) {
     const bool accepted = gOut->accepted;
     memcpy(known, gOut->sample, sizeof known);
     IOLockUnlock(gOut->lock);
-    if (!o.phyOn(four, l.orientation)) return false;
+    if (!phy(four, l.orientation)) return false;
     if (const int error = wuji_redriver_display(four, l.orientation, accepted ? known : nullptr, gOut->was))
         return o.fail(error == EPERM ? "the redriver has registers nobody has looked at" : "redriver", static_cast<uint32_t>(error));
-    gOut->amplified = true;
-    if (!o.controllerOn() || !o.identify()) return false;
+    return gOut->amplified = true;
+}
+// From nothing to the test pattern (4) and on to the display controller's picture (5). `first`: with the levels' pictures and their verdicts.
+// Gives the port back.
+bool light(uint32_t level, unsigned index, bool first) {
+    Out &o = gOut->out;
+    gOut->doing = first ? "4" : "5, again";
+    state("lighting up");
+    const bool led = lead();
+    wuji_port0_give();
+    if (!led || !o.controllerOn() || !o.identify()) return false;
     readMonitor();
     if (index >= gOut->modes) return o.fail("no mode for it", o.edid.modeCount, index);
     const DpTimingMode &m = gOut->mode[index];
@@ -463,7 +498,9 @@ bool light(uint32_t level, unsigned index, bool first) {
     gOut->page = 0;
     gOut->flying = false;
     gOut->underruns = 0;
-    if (!o.pipeOn(pageAt(0), o.bytes)) return false;
+    const bool on = o.pipeOn(pageAt(0), o.bytes);
+    if (o.unflushed) WUJI_LOG("wuji dp: out: CTL_1 had not taken the last stop yet: flush %#x\n", o.unflushed);
+    if (!on) return false;
     (void)o.underrun();                          // of the start
     if (!first) return true;
     state("level 5: colour bars");
@@ -539,9 +576,9 @@ int session(uint32_t level, bool first) {
     if ((error = windows())) return error;
     for (;;) {
         fresh();
-        if (!take()) {
+        if (const char *why = enter()) {
             if (gOut->cancel || gOut->sealed || !here() || timeUp()) break;
-            state("dark, as the built-in screen");
+            state(why);
             IOSleep(kWatchMs);
             continue;
         }
@@ -594,11 +631,15 @@ int session(uint32_t level, bool first) {
         break;
     }
     if (plugged) (void)wuji_extdisp_unplug();    // from the dark
+    IOLockLock(gOut->lock);
+    gOut->modeAsked = 0;                         // of this monitor, not of the next one
+    IOLockUnlock(gOut->lock);
     return error;
 }
 
 // ---- reservations ----
-bool computer(uint32_t bits) { return (wuji_usb_stats[5] & bits) == bits; }   // 1: it has us configured, 2: the serial port is open
+// 1: it has us configured, 2: the serial port is open; as long as the port is the serial one at all (3), and not host of something.
+bool computer(uint32_t bits) { return wuji_usb_stats[0] == 3 && (wuji_usb_stats[5] & bits) == bits; }
 void answer(int result) {
     IOLockLock(gOut->lock);
     gOut->result = result;
@@ -615,10 +656,9 @@ bool plugIn(struct wuji_dp_link *seen, uint64_t *since) {
     return nowMs() - *since >= kSteadyMs;
 }
 int reserve(uint32_t what) {
-    if (boot_reset_guard_left(BR_GUARD_USB)) return EBUSY;   // the port is somebody else's for the moment
     int error = wuji_dp_command(1);
     if (error && error != EALREADY) return error;
-    if ((error = boot_reset_guard(BR_GUARD_DPOUT, kPlugS + kLevelsS + kDeskS + kBackS))) return error;
+    if ((error = boot_reset_guard(BR_GUARD_DPOUT, kPlugS + kLevelsS + (what == 24 ? 0 : kDeskS) + kBackS))) return error;
     gOut->reserved = true;
     WUJI_LOG("wuji dp: out: reserved up to level %u: %u s to take the computer's cable out%s; a reset is armed\n", what, kPlugS, what == 24 ? "" : " and plug the monitor in");
     state(what == 24 ? "waiting for the cable to be taken out" : "waiting for the monitor");
@@ -633,7 +673,7 @@ int reserve(uint32_t what) {
         IOSleep(kWatchMs);
         const uint64_t now = nowMs();
         if (computer(1)) away = 0; else if (!away) away = now;
-        const bool out = away && now - away >= kSteadyMs && !boot_reset_guard_left(BR_GUARD_USB);
+        const bool out = away && now - away >= kSteadyMs;
         if (computer(3)) { if (!back) back = now; } else back = 0;
         if (touched && back && now - back >= 3000) break;
         if (!touched && now > deadline) { WUJI_LOG("wuji dp: out: nobody came: the reservation is over, nothing was touched\n"); break; }
@@ -683,6 +723,11 @@ int reserve(uint32_t what) {
             else if (nowMs() - back >= 3000) break;
         }
     }
+    if (gOut->sealed) {
+        const int late = boot_reset_guard(BR_GUARD_DPOUT, kSealedS);
+        WUJI_LOG("wuji dp: out: something did not stop: the reset comes in %u s (%d)\n", kSealedS, late);
+        return error;
+    }
     const int late = boot_reset_guard(BR_GUARD_DPOUT, 0);
     WUJI_LOG("wuji dp: out: the reservation is over, result %d, the reset %s\n", error, late ? "CANNOT be taken back" : "is taken back");
     return error;
@@ -693,11 +738,12 @@ int run(uint32_t what) {
     told([](Told &t) { t.error = nullptr; });
     if (what > 3) return reserve(what);
     // The machine may stop, and the serial port with it.
-    if (boot_reset_guard_left(BR_GUARD_DPOUT) || boot_reset_guard_left(BR_GUARD_USB)) return EBUSY;
+    if (boot_reset_guard_left(BR_GUARD_DPOUT)) return EBUSY;
     int error = boot_reset_guard(BR_GUARD_DPOUT, 60);
     if (error) return error;
     state(what == 1 ? "level 1" : what == 2 ? "level 2a" : "level 3");
     error = what == 1 ? sample() : what == 2 ? lanes(false, false) : picture();
+    if (gOut->sealed) return error;              // the reset is left to come
     const int over = boot_reset_guard(BR_GUARD_DPOUT, 0);
     return over ? over : error;
 }
@@ -759,7 +805,7 @@ int command(uint32_t what) {
             if (IOLockSleepDeadline(gOut->lock, &gOut->result, deadline, THREAD_UNINT) == THREAD_TIMED_OUT) error = ETIMEDOUT;
     } else if (gOut->sealed) {
         error = EIO;
-    } else if (gOut->working || WUJI_DP_AUTO) {
+    } else if (gOut->working || WUJI_DP_AUTO || machineSleeps()) {
         error = EBUSY;
     } else if ((gOut->told.passed & need) != need) {
         error = EPERM;
@@ -797,7 +843,7 @@ size_t text(char *to, size_t room) {
         boot_reset_guard_left(BR_GUARD_DPOUT));
     if (t.error) add("error=%s (%x %x %x)\n", t.error, t.detail[0], t.detail[1], t.detail[2]);
     if (t.sampled) {
-        add("redriver%s=", accepted ? " (accepted)" : "");
+        add("redriver (%s)=", wuji_redriver_known(t.redriver, nullptr) != REDRIVER_UNKNOWN ? "tuned" : accepted ? "accepted" : "NOT known");
         for (unsigned i = 0; i < REDRIVER_REGS; ++i) add("%02x%s", t.redriver[i], i == REDRIVER_REGS - 1 ? "\n" : "");
     }
     add("pll two=%x four=%x not_restored=%u\n", t.pll & 15, t.pll >> 4, t.wrong);
@@ -842,7 +888,13 @@ extern "C" void wuji_dpout_resume(void) {
     gOut->quiet = false;
     IOLockUnlock(gOut->lock);
 }
-extern "C" bool wuji_dpout_busy(void) { return gOut && (gOut->working || gOut->busy); }
+extern "C" bool wuji_dpout_busy(void) {
+    if (!gOut) return false;
+    IOLockLock(gOut->lock);
+    const bool busy = gOut->working || gOut->busy;
+    IOLockUnlock(gOut->lock);
+    return busy;
+}
 
 extern "C" bool wuji_dpout_tick(struct wuji_dpout_tick *t) {
     if (!gOut) return false;

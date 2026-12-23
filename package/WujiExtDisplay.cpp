@@ -541,7 +541,7 @@ class WujiExtDisplay : public IOMobileFramebufferLegacy {
                 if (ok) native_legacy_ioav_timing_colors(timing, colors);
                 OSSafeReleaseNULL(timing);
             }
-            ok = ok && putString(product, "ManufacturerID", makerName) && putNumber(product, "ProductID", m->product) && putNumber(product, "SerialNumber", 0) &&
+            ok = ok && putString(product, "ManufacturerID", makerName) && putNumber(product, "LegacyManufacturerID", maker) && putNumber(product, "ProductID", m->product) && putNumber(product, "SerialNumber", 0) &&
                  putString(product, "ProductName", m->name) &&
                  putPoint(chromaticity, "Red", 41943, 21627) && putPoint(chromaticity, "Green", 19661, 39322) && putPoint(chromaticity, "Blue", 9830, 3932) &&
                  putNumber(white, "X", 20493) && putNumber(white, "Y", 21561) && putNumber(white, "Gamma", 144179) &&

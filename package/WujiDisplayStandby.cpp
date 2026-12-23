@@ -372,20 +372,20 @@ void standbyWorkerThread(void *arg, wait_result_t) {
                     continue;
                 }
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
-                // The panel stays on while a register read that needs it is on; the wish is looked at again after the wait.
-                if (!permit) {
-                    IOLockUnlock(st->lock);
-                    permit = !wuji_clocks_take(kQuiesceMs);
-                    IOLockLock(st->lock);
-                    continue;
-                }
                 // The external display goes dark first, and nothing of it is touched until the panel is on again. If it does not stop, the panel
-                // and every clock stay on.
+                // and every clock stay on. The wish is looked at again after each wait.
                 if (!quiesced) {
                     IOLockUnlock(st->lock);
                     quiesced = !wuji_dpout_quiesce(kExternalMs);
                     if (!quiesced && !said) WUJI_LOG("wuji disp standby: the external display does NOT stop, the panel stays on\n");
                     said = !quiesced;
+                    IOLockLock(st->lock);
+                    continue;
+                }
+                // The panel stays on while a register read that needs it is on. The permit last: the reads wait for nothing but the panel.
+                if (!permit) {
+                    IOLockUnlock(st->lock);
+                    permit = !wuji_clocks_take(kQuiesceMs);
                     IOLockLock(st->lock);
                     continue;
                 }
@@ -397,7 +397,6 @@ void standbyWorkerThread(void *arg, wait_result_t) {
             }
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
             if (permit) {wuji_clocks_give(); permit = false;}   // the wish has ended, or the panel is off and the state tells the readers
-            if (quiesced && !targetSleep && st->state != SHENG_DISP_STATE_ASLEEP && d.action == SHENG_DISP_ACTION_NONE) {wuji_dpout_resume(); quiesced = false;}
 #endif
             if (d.action == SHENG_DISP_ACTION_EXIT_SOFT || d.action == SHENG_DISP_ACTION_EXIT_CLKGATE ||
                 d.action == SHENG_DISP_ACTION_ABORT_TO_AWAKE) {
@@ -410,6 +409,10 @@ void standbyWorkerThread(void *arg, wait_result_t) {
                 __atomic_store_n(&st->waitNeeded, 0u, __ATOMIC_RELEASE);
                 thread_wakeup(reinterpret_cast<event_t>(&st->awakeEvent));
             }
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+            // Nobody wants it dark any more, or the panel cannot go off and stays on.
+            if (quiesced && (!targetSleep || st->state == SHENG_DISP_STATE_FAULTED) && st->state != SHENG_DISP_STATE_ASLEEP) {wuji_dpout_resume(); quiesced = false;}
+#endif
             unsigned wait = kIdleMs;
             if (st->state == SHENG_DISP_STATE_AWAKE && !targetSleep) {
                 IOLockUnlock(st->lock);
@@ -565,7 +568,8 @@ extern "C" bool wuji_display_on(void) {
     StandbyState *st = __atomic_load_n(&gState, __ATOMIC_ACQUIRE);
     if (!st || !st->lock) return false;
     IOLockLock(st->lock);
-    const bool on = dsiReady() && st->state == SHENG_DISP_STATE_AWAKE && !st->wantOff && !st->inSystemSleep;
+    // FAULTED: the panel stays on whatever is wanted, until somebody writes to the switch, and then it is AWAKE first.
+    const bool on = dsiReady() && (st->state == SHENG_DISP_STATE_FAULTED || (st->state == SHENG_DISP_STATE_AWAKE && !st->wantOff && !st->inSystemSleep));
     IOLockUnlock(st->lock);
     return on;
 }

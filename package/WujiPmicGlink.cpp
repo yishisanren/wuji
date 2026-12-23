@@ -460,6 +460,18 @@ extern "C" int wuji_clocks_take(uint32_t ms) {
 }
 extern "C" void wuji_clocks_give(void) {__atomic_sub_fetch(&gTaken, 1u, __ATOMIC_SEQ_CST);}
 
+// ---- for whoever switches the middle port over ----
+static uint32_t gPort0;
+extern "C" int wuji_port0_take(uint32_t ms) {
+    const uint64_t until = inMs(ms);
+    while (__atomic_exchange_n(&gPort0, 1u, __ATOMIC_ACQUIRE)) {
+        if (mach_absolute_time() >= until) return ETIMEDOUT;
+        IOSleep(10);
+    }
+    return 0;
+}
+extern "C" void wuji_port0_give(void) {__atomic_store_n(&gPort0, 0u, __ATOMIC_RELEASE);}
+
 // ---- from WujiBattery.cpp ----
 extern "C" void wuji_pmic_start(void) {
     if (g.lock || !(g.lock = IOLockAlloc())) return;

@@ -63,6 +63,7 @@ struct Out {
     bool pipe, statusBit;                        // statusBit: INTF_0's status word is known to tell that it runs
     uint8_t bytes;                               // a pixel
     uint32_t frame, flips;                       // the frame counter at the last flip
+    uint32_t unflushed;                          // what CTL_1 had not taken yet of the last stop, as the pipeline came up
 
     bool fail(const char *what, uint32_t a = 0, uint32_t b = 0, uint32_t c = 0) {
         if (!why) { why = what; detail[0] = a; detail[1] = b; detail[2] = c; }
@@ -105,6 +106,7 @@ struct Out {
         wr(w, cbcr, was | kCbcrEnableBit);
         return wait(w, cbcr, kCbcrClkOffBit, 0, 4000, 20);
     }
+    static bool runs(uint32_t cbcr) { return pmic::clockRuns(rd(Dispcc, cbcr)); }
     // Source and dividers. The update can wait for the branch to be on, so whether it has happened is rcgTook()'s to say.
     bool rcg(uint32_t cmd, uint32_t mask, uint32_t cfg, const Pixel0Mnd *mnd) {
         const uint32_t was = rd(Dispcc, cmd + 4);
@@ -128,9 +130,15 @@ struct Out {
         uint32_t is;
         if (u.kind == Undo::Rcg) {
             if (u.ratio) for (unsigned i = 0; i < 3; ++i) wr(Dispcc, u.off + 8 + 4 * i, u.mnd[i]);
+            // The branches are off by now, and an update waits for something to run: the root itself, as Linux' clk_rcg2_shared_disable has it. The
+            // source of until now still runs.
+            wr(Dispcc, u.off, rd(Dispcc, u.off) | kRcgCmdRootEnable);
+            (void)wait(Dispcc, u.off, kRcgCmdRootOff, 0, 500, 1);
             wr(Dispcc, u.off + 4, u.old);
             wr(Dispcc, u.off, rd(Dispcc, u.off) | kRcgCmdUpdate);
-            if (!wait(Dispcc, u.off, kRcgCmdUpdate, 0, 2000, 10)) { stuck = true; fail("a clock source does not go back", u.off); return; }
+            const bool took = wait(Dispcc, u.off, kRcgCmdUpdate, 0, 2000, 10);
+            wr(Dispcc, u.off, rd(Dispcc, u.off) & ~kRcgCmdRootEnable);
+            if (!took) { stuck = true; fail("a clock source does not go back", u.off); return; }
             is = rd(Dispcc, u.off + 4);
         } else {
             const uint32_t mask = u.mask;
@@ -164,7 +172,8 @@ struct Out {
         const uint32_t gdscr = rd(Dispcc, kCcMdssGdsc), cfg = rd(Dispcc, kCcMdssGdsc + 4);
         if (pmic::domain(gdscr, cfg)) return fail("MDSS domain off", gdscr, cfg);
         const uint32_t cc = rd(Dispcc, kCcAhbCbcr);
-        return pmic::clockRuns(cc) || fail("DISPCC AHB clock off", cc);
+        if (!pmic::clockRuns(cc)) return fail("DISPCC AHB clock off", cc);
+        return runs(kCcMdpCbcr) || fail("MDP clock off", rd(Dispcc, kCcMdpCbcr));
     }
     // Stage 1, first half: the AUX clock, the PHY's domain and clocks, and the lanes' shape. two lanes: the PHY's common part is not reset.
     bool phyOn(bool fourLanes, bool reversed) {
@@ -180,6 +189,8 @@ struct Out {
         }
         if (!clockOn(Dispcc, kCcDptx0AuxCbcr)) return fail("AUX clock", rd(Dispcc, kCcDptx0AuxCbcr));
 
+        const uint32_t resets[3] = {rd(GccPhy, 0x0), rd(GccPhy, 0x4), rd(GccPhy, 0x8)};   // USB3_PHY, USB3PHY_PHY, USB3_DP_PHY
+        if ((resets[0] | resets[1] | resets[2]) & 1) return fail("the PHY is held in reset", resets[0], resets[1], resets[2]);
         const uint32_t at = kGccUsb3PhyGdsc & 0xfff, gdscr = rd(GccPhy, at), cfg = rd(GccPhy, at + 4);
         const pmic::Block domain = pmic::domain(gdscr, cfg);
         if ((domain && domain != pmic::BlockDomain) || (gdscr & 2)) return fail("PHY domain is not ours to hold", gdscr, cfg);
@@ -422,10 +433,9 @@ struct Out {
     bool linkClocksOn() {
         if (!mark(MarkPll)) return fail("log");
         if (!begin()) return false;
-        linkClocks = true;
         if (!rcg(kCcDptx0LinkRcg, 0x371f, 1u << 8 | 1, nullptr)) return fail("journal");
         const bool a = clockOn(Dispcc, kCcDptx0LinkCbcr), b = clockOn(Dispcc, kCcDptx0LinkIntfCbcr);
-        if (a && b && rcgTook(kCcDptx0LinkRcg, 0x371f, 1u << 8 | 1)) return true;
+        if (a && b && rcgTook(kCcDptx0LinkRcg, 0x371f, 1u << 8 | 1)) return linkClocks = true;
         return fail("link clock", rd(Dispcc, kCcDptx0LinkRcg), rd(Dispcc, kCcDptx0LinkCbcr), rd(Dispcc, kCcDptx0LinkIntfCbcr));
     }
     static bool pattern(uint32_t n) {            // 1 to 4: TPS
@@ -547,11 +557,11 @@ struct Out {
         const Pixel0Mnd mnd = solvePixel0Mnd(m.pclkKhz, r.vcoDivKhz);
         const uint32_t cfg = 2u << 8 | (mnd.useMnd ? 0x2000u : 0);
         if (!begin()) return false;
-        pixelClock = true;
         // The divider too (OPPO's leaves what it finds): any but 0 and 1 would halve the clock and worse.
         if (!rcg(kCcDptx0Pixel0Rcg, 0x371f, cfg, &mnd)) return fail("journal");
         if (!clockOn(Dispcc, kCcDptx0Pixel0Cbcr) || !rcgTook(kCcDptx0Pixel0Rcg, 0x371f, cfg))
             return fail("pixel clock", rd(Dispcc, kCcDptx0Pixel0Rcg), rd(Dispcc, kCcDptx0Pixel0Cbcr));
+        pixelClock = true;
         mode = m;
         const DpTuResult tu = calcDpTu(m, r.bwCode, lanes);
         uint32_t mvid = 0, nvid = 0;
@@ -588,19 +598,23 @@ struct Out {
         testPattern(true);
         return video(200);
     }
+    // Without them a write to the controller's link part may stop the machine: asked anew before the way down.
+    bool linkRuns() const { return linkClocks && runs(kCcDptx0LinkCbcr) && runs(kCcDptx0LinkIntfCbcr); }
     // Back to where stage 1 left it: the link quiet, the pixel and link clocks at their old source, then the PLL. Also halfway up.
     void linkOff() {
         if (stuck || !controller || stages < 2) return;
         if (linkClocks) {
-            if (pixelClock && pmic::clockRuns(rd(Dispcc, kCcDptx0Pixel0Cbcr))) testPattern(false);
-            const uint32_t l = kDpOffLink;
-            wr(Dp, l + kLinkStateCtrl, 0x100);
-            (void)intr2(kDpIntr2IdleSent, 30);
-            wr(Dp, l + kLinkStateCtrl, 0);
-            wr(Dp, l + kLinkMainlinkCtrl, 0);
-            wr(Dp, l + kLinkMainlinkCtrl, 2);
-            pause(200);
-            wr(Dp, l + kLinkMainlinkCtrl, 0);
+            if (pixelClock && runs(kCcDptx0Pixel0Cbcr)) testPattern(false);
+            if (linkRuns()) {
+                const uint32_t l = kDpOffLink;
+                wr(Dp, l + kLinkStateCtrl, 0x100);
+                (void)intr2(kDpIntr2IdleSent, 30);
+                wr(Dp, l + kLinkStateCtrl, 0);
+                wr(Dp, l + kLinkMainlinkCtrl, 0);
+                wr(Dp, l + kLinkMainlinkCtrl, 2);
+                pause(200);
+                wr(Dp, l + kLinkMainlinkCtrl, 0);
+            }
             wr(Dp, kDpSwReset, 1);
             pause(1000);
             wr(Dp, kDpSwReset, 0);
@@ -609,13 +623,16 @@ struct Out {
         undo(1);
         if (!stuck) linkClocks = pixelClock = ready = false;
     }
-    // Everything back as it was found.
-    void off() {
+    // Everything back as it was found. The last part is the PHY's.
+    void quietOff() {
         if (pipe) pipeOff();
         linkOff();
+    }
+    void phyOff() {
         undo(0);
         if (!stuck) controller = false;
     }
+    void off() { quietOff(); phyOff(); }
 
     // ---- the second pipeline ----
     enum : uint32_t {Top = 0x1014, TopClear = 0x1018, Underrun = 1u << 24, Ctl0 = 0x20000, Ctl1 = 0x21000, Vig0 = 0x2c000, Dma0 = 0x98000, Rec0 = 0x99000,
@@ -638,6 +655,7 @@ struct Out {
     bool pipeOn(uint32_t address, uint8_t n) {
         const DpTimingMode &m = mode;
         if (stages != 4 || !ready || !pipeFree() || !begin()) return fail("no stream");
+        unflushed = rd(Mdss, Ctl1 + Flush);      // told, not refused: it may wait for frames of INTF_0, and then for the ones that come now
         if (!mark(MarkIntf)) return fail("log");
         if (rd(Mdss, Intf0) & 1) return fail("INTF_0 runs already");
         const DpoIntfTiming t = computeDpoIntfTiming(m.hdisplay, m.hfp, m.hsync, m.hbp, m.vdisplay, m.vfp, m.vsync, m.vbp, m.hsyncNeg, m.vsyncNeg, false);
@@ -704,8 +722,10 @@ struct Out {
     // two frames, and its status says so if it ever said the opposite. Else the memory stays its own: stuck.
     void pipeOff() {
         if (!pipe || stuck) return;
-        wr(Dp, kDpOffLink + kLinkStateCtrl, 0x100);
-        (void)intr2(kDpIntr2IdleSent, 30);
+        if (linkRuns()) {
+            wr(Dp, kDpOffLink + kLinkStateCtrl, 0x100);
+            (void)intr2(kDpIntr2IdleSent, 30);
+        }
         const uint32_t was = rd(Mdss, Intf0 + IntfFrame);
         wr(Mdss, Intf0, 0);
         for (uint32_t i = 0; i < 60 && rd(Mdss, Intf0 + IntfFrame) == was; ++i) pause(1000);

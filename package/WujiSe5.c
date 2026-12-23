@@ -27,7 +27,7 @@ enum {
 };
 static const struct { uint32_t at, size; } kWindow[Windows] __attribute__((section("__DATA_CONST,__const"))) = {
 	{0x0f134000, 0x2000}, {0x00152000, 0x1000}, {0x00123000, 0x1000}, {0x00118000, 0x1000}, {0x00a94000, 0x4000}};
-/* What a transfer (geni_i2c_prepare) and the set-up change, in the order it goes back. */
+/* What a transfer (geni_i2c_prepare) and the set-up change. It goes back from the end: the interrupt enables last. */
 static const uint16_t kKept[] __attribute__((section("__DATA_CONST,__const"))) = {GENI_SE_IRQ_EN, GENI_M_IRQ_EN, GENI_TX_WATERMARK, GENI_RX_WATERMARK, GENI_RX_RFR_WATERMARK,
 	GENI_BYTE_GRAN, GENI_TX_PACK0, GENI_TX_PACK1, GENI_RX_PACK0, GENI_RX_PACK1, GENI_SCL_COUNTERS, GENI_CLK_CFG, GeniClkSel, GeniOutput, GeniDmaGeneral, GeniGating,
 	GeniGsiEvents, GENI_DMA_MODE};
@@ -90,8 +90,9 @@ transfer(GeniI2c *g, vm_offset_t se, const uint8_t *write, unsigned writes, uint
 	return g->error == GeniErrTimeout ? ETIMEDOUT : (g->error_status | late) & (1u << 10) ? ENOENT : EIO;   /* GP_IRQ_1: NACK */
 }
 
+/* *held: a command is still on the engine, which nothing ended. Then its clocks and its hands on the two lines stay as they are. */
 static int
-with_engine(const vm_offset_t *w, uint8_t address, const uint8_t *write, unsigned writes, uint8_t *read, unsigned reads)
+with_engine(const vm_offset_t *w, bool *held, uint8_t address, const uint8_t *write, unsigned writes, uint8_t *read, unsigned reads)
 {
 	static const uint16_t wrapper[] __attribute__((section("__DATA_CONST,__const"))) = {0x15c, 0x148, 0x140, 0x144};
 	for (unsigned i = 0; i < 4; i++) if (!branch(w[Branches], wrapper[i])) return EIO;
@@ -118,10 +119,13 @@ with_engine(const vm_offset_t *w, uint8_t address, const uint8_t *write, unsigne
 	GeniI2c bus;
 	const GeniIo io = {engine_get, engine_put, (void *)se};
 	error = geni_i2c_prepare(&bus, &io, address, NULL) ? ENODEV : transfer(&bus, se, write, writes, read, reads);
+	*held = error == ETIMEDOUT && (get(se, GeniStatus) & 1);
+	if (*held) WUJI_LOG("wuji se5: the engine does not end its command: status %08x, the bus stays with it\n", get(se, GeniStatus));
 	/* Nothing raises the line any more before the rest goes back. */
 	put(se, GENI_M_IRQ_EN, 0);
 	put(se, GENI_M_IRQ_CLEAR, 0xffffffffu);
-	for (unsigned i = 0; i < sizeof kKept / sizeof *kKept; i++) put(se, kKept[i], kept[i]);
+	if (*held) return error;
+	for (unsigned i = sizeof kKept / sizeof *kKept; i-- > 0;) put(se, kKept[i], kept[i]);
 	return error;
 }
 
@@ -144,15 +148,16 @@ wuji_se5_i2c(uint8_t address, const uint8_t *write, unsigned writes, uint8_t *re
 		const uint32_t before = get(w[Vote], 8);
 		error = sm8850_gcc_update32(vote, 0, VoteBits) ? 0 : EIO;
 		uint32_t pin[2];
+		bool held = false;
 		for (unsigned i = 0; i < 2; i++) {
 			pin[i] = get(w[Pins], i * 0x1000);
 			/* As the device tree has it for a bus in use: function 1, pull-up, 2 mA. GPIO is what it sleeps as. */
 			if (!error && !(pin[i] >> 2 & 0xf)) put(w[Pins], i * 0x1000, (pin[i] & ~0x3ffu) | (pin[i] & 1u << 11 ? 1u << 12 : 0) | 1 << 2 | 3);
 		}
 		if (!error) delay(20);
-		if (!error) error = with_engine(w, address, write, writes, read, reads);
-		for (unsigned i = 0; i < 2; i++) if (get(w[Pins], i * 0x1000) != pin[i]) put(w[Pins], i * 0x1000, pin[i]);
-		(void)sm8850_gcc_update32(vote, VoteBits & ~before, 0);
+		if (!error) error = with_engine(w, &held, address, write, writes, read, reads);
+		for (unsigned i = 0; !held && i < 2; i++) if (get(w[Pins], i * 0x1000) != pin[i]) put(w[Pins], i * 0x1000, pin[i]);
+		if (!held) (void)sm8850_gcc_update32(vote, VoteBits & ~before, 0);
 	}
 	while (mapped--) ml_io_unmap(w[mapped], kWindow[mapped].size);
 	IOLockUnlock(bus);

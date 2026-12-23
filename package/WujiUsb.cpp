@@ -686,6 +686,7 @@ struct RoleState {                      // for the text, under gHostLock
 UsbRole gPlugs;                         // these three the USB thread's own
 uint32_t gPlugsAsked, gHostRegisters[kSavedCount];
 uint32_t gHostPin;
+bool gPipeGone;                         // wuji_usb_pipe_utmi: the QMP PHY has no PIPE clock any more
 
 // 1 a device, 0 none, -1 not known now.
 int deviceAt(unsigned port) {
@@ -850,7 +851,8 @@ bool leaveHost(HostStep reached, uint32_t &fault) {
         fault = b.fsr & USB_BANK_FAULT;
     }
     if (reached >= kStepRole) {
-        pipeClock(1u << 0 | 1u << 3, gHostRegisters[kSavedCount - 1] & (1u << 0 | 1u << 3));
+        const uint32_t utmi = 1u << 0 | 1u << 3;
+        pipeClock(utmi, __atomic_load_n(&gPipeGone, __ATOMIC_ACQUIRE) ? utmi : gHostRegisters[kSavedCount - 1] & utmi);
         for (unsigned i = kSavedCount - 1; i-- > 0;) wr(gDwc, kSaved[i], gHostRegisters[i]);       // GCTL, the role, last
         if (!wuji_usb_cdc_repark()) {HOST_LOG("the controller does not come back to the device role\n"); return false;}
     }
@@ -1181,6 +1183,16 @@ extern "C" bool wuji_usb_hold(bool hold) {
     const bool held = gHeld;
     IOLockUnlock(gHostLock);
     return held;
+}
+// The lock keeps the port served and the role as it is, for some 200 us. In the host role the clock is the UTMI side's already, and stays.
+extern "C" void wuji_usb_pipe_utmi(void) {
+    if (!__atomic_load_n(&gHostLock, __ATOMIC_ACQUIRE)) return;
+    IOLockLock(gHostLock);
+    const bool now = !gPipeGone && gServing && !gHost.busy;
+    if (now) pipeClock(0, 1u << 0 | 1u << 3);
+    __atomic_store_n(&gPipeGone, true, __ATOMIC_RELEASE);
+    IOLockUnlock(gHostLock);
+    if (now) WUJI_LOG("wuji usb: the PIPE clock comes from the UTMI side from now on: the display takes the QMP PHY\n");
 }
 extern "C" uint32_t wuji_usb_read(uint32_t at) {return at < kDwc ? rd(gGcc, (uint32_t)(at - kGcc)) : rd(gDwc, (uint32_t)(at - kDwc));}
 #endif

@@ -48,6 +48,8 @@ constexpr uint32_t kCbcrEnableBit      = 1u << 0;
 constexpr uint32_t kCbcrClkOffBit      = 1u << 31;
 constexpr uint32_t kGdscPwrOnBit       = 1u << 31;
 constexpr uint32_t kRcgCmdUpdate       = 1u << 0;
+constexpr uint32_t kRcgCmdRootEnable   = 1u << 1;
+constexpr uint32_t kRcgCmdRootOff      = 1u << 31;
 
 // QMP Combo PHY v8 (`0x088e8000`, size `0x4000` covers COM + USB3 + DP PLL/TX0/TX1/PHY)
 constexpr uint64_t kQmpBasePhys        = 0x088e8000ULL;
