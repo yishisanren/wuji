@@ -21,6 +21,8 @@
  *
  * The votes: mmcx.lvl, mxc.lvl and MM1 are the application processor's one vote each, the last writer's wins, and there is no known way
  * to read what the boot loader left there for the display. So they are voted to the top of their range, which lowers nobody, and stay.
+ * SH0 and MC0, the way to memory, are voted only with WUJI_VIDEO_FAST, while several sessions may need more than half of what the boot
+ * loader left them (12 GB/s), and the vote is taken back (wuji_video_load): the arbiter then restores the boot loader's.
  *
  * The PAS code is WujiAudioPas.c's, the SMMU context WujiSns.c's (four streams here), the tables WujiVideoCore.h's.
  */
@@ -60,6 +62,11 @@ VI_STR(kFile, "vpu40_2v.mbn");
 VI_STR(kMxc, "mxc.lvl");
 VI_STR(kMmcx, "mmcx.lvl");
 VI_STR(kMm1, "MM1");
+#if WUJI_VIDEO && WUJI_VIDEO_FAST
+VI_STR(kSh0, "SH0");
+VI_STR(kMc0, "MC0");
+VI_STR(kClocks, "the clocks for the sessions there are");
+#endif
 VI_STR(kOidName, "wuji_video");
 VI_STR(kOidFmt, "I");
 VI_STR(kEmpty, "");
@@ -92,10 +99,12 @@ enum step { StFile, StMemory, StPas, StVotes, StController, StCore, StSmmu, StLo
 LCK_GRP_DECLARE(vi_grp, "wuji_video");
 LCK_MTX_DECLARE(vi_lock, &vi_grp);
 
-/* busy, under the lock, says that the core is lent (WujiVideo.h). The rest is its user's to write: kern.wuji_video's one thread, or the
- * channel's with the lock held. */
+/* manual and users, under the lock, say who has the core (WujiVideo.h). The rest is the user's to write: kern.wuji_video's one thread, or
+ * the channel's with the lock held. */
 static struct {
-	bool busy, stuck, on;
+	bool manual;                    /* kern.wuji_video has it, alone */
+	uint32_t users;                 /* so many sessions have it */
+	bool stuck, on;
 	bool ready;                     /* on and not stuck, for those who have neither the core nor the lock */
 	bool clocks;                    /* the clock controller's registers may be touched */
 	bool ran;                       /* the firmware was let go: the way down needs the handshakes */
@@ -110,14 +119,39 @@ static struct {
 	bool faulted;
 	uint32_t sessions;              /* so many had an identity */
 	unsigned reach;                 /* bits of a physical address the SMMU can put out */
-	vm_offset_t window;             /* VI_WINDOW_LEAVES of leaves, then the table above them */
+	vm_offset_t window;             /* VI_WINDOW_LEAVES of leaves, then the tables above them */
 	uint64_t leaf;                  /* a leaf's attributes */
 	struct vid_span span[VID_BUFFERS];
 	struct wuji_video_buffer buffer[VID_BUFFERS];
+	struct {
+		bool used;
+		struct wuji_video_need need;    /* what it was promised and has not yet got */
+		uint32_t macroblocks;           /* of a picture: wuji_video_admit() */
+	} share[WUJI_VIDEO_SESSIONS + 1];       /* the last: the self test's */
+	bool sealed;                    /* the firmware kept a session's memory: nobody comes in any more, the last one out loses the core */
+	uint64_t taking;                /* bytes for which wuji_video_allocate() is waiting without the lock */
+#if WUJI_VIDEO_FAST
+	/* What wuji_video_load() knows, not what it asked for. held, sure: bits, 1 SH0, 2 MC0 */
+	bool fast;                      /* both root clocks were seen at 480 MHz, else at 240 */
+	bool slow_only;                 /* they did not go up once: 240 MHz until the reboot */
+	uint8_t held;                   /* a vote is there, or may be: to be taken back */
+	uint8_t sure;                   /* it is */
+	uint8_t turn;                   /* the vote that was to go down last */
+#endif
 #endif
 } vi;
 #if WUJI_VIDEO
 #define VI_WINDOW_LEAVES (VID_WINDOW_BYTES / 4096u * 8u)
+#define VI_WINDOW_TABLES (VID_WINDOW_BYTES >> 21)       /* pages of leaves: entries of level 2 */
+#define VI_SPARE         (2ull << 30)   /* what several sessions leave the system */
+#define VI_TRAFFIC       6000000000ull  /* bytes a second: half of what the boot loader voted for SH0 and MC0 */
+/* What the decoder needs, after Linux's iris_vpu3x_vpu4x_calculate_frequency: 200 cycles a macroblock, shared by two pipes, and 5, 5.9 and
+ * 5 % on top. 4K at 60 a second is 229 MHz of that, and 240 is Linux's operating point for it. */
+#define VI_CYCLES(macroblocks) ((uint64_t)(macroblocks) * 11675 / 100)
+#define VI_SLOW_HZ       240000000ull
+#define VI_FAST_HZ       480000000ull
+/* At 240 MHz several sessions of 10 bits (10 bytes a pixel: WujiVideoMedia.c) stay below VI_TRAFFIC: no votes without the faster clock. */
+_Static_assert(VI_SLOW_HZ * 100 / 11675 * 256 * 10 <= VI_TRAFFIC, "votes are needed at 240 MHz");
 #endif
 
 /* ---- registers ---- */
@@ -163,9 +197,8 @@ low_power(uint32_t reg, uint32_t *status)
 }
 
 static int
-sequence(const struct vid_op *op, unsigned count)
+sequence(const struct vid_op *op, unsigned count, const char *name)
 {
-	uint32_t name = 0;
 	for (unsigned i = 0; i < count; i++, op++) {
 		if ((op->unit & vi.units) != op->unit) {
 			continue;
@@ -175,8 +208,8 @@ sequence(const struct vid_op *op, unsigned count)
 		bool good = true;
 		switch (op->op) {
 		case VidNext:
-			name = op->val;
-			NEXT("%s", kNames[name]);
+			name = kNames[op->val];
+			NEXT("%s", name);
 			break;
 		case VidDelay:
 			delay(op->us);
@@ -209,13 +242,13 @@ sequence(const struct vid_op *op, unsigned count)
 			}
 		}
 		if (!good) {
-			VLOG("FAILED at %s: %#x reads %#x, wanted %#x of %#x", kNames[name], op->reg, v, op->val, op->mask);
+			VLOG("FAILED at %s: %#x reads %#x, wanted %#x of %#x", name, op->reg, v, op->val, op->mask);
 			return EIO;
 		}
 	}
 	return 0;
 }
-#define SEQUENCE(t) sequence(t, VID_COUNT(t))
+#define SEQUENCE(t) sequence(t, VID_COUNT(t), kEmpty)
 
 /* ---- memory ---- */
 static vm_offset_t
@@ -283,7 +316,7 @@ static uint64_t physical(vm_offset_t va) {return ptoa_64(pmap_find_phys(kernel_p
 static bool
 window_tables(unsigned bits)
 {
-	const vm_offset_t second = vi.window + VI_WINDOW_LEAVES;
+	const vm_offset_t second = vi.window + VI_WINDOW_LEAVES;        /* two pages in one of the kernel's: entries 1 and 2 of the root */
 	uint64_t *root = (uint64_t *)vi.tables;
 	/* A leaf of the queues' region gives the attributes: not cached, read and write, no execution. */
 	const uint64_t l2 = root[VID_IOVA >> 30] & VID_LEAF_ADDRESS;
@@ -291,18 +324,20 @@ window_tables(unsigned bits)
 	vi.leaf = root[(l3 - vi.tables_pa) / 8 + (VID_IOVA >> 12 & 511)] & ~VID_LEAF_ADDRESS;
 	vi.reach = bits;
 	memset((void *)vi.window, 0, VI_WINDOW_LEAVES);
-	for (unsigned i = 0; i < 512; i++) {
+	for (unsigned i = 0; i < VI_WINDOW_TABLES; i++) {
 		const uint64_t pa = physical(vi.window + 4096 * i);
 		if ((pa + 4095) >> bits) {
 			return false;
 		}
-		((uint64_t *)second)[i] = pa | 3;
+		/* the last gigabyte's table is there: the queues stand in it, behind the window's end */
+		*(i < 1024 ? (uint64_t *)second + i : &root[(l2 - vi.tables_pa) / 8 + i - 1024]) = pa | 3;
 	}
-	if ((physical(second) + 4095) >> bits) {
+	if ((physical(second) + 8191) >> bits) {
 		return false;
 	}
-	FlushPoC_DcacheRegion(vi.window, VI_WINDOW_LEAVES + 4096);
+	FlushPoC_DcacheRegion(vi.window, VI_WINDOW_LEAVES + 8192);
 	root[VID_WINDOW >> 30] = physical(second) | 3;
+	root[(VID_WINDOW >> 30) + 1] = (physical(second) + 4096) | 3;
 	return true;
 }
 #endif
@@ -640,38 +675,244 @@ wuji_video_is_lost(void)
 	return vi.stuck;
 }
 
+void
+wuji_video_seal(void)
+{
+	if (vi.users <= 1) {
+		wuji_video_lost();
+		return;
+	}
+	vi.sealed = true;
+	__atomic_store_n(&vi.ready, false, __ATOMIC_RELEASE);
+}
+
 void wuji_video_lock(void) {lck_mtx_lock(&vi_lock);}
 void wuji_video_unlock(void) {lck_mtx_unlock(&vi_lock);}
 bool wuji_video_ready(void) {return __atomic_load_n(&vi.ready, __ATOMIC_ACQUIRE);}
-uint32_t wuji_video_session_id(void) {return ++vi.sessions;}
+
+uint32_t
+wuji_video_session_id(void)
+{
+	vi.sessions += vi.sessions == UINT32_MAX ? 2 : 1;       /* 0 is what the firmware says of its own accord */
+	return vi.sessions;
+}
+
+static uint64_t spare_pages(void) {return (uint64_t)vm_page_free_count + vm_page_inactive_count;}
+
+/* The one place that decides who gets in and who may grow: does it all fit if `slot` may still ask for `need`? What is taken is read off
+ * the buffers there are, what is still to come off everybody's promise, so between two sessions that start together nothing is given
+ * twice. A session alone is not held back, as before there were others: it takes what wuji_video_allocate() finds. */
+static bool
+fits(unsigned slot, struct wuji_video_need need)
+{
+	uint64_t taken = VID_WINDOW_GAP;
+	uint32_t buffers = 0;
+	bool alone = true;
+	for (unsigned i = 0; i < WUJI_VIDEO_SESSIONS; i++) {
+		if (i != slot && vi.share[i].used) {
+			alone = false;
+			need.bytes += vi.share[i].need.bytes;
+			need.buffers += vi.share[i].need.buffers;
+		}
+	}
+	for (unsigned i = 0; i < VID_BUFFERS; i++) {
+		if (vi.span[i].bytes) {
+			taken += vi.span[i].bytes + VID_WINDOW_GAP;
+			buffers++;
+		}
+	}
+	/* What is being taken off the free pages right now is in none of the promises any more, and may not be off them yet. */
+	return alone || (buffers + need.buffers <= VID_BUFFERS &&
+	    taken + need.bytes + (uint64_t)need.buffers * VID_WINDOW_GAP <= VID_WINDOW_BYTES &&
+	    need.bytes + vi.taking + VI_SPARE <= spare_pages() * PAGE_SIZE);
+}
 
 int
-wuji_video_claim(void)
+wuji_video_claim(unsigned *slot)
 {
-	lck_mtx_lock(&vi_lock);
-	const int err = vi.busy || wuji_sleep_holds() ? EBUSY : vi.stuck ? EPERM : vi.on ? 0 : ENXIO;
-	vi.busy |= !err;
-	lck_mtx_unlock(&vi_lock);
+	unsigned n = 0;
+	while (n < WUJI_VIDEO_SESSIONS && vi.share[n].used) {
+		n++;
+	}
+	const int err = vi.manual || wuji_sleep_holds() || n == WUJI_VIDEO_SESSIONS ? EBUSY : vi.stuck || vi.sealed ? EPERM : !vi.on ? ENXIO : 0;
+	if (!err) {
+		vi.share[n].used = true;
+		vi.users++;
+		*slot = n;
+	}
 	return err;
 }
 
 void
-wuji_video_unclaim(void)
+wuji_video_unclaim(unsigned slot)
 {
-	lck_mtx_lock(&vi_lock);
-	vi.busy = false;
-	lck_mtx_unlock(&vi_lock);
+	vi.share[slot].used = false;
+	vi.share[slot].need = (struct wuji_video_need){0, 0};
+	vi.share[slot].macroblocks = 0;
+	if (vi.users == 1 && vi.sealed && !vi.stuck) {
+		VLOG("the last session is gone: THE CORE IS LOST until the reboot");
+		vi.stuck = true;
+	}
+	vi.users--;
 }
+
+int
+wuji_video_promise(unsigned slot, struct wuji_video_need need)
+{
+	const struct wuji_video_need had = vi.share[slot].need;
+	if ((need.bytes > had.bytes || need.buffers > had.buffers) && !fits(slot, need)) {
+		return ENOMEM;
+	}
+	vi.share[slot].need = need;
+	return 0;
+}
+
+#if WUJI_VIDEO_FAST
+#define VI_MOST_HZ (vi.slow_only ? VI_SLOW_HZ : VI_FAST_HZ)
+#else
+#define VI_MOST_HZ VI_SLOW_HZ
+#endif
+void
+wuji_video_account(const char *when)
+{
+	uint64_t taken = 0, promised = 0, macroblocks = 0;
+	uint32_t buffers = 0, to_come = 0;
+	for (unsigned i = 0; i < WUJI_VIDEO_SESSIONS; i++) {
+		macroblocks += vi.share[i].macroblocks;
+		promised += vi.share[i].need.bytes;
+		to_come += vi.share[i].need.buffers;
+	}
+	for (unsigned i = 0; i < VID_BUFFERS; i++) {
+		taken += vi.span[i].bytes;
+		buffers += vi.span[i].bytes != 0;
+	}
+	VLOG("account, %s: %u sessions; %u buffers of %llu KB, %u of %llu KB may come; %llu KB free; %llu of %llu MHz", when, vi.users, buffers,
+	    taken >> 10, to_come, promised >> 10, spare_pages() * (PAGE_SIZE >> 10), VI_CYCLES(macroblocks * WUJI_VIDEO_RATE) / 1000000,
+	    VI_MOST_HZ / 1000000);
+}
+
+int
+wuji_video_admit(unsigned slot, uint32_t macroblocks)
+{
+	uint64_t all = macroblocks;
+	bool alone = true;
+	for (unsigned i = 0; i < WUJI_VIDEO_SESSIONS; i++) {
+		if (i != slot && vi.share[i].used) {
+			alone = false;
+			all += vi.share[i].macroblocks;
+		}
+	}
+	if (!alone && macroblocks > vi.share[slot].macroblocks && VI_CYCLES(all * WUJI_VIDEO_RATE) > VI_MOST_HZ) {
+		return ENOSPC;
+	}
+	vi.share[slot].macroblocks = macroblocks;
+	return 0;
+}
+
+#if WUJI_VIDEO_FAST
+/* A vote up or down. One that timed out on its way up may be there, and one that did not go down is: both stay to be taken back. */
+static int
+vote_wide(unsigned i, bool up)
+{
+	const uint8_t bit = (uint8_t)(1u << i);
+	const int err = wuji_rpmh_vote(RpmhVideo, i ? kMc0 : kSh0, up ? UINT32_MAX : 0);
+	vi.sure &= (uint8_t)~bit;
+	if (up) {
+		vi.sure |= err ? 0 : bit;
+		vi.held |= !err || err == ETIMEDOUT ? bit : 0;
+	} else if (!err) {
+		vi.held &= (uint8_t)~bit;
+	}
+	VLOG("load: %s %s -> %d", i ? kMc0 : kSh0, up ? "to the top" : "as the boot loader had it", err);
+	return err;
+}
+
+static int roots(bool fast) {return fast ? sequence(vid_fast, VID_COUNT(vid_fast), kClocks) : sequence(vid_slow, VID_COUNT(vid_slow), kClocks);}
+
+static void
+roots_tell(const char *when)
+{
+	VLOG("load: %s: roots %#x %#x and %#x %#x", when, load32(vi.io + VID_CC + 0x8030), load32(vi.io + VID_CC + 0x8034),
+	    load32(vi.io + VID_CC + 0x8018), load32(vi.io + VID_CC + 0x801c));
+}
+
+/* Both root clocks, or both as they were, or the core is lost: nobody works on at a rate that was not seen. */
+static int
+clocks_go(bool fast)
+{
+	roots_tell("before");
+	const int err = roots(fast);
+	roots_tell("after");
+	if (!err) {
+		vi.fast = fast;
+	} else if (roots(vi.fast)) {
+		VLOG("load: neither the new rate nor the old one is confirmed: THE CORE IS LOST until the reboot");
+		wuji_video_lost();
+	} else {
+		vi.slow_only |= fast;
+	}
+	VLOG("load: the decoder to %u MHz -> %d; it runs at %u", fast ? 480 : 240, err, vi.stuck ? 0 : vi.fast ? 480 : 240);
+	return err;
+}
+
+static bool wants_fast(uint64_t macroblocks) {return VI_CYCLES(macroblocks) > VI_SLOW_HZ;}
+
+bool
+wuji_video_load_due(uint64_t macroblocks, uint64_t traffic)
+{
+	return (!vi.stuck && wants_fast(macroblocks) != vi.fast) || (traffic > VI_TRAFFIC ? vi.sure != 3 : vi.held != 0);
+}
+
+int
+wuji_video_load(uint64_t macroblocks, uint64_t traffic)
+{
+	const bool fast = wants_fast(macroblocks), wide = traffic > VI_TRAFFIC;
+	for (unsigned i = 0; i < 2 && wide; i++) {      /* up: first the way to memory */
+		if (!(vi.sure >> i & 1)) {
+			return vote_wide(i, true) ? EIO : 0;
+		}
+	}
+	if (fast != vi.fast && !vi.stuck) {
+		if (fast && vi.slow_only) {
+			return EIO;
+		}
+		const int err = clocks_go(fast);
+		return !err ? 0 : fast || vi.stuck ? EIO : EAGAIN;
+	}
+	if (!wide && vi.held) {
+		vi.turn = vi.held == 3 ? !vi.turn : vi.held >> 1;       /* one that will not go does not keep the other there */
+		return vote_wide(vi.turn, false) ? EAGAIN : 0;
+	}
+	return 0;
+}
+
+/* Before the core goes off: after that nobody tries again. */
+static int
+votes_back(void)
+{
+	for (unsigned n = 0; vi.held && n < 6; n++) {
+		if (vi.held >> (n & 1) & 1 && vote_wide(n & 1, false)) {
+			IOSleep(20);
+		}
+	}
+	if (vi.held) {
+		VLOG("load: votes that stay: %#x (1 SH0, 2 MC0)", vi.held);
+	}
+	return vi.held ? EBUSY : 0;
+}
+#endif
 
 bool
 wuji_video_room(uint64_t bytes)
 {
-	return bytes / PAGE_SIZE * 2 <= (uint64_t)vm_page_free_count + vm_page_inactive_count;
+	return bytes / PAGE_SIZE * 2 + vi.taking / PAGE_SIZE <= spare_pages();
 }
 
 int
-wuji_video_allocate(uint32_t bytes, uint32_t kind, struct wuji_video_buffer **out)
+wuji_video_allocate(unsigned slot, uint32_t bytes, uint32_t kind, struct wuji_video_buffer **out)
 {
+	struct wuji_video_need *need = &vi.share[slot].need;
+	const bool lent = !vi.manual;           /* then the caller holds the lock */
 	vm_offset_t va = 0;
 	unsigned n = 0;
 
@@ -684,28 +925,56 @@ wuji_video_allocate(uint32_t bytes, uint32_t kind, struct wuji_video_buffer **ou
 		n++;
 	}
 	const uint32_t iova = n < VID_BUFFERS ? vid_window_find(vi.span, bytes) : 0;
-	/* The kernel's addresses for private data are all but used up, 25 MB in one piece are not to be had (boot 53); those for what is shared
-	 * with hardware are not. Wired memory waits for pages: only while the system can find twice as many without paging out the working ones. */
-	if (!iova || !wuji_video_room(bytes) ||
-	    kmem_alloc(kernel_map, &va, bytes, KMA_DATA_SHARED | KMA_ZERO, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
-		VLOG("no memory for %u bytes (address %#x, %u free pages)", bytes, iova, vm_page_free_count);
+	/* More than it was promised, or never was: that has to fit beside the others as well. */
+	const bool may = (bytes <= need->bytes && need->buffers) ||
+	    fits(slot, (struct wuji_video_need){MAX(need->bytes, bytes), MAX(need->buffers, 1u)});
+	/* Wired memory waits for pages: only while the system can find twice as many without paging out the working ones. */
+	if (!iova || !may || !wuji_video_room(bytes)) {
+		VLOG("no memory for %u bytes (address %#x, %u free pages)%s", bytes, iova, vm_page_free_count, may ? "" : ": beside the others");
 		return ENOMEM;
 	}
-	uint64_t *leaves = (uint64_t *)vi.window + (iova - VID_WINDOW) / 4096;
-	for (uint32_t at = 0; at < bytes; at += PAGE_SIZE) {
-		if ((physical(va + at) + PAGE_MASK) >> vi.reach) {
+	need->bytes -= MIN(need->bytes, bytes);
+	need->buffers -= need->buffers != 0;
+	vi.span[n] = (struct vid_span){iova, bytes};
+	vi.buffer[n] = (struct wuji_video_buffer){NULL, iova, bytes, kind};
+	/* 25 MB take the system 4 ms, eight of them in a row 30 to 43 (boot 94): not while the other sessions wait for the lock. The address is
+	 * this buffer's already, and nobody else knows of it.
+	 * The kernel's addresses for private data are all but used up, 25 MB in one piece are not to be had (boot 53); those for what is shared
+	 * with hardware are not. */
+	if (lent) {
+		vi.taking += bytes;
+		wuji_video_unlock();
+	}
+	bool good = kmem_alloc(kernel_map, &va, bytes, KMA_DATA_SHARED | KMA_ZERO, VM_KERN_MEMORY_IOKIT) == KERN_SUCCESS;
+	if (!good) {
+		VLOG("no memory for %u bytes (address %#x, %u free pages)", bytes, iova, vm_page_free_count);
+	} else {
+		for (uint32_t at = 0; good && at < bytes; at += PAGE_SIZE) {
+			good = !((physical(va + at) + PAGE_MASK) >> vi.reach);
+		}
+		if (good) {
+			FlushPoC_DcacheRegion(va, bytes);
+		} else {
 			VLOG("memory out of the SMMU's reach");
-			kmem_free(kernel_map, va, bytes);
-			return ENOMEM;
 		}
 	}
-	FlushPoC_DcacheRegion(va, bytes);
+	if (lent) {
+		wuji_video_lock();
+		vi.taking -= bytes;
+	}
+	if (!good || vi.stuck) {
+		vi.span[n].bytes = 0;
+		if (va) {
+			kmem_free(kernel_map, va, bytes);       /* the core never knew of it */
+		}
+		return good ? EIO : ENOMEM;
+	}
+	uint64_t *leaves = (uint64_t *)vi.window + (iova - VID_WINDOW) / 4096;
 	for (uint32_t at = 0; at < bytes; at += 4096) {
 		leaves[at / 4096] = physical(va + at) | vi.leaf;
 	}
 	FlushPoC_DcacheRegion((vm_offset_t)leaves, bytes / 4096 * 8);
-	vi.span[n] = (struct vid_span){iova, bytes};
-	vi.buffer[n] = (struct wuji_video_buffer){(uint8_t *)va, iova, bytes, kind};
+	vi.buffer[n].cpu = (uint8_t *)va;
 	*out = &vi.buffer[n];
 	return 0;
 }
@@ -926,6 +1195,9 @@ down(enum step step)
 		}
 		vi.ran = vi.clocks = false;
 		vi.units = 0;
+#if WUJI_VIDEO && WUJI_VIDEO_FAST
+		vi.fast = false;                /* the way up sets 240 MHz */
+#endif
 		return 0;
 	default:
 		return 0;                       /* nothing to take back: checks, votes that stay, memory that is kept */
@@ -983,8 +1255,8 @@ video(int value)
 	}
 #endif
 	lck_mtx_lock(&vi_lock);
-	int err = vi.busy || wuji_sleep_holds() ? EBUSY : vi.stuck ? EPERM : clip ? (vi.on ? 0 : ENXIO) : vi.on == (value == 1) ? EALREADY : 0;
-	vi.busy |= !err;
+	int err = vi.manual || vi.users || wuji_sleep_holds() ? EBUSY : vi.stuck ? EPERM : clip ? (vi.on ? 0 : ENXIO) : vi.on == (value == 1) ? EALREADY : 0;
+	vi.manual |= !err;
 	lck_mtx_unlock(&vi_lock);
 	if (err) {
 		return err;
@@ -1002,12 +1274,18 @@ video(int value)
 	} else {
 		__atomic_store_n(&vi.ready, false, __ATOMIC_RELEASE);
 		vi.on = false;
+#if WUJI_VIDEO && WUJI_VIDEO_FAST
+		const int kept = votes_back();
 		err = take_down(Steps);
+		err = err ? err : kept;
+#else
+		err = take_down(Steps);
+#endif
 	}
 	VLOG("END %d: result %d%s", value, err, vi.stuck ? ". LEFT AS IT IS, REFUSED UNTIL THE REBOOT" : vi.on ? ", on" : ", off");
 	lck_mtx_lock(&vi_lock);
 	__atomic_store_n(&vi.ready, vi.on && !vi.stuck, __ATOMIC_RELEASE);
-	vi.busy = false;
+	vi.manual = false;
 	lck_mtx_unlock(&vi_lock);
 	return err;
 }
@@ -1070,13 +1348,13 @@ static struct sysctl_oid paravirt_oid = {
 };
 #endif
 
-/* For the whole machine's sleep (WujiSleep.cpp): starting, stopping, a program's session, or left half way. */
+/* For the whole machine's sleep (WujiSleep.cpp): starting, stopping, a program's sessions, or left half way. */
 bool wuji_video_busy(void);
 bool
 wuji_video_busy(void)
 {
 	lck_mtx_lock(&vi_lock);
-	const bool busy = vi.busy || vi.stuck;
+	const bool busy = vi.manual || vi.users || vi.stuck;
 	lck_mtx_unlock(&vi_lock);
 	return busy;
 }

@@ -45,12 +45,15 @@ void vt_transport_retain(void *transport);
 void vt_transport_release(void *transport);
 // A message into the program's queue. False: it is closed, or the queue is full; never waits.
 bool vt_transport_send(void *transport, const uint8_t *message, uint32_t bytes);
+// The surfaces one session has seen: null at first, made by vt_transport_surface(), gone with vt_transport_forget(). Its own, so that
+// another session of the same program that ends, or that changes its pool, takes none away.
+struct VtSurfaces;
 // The surface of that ID, as the program may use it. In the program's own thread.
-bool vt_transport_surface(void *transport, uint32_t id, VtSurface &surface);
+bool vt_transport_surface(void *transport, VtSurfaces *&seen, uint32_t id, VtSurface &surface);
 // The picture into the surface, which vtFits() it, and the surface marked as changed. In any thread.
-bool vt_transport_copy(void *transport, const VtSurface &surface, const VtPicture &picture);
-// No session needs the surfaces any more: they are the program's alone again.
-void vt_transport_forget(void *transport);
+bool vt_transport_copy(void *transport, VtSurfaces *&seen, const VtSurface &surface, const VtPicture &picture);
+// The session needs the surfaces no more: they are the program's alone again.
+void vt_transport_forget(void *transport, VtSurfaces *&seen);
 
 // --- WujiVtHost.cpp: its decoders (`client`) ---
 void *vt_client_open(void *transport);  // retains the transport until its last session is gone

@@ -151,7 +151,7 @@ static int
 op_allocate(__unused void *context, uint32_t bytes, uint64_t *address, void **handle)
 {
 	struct wuji_video_buffer *b;
-	const int err = wuji_video_allocate(bytes, 0, &b);
+	const int err = wuji_video_allocate(WUJI_VIDEO_SESSIONS, bytes, 0, &b);
 	if (err) {
 		return -err;
 	}
@@ -445,7 +445,7 @@ static int
 buffers_make(struct wuji_video_buffer **b, uint32_t n, uint32_t bytes, uint32_t kind)
 {
 	for (uint32_t i = 0; i < n; i++) {
-		const int err = wuji_video_allocate(bytes, kind, &b[i]);
+		const int err = wuji_video_allocate(WUJI_VIDEO_SESSIONS, bytes, kind, &b[i]);
 		if (err) {
 			return err;
 		}

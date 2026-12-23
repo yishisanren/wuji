@@ -41,11 +41,19 @@ extern "C" void wuji_vt_static_init(void) __asm__("__GLOBAL__sub_I_WujiVtParavir
 
 #define VTLOG(format, ...) VI_LOG("vt: ", format, ##__VA_ARGS__)
 
+static constexpr uint32_t KnownSurfaces = 32;   // a pool has a dozen
+// `client`: one of IOSurface's for the program's task, opened here. As long as it is open every surface looked up with it stays where it
+// is and its ID is nobody else's.
+struct VtSurfaces {
+    IOUserClient *client, *holder;              // holder: the program's own, retained
+    VtSurface known[KnownSurfaces];
+    uint32_t count, held;                       // held: the known ones, and those that were looked up and not taken
+};
+
 namespace {
 constexpr uint32_t FirstBytes = 0x4000;         // the framework's first request
 constexpr uint32_t QueueBytes = 256u << 10;     // some hundred messages: at most 16 pictures and 32 answers are under way
 constexpr uint32_t MaxSurfaces = 5;
-constexpr uint32_t KnownSurfaces = 32;          // a pool has a dozen
 
 // IOSurfaceRootUserClient's methods (26C5035r)
 enum : uint32_t { SurfaceLock = 2, SurfaceUnlock = 3, SurfaceLookup = 4, SurfaceFromPort = 0x22, SurfaceMakePort = 0x23 };
@@ -148,19 +156,14 @@ class AppleVideoToolboxParavirtualizationUserClient : public IOUserClient {
     IOMemoryMap *queueMap_;
     mach_port_t port_;
     bool shut_;
-    // Under the surface lock: a client of IOSurface's of our own, for this task. As long as it is open every surface looked up stays
-    // where it is and its ID is nobody else's.
-    IOLock *surfaceLock_;
-    IOUserClient *surfaces_, *holder_;
-    VtSurface known_[KnownSurfaces];
-    uint32_t knownCount_, held_;                // held_: the known ones, and those that were looked up and not taken
+    IOLock *surfaceLock_;                       // every session's VtSurfaces, and the calls to IOSurface
 
     IOReturn makeQueue();
     IOReturn buffers(uint64_t size, uint64_t *out);
     IOReturn message(uint64_t bytes, const uint64_t *surfaces, uint32_t count);
     void shut();
-    bool look(uint32_t id, VtSurface &surface);
-    void changed(uint32_t id);
+    bool look(VtSurfaces &seen, uint32_t id, VtSurface &surface);
+    void changed(VtSurfaces *&seen, uint32_t id);
 public:
     bool initWithTask(task_t task, void *token, UInt32 type) override;
     bool start(IOService *provider) override;
@@ -171,9 +174,9 @@ public:
     IOReturn registerNotificationPort(mach_port_t port, UInt32 type, io_user_reference_t) override;
 
     bool enqueue(const uint8_t *message, uint32_t bytes);
-    bool surface(uint32_t id, VtSurface &surface);
-    bool copy(const VtSurface &surface, const VtPicture &picture);
-    void forget();
+    bool surface(VtSurfaces *&seen, uint32_t id, VtSurface &surface);
+    bool copy(VtSurfaces *&seen, const VtSurface &surface, const VtPicture &picture);
+    void forget(VtSurfaces *&seen);
 };
 OSDefineMetaClassAndStructors(AppleVideoToolboxParavirtualizationUserClient, IOUserClient)
 using Connection = AppleVideoToolboxParavirtualizationUserClient;
@@ -217,7 +220,6 @@ void Connection::stop(IOService *provider) {
     IOUserClient::stop(provider);
 }
 void Connection::free() {
-    if (surfaceLock_) forget();
     OSSafeReleaseNULL(sendMap_);
     OSSafeReleaseNULL(send_);
     OSSafeReleaseNULL(queueMap_);
@@ -346,23 +348,23 @@ bool Connection::enqueue(const uint8_t *message, uint32_t bytes) {
 }
 
 // ---- IOSurface ----
-bool Connection::look(uint32_t id, VtSurface &surface) {        // the surface lock held
-    for (uint32_t i = 0; i < knownCount_; ++i) {
-        if (known_[i].id == id) {
-            surface = known_[i];
+bool Connection::look(VtSurfaces &seen, uint32_t id, VtSurface &surface) {       // the surface lock held
+    for (uint32_t i = 0; i < seen.count; ++i) {
+        if (seen.known[i].id == id) {
+            surface = seen.known[i];
             return true;
         }
     }
-    if (held_ == KnownSurfaces) {               // another pool, and another: let the old ones go
-        surfaces_->clientClose();
-        OSSafeReleaseNULL(surfaces_);
-        knownCount_ = held_ = 0;
+    if (seen.held == KnownSurfaces) {           // another pool, and another: let the old ones go
+        seen.client->clientClose();
+        OSSafeReleaseNULL(seen.client);
+        seen.count = seen.held = 0;
     }
-    if (!surfaces_) {
-        const IOReturn r = surfaceRoot->newUserClient(task_, task_, 0, nullptr, &surfaces_);
-        if (r || !surfaces_) {
+    if (!seen.client) {
+        const IOReturn r = surfaceRoot->newUserClient(task_, task_, 0, nullptr, &seen.client);
+        if (r || !seen.client) {
             VTLOG("IOSurface gives no client: %#x", r);
-            surfaces_ = nullptr;
+            seen.client = nullptr;
             return false;
         }
     }
@@ -370,57 +372,60 @@ bool Connection::look(uint32_t id, VtSurface &surface) {        // the surface l
     if (!result) return false;
     const uint64_t in = id;
     uint32_t bytes = SurfaceBytes;
-    IOReturn r = surfaceCall(surfaces_, SurfaceLookup, &in, 1, nullptr, 0, nullptr, 0, result, &bytes);
+    IOReturn r = surfaceCall(seen.client, SurfaceLookup, &in, 1, nullptr, 0, nullptr, 0, result, &bytes);
     if (r) {
         // One that another process made (Safari's): a send right to it from the client that has it, as IOSurface.framework does it.
         // This is the process's own thread, so the right is in its space.
-        if (!holder_) holder_ = ownSurfaceClient();
+        if (!seen.holder) seen.holder = ownSurfaceClient();
         const uint64_t make[2] = {id, 0};
         uint64_t port = 0;
-        r = holder_ ? surfaceCall(holder_, SurfaceMakePort, make, 2, nullptr, 0, &port, 1, nullptr, nullptr) : kIOReturnNotFound;
+        r = seen.holder ? surfaceCall(seen.holder, SurfaceMakePort, make, 2, nullptr, 0, &port, 1, nullptr, nullptr) : kIOReturnNotFound;
         if (!r) {
             bytes = SurfaceBytes;
-            r = surfaceCall(surfaces_, SurfaceFromPort, &port, 1, nullptr, 0, nullptr, 0, result, &bytes);
+            r = surfaceCall(seen.client, SurfaceFromPort, &port, 1, nullptr, 0, nullptr, 0, result, &bytes);
             mach_port_deallocate(get_task_ipcspace(task_), mach_port_name_t(port));
         }
     }
-    held_ += !r;
+    seen.held += !r;
     const bool good = !r && bytes == SurfaceBytes && readSurface(result, id, surface);
     if (!good) VTLOG("surface %u: %#x, %#x bytes, planes %u: not taken", id, r, bytes, result[0x58]);
-    if (good) known_[knownCount_++] = surface;
+    if (good) seen.known[seen.count++] = surface;
     IOFreeData(result, SurfaceBytes);
     return good;
 }
-bool Connection::surface(uint32_t id, VtSurface &surface) {
+bool Connection::surface(VtSurfaces *&seen, uint32_t id, VtSurface &surface) {
     IOLockLock(surfaceLock_);
-    const bool good = id && look(id, surface);
+    if (id && !seen) seen = static_cast<VtSurfaces *>(IOMallocZero(sizeof *seen));
+    const bool good = id && seen && look(*seen, id, surface);
     IOLockUnlock(surfaceLock_);
     return good;
 }
-void Connection::forget() {
+void Connection::forget(VtSurfaces *&seen) {
     IOLockLock(surfaceLock_);
-    if (surfaces_) surfaces_->clientClose();
-    OSSafeReleaseNULL(surfaces_);
-    OSSafeReleaseNULL(holder_);
-    knownCount_ = held_ = 0;
+    if (seen) {
+        if (seen->client) seen->client->clientClose();
+        OSSafeReleaseNULL(seen->client);
+        OSSafeReleaseNULL(seen->holder);
+        IOFree(seen, sizeof *seen);
+        seen = nullptr;
+    }
     IOLockUnlock(surfaceLock_);
 }
 
 // Locked for writing and unlocked: that counts up the surface's seed, by which the window server and the GPU know that what they keep of
 // it is old. 2: kIOSurfaceLockAvoidSync.
-void Connection::changed(uint32_t id) {
+void Connection::changed(VtSurfaces *&seen, uint32_t id) {
     uint8_t *result = static_cast<uint8_t *>(IOMallocZeroData(SurfaceBytes));
     if (!result) return;
     const uint32_t in[3] = {id, 2, 0};
     uint32_t bytes = SurfaceBytes, seed = 0, seedBytes = sizeof seed;
     IOLockLock(surfaceLock_);
     IOReturn r = kIOReturnNotOpen;
-    if (surfaces_) r = surfaceCall(surfaces_, SurfaceLock, nullptr, 0, in, sizeof in, nullptr, 0, result, &bytes);
-    if (!r) r = surfaceCall(surfaces_, SurfaceUnlock, nullptr, 0, in, sizeof in, nullptr, 0, &seed, &seedBytes);
+    if (seen && seen->client) r = surfaceCall(seen->client, SurfaceLock, nullptr, 0, in, sizeof in, nullptr, 0, result, &bytes);
+    if (!r) r = surfaceCall(seen->client, SurfaceUnlock, nullptr, 0, in, sizeof in, nullptr, 0, &seed, &seedBytes);
     IOLockUnlock(surfaceLock_);
-    static uint32_t told;
-    if (r && told < 4) {
-        ++told;
+    static uint32_t told;                       // sessions of several programs come here
+    if (r && __atomic_fetch_add(&told, 1, __ATOMIC_RELAXED) < 4) {
         VTLOG("surface %u: its seed stays: %#x", id, r);
     }
     IOFreeData(result, SurfaceBytes);
@@ -428,9 +433,9 @@ void Connection::changed(uint32_t id) {
 
 // Wired and mapped for one picture only: what the kernel kept wired would be in the way when the program frees it.
 // The first pictures and every 512th say where the time goes (4K: 13 ms for 25 MB, 2026-12-23).
-bool Connection::copy(const VtSurface &s, const VtPicture &p) {
+bool Connection::copy(VtSurfaces *&seen, const VtSurface &s, const VtPicture &p) {
     if (!vtFits(s, p)) return false;
-    static uint32_t pictures;                   // one session at a time
+    static uint32_t copies;                     // of all sessions
     uint64_t t[6] = {mach_absolute_time()};
     IOMemoryDescriptor *memory = IOMemoryDescriptor::withAddressRange(s.address, s.bytes, kIODirectionInOut, task_);
     if (!memory) return false;
@@ -454,9 +459,10 @@ bool Connection::copy(const VtSurface &s, const VtPicture &p) {
     }
     memory->release();
     t[4] = mach_absolute_time();
-    if (done) changed(s.id);
+    if (done) changed(seen, s.id);
     t[5] = mach_absolute_time();
-    if (done && (pictures++ < 4 || pictures % 512 == 0)) {
+    const uint32_t pictures = done ? __atomic_add_fetch(&copies, 1, __ATOMIC_RELAXED) : 0;
+    if (done && (pictures <= 4 || pictures % 512 == 0)) {
         uint32_t us[5];
         for (int i = 0; i < 5; ++i) {
             uint64_t ns = 0;
@@ -471,9 +477,9 @@ bool Connection::copy(const VtSurface &s, const VtPicture &p) {
 void vt_transport_retain(void *t) { static_cast<Connection *>(t)->retain(); }
 void vt_transport_release(void *t) { static_cast<Connection *>(t)->release(); }
 bool vt_transport_send(void *t, const uint8_t *m, uint32_t n) { return static_cast<Connection *>(t)->enqueue(m, n); }
-bool vt_transport_surface(void *t, uint32_t id, VtSurface &s) { return static_cast<Connection *>(t)->surface(id, s); }
-bool vt_transport_copy(void *t, const VtSurface &s, const VtPicture &p) { return static_cast<Connection *>(t)->copy(s, p); }
-void vt_transport_forget(void *t) { static_cast<Connection *>(t)->forget(); }
+bool vt_transport_surface(void *t, VtSurfaces *&seen, uint32_t id, VtSurface &s) { return static_cast<Connection *>(t)->surface(seen, id, s); }
+bool vt_transport_copy(void *t, VtSurfaces *&seen, const VtSurface &s, const VtPicture &p) { return static_cast<Connection *>(t)->copy(seen, s, p); }
+void vt_transport_forget(void *t, VtSurfaces *&seen) { static_cast<Connection *>(t)->forget(seen); }
 
 // ---- The service ----
 // kern.vt_paravirt=1 (WujiVideo.c), which has looked at the system's version and at the firmware.

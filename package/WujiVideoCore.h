@@ -140,6 +140,19 @@ static const struct vid_op vid_hw_on[] VID_CONST = {
 #define VID_SFR       0x2fe000u          /* 4 KiB for the reason of a failure, in the firmware's words */
 #define VID_MMAP      0x2ff000u
 #define VID_DMA_PAGES (VID_UC_BYTES / 4096u)
+/* The root clocks of mvs0 and mvs0b at 480 MHz, the PLLs' own, and back at 240, while the core runs. The same chip's clocks in Linux
+ * (videocc-kaanapali.c) are shared ones, which the hardware may have gated, and are changed as here (clk-rcg2.c
+ * clk_rcg2_shared_force_enable_clear): forced on, seen on, the new divider, the update seen done, no longer forced. An update from before
+ * has to be over first; the divider is read back, and at last that neither an update nor the force is left.
+ * Not from there: 480 MHz. Linux halves its PLLs and runs these two at 533 with the controller at 800; ours stays at 360. */
+#if WUJI_VIDEO && WUJI_VIDEO_FAST
+#define V_RCG_LIVE(r, div) \
+	{VidWait, 0, 500, VID_CC + (r), 1, 0}, V_SET(0, VID_CC + (r), 2), {VidWait, 0, 500, VID_CC + (r), V_BIT31, 0}, \
+	V_WRITE(0, VID_CC + (r) + 4, 1u << 20 | 1u << 8 | (div)), V_SET(0, VID_CC + (r), 1), {VidWait, 0, 500, VID_CC + (r), 1, 0}, \
+	{VidWait, 0, 0, VID_CC + (r) + 4, 31, div}, V_CLR(0, VID_CC + (r), 2), {VidWait, 0, 0, VID_CC + (r), 3, 0}
+static const struct vid_op vid_fast[] VID_CONST = {V_RCG_LIVE(0x8030, 1), V_RCG_LIVE(0x8018, 1)};
+static const struct vid_op vid_slow[] VID_CONST = {V_RCG_LIVE(0x8030, 3), V_RCG_LIVE(0x8018, 3)};
+#endif
 static const struct vid_op vid_boot[] VID_CONST = {
 	V_NEXT(0, VidNameBoot),
 	V_WRITE(0, 0xa0064, VID_IOVA), V_WRITE(0, 0xa0068, VID_UC_BYTES), V_WRITE(0, 0xa0054, VID_IOVA), V_WRITE(0, 0xa0050, 1),
@@ -410,13 +423,14 @@ vid_message_read(const uint32_t *w, uint32_t n, struct vid_answer *a)
 }
 
 /* ---- the apps SMMU ---- */
-/* The decoder's buffers: 1 GiB, one entry of the first table, above the 600 MB the streams must not touch (Linux iris 0275: a stream
- * that is not the pixel one resets the machine there) and below the queues. Its tables of levels 2 and 3 are filled in while the bank is
- * off and stay; at work only leaves change, between "nothing" and a page. */
+/* The decoder's buffers: from 1 GiB, above the 600 MB the streams must not touch (Linux iris 0275: a stream that is not the pixel one
+ * resets the machine there), up to the 2 MiB in which the queues begin: 3064 MiB. More there is not: addresses have 32 bits, and from
+ * 0xffc00000 on they are not this context's (the vendor's device tree, and what up(StProtect) tells TrustZone). The tables of levels 2
+ * and 3 are filled in while the bank is off and stay; at work only leaves change, between "nothing" and a page. */
 #define VID_WINDOW        0x40000000u
-#define VID_WINDOW_BYTES  0x40000000u
+#define VID_WINDOW_BYTES  0xbf800000u
 #define VID_WINDOW_GAP    0x4000u        /* nothing between two buffers: an overrun faults, and its address tells whose it is */
-#define VID_BUFFERS       128u
+#define VID_BUFFERS       256u
 #define VID_LEAF_ADDRESS  0x0000fffffffff000ull
 struct vid_span {
 	uint32_t iova, bytes;           /* bytes 0: a free entry */
