@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
-/* One timed sleep of the whole machine (kern.wuji_sleep, boot-arg wuji-sleep=1): the rules, without the kernel. WujiSleep.cpp holds its
+/* One timed sleep of the whole machine (kern.wuji_sleep, boot-arg wuji-sleep=1 or 2): the rules, without the kernel. WujiSleep.cpp holds its
  * lock around every wsl_ call but the wsl_feed_ ones, which run on the boot core with interrupts off while no other core runs.
  *
  * A round:  Queued -> Quieting -> Quiet -> Entering -> Asleep -> Waking -> Restoring -> Awake -> (ok) Done
@@ -38,17 +38,21 @@ struct wsl {
 static inline void wsl_go(struct wsl *w, uint32_t stage, uint64_t now) {w->stage = stage; w->started = 0; w->since = now;}
 
 /* ---- kern.wuji_sleep's words: "N" sleeps, "ok ROUND NUMBER" confirms, NUMBER as printed (8 digits, 0-9 A-F), "hang" is a sleep of 10 s that
- * nothing ends, "key 0", "1" or "2" what a short press of the power key does. Returns 1, 2, 3 or 4, 0 for anything else. ---- */
+ * nothing ends, "key 0" to "key 3" whether it sleeps by itself, with the most seconds of a round behind it if they are to be fewer. Returns 1, 2, 3 or 4,
+ * 0 for anything else. ---- */
 static inline int wsl_parse(const char *t, uint32_t *value, uint32_t *number)
 {
-    int what = 1;
+    int what = 1, key = -1;
     uint32_t v = 0, digits = 0, hex = 0;
     if (t[0] == 'h' && t[1] == 'a' && t[2] == 'n' && t[3] == 'g' && (!t[4] || (t[4] == '\n' && !t[5]))) {*value = 10; return 3;}
-    if (t[0] == 'k' && t[1] == 'e' && t[2] == 'y' && t[3] == ' ' && t[4] >= '0' && t[4] <= '2' && (!t[5] || (t[5] == '\n' && !t[6]))) {
-        *value = (uint32_t)(t[4] - '0');
-        return 4;
+    if (t[0] == 'k' && t[1] == 'e' && t[2] == 'y' && t[3] == ' ' && t[4] >= '0' && t[4] <= '3') {
+        *value = (uint32_t)(key = t[4] - '0');
+        *number = 0;
+        if (!t[5] || (t[5] == '\n' && !t[6])) return 4;
+        if (t[5] != ' ') return 0;
+        t += 6;
     }
-    if (t[0] == 'o' && t[1] == 'k' && t[2] == ' ') {what = 2; t += 3;}
+    if (key < 0 && t[0] == 'o' && t[1] == 'k' && t[2] == ' ') {what = 2; t += 3;}
     for (; *t >= '0' && *t <= '9'; ++t) {
         if (++digits > 5) return 0;
         v = v * 10 + (uint32_t)(*t - '0');
@@ -63,6 +67,7 @@ static inline int wsl_parse(const char *t, uint32_t *value, uint32_t *number)
     }
     if (*t == '\n') ++t;
     if (*t || !digits || (what == 1 ? v < WSL_MIN_S || v > WSL_MAX_S : !v || v > WSL_ROUNDS)) return 0;
+    if (key >= 0) {*number = v; return 4;}
     *value = v;
     *number = hex;
     return what;

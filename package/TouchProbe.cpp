@@ -36,6 +36,7 @@
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
 #include <IOKit/pwr_mgt/RootDomain.h>
 extern "C" bool wuji_display_dark(void);   // WujiDisplayStandby.cpp
+extern "C" bool wuji_user_input(void);     // ButtonProbe.cpp
 #endif
 extern "C" {
 #include "WujiTouchCore.h"
@@ -554,6 +555,7 @@ bool dark(uint32_t mask) {
     static uint64_t last;
     const bool began = mask && !down;
     down = mask != 0;
+    if (began) (void)wuji_user_input();
     if (began && (drop = wuji_display_dark())) {
         const uint64_t now = mach_absolute_time();
         uint64_t half = 0;

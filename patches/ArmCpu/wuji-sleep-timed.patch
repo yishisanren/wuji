@@ -1,4 +1,4 @@
-wuji: a timed sleep (boot-arg wuji-sleep=1), on top of platform-sleep, whose behaviour stays as it was
+wuji: a timed sleep (boot-arg wuji-sleep=1 or 2), on top of platform-sleep, whose behaviour stays as it was
 
 The board gives each sleep its length (armcpu_sleep_set_seconds), used once. Every other core must be said off by PSCI itself, a CPU_OFF
 that comes back is a fault at once, the enables must go off and come back as read, and Group 1 and the timer PPI must be on; else nothing
@@ -59,9 +59,9 @@ left alone, a line taken is shared with nobody, one given back reads as it was f
 +    unsigned timed = 0;
 +    static const char name[] __attribute__ ((section ("__DATA_CONST,__const"))) = "wuji-sleep";  // the kernel's __TEXT is nearly full
 +    PE_parse_boot_argn (name, &timed, sizeof (timed));
-+    const bool can = (sleep == 1 || timed == 1) && &arm64_platform_sleep_hook && !skipGic && psciConduit (&gSleepHvc);
++    const bool can = (sleep == 1 || timed == 1 || timed == 2) && &arm64_platform_sleep_hook && !skipGic && psciConduit (&gSleepHvc);
 +    // The timed sleep takes only PSCI's word for a core that is off: without AFFINITY_INFO there is none.
-+    gSleepTimed = can && timed == 1 && static_cast<int32_t> (psciCall (gSleepHvc, 0x8400000aULL, 0xc4000004ULL, 0, 0)) >= 0;
++    gSleepTimed = can && (timed == 1 || timed == 2) && static_cast<int32_t> (psciCall (gSleepHvc, 0x8400000aULL, 0xc4000004ULL, 0, 0)) >= 0;
 +    if (can && (sleep == 1 || gSleepTimed)) {
        gSleepEnabled = true;
 +      if (gSleepTimed) { gSleepWakeAfterS = 0; }

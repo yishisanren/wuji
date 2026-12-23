@@ -15,7 +15,7 @@
 //   hangs the bus (pandora 0130). GPIO_IN_OUT at +4 bit 0.
 // Read only, polled every 20 ms as pandora does while a key is down or changed in the last 10 s, every 50 ms after that (a press
 // shorter than 50 ms is the only one that can be missed): sheng's interrupt path (PDC pin 1 to the GIC through armcpu_spi_attach)
-// is not mapped on wuji yet. The only stores are observer EXT_READL commands; on macOS with wuji-sleep=1 also those of the power key's
+// is not mapped on wuji yet. The only stores are observer EXT_READL commands; on macOS with wuji-sleep also those of the power key's
 // interrupt, which ends the machine's sleep (keyReady() below).
 // b10: a power report is held at least kPowerMinMs (physical presses and sheng_buttons_press alike), the iOS form of sheng's macOS
 // 420 ms hold (its ButtonProbe.cpp, PR #154): iOS's IOHIDKeyboardFilter delays Consumer Power from a keyboard-conforming service
@@ -34,12 +34,13 @@ extern "C" {
 #include "BootResetCore.h"
 }
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+#include <IOKit/pwr_mgt/RootDomain.h>
 #include <sys/errno.h>
 #include "WujiSleep.h"
 extern "C" int armcpu_spi_take(uint32_t, void (*)(void *), void *, uint32_t *, uint64_t *) __attribute__((weak_import));
 extern "C" int armcpu_spi_give_back(uint32_t) __attribute__((weak_import));
 extern "C" int armcpu_spi_mask(uint32_t, bool) __attribute__((weak_import));
-extern "C" {volatile int32_t wuji_key_state;}
+extern "C" {volatile int32_t wuji_key_state; volatile uint32_t wuji_inputs, wuji_dark_spell;}
 #endif
 
 extern "C" {volatile int32_t native_buttons_stats[10]; volatile int32_t wuji_power_lit;}
@@ -58,13 +59,11 @@ constexpr unsigned kBeatMs = 30000, kBeats = 20;
 constexpr uint32_t kReportPower = 1u << 1, kReportVolumeUp = 1u << 2, kReportVolumeDown = 1u << 3;
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
 constexpr unsigned kPowerMinMs = 420;   // loginwindow ignores a press under its 350 ms debounce (UniXNU-sheng)
-constexpr uint64_t kPowerBriefNs = 1000000000, kBlindNs = 500000000;
-constexpr unsigned kSleepAfterMs = 300;
-volatile unsigned gSleepInMs;   // a short press sleeps the machine then, 0: none
-uint64_t gPressedAt;            // when a press that may ask for that began, 0: none
+constexpr uint64_t kPowerBriefNs = 1000000000, kBlindNs = 500000000, kAskNs = 5000000000;
+uint64_t gPressedAt;            // when a press that may ask for a dark display began, 0: none
 volatile bool gBrief;           // such a press is over, and its release not reported yet
-volatile bool gDarkOnly;        // the last one began while a round waited for the computer's "ok": it may darken the display, and sleeps nothing
-bool gGaveUp;                   // the sleep was given up for a press that the next poll finds: it asks for nothing
+IOLock *gAskLock;               // these two, wuji_power_lit and wuji_dark_spell
+uint64_t gAskedAt, gTakenBackAt;   // the display was asked to go dark then, 0: nobody asks; an input has taken that back then
 IOLock *gPonLock;               // the PON's channels take one command at a time
 volatile bool gSwallow;         // the press that woke the machine is not told to macOS as well
 // A literal of its own in __DATA_CONST: this kernel's __TEXT is full (as WujiSleep.cpp's SC).
@@ -133,20 +132,17 @@ int spmiWrite(volatile uint32_t *ch, uint32_t ppid, uint8_t reg, uint8_t value) 
 }
 
 // Every report goes out here. macOS sleeps the whole system on a short press with the display lit, and system sleep is off on wuji, so
-// nothing would happen: such a press is counted in kern.wuji_power_lit, and wuji-rotated (the user's session) sleeps the display when
-// the count moves. After the release, or the release would wake it again. A longer hold stays loginwindow's.
-// With the machine's own sleep (WujiSleep.cpp, "key 1" or "key 2") the press sleeps the machine instead, and is counted only if that is refused.
-// A little after the release, which is on its way through the programs: it would give the round up. The key's own events are cleared here, at the
-// release; whatever comes from now on is another press, and that one gives the sleep up.
+// nothing would happen: such a press asks for a dark display (wuji_power_ask below). After the release, or the release would wake it again.
+// A longer hold stays loginwindow's. The machine's own sleep (WujiSleep.cpp) follows once it is dark. The key's own events are cleared here, at the
+// release; whatever comes from now on is another press.
 void sendReport(void (*sink)(void *, uint32_t), uint32_t mask) {
     sink(gSinkContext, mask);
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
     if ((mask & kReportPower) || !gBrief) return;
     gBrief = false;
-    const int news = !gDarkOnly && wuji_sleep_key_on() ? wuji_key_news(true) : -1;
-    if (!news) gSleepInMs = kSleepAfterMs;
-    else if (news > 0) gGaveUp = true;
-    else (void)__atomic_fetch_add(&wuji_power_lit, 1, __ATOMIC_RELAXED);
+    const uint32_t inputs = __atomic_load_n(&wuji_inputs, __ATOMIC_ACQUIRE);
+    (void)wuji_key_news(true);
+    wuji_power_ask(inputs);
 #endif
 }
 
@@ -156,18 +152,41 @@ uint64_t nowNs() {
     absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
     return ns;
 }
-// The key itself, not its reports: those are held to kPowerMinMs and run two quick presses into one. A second press gives up the sleep that the
-// first has asked for, and asks for nothing.
+// ---- a dark display because somebody asks for it ----
+// kern.wuji_power_lit counts the wishes: wuji-rotated (the user's session, 3 looks a second) sleeps the display when it finds another number there, but not
+// for one with this bit: that wish was taken back. If the display goes dark all the same, for the wish was under way already, it is lit again.
+constexpr int32_t kTakenBack = 1 << 30;
+void takeBack() {                                       // with gAskLock held
+    gAskedAt = 0;
+    wuji_power_lit = wuji_power_lit | kTakenBack;
+}
+// What the display does, once a poll.
+void darkness() {
+    static const char kWhy[] __attribute__((section("__DATA_CONST,__const"))) = "power key";
+    static uint32_t spells;
+    IOLockLock(gAskLock);
+    const uint64_t now = nowNs();
+    const bool dark = wuji_display_dark(), began = dark && !wuji_dark_spell;
+    if (!dark) wuji_dark_spell = 0;
+    if (began) wuji_dark_spell = ++spells << 1 | (gAskedAt != 0);
+    if (began) gAskedAt = 0;
+    else if (gAskedAt && now - gAskedAt >= kAskNs) takeBack();   // nobody hears it: not some time later either
+    const bool light = began && gTakenBackAt && now - gTakenBackAt < kAskNs;
+    if (began) gTakenBackAt = 0;
+    IOLockUnlock(gAskLock);
+    IOPMrootDomain *root = light ? IOService::getPMRootDomain() : nullptr;
+    if (root) root->requestUserActive(root, kWhy);
+}
+// The key itself, not its reports: those are held to kPowerMinMs and run two quick presses into one. A second press takes back what the first has
+// asked for, and asks for nothing.
 void powerMoved(bool down) {
     if (!down) {
         gBrief = gPressedAt && nowNs() - gPressedAt < kPowerBriefNs;
         gPressedAt = 0;
         return;
     }
-    const bool again = __atomic_exchange_n(&gSleepInMs, 0u, __ATOMIC_ACQ_REL) || gGaveUp || (gBrief && wuji_sleep_key_on());
-    const int round = wuji_sleep_key_down();
-    gDarkOnly = round == 2;
-    gPressedAt = again || round == 1 || wuji_display_dark() ? 0 : nowNs();
+    const bool again = wuji_user_input() || gBrief;
+    gPressedAt = again || wuji_display_dark() ? 0 : nowNs();
 }
 #endif
 
@@ -196,7 +215,6 @@ uint32_t pressed() {
     pon &= (uint8_t)~lost;
     const bool power = (pon & kPowerBit) && !gSwallow;
     if (power != was) powerMoved(was = power);
-    if (!error) gGaveUp = false;
     if (power) mask |= kReportPower;
     if (pon & kResinBit) mask |= kReportVolumeDown;
 #else
@@ -215,7 +233,9 @@ uint32_t pressed() {
 bool setup() {
     gArb.ee = 0;
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
-    if (!(gPonLock = IOLockAlloc())) {fail(6, -12); return false;}
+    IOLock *const ask = IOLockAlloc();
+    if (!ask || !(gPonLock = IOLockAlloc())) {fail(6, -12); return false;}
+    __atomic_store_n(&gAskLock, ask, __ATOMIC_RELEASE);   // touches come from the start
 #endif
     if (!mapWindow(gCore, kCore, 0x1000) || !mapWindow(gMap, kChnlMap, 4 * kMaxApids) || !mapWindow(gOwner, kChnlOwner, 4 * kMaxApids) ||
         !mapWindow(gTlmm, kTlmmGpio101, 0x1000)) {
@@ -246,7 +266,7 @@ bool setup() {
 }
 
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
-// ---- the power key's interrupt, for the machine's sleep only (boot-arg wuji-sleep=1) ----
+// ---- the power key's interrupt, for the machine's sleep only (boot-arg wuji-sleep) ----
 // As Linux's spmi-pmic-arb.c and qcom-pdc.c have it: a press latches in the PON, the arbiter takes it over into IRQ_STATUS of the PON's read-write
 // channel and raises SPI 746 through PDC pin 1. That line is on at the GIC only while the boot core waits (ArmCpu); awake the keys are polled as
 // ever. Written: of the PON only the power key's bit in SET_TYPE, POL_HIGH, LATCHED_CLR, EN_SET and EN_CLR, of the arbiter only this channel, of the
@@ -457,14 +477,8 @@ void buttonsThread(void *, wait_result_t) {
         }
         IOSleep(period);
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
-        unsigned in = gSleepInMs;
-        if (in && __atomic_compare_exchange_n(&gSleepInMs, &in, in > period ? in - period : 0, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE) &&
-            in <= period) {
-            const int error = wuji_sleep_key();
-            gGaveUp = error == ECANCELED;                // pressed again, or the computer was first
-            if (error && !gGaveUp) (void)__atomic_fetch_add(&wuji_power_lit, 1, __ATOMIC_RELAXED);
-        }
-        if (sleeps == 1 && !wuji_key_state) {
+        darkness();
+        if ((sleeps == 1 || sleeps == 2) && !wuji_key_state) {
             const int state = keyReady();
             if (state) WUJI_LOG("wuji key: %s (%d)\n", state > 0 ? KC("ready") : KC("NOT ready, the machine does not sleep"), state);
             wuji_key_state = state;
@@ -482,8 +496,29 @@ extern "C" void native_buttons_set_sink(void (*sink)(void *, uint32_t), void *co
 }
 
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
-// ---- for WujiSleep.cpp ----
-extern "C" void wuji_key_drop(void) {gBrief = false; __atomic_store_n(&gSleepInMs, 0u, __ATOMIC_RELEASE);}
+// ---- for WujiSleep.cpp, and TouchProbe.cpp the first ----
+extern "C" bool wuji_user_input(void) {
+    (void)__atomic_fetch_add(&wuji_inputs, 1u, __ATOMIC_ACQ_REL);
+    bool asked = false;
+    if (IOLock *const lock = __atomic_load_n(&gAskLock, __ATOMIC_ACQUIRE)) {
+        IOLockLock(lock);
+        asked = gAskedAt != 0;
+        if (asked) {takeBack(); gTakenBackAt = nowNs();}
+        wuji_dark_spell = wuji_dark_spell & ~1u;
+        IOLockUnlock(lock);
+    }
+    const bool round = wuji_sleep_give_up();
+    return asked || round;
+}
+extern "C" void wuji_power_ask(uint32_t inputs) {
+    if (!gAskLock) return;                               // a synthetic press without the buttons
+    IOLockLock(gAskLock);
+    if (__atomic_load_n(&wuji_inputs, __ATOMIC_ACQUIRE) == inputs && !wuji_display_dark()) {
+        gAskedAt = nowNs();
+        wuji_power_lit = (wuji_power_lit & ~kTakenBack) + 1;
+    }
+    IOLockUnlock(gAskLock);
+}
 extern "C" int wuji_key_news(bool clear) {
     if (wuji_key_state != 1) return -ENXIO;
     IOLockLock(gPonLock);
@@ -491,8 +526,9 @@ extern "C" int wuji_key_news(bool clear) {
     IOLockUnlock(gPonLock);
     if (news) return news;
     const int taken = gKeyCh[kIrqStatus] & ~(uint32_t)(kPowerBit | kResinBit) ? gPon : lineTakenBy();
+    static int told = -1;                                // asked for twice a second in the dark
+    if (__atomic_exchange_n(&told, taken, __ATOMIC_RELAXED) != taken && taken >= 0) WUJI_LOG("wuji key: APID %d has the line\n", taken);
     if (taken < 0) return 0;
-    WUJI_LOG("wuji key: APID %d has the line\n", taken);
     return -EBUSY;
 }
 // No lock and no SPMI command: a core that has stopped may hold the one and be in the middle of the other.
