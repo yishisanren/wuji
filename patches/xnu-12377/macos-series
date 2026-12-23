@@ -97,3 +97,4 @@ macos-0097-wuji-psci-sleep-query.patch
 macos-0098-wuji-governor-after-sleep.patch
 macos-0099-oppo-vm-align-64bit-user-va-16k.patch
 macos-0100-oppo-hide-zero-cpu-frequency.patch
+macos-0101-wuji-sysctl-eagain-returns.patch
