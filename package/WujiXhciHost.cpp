@@ -171,6 +171,9 @@ public:
         made = 0;
         for (uint32_t i = 0; ports && i < count && i < 32; ++i) made += ports[i] != nullptr;
     }
+    // And its hardware state, at 0x2b0. AppleUSBXHCI's own functions read the word itself, not what the class above says of it: one that looks for
+    // a capability while it is 1 never gets to the end of a list of all ones.
+    void lost() {put(*reinterpret_cast<uint32_t *>(reinterpret_cast<uint8_t *>(this) + 0x2b0), kStateGone);}
 };
 OSDefineMetaClassAndStructors(WujiXhciHost, AppleUSBXHCI)
 
@@ -208,6 +211,7 @@ Turn *gTurn;                                // gHost's, atomic
 thread_call_t gPoll;
 volatile uint32_t *gRuntime;                // the interrupters' registers, for the poll
 uint64_t gBusyUntil, gHold;
+uint32_t gHid;                              // of the last look that was whole
 uint32_t gPowered[8], gPoweredCount;        // devices that have had their power state, the last eight
 
 void pollIn(uint32_t ms) {
@@ -248,11 +252,13 @@ void silence() {
     (void)thread_call_cancel_wait(gPoll);
     while (__atomic_load_n(&gPrimary, __ATOMIC_SEQ_CST)) IODelay(1);
 }
-// Nothing of this driver comes to the controller from here on, whatever becomes of the driver. An access that is under way is waited for.
+// Nothing of this driver comes to the controller from here on, whatever becomes of the driver. The line and the poll go first: they look at the
+// controller past the driver, and an interrupt could not be taken back any more. An access that is under way is waited for.
 void shut(Turn &t) {
-    __atomic_store_n(&t.shut, 1u, __ATOMIC_SEQ_CST);
-    while (__atomic_load_n(&t.inside, __ATOMIC_SEQ_CST)) IOSleep(1);
     silence();
+    __atomic_store_n(&t.shut, 1u, __ATOMIC_SEQ_CST);
+    if (gHost) gHost->lost();
+    while (__atomic_load_n(&t.inside, __ATOMIC_SEQ_CST)) IOSleep(1);
 }
 bool freed(Turn &t, uint32_t most, uint32_t &ms) {
     for (; ms < most && !get(t.freed); ms += 10) IOSleep(10);
@@ -291,9 +297,21 @@ Guest *guestOf(IORegistryEntry *e) {
     OSSafeReleaseNULL(e);
     return nullptr;
 }
+// Those that nobody else has any more. What is behind a hub keeps the hub: again, until nothing goes.
+bool letGo() {                              // whether any is left
+    bool any = true;
+    for (bool went = true; went; ) {
+        went = any = false;
+        for (Guest &g : gGuests) {
+            if (!g.device) continue;
+            if (g.device->getRetainCount() == 1) {OSSafeReleaseNULL(g.device); went = true;} else any = true;
+        }
+    }
+    return any;
+}
 // How many HID devices, and notes who is there. False: the tree has changed meanwhile, the next look will tell.
 bool look(uint32_t &hid) {
-    for (Guest &g : gGuests) if (g.device && g.device->getRetainCount() == 1) OSSafeReleaseNULL(g.device);       // unplugged, and nobody else has it
+    (void)letGo();                          // unplugged
     IORegistryIterator *it = IORegistryIterator::iterateOver(gHost, gIOServicePlane, kIORegistryIterateRecursively);
     uint32_t n = 0;
     while (IORegistryEntry *e = it ? it->getNextObject() : nullptr) {
@@ -323,9 +341,9 @@ uint32_t number(IORegistryEntry *e, const char *key) {
 }
 // Our own references go. Those of others get the time to go first, and who has not let go by then is told.
 void dismiss(uint32_t most, uint32_t &ms) {
+    for (; letGo() && ms < most; ms += 10) IOSleep(10);
     for (Guest &g : gGuests) {
         if (!g.device) continue;
-        for (; ms < most && g.device->getRetainCount() > 1; ms += 10) IOSleep(10);
         if (const int others = g.device->getRetainCount() - 1; others > 0)
             WUJI_LOG("wuji xhci: somebody keeps the device %04x:%04x, %d references; seen on it: %s\n", number(g.device, kVendor),
                      number(g.device, kProduct), others, g.who[0] ? g.who : kNobody);
@@ -395,9 +413,9 @@ int wuji_xhci_enter(void) {
     volatile uint32_t *const registers = reinterpret_cast<volatile uint32_t *>(map->getVirtualAddress());
     const uint32_t runtime = ld32(registers + 0x18 / 4) & ~0x1fu;       // RTSOFF
     gRuntime = runtime && runtime + 0x80 <= kBytes ? registers + runtime / 4 : nullptr;
-    put(turn->used, 0u);                    // first: others count them
-    put(turn->shut, 0u); put(turn->stopped, 0u); put(turn->freed, 0u);
-    put(gTurn, turn);
+    put(gTurn, turn);                       // first: others count them, but for this one
+    put(turn->used, 0u); put(turn->shut, 0u); put(turn->stopped, 0u); put(turn->freed, 0u);
+    gHid = 0;
     gPoweredCount = 0;
     gSeen = get(gInterrupts);
     gBusyUntil = mach_absolute_time() + gHold;
@@ -515,12 +533,11 @@ void wuji_xhci_power(void) {
 }
 
 void wuji_xhci_state(WujiXhciState &s) {
-    static uint32_t hid;
     s = {get(gInterrupts), get(gPolls), 0, 0, 0, 0, 0, 0};
     if (!gHost) return;
     s.power = static_cast<uint32_t>(gHost->getPowerState());
     gHost->census(s.made, s.ports);
     s.devices = instances(kDevice); s.disks = instances(kDisk);
-    (void)look(hid);
-    s.hid = hid;
+    (void)look(gHid);
+    s.hid = gHid;
 }
