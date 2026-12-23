@@ -15,6 +15,10 @@
 #include <pexpert/pexpert.h>
 #include <mach/kmod.h>
 #include <machine/machine_routines.h>
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+#include <IOKit/IOCommandGate.h>
+#include "OriginalLegacyFramebufferABI.h"
+#endif
 extern "C" kmod_info_t g_kernel_kmod_info;
 extern "C" void native_legacy_display_static_init(void) __asm__("__GLOBAL__sub_I_NativeLegacyDisplay.cpp");
 extern "C" IOService *native_legacy_display_allocate(void);
@@ -303,15 +307,32 @@ void native_legacy_copy_timing_observed(uint64_t ticks,uint64_t bytes) {
 }
 // The whole machine's sleep (WujiDisplayStandby.cpp) stops the pictures here. The display's work loop offers one copy at a time to the GPU and
 // hears of its end below. While frozen the copy it offers waits here, the one before it has ended, and none is made on a dark panel; the
-// thaw hands it on. Without a sleep there is no lock and nothing changes.
-static struct {IOLock *lock;bool on,out;void *display;IOMemoryDescriptor *memory;uint64_t stride;uint32_t width,height,format;} gpuFreeze;
-static void gpuCopyOver() {
+// thaw hands it on. Without a sleep there is no lock and nothing changes. out: when the copy that is with the GPU was offered, 0: none.
+static struct {IOLock *lock;bool on;uint64_t out;void *display;IOMemoryDescriptor *memory;uint64_t stride;uint32_t width,height,format;} gpuFreeze;
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+// For the reader of kern.wuji_sleep only, since the last thaw. [0]: a picture begun after it has arrived, by the swaps' numbers; [1]: one was asked for,
+// [2]: with somebody listening. The number is taken as the copy is offered: the request may be gone by the time it ends (early-retire).
+extern "C" {volatile uint32_t native_legacy_picture[3];}
+static uint32_t gCopyId,gThawId;
+#endif
+static void gpuCopyOver(bool arrived=false) {
     if(!gpuFreeze.lock)return;
-    IOLockLock(gpuFreeze.lock);gpuFreeze.out=false;IOLockUnlock(gpuFreeze.lock);
+    IOLockLock(gpuFreeze.lock);
+    gpuFreeze.out=0;
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+    if(arrived && (int32_t)(gCopyId-gThawId)>0)native_legacy_picture[0]=1;
+#endif
+    IOLockUnlock(gpuFreeze.lock);
 }
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+static void copyOffered(void *display) {
+    const void *request=static_cast<IOMobileFramebufferLegacy *>(display)->pendingSwapRequest();
+    if(request)memcpy(&gCopyId,static_cast<const unsigned char *>(request)+kRequestSwapID,sizeof(gCopyId));
+}
+#endif
 __attribute__((noinline)) void native_legacy_transfer_observed(IOReturn status,const void *request,uint64_t bytes) {
     native_legacy_transfer_calls=native_legacy_transfer_calls+1;
-    gpuCopyOver();
+    gpuCopyOver(status==kIOReturnSuccess);
     if(status==kIOReturnSuccess)native_legacy_transfer_good=native_legacy_transfer_good+1;
     if(status==kIOReturnSuccess)native_legacy_swap_stage(2);
     if(status==kIOReturnSuccess && !wuji_display_dark())wuji_display_frame();   // the copy is done (a GPU swap retires before): the panel gets it, however late
@@ -323,6 +344,9 @@ __attribute__((noinline)) void native_legacy_transfer_observed(IOReturn status,c
     }
 }
 bool native_legacy_gpu_offer(void *display,IOMemoryDescriptor *memory,uint64_t stride,uint32_t width,uint32_t height,uint32_t format) {
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+    copyOffered(display);
+#endif
     if (&wuji_dpu_offer && wuji_dpu_offer(gpuHandoffPresenter,display,memory,stride,width,height,format)) return true;
     if (!gpuHandoffPresenter || !gpuFreeze.lock)
         return gpuHandoffPresenter && native_gop_gpu_offer(gpuHandoffPresenter,display,memory,stride,width,height,format);
@@ -332,7 +356,7 @@ bool native_legacy_gpu_offer(void *display,IOMemoryDescriptor *memory,uint64_t s
         memory->retain();
         if (gpuFreeze.memory) gpuFreeze.memory->release();
         gpuFreeze.display=display;gpuFreeze.memory=memory;gpuFreeze.stride=stride;gpuFreeze.width=width;gpuFreeze.height=height;gpuFreeze.format=format;
-    } else gpuFreeze.out=true;
+    } else gpuFreeze.out=mach_absolute_time();
     IOLockUnlock(gpuFreeze.lock);
     if (waits) return true;
     const bool taken=native_gop_gpu_offer(gpuHandoffPresenter,display,memory,stride,width,height,format);
@@ -350,12 +374,39 @@ extern "C" bool native_legacy_freeze(void) {
     IOLockLock(gpuFreeze.lock);gpuFreeze.on=true;const bool idle=!gpuFreeze.out;IOLockUnlock(gpuFreeze.lock);
     return idle;
 }
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+// WujiSleep.cpp: when the copy that is with the GPU was offered, 0: none is. The same answer twice is the same copy: there is one at a time.
+extern "C" uint64_t native_legacy_copying(void) {
+    IOLockLock(gpuFreeze.lock);const uint64_t since=gpuFreeze.out;IOLockUnlock(gpuFreeze.lock);
+    return since;
+}
+// A still screen draws nothing by itself. The original driver can ask for a whole new picture ("need swap"): QuartzCore marks the display and
+// SkyLight draws all of it, if they have registered for that (WujiSleep.cpp, drawsWhenAsked). WujiDisplayStandby.cpp's worker, after the thaw. Nothing
+// depends on it: a gate that stays closed for a quarter of a second is left alone.
+extern "C" IOReturn native_legacy_notify_gated(OSObject *,void *clients,void *words,void *,void *);   // the family's own: two words to each client
+static IOReturn askClients(OSObject *owner,void *clients,void *,void *,void *) {
+    if (!*static_cast<void **>(clients)) return kIOReturnSuccess;
+    native_legacy_picture[2]=1;
+    return native_legacy_notify_gated(owner,clients,nullptr,nullptr,nullptr);
+}
+extern "C" void native_legacy_redraw(void) {
+    auto *display=reinterpret_cast<unsigned char *>(native_legacy_object);
+    IOCommandGate *gate=display ? __atomic_load_n(reinterpret_cast<IOCommandGate **>(display+kLegacyCommandGate),__ATOMIC_RELAXED) : nullptr;
+    if (!gate) return;
+    native_legacy_picture[1]=1;
+    for (unsigned n=0;n<50 && gate->attemptAction(askClients,display+kLegacyNeedSwapClients)==kIOReturnCannotLock;++n) IOSleep(5);
+}
+#endif
 extern "C" void native_legacy_thaw(void) {
     if (!gpuFreeze.lock) return;
     IOLockLock(gpuFreeze.lock);
     auto held=gpuFreeze;
     gpuFreeze.on=false;gpuFreeze.memory=nullptr;
-    if (held.memory) gpuFreeze.out=true;
+    if (held.memory) gpuFreeze.out=mach_absolute_time();
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+    if (native_legacy_object) gThawId=__atomic_load_n(reinterpret_cast<const uint32_t *>(native_legacy_object+kLegacyLastSwapID),__ATOMIC_ACQUIRE);
+    for (auto &n : native_legacy_picture) n=0;
+#endif
     IOLockUnlock(gpuFreeze.lock);
     if (!held.memory) return;
     // A copy the GPU does not take is made by the CPU (NativeLegacyDisplay.cpp finishGpuSwap).

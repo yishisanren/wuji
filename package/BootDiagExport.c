@@ -264,6 +264,7 @@ SNS_TEXT(d_dp, "Display plug; write 1 listen, 2 to 4 census of clock registers")
 SYSCTL_PROC(_kern, OID_AUTO, wuji_dp, CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 1, wuji_port, "A", d_dp);
 #endif
 
+#include "WujiSleep.h"
 // kern.wuji_guard: write N and the tablet resets itself N seconds later unless 0 is written before; read the seconds left. For a script to
 // arm before a step that may cost it the console.
 extern int boot_reset_guard(unsigned, uint32_t) __attribute__((weak_import));
@@ -273,7 +274,15 @@ static int wuji_guard SYSCTL_HANDLER_ARGS {
   if (!&boot_reset_guard) return ENOTSUP;
   int value = (int)boot_reset_guard_left(0);
   const int result = sysctl_handle_int(oidp, &value, 0, req);
-  return result || !req->newptr ? result : value < 0 ? EINVAL : boot_reset_guard(0, (uint32_t)value);
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+  if (!result && req->newptr && value > 0 && wuji_sleep_holds()) return EBUSY;   // it would run out in the sleep
+#endif
+  if (result || !req->newptr || value < 0) return result || !req->newptr ? result : EINVAL;
+  const int set = boot_reset_guard(0, (uint32_t)value);
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+  if (value > 0 && wuji_sleep_holds()) {(void)boot_reset_guard(0, 0); return EBUSY;}   // a round has begun since, and may not have seen it
+#endif
+  return set;
 }
 SNS_TEXT(d_guard, "Seconds until the tablet resets itself, 0: not armed");
 SYSCTL_PROC(_kern, OID_AUTO, wuji_guard, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, wuji_guard, "I", d_guard);
@@ -295,7 +304,6 @@ static int wuji_usbhost SYSCTL_HANDLER_ARGS {
 SNS_TEXT(d_usbhost, "USB host mode: host N, auto, off; its steps: stop N, bank, lane, load, each with #ID; 0 ends one; read the state");
 SYSCTL_PROC(_kern, OID_AUTO, wuji_usbhost, CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, wuji_usbhost, "A", d_usbhost);
 
-#include "WujiSleep.h"
 volatile uint32_t wuji_sleep_hold;     // here, where both systems have it: the drivers ask
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
 // kern.wuji_sleep (WujiSleep.cpp), only with wuji-sleep=1: "N" puts the whole machine to sleep for N seconds, "hang" for good, "ok ROUND

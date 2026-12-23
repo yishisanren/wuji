@@ -805,7 +805,9 @@ void touchLoop() {
             const unsigned plen = frame[o] | frame[o + 1] << 8, ptype = frame[o + 2] | frame[o + 3] << 8;
             if (plen < 4 || o + plen > n) break;
             if (ptype == 0x0a && plen >= 12 + 2 * 28 * 44) {
-                if (waking) {gWoke = waking; waking = 0;}       // a frame of the grid, not just any
+                // A frame of the grid, not just any, and somebody to use it. After the reset the second: its number is new, the first may be an old one again.
+                if (waking == 2) waking = 3;
+                else if (waking && gCore && __atomic_load_n(&gSink, __ATOMIC_ACQUIRE)) {gWoke = waking == 1 ? 1 : 2; waking = 0;}
                 thpFrame(frame + o + 12, 28, 44);
                 break;
             }

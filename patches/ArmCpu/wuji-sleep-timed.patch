@@ -3,7 +3,8 @@ wuji: a timed sleep (boot-arg wuji-sleep=1), on top of platform-sleep, whose beh
 The board gives each sleep its length (armcpu_sleep_set_seconds), used once. Every other core must be said off by PSCI itself, a CPU_OFF
 that comes back is a fault at once, the enables must go off and come back as read, and Group 1 and the timer PPI must be on; else nothing
 sleeps, the fault hook stops the watchdog ping and the last ping is left out. Going off and coming back are kept apart per core; a core can
-test its own interrupt (armcpu_sleep_self_ipi).
+test its own interrupt (armcpu_sleep_self_ipi). armcpu_spi_take and armcpu_spi_give_back lend a level line to one owner: a line in use is
+left alone, a line taken is shared with nobody, one given back reads as it was found.
 
 --- a/ArmCpu.cpp
 +++ b/ArmCpu.cpp
@@ -95,6 +96,15 @@ test its own interrupt (armcpu_sleep_self_ipi).
    // Kernels that leave the start to the driver block here until the new core reaches the scheduler; a core that never arrives only
    // stalls this helper thread. Kernels that start a core when it registers return at once.
    processor_start (self->machProcessor);
+@@ -779,7 +801,7 @@
+     __asm__ volatile ("mrs %0, mpidr_el1" : "=r" (mpidr));
+     armcpu_smp_seen_mpidr[logicalId] = static_cast<uint32_t> (mpidr);
+     // A failure is recorded and the core parked (rather than a panic that hides the other cores' state).
+-    if ((mpidr & 0xffff) != (affinity & 0xffff)) { armcpu_smp_fail[logicalId] = 1; parkCore (); }
++    if ((mpidr & 0xffffff) != (affinity & 0xffffff)) { armcpu_smp_fail[logicalId] = 1; parkCore (); }
+     if (!gRemoteGic && !wakeRedistributor (true)) { armcpu_smp_fail[logicalId] = 2; parkCore (); }
+     armcpu_smp_step[logicalId] = 6;
+     enableGic ();
 @@ -789,6 +811,7 @@
      enableCPUTimeBase (true);
      setCPUState (kIOCPUStateRunning);
@@ -217,10 +227,17 @@ test its own interrupt (armcpu_sleep_self_ipi).
    __asm__ volatile ("msr daifset, #15" ::: "memory");
    for (;;) { __asm__ volatile ("dsb sy\n\twfi" ::: "memory"); }
  }
-@@ -1149,9 +1262,18 @@
-   uint32_t saved[ARMCPU_SLEEP_SPI_WORDS] = {}, keep[ARMCPU_SLEEP_SPI_WORDS];
-   for (unsigned w = 1; w < words; w++) { saved[w] = read32 (gDist, 0x100 + 4 * w); }
-   armcpu_sleep_keep (saved, board != nullptr ? board->wake_spis : nullptr, board != nullptr ? board->wake_spi_count : 0, keep);
+@@ -1146,12 +1259,22 @@
+   }
+   const unsigned lines = ((read32 (gDist, 4) & 31) + 1) * 32;
+   const unsigned words = lines / 32 < ARMCPU_SLEEP_SPI_WORDS ? lines / 32 : ARMCPU_SLEEP_SPI_WORDS;
+-  uint32_t saved[ARMCPU_SLEEP_SPI_WORDS] = {}, keep[ARMCPU_SLEEP_SPI_WORDS];
+-  for (unsigned w = 1; w < words; w++) { saved[w] = read32 (gDist, 0x100 + 4 * w); }
+-  armcpu_sleep_keep (saved, board != nullptr ? board->wake_spis : nullptr, board != nullptr ? board->wake_spi_count : 0, keep);
++  uint32_t saved[ARMCPU_SLEEP_SPI_WORDS] = {}, from[ARMCPU_SLEEP_SPI_WORDS] = {}, keep[ARMCPU_SLEEP_SPI_WORDS];
++  // A timed sleep's wake sources are on for the wait alone: awake nobody serves them.
++  for (unsigned w = 1; w < words; w++) { saved[w] = read32 (gDist, 0x100 + 4 * w); from[w] = gSleepTimed ? ~0U : saved[w]; }
++  armcpu_sleep_keep (from, board != nullptr ? board->wake_spis : nullptr, board != nullptr ? board->wake_spi_count : 0, keep);
 +  const uint32_t seconds = gSleepTimed ? __atomic_exchange_n (&gSleepWakeAfterS, 0U, __ATOMIC_ACQ_REL) : gSleepWakeAfterS;
 +  bool ready = true;
 +  if (gSleepTimed && seconds != 0) {
@@ -238,7 +255,7 @@ test its own interrupt (armcpu_sleep_self_ipi).
      st.unarmed = st.unarmed + 1;
      st.last_reason = ArmcpuWakeNone;
      st.phase = 5;
-@@ -1160,8 +1282,16 @@
+@@ -1160,8 +1283,19 @@
    const uint64_t tickTicks = board != nullptr && board->tick != nullptr && board->tick_s != 0 ? uint64_t (board->tick_s) * gCounterHz : 0;
    uint64_t tickAt = tickTicks != 0 ? start + tickTicks : ARMCPU_SLEEP_NEVER;
    for (unsigned w = 1; w < words; w++) { write32 (gDist, 0x180 + 4 * w, 0xffffffff); }
@@ -246,8 +263,11 @@ test its own interrupt (armcpu_sleep_self_ipi).
 +  bool settled = waitClear (gDist, 0, 1U << 31);
    for (unsigned w = 1; w < words; w++) { if (keep[w] != 0) { write32 (gDist, 0x100 + 4 * w, keep[w]); } }
 +  if (gSleepTimed && (!settled || !sleepEnablesAre (keep, words))) {
++    // Off first: a wake source is on for the wait alone, and nobody would serve it.
++    for (unsigned w = 1; w < words; w++) { write32 (gDist, 0x180 + 4 * w, 0xffffffff); }
++    settled = waitClear (gDist, 0, 1U << 31);
 +    for (unsigned w = 1; w < words; w++) { if (saved[w] != 0) { write32 (gDist, 0x100 + 4 * w, saved[w]); } }
-+    sleepFault (ArmcpuFaultGicBefore);
++    sleepFault (settled && sleepEnablesAre (saved, words) ? ArmcpuFaultGicBefore : ArmcpuFaultGicBefore | ArmcpuFaultGicAfter);
 +    st.unarmed = st.unarmed + 1;
 +    st.last_reason = ArmcpuWakeNone;
 +    st.phase = 5;
@@ -256,7 +276,7 @@ test its own interrupt (armcpu_sleep_self_ipi).
    if (board != nullptr && board->prepare != nullptr) { board->prepare (); }
    sleepArmTimer (armcpu_sleep_next (wakeAt, tickAt));
    uint64_t value = 1;
-@@ -1170,11 +1300,22 @@
+@@ -1170,11 +1304,22 @@
    struct armcpu_sleep_storm storm = {};
    uint32_t intid = ARMCPU_SLEEP_SPURIOUS;
    enum armcpu_wake_reason reason = ArmcpuWakeNone;
@@ -280,7 +300,7 @@ test its own interrupt (armcpu_sleep_self_ipi).
      if (intid >= 1020) { continue; }
      if (intid == kVirtualTimerPpi) {
        uint32_t pending[ARMCPU_SLEEP_SPI_WORDS] = {};
-@@ -1220,10 +1361,15 @@
+@@ -1220,10 +1365,15 @@
    value = 0;
    __asm__ volatile ("msr icc_igrpen1_el1, %0\n\tdsb sy\n\tisb" :: "r" (value) : "memory");
    sleepArmTimer (ARMCPU_SLEEP_NEVER);
@@ -298,7 +318,7 @@ test its own interrupt (armcpu_sleep_self_ipi).
    st.last_intid = intid;
    st.last_reason = reason;
    st.asleep_ticks = counter () - start;
-@@ -1235,6 +1381,7 @@
+@@ -1235,6 +1385,7 @@
  {
    if (!bootCpu) { sleepCoreOff (); }
    armcpu_sleep_stats.phase = 1;
@@ -306,7 +326,7 @@ test its own interrupt (armcpu_sleep_self_ipi).
    sleepBootWait ();
  }
  
-@@ -1307,8 +1454,12 @@
+@@ -1307,8 +1458,12 @@
    cleanToMemory (ResetHandlerData, 0x1000);
    cleanToMemory (const_boot_args, 0x1000);
    armcpu_smp_step[logicalId] = 4;
@@ -319,6 +339,97 @@ test its own interrupt (armcpu_sleep_self_ipi).
    return result == 0 ? KERN_SUCCESS : KERN_FAILURE;
  }
  
+@@ -1319,7 +1474,7 @@
+ 
+ // Readback after configuration: bit 0 group 1, bit 1 enabled, bit 2 edge, bits 8..15 priority; IROUTER separately.
+ static IOReturn spiAttachUnlocked (uint32_t intid, bool edge, void (*handler) (void *), void *context,
+-                                   uint32_t *readback, uint64_t *router)
++                                   uint32_t *readback, uint64_t *router, bool on = true)
+ {
+   if (gDist == 0 || armcpu_gic_ready == 0 || handler == nullptr) { return kIOReturnNotReady; }
+   const unsigned interrupts = ((read32 (gDist, 4) & 31) + 1) * 32;
+@@ -1341,7 +1496,7 @@
+   __atomic_store_n (&gSpiUsed, used + 1, __ATOMIC_RELEASE);
+   __atomic_fetch_or (&gSpiRoutes[intid], 1U << used, __ATOMIC_RELEASE);
+   __asm__ volatile ("dsb sy" ::: "memory");
+-  write32 (gDist, 0x100 + word, bit); // ISENABLER
++  if (on) { write32 (gDist, 0x100 + word, bit); } // ISENABLER
+   if (readback != nullptr) {
+     *readback = ((read32 (gDist, 0x80 + word) & bit) ? 1U : 0U) | ((read32 (gDist, 0x100 + word) & bit) ? 2U : 0U) |
+                 (((read32 (gDist, cfg) >> shift) & 1U) << 2) |
+@@ -1361,6 +1516,64 @@
+   IOLockUnlock (lock); return result;
+ }
+ 
++// wuji: a level line for one owner alone, who turns it on himself (armcpu_spi_mask). Nothing is written unless it is his: NotReady before the
++// GIC is up, ExclusiveAccess if it has a handler or is on already. What the distributor held is kept, and armcpu_spi_give_back puts it back.
++static struct { uint32_t intid, slot, group, priority, config; uint64_t router; } gSpiTaken;
++
++static void spiLine (uint32_t intid, uint32_t *group, uint32_t *priority, uint32_t *config, uint64_t *router)
++{
++  *group = read32 (gDist, 0x80 + (intid / 32) * 4) >> (intid % 32) & 1;
++  *priority = read8 (gDist, 0x400 + intid);
++  *config = read32 (gDist, 0xc00 + (intid / 16) * 4) >> ((intid % 16) * 2) & 3;
++  *router = read64 (gDist, 0x6000 + 8 * intid);
++}
++
++extern "C" IOReturn armcpu_spi_take (uint32_t intid, void (*handler) (void *), void *context, uint32_t *readback, uint64_t *router)
++{
++  if (gDist == 0 || armcpu_gic_ready == 0) { return kIOReturnNotReady; }
++  if (intid < 32 || intid >= 1020) { return kIOReturnBadArgument; }
++  IOLock *lock = spiRegistrationLock ();
++  if (lock == nullptr) { return kIOReturnNoResources; }
++  IOLockLock (lock);
++  IOReturn result = kIOReturnExclusiveAccess;
++  if (gSpiTaken.intid == 0 && (read32 (gDist, 0x100 + (intid / 32) * 4) & (1U << (intid % 32))) == 0) {
++    auto was = gSpiTaken;
++    spiLine (intid, &was.group, &was.priority, &was.config, &was.router);
++    was.slot = __atomic_load_n (&gSpiUsed, __ATOMIC_ACQUIRE);
++    result = spiAttachUnlocked (intid, false, handler, context, readback, router, false);
++    if (result == kIOReturnSuccess) { was.intid = intid; gSpiTaken = was; }
++  }
++  IOLockUnlock (lock); return result;
++}
++
++// Success only if the line is off and reads as it did before. Its slot stays used up: this is for a start that failed, once.
++extern "C" IOReturn armcpu_spi_give_back (uint32_t intid)
++{
++  IOLock *lock = spiRegistrationLock ();
++  if (lock == nullptr) { return kIOReturnNoResources; }
++  IOLockLock (lock);
++  const auto was = gSpiTaken;
++  if (intid == 0 || was.intid != intid) { IOLockUnlock (lock); return kIOReturnNotFound; }
++  const uint32_t word = (intid / 32) * 4, bit = 1U << (intid % 32), cfg = 0xc00 + (intid / 16) * 4, shift = (intid % 16) * 2;
++  write32 (gDist, 0x180 + word, bit);
++  const bool off = waitClear (gDist, 0, 1U << 31) && (read32 (gDist, 0x100 + word) & bit) == 0;
++  if (off) {                                       // a line that may still be on keeps its handler, which turns it off
++    __atomic_store_n (&gSpiRoutes[intid], 0U, __ATOMIC_RELEASE);
++    gSpi[was.slot].id = 0;
++    write64 (gDist, 0x6000 + 8 * intid, was.router);
++    write32 (gDist, cfg, (read32 (gDist, cfg) & ~(3U << shift)) | (was.config << shift));
++    write8 (gDist, 0x400 + intid, static_cast<uint8_t> (was.priority));
++    write32 (gDist, 0x80 + word, (read32 (gDist, 0x80 + word) & ~bit) | (was.group != 0 ? bit : 0));
++    __asm__ volatile ("dsb sy" ::: "memory");
++    gSpiTaken = {};
++  }
++  uint32_t group, priority, config;
++  uint64_t router;
++  spiLine (intid, &group, &priority, &config, &router);
++  const bool same = off && group == was.group && priority == was.priority && config == was.config && router == was.router;
++  IOLockUnlock (lock); return same ? kIOReturnSuccess : kIOReturnIOError;
++}
++
+ // Level summary sources acknowledge their own pin/peripheral status. Keep all
+ // handlers until platform shutdown, so IRQ dispatch needs no locks or allocation.
+ extern "C" IOReturn armcpu_spi_share (uint32_t intid, void (*handler) (void *), void *context)
+@@ -1369,6 +1582,7 @@
+   IOLock *lock = spiRegistrationLock ();
+   if (lock == nullptr) { return kIOReturnNoResources; }
+   IOLockLock (lock);
++  if (gSpiTaken.intid == intid) { IOLockUnlock (lock); return kIOReturnExclusiveAccess; }   // armcpu_spi_take: one owner
+   const uint32_t used = __atomic_load_n (&gSpiUsed, __ATOMIC_ACQUIRE);
+   bool found = false; IOReturn result = kIOReturnSuccess;
+   for (uint32_t slot = 0; slot < used; ++slot) {
 --- a/ArmCpuSleep.h
 +++ b/ArmCpuSleep.h
 @@ -43,6 +43,27 @@
