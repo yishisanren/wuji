@@ -38,12 +38,16 @@ struct wsl {
 static inline void wsl_go(struct wsl *w, uint32_t stage, uint64_t now) {w->stage = stage; w->started = 0; w->since = now;}
 
 /* ---- kern.wuji_sleep's words: "N" sleeps, "ok ROUND NUMBER" confirms, NUMBER as printed (8 digits, 0-9 A-F), "hang" is a sleep of 10 s that
- * nothing ends. Returns 1, 2 or 3, 0 for anything else. ---- */
+ * nothing ends, "key 0", "1" or "2" what a short press of the power key does. Returns 1, 2, 3 or 4, 0 for anything else. ---- */
 static inline int wsl_parse(const char *t, uint32_t *value, uint32_t *number)
 {
     int what = 1;
     uint32_t v = 0, digits = 0, hex = 0;
     if (t[0] == 'h' && t[1] == 'a' && t[2] == 'n' && t[3] == 'g' && (!t[4] || (t[4] == '\n' && !t[5]))) {*value = 10; return 3;}
+    if (t[0] == 'k' && t[1] == 'e' && t[2] == 'y' && t[3] == ' ' && t[4] >= '0' && t[4] <= '2' && (!t[5] || (t[5] == '\n' && !t[6]))) {
+        *value = (uint32_t)(t[4] - '0');
+        return 4;
+    }
     if (t[0] == 'o' && t[1] == 'k' && t[2] == ' ') {what = 2; t += 3;}
     for (; *t >= '0' && *t <= '9'; ++t) {
         if (++digits > 5) return 0;
@@ -111,7 +115,7 @@ static inline int wsl_enter(struct wsl *w, uint32_t round, uint64_t now)
     return 0;
 }
 static inline void wsl_entered(struct wsl *w, int error, uint64_t now) {if (error) w->result = error; else wsl_go(w, WslAsleep, now);}
-/* The machine is up again. as_asked: the timer ended the wait. 0: not this round's. */
+/* The machine is up again. as_asked: the timer or the power key ended the wait. 0: not this round's. */
 static inline int wsl_woke(struct wsl *w, uint32_t round, int as_asked, uint64_t now)
 {
     if (round != w->round || (w->stage != WslEntering && w->stage != WslAsleep)) return 0;

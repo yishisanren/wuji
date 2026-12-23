@@ -205,6 +205,13 @@ static uint64_t uptime_s(void) {
   absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
   return ns / 1000000000;
 }
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+// Seconds of uptime until wdt_thread's deadline, ~0 without one. Asleep, uptime stands still.
+uint32_t boot_reset_deadline_left(void) {
+  const uint64_t now = uptime_s();
+  return !wdt_deadline ? ~0u : now < wdt_deadline ? (uint32_t)(wdt_deadline - now) : 0;
+}
+#endif
 static void wdt_thread(void *arg, wait_result_t wr) {
   (void)arg; (void)wr;
   thread_set_thread_name(current_thread(), "boot_watchdog");

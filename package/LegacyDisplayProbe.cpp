@@ -350,6 +350,13 @@ extern "C" bool native_legacy_freeze(void) {
     IOLockLock(gpuFreeze.lock);gpuFreeze.on=true;const bool idle=!gpuFreeze.out;IOLockUnlock(gpuFreeze.lock);
     return idle;
 }
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+extern "C" bool native_legacy_waits(void) {
+    if (!gpuFreeze.lock) return false;
+    IOLockLock(gpuFreeze.lock);const bool waits=gpuFreeze.memory!=nullptr;IOLockUnlock(gpuFreeze.lock);
+    return waits;
+}
+#endif
 extern "C" void native_legacy_thaw(void) {
     if (!gpuFreeze.lock) return;
     IOLockLock(gpuFreeze.lock);

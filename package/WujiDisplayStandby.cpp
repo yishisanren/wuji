@@ -58,6 +58,7 @@ bool wuji_dpu_refresh(bool on);   // WujiDpu.c
 bool wuji_dpu_still(void);
 bool native_legacy_freeze(void);   // LegacyDisplayProbe.cpp
 void native_legacy_thaw(void);
+bool native_legacy_waits(void);
 extern volatile uint32_t native_legacy_transfer_good;
 void wuji_cam_stream_dark(bool dark);   // WujiCameraStream.c
 void sheng_wifi_wake(void);       // WujiWifiProbe.cpp: its thread looks at wuji_wifi_save now
@@ -430,6 +431,9 @@ void standbyWorkerThread(void *arg, wait_result_t) {
             if (st->frozen && !st->held && (st->state == SHENG_DISP_STATE_AWAKE || st->state == SHENG_DISP_STATE_FAULTED)) {
                 st->frozen = false;
                 st->lit = __atomic_load_n(&native_legacy_transfer_good, __ATOMIC_ACQUIRE);
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+                st->lit += native_legacy_waits();   // drawn before the sleep: it says nothing of whoever draws
+#endif
                 IOLockUnlock(st->lock);
                 native_legacy_thaw();       // lit again: the picture that waited comes now
                 IOLockLock(st->lock);
@@ -819,13 +823,13 @@ extern "C" void wuji_display_wake(void) {
     IOLockUnlock(st->lock);
     wuji_display_frame();              // a panel that never went off has its transfers again
 }
-// The panel is lit and a picture has arrived since.
+// The panel is lit and a picture drawn since has arrived.
 extern "C" bool wuji_display_shown(void) {
     StandbyState *st = __atomic_load_n(&gState, __ATOMIC_ACQUIRE);
     if (!st || !st->lock) return false;
     IOLockLock(st->lock);
     const bool shown = st->state == SHENG_DISP_STATE_AWAKE && !st->held && !st->frozen && !__atomic_load_n(&st->unlit, __ATOMIC_ACQUIRE) &&
-        __atomic_load_n(&native_legacy_transfer_good, __ATOMIC_ACQUIRE) != st->lit;
+        static_cast<int32_t>(__atomic_load_n(&native_legacy_transfer_good, __ATOMIC_ACQUIRE) - st->lit) > 0;
     IOLockUnlock(st->lock);
     return shown;
 }

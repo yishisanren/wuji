@@ -5864,6 +5864,16 @@ wuji_gpu_slept(void)
 	__atomic_store_n(&gpu_slept, true, __ATOMIC_RELEASE);
 }
 
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+/* There is a GPU, and it works: a round that nobody confirms needs one. */
+bool wuji_gpu_up(void);
+bool
+wuji_gpu_up(void)
+{
+	return gpu_ready && !gpu_fault_seen();
+}
+#endif
+
 /* After the wake. false: the GPU, its GMU or its SMMU reports a fault. */
 bool wuji_gpu_woke(void);
 bool
