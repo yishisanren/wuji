@@ -237,10 +237,12 @@ qmp_kick(void *ctx)
 /*
  * WujiGpu.c opened this channel at boot for its ACD message: the AOP's link and channel words are up already, and the handshake
  * below finds its acknowledgements in place (pandora_adsp.c qmp_send opens the same way). The GPU sends once, long before the Data
- * volume this thread waits for, so the mailbox is not shared at the same time.
+ * volume this thread waits for; all others take wuji_aoss_lock, from the handshake to the answer (WujiMpss.c too).
  */
+LCK_MTX_DECLARE(wuji_aoss_lock, &wa_scm_grp);
+
 static int
-qmp_send(const char *msg)
+qmp_send_locked(const char *msg)
 {
 	if (!wa_qmp) {
 		WUJI_LOG("audio: next: AOSS QMP %#x, IPCC %#x\n", AD_QMP_PA, AD_IPCC_PA);
@@ -272,7 +274,16 @@ qmp_send(const char *msg)
 	return 0;
 }
 
-/* For kern.wuji_rpmh, by hand, once the DSP is up: nothing else sends then. */
+static int
+qmp_send(const char *msg)
+{
+	lck_mtx_lock(&wuji_aoss_lock);
+	const int err = qmp_send_locked(msg);
+	lck_mtx_unlock(&wuji_aoss_lock);
+	return err;
+}
+
+/* For kern.wuji_rpmh, by hand, once the DSP is up. */
 int
 wuji_aoss_send(const char *msg)
 {
