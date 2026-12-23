@@ -12,7 +12,7 @@
  *
  * The end decides about the memory, as in the self test, but stricter: the picture port's STOP, the bitstream port's STOP and CLOSE have
  * to be answered, each within a second, and the SMMU has to let go of every page. Then it all goes back to the system. A session the
- * firmware itself has given up (a stream it does not take) has no ports to stop: CLOSE alone decides then.
+ * firmware itself has given up (a stream it does not take, a STOP it refuses) has no ports to stop: CLOSE alone decides then.
  *
  * What goes wrong with one session ends that session. If the firmware does not answer its STOP or CLOSE its memory is sealed: it may still
  * be written to, so it stays where it is; the others decode on, no new one begins, and when the last is gone the core is lost. A system
@@ -716,9 +716,8 @@ wuji_media_close(struct wuji_media *m)
 		PAUSE("session %u: STOP and CLOSE", m->s.session_id);
 	}
 	for (unsigned input = 0; input < 2; input++) {
-		if (!gone(m) && m->s.state == (input ? QcomIrisInputStreaming : QcomIrisStreaming) &&
-		    qcom_iris_session_stop(&m->s, input) && !gone(m)) {
-			seal(m);
+		if (!gone(m) && m->s.state == (input ? QcomIrisInputStreaming : QcomIrisStreaming)) {
+			(void)qcom_iris_session_stop(&m->s, input);     /* refused: CLOSE decides about all of it */
 		}
 	}
 	if (qcom_iris_session_close(&m->s) && !gone(m)) {
@@ -789,10 +788,7 @@ picture_side(struct wuji_media *m)
 	if (m->streaming) {
 		PAUSE("session %u: the stream changes: the picture port's STOP", m->s.session_id);
 		if (qcom_iris_session_stop(&m->s, false)) {
-			if (!gone(m)) {
-				seal(m);
-			}
-			return EIO;
+			return EIO;                     /* no answer: it is sealed by now; refused: the firmware may have the buffers until CLOSE */
 		}
 		m->streaming = false;
 		m->arrivals = 0;
