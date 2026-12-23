@@ -6,7 +6,8 @@
  * written to the storage or the card.
  *
  * Boot-arg wuji-mpss (macOS: unless =0; iPadOS: only =1) registers the write-only, root-only sysctl kern.wuji_mpss; without it nothing here runs. From the computer:
- *   =1  the checks: firmware files, PAS support, SMEM, DSM segment 2 to the modem and back, the rmtfs buffer shared and back
+ *   =1  the checks: firmware files, PAS support, SMEM, DSM segment 2 to the modem and back, the rmtfs buffer shared and back; macOS: also the
+ *       modem's four partitions read twice, straight from the UFS (LUN 5, never written), compared, and forgotten
  *   =2  the modem started, its storage server (rmtfs) says "no", and stopped; once a boot, only after =1 has passed
  *   =3  the same with its four files served from copies in memory and its configuration over TFTP (QcomTftp.c), two read-only questions
  *       to its services, and its memory left to it until the restart
@@ -76,6 +77,7 @@ extern void wuji_cell_receive(const uint8_t *packet, size_t length) __attribute_
 extern void wuji_cell_receive_flush(void) __attribute__((weak_import));
 extern void wuji_cell_room(void) __attribute__((weak_import));
 #define NET(call, ...) do { if (&call) call(__VA_ARGS__); } while (0)
+extern int wuji_ufs_modem_read(uint8_t *const dst[4], const size_t size[4]);       /* bsd/dev/wuji_ufs.c, patch 0108 */
 #else
 #define NET(call, ...) do { } while (0)
 #endif
@@ -270,8 +272,12 @@ static const struct {uint8_t service, message;} kQuestions[MP_QUESTIONS] __attri
 #define NEXT(format, ...) do { TELL("next: " format, ##__VA_ARGS__); IOSleep(50); } while (0)
 #define STEP(format, ...) do { if (!mp_quiet) TELL(format, ##__VA_ARGS__); } while (0)       /* not in =8 once it has had a session */
 
-enum { StFiles, StMemory, StPas, StSmem, StBus, StRails, StLoadState, StDsm1, StDsm2, StRmtfs, StSmp2p, StDtb, StLoad, StStart, StWatch };
-static const uint8_t kChecks[] = {StFiles, StMemory, StPas, StSmem, StDsm2, StRmtfs};
+enum { StFiles, StMemory, StPas, StSmem, StBus, StRails, StLoadState, StDsm1, StDsm2, StRmtfs, StSmp2p, StDtb, StLoad, StStart, StWatch, StFs };
+static const uint8_t kChecks[] = {StFiles, StMemory, StPas, StSmem,
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+	StFs,
+#endif
+	StDsm2, StRmtfs};
 static const uint8_t kStart[] = {StFiles, StMemory, StPas, StSmem, StBus, StRails, StLoadState, StDsm1, StDsm2, StRmtfs, StSmp2p,
 	StDtb, StLoad, StStart, StWatch};
 
@@ -287,6 +293,7 @@ struct mp_run {
 	unsigned bus_tries;             /* at the handover; once more at the end */
 	bool auth_ok, ready, asked, sent;
 	bool may_run, dtb_may_run;      /* TrustZone did not say no to the start: it said yes, or never finished answering */
+	bool fs_lost;                   /* a read of its partitions never came back: the votes for it stay, and no modem on this boot */
 	bool stuck;                     /* it or its DTB image could not be shut down: nothing is taken from under it any more */
 	uint32_t slave;                 /* the modem's slave-kernel, last seen */
 	uint64_t started, asked_at;     /* mach time */
@@ -807,6 +814,66 @@ fs_load(struct mp_run *m)
 }
 
 #define MP_CHUNK (1u << 20)              /* modem.b08 is 43 MB: read in pieces */
+
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+/* modemst1, modemst2, fsg, fsc: this tablet's (Android's /dev/block/by-name, 2026-12-22) */
+static const size_t kFsSize[MP_FILES] __attribute__((section("__DATA_CONST,__const"))) = {0x400000, 0x400000, 0x400000, 0x20000};
+
+MP_STR(kFsCopy, "../modem_fs/%s");
+/* For the first trials only, gone with fs_load(): the same as what the computer has staged? Twice the same wrong bytes would show here. */
+static void
+fs_compare(struct mp_run *m)
+{
+	int same[MP_FILES];
+	uint8_t *chunk = (uint8_t *)IOMallocData(MP_CHUNK);
+	for (unsigned i = 0; i < MP_FILES; i++) {
+		char name[32];
+		vnode_t vp = NULL;
+		uint64_t size = 0;
+		same[i] = -1;
+		snprintf(name, sizeof(name), kFsCopy, kPaths[i] + MP_FS_PREFIX);
+		if (!chunk || file_open(name, &vp, &size)) {
+			continue;
+		}
+		same[i] = size == kFsSize[i];
+		for (uint32_t at = 0; at < kFsSize[i] && same[i] == 1; at += MP_CHUNK) {
+			const uint32_t n = (uint32_t)MIN(MP_CHUNK, kFsSize[i] - at);
+			same[i] = file_read(vp, at, chunk, n) ? -2 : !memcmp(chunk, m->file[i].data + at, n);
+		}
+		vnode_close(vp, FREAD, vfs_context_kernel());
+	}
+	if (chunk) {
+		memset(chunk, 0, MP_CHUNK);
+		IOFreeData(chunk, MP_CHUNK);
+	}
+	WUJI_LOG("mpss: fs: as the staged copy: %d %d %d %d (0 not, -1 there is none, -2 not read)\n", same[0], same[1], same[2], same[3]);
+}
+
+/* The partitions into memory of ours, which run_through() clears and frees however this ends. */
+static int
+fs_read(struct mp_run *m)
+{
+	uint8_t *to[MP_FILES];
+	for (unsigned i = 0; i < MP_FILES; i++) {
+		to[i] = m->file[i].data = (uint8_t *)IOMallocData(kFsSize[i]);
+		if (!to[i]) {
+			return ENOMEM;
+		}
+		m->file[i].size = kFsSize[i];
+	}
+	const uint64_t from = mach_absolute_time();
+	const int err = wuji_ufs_modem_read(to, kFsSize);
+	m->fs_lost = err == ETIMEDOUT;
+	if (err) {
+		WUJI_LOG("mpss: fs: NOT READ: %d after %u ms\n", err, ms_since(from));
+		return err;
+	}
+	WUJI_LOG("mpss: fs: %lu, %lu, %lu, %lu bytes, read twice, the same, %u ms\n", (unsigned long)kFsSize[0], (unsigned long)kFsSize[1],
+	    (unsigned long)kFsSize[2], (unsigned long)kFsSize[3], ms_since(from));
+	fs_compare(m);
+	return 0;
+}
+#endif
 
 static int
 seg_load(const char *base, unsigned i, const struct mpss_phdr *p, vm_offset_t dst, uint8_t *chunk)
@@ -2769,6 +2836,13 @@ step_up(void *ctx, unsigned step)
 			TELL("SMEM item %u: %s before the modem's start", IPA_SMEM_ITEM, item(IPA_SMEM_ITEM, &size) ? kThere : kMissing);
 		}
 		return err;
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+	case StFs:                      /* with little bandwidth voted the flash has been read wrong on a tablet like this one (OPPO, 0.5.1) */
+		NEXT("RPMh votes SH0, MC0 for reading");
+		m->held |= 1u << step;          /* taken back in step_down(), whatever comes of it */
+		err = bus_vote(m, true);
+		return err ? err : fs_read(m);
+#endif
 	case StBus:
 		/* SH1 is one enable bit (0x60000001 in NX patch 0342 too) and stays until the restart: what the boot stages voted is unknown. */
 		NEXT("RPMh votes SH0, MC0, SH1");
@@ -2856,6 +2930,17 @@ step_down(void *ctx, unsigned step)
 	}
 	mp_stopping = m->started;               /* from here on the SCM calls keep to the time left */
 	switch (step) {
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+	case StFs:
+		if (m->fs_lost) {               /* the controller may still carry it out */
+			WUJI_LOG("mpss: fs: A READ NEVER CAME BACK: SH0, MC0 stay voted, and no modem before a restart\n");
+			err = EBUSY;
+			break;
+		}
+		for (unsigned i = 0; i < MP_BUS_TRIES && bus_vote(m, false); i++) {
+		}
+		break;
+#endif
 	case StBus:
 		(void)bus_vote(m, false);
 		break;

@@ -104,3 +104,4 @@ macos-0104-wuji-panic-no-ping.patch
 macos-0105-wuji-timed-reset-no-snapshot.patch
 macos-0106-oppo-volume-group.patch
 macos-0107-wuji-sysextd-not-copied.patch
+macos-0108-wuji-modem-read.patch
