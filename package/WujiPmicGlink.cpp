@@ -268,6 +268,7 @@ Ucsi runRound(bool full, uint32_t connection) {
     g.rounds++;
     g.roundUntil = inMs(kRoundMs);
     const uint32_t length = ucsiStart(g.round, full, full && g.told.why == WhyGood && g.toldOn == connection ? &g.told : nullptr, out);
+    if (full) g.told.why = WhyRunning;   // whoever finds out meanwhile that the PPM has forgotten what it was told says so here
     if (g.connection != connection) ucsiEnd(g.round, WhyDown); else request(out, length);
     while (ucsiRunning(g.round) || g.asked) {
         const uint64_t now = mach_absolute_time();
@@ -283,8 +284,9 @@ Ucsi runRound(bool full, uint32_t connection) {
     if (u.why == WhyGood) g.good++;
     uint32_t news[6], newsCount = 0;
     if (full) {
+        const bool forgotten = g.told.why != WhyRunning;
         g.told = u; g.toldOn = connection;
-        if (!u.brief && u.more != WhyGood) g.told.why = WhyRunning;
+        if (forgotten || (!u.brief && u.more != WhyGood)) g.told.why = WhyRunning;
         memcpy(news, g.news, sizeof news); newsCount = g.newsCount;
         memset(g.news, 0, sizeof g.news); g.newsCount = 0;
     }

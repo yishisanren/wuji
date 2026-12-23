@@ -80,7 +80,7 @@ enum : uint32_t {kAuxPin = 66, kAuxIdle = 1, kAuxDriven = 0x201};   // its contr
 struct Told {                                    // for the reader
     const char *state, *error;
     uint32_t detail[3], passed;
-    uint32_t aux;                                // the pin's control word, as last looked at
+    uint32_t aux;                                // the pin's control word, its low ten bits
     uint8_t pins, lanes, reversed;
     char maker[4], name[16];
     uint16_t product;
@@ -304,6 +304,11 @@ void scan(bool on) {
     gOut->scanning = on;
     IOLockUnlock(gOut->flip);
 }
+uint32_t aux(uint32_t *level = nullptr) {        // the AUX switch's pin
+    const uint32_t is = wuji_audio_gpio_read(kAuxPin, level) & 0x3ff;
+    told([is](Told &t) { t.aux = is; });
+    return is;
+}
 
 // ---- the levels ----
 // The hardware back as it was. false: not all of it is.
@@ -313,7 +318,7 @@ bool down() {
     if ((o.stages || gOut->turned) && !o.stuck) {
         for (bool said = false; wuji_port0_take(kPortMs); said = true) if (!said) WUJI_LOG("wuji dp: out: the PHY goes back once USB is through with the port\n");
         o.phyOff();
-        if (gOut->turned) wuji_audio_gpio(kAuxPin, 0, 1, 2, -1);
+        if (gOut->turned) { wuji_audio_gpio(kAuxPin, 0, 1, 2, -1); (void)aux(); }
         gOut->turned = false;
         wuji_port0_give();
     }
@@ -375,10 +380,10 @@ int side() {
     WUJI_LOG("wuji dp: out: next: pin %u, the AUX switch\n", kAuxPin);
     if (!landed()) return EIO;
     uint32_t level = 0;
-    const uint32_t is = wuji_audio_gpio_read(kAuxPin, &level);
-    const bool good = (is & 0x3ff) == kAuxIdle && !(level & 1);
+    const uint32_t is = aux(&level);
+    const bool good = is == kAuxIdle && !(level & 1);
     WUJI_LOG("wuji dp: out: level 1: %s: pin %u is %x, level %x\n", good ? "good" : "FAILED, not as Android leaves it", kAuxPin, is, level);
-    told([=](Told &t) { t.aux = is; t.passed = good ? t.passed | L1 : t.passed & ~L1; });
+    told([=](Told &t) { t.passed = good ? t.passed | L1 : t.passed & ~L1; });
     return good ? 0 : EIO;
 }
 int picture() {
@@ -438,8 +443,8 @@ bool lead() {
     gOut->turned = true;
     wuji_audio_gpio(kAuxPin, 0, 1, 2, l.orientation);
     uint32_t level = 0;
-    const uint32_t is = wuji_audio_gpio_read(kAuxPin, &level);
-    return ((is & 0x3ff) == kAuxDriven && (level & 1) == l.orientation) || gOut->out.fail("the AUX switch's pin does not turn", is, level);
+    const uint32_t is = aux(&level);
+    return (is == kAuxDriven && (level & 1) == l.orientation) || gOut->out.fail("the AUX switch's pin does not turn", is, level);
 }
 // From nothing to the test pattern (4) and on to the display controller's picture (5). `first`: with the levels' pictures and their verdicts.
 // Gives the port back.
