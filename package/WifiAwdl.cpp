@@ -500,7 +500,7 @@ extern "C" bool sheng_awdl_get_is_public(int type) { return sheng_awdl_public_ge
 extern "C" void sheng_wifi_awdl_sleep_quiesce(void) {
   if (!__atomic_load_n(&gAwdlStarted, __ATOMIC_ACQUIRE)) return;
   IOLockLock(gAwdlLock);
-  sheng_awdl_handle_sleep(gAwdlState, &kAwdlOps);
+  sheng_awdl_system_sleep(gAwdlState, &kAwdlOps);
   IOLockUnlock(gAwdlLock);
   if (gAwdlNodeLock && gAwdlNodes) {
     IOLockLock(gAwdlNodeLock);
@@ -512,10 +512,12 @@ extern "C" void sheng_wifi_awdl_sleep_quiesce(void) {
 }
 
 extern "C" void sheng_wifi_awdl_radio_power(int on) {
-  // Noted first, looked at again after the start: one of the two sides sees the other.
+  // Noted first; the start looks at the note after it has set gAwdlStarted, so one of the two sees the other. What is carried out is
+  // always the note as it is under the lock: of two requests, or a request and the start, the last one noted wins.
   __atomic_store_n(&gAwdlRadioOff, !on, __ATOMIC_SEQ_CST);
   if (!__atomic_load_n(&gAwdlStarted, __ATOMIC_SEQ_CST)) return;
   IOLockLock(gAwdlLock);
+  on = !__atomic_load_n(&gAwdlRadioOff, __ATOMIC_SEQ_CST);
   sheng_awdl_handle_radio_power(gAwdlState, &kAwdlOps, on);
   IOLockUnlock(gAwdlLock);
   if (!on && gAwdlNodeLock && gAwdlNodes) {
@@ -524,6 +526,13 @@ extern "C" void sheng_wifi_awdl_radio_power(int on) {
     IOLockUnlock(gAwdlNodeLock);
     drainAwdlNodes();
   }
+}
+
+// Wi-Fi was switched off before gAwdlStarted: carried out here, unless it is on again by now.
+static void catchUpWithRadio() {
+  IOLockLock(gAwdlLock);
+  if (__atomic_load_n(&gAwdlRadioOff, __ATOMIC_SEQ_CST)) sheng_awdl_handle_radio_power(gAwdlState, &kAwdlOps, 0);
+  IOLockUnlock(gAwdlLock);
 }
 
 extern "C" void sheng_wifi_awdl_start(const uint8_t primary_mac[6]) {
@@ -564,16 +573,18 @@ extern "C" void sheng_wifi_awdl_start(const uint8_t primary_mac[6]) {
 
   // Started before the first request can come in: a power-off or a sleep right after the attach must not be missed.
   __atomic_store_n(&gAwdlStarted, true, __ATOMIC_SEQ_CST);
+  if (IOService::getPMRootDomain()) {
+    (void)registerSleepWakeInterest(awdlSleepInterest, nullptr, nullptr);
+  }
+  catchUpWithRadio();
   nw_wifi_awdl_set_events(&kAwdlDriverEvents);
   if (!sheng_ethernet_awdl_attach(awdlOutput, awdlIoctlRequest, awdlKernelRequest)) {
     awdlLog(3, "wifi-awdl: attach refused");
     return;
   }
-  if (__atomic_load_n(&gAwdlRadioOff, __ATOMIC_SEQ_CST)) sheng_wifi_awdl_radio_power(0);
-  if (IOService::getPMRootDomain()) {
-    (void)registerSleepWakeInterest(awdlSleepInterest, nullptr, nullptr);
-  }
-  uint32_t avail = 1u;
+  IOLockLock(gAwdlLock);
+  uint32_t avail = gAwdlState->power_on;
+  IOLockUnlock(gAwdlLock);
   postAwdlEvent(nullptr, SHENG_A80211_EV_DRIVER_AVAILABLE, &avail, sizeof avail);
   awdlLog(6, "wifi-awdl: started awdl0 mac=%02x:%02x:%02x:%02x:%02x:%02x",
           gAwdlState->mac[0], gAwdlState->mac[1], gAwdlState->mac[2],

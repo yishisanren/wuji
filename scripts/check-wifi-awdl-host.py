@@ -815,6 +815,26 @@ int main() {
   sheng_awdl_handle_radio_power(&st, &ops, 1);
   CHECK(st.power_on == 1u && st.sleeping == 0u);
 
+  // 10c. A switch made while the system sleeps counts at the wake, not before, and a repeated one changes nothing.
+  for (int before = 0; before < 2; before++) {
+    for (int during = 0; during < 2; during++) {
+      sheng_awdl_handle_radio_power(&st, &ops, before);
+      sheng_awdl_system_sleep(&st, &ops);
+      drv.events.clear();
+      sheng_awdl_handle_radio_power(&st, &ops, !during);
+      sheng_awdl_handle_radio_power(&st, &ops, during);
+      memcpy(buf, sync_on, sizeof(sync_on)); len = sizeof(sync_on); val = 1;
+      CHECK(sheng_awdl_handle_ioctl(&st, &ops, &err, 1, SHENG_A80211_AWDL_SYNC_ENABLED, &val, &len, buf, sizeof(buf)) == 0);
+      CHECK(st.power_on == 0u && st.sleeping == 1u && st.sync_enabled == 0u && drv.link_up == 0 && drv.events.empty());
+      sheng_awdl_handle_wake(&st, &ops);
+      CHECK(st.power_on == during && drv.link_up == during && st.sync_enabled == during);
+      sheng_awdl_handle_radio_power(&st, &ops, during);
+      CHECK(st.power_on == during && drv.link_up == during);
+      st.sync_requested = 0u;
+    }
+  }
+  sheng_awdl_handle_radio_power(&st, &ops, 1);
+
   // 11. IO80211 IOUC event pipe ring layout, wraparound 'P' padding, consumer roundtrip, and bounds hardening.
   static_assert(sizeof(sheng_awdl_iouc_event_meta) == 0x30u, "IOUC event metadata must be 48 bytes");
   static_assert(offsetof(sheng_awdl_iouc_event_meta, state) == 0x00u, "state offset");
@@ -1334,19 +1354,60 @@ int main() {
         std::thread d([&] { if (!(round & 2)) c.enable(nullptr); });
         a.join(); b.join(); d.join();
         if (c.told != 1) { fprintf(stderr, "FAIL link order: round %u, %s ends down\n", round, awdl ? "awdl0" : "en0"); return 1; }
+        // disabled while the module reports the link up once more
+        std::thread e([&] { awdl ? sheng_ethernet_awdl_link(true) : sheng_ethernet_wifi_link(true); });
+        c.disable(nullptr); e.join();
+        if (c.told != 0) { fprintf(stderr, "FAIL link order: round %u, %s disabled and up\n", round, awdl ? "awdl0" : "en0"); return 1; }
     }
     puts("PASS: link order");
 }
 """
 
 
+# WifiAwdl.cpp's own radio_power and the start's look at what came before it: Wi-Fi goes off and on again while awdl0 starts.
+RADIO = r"""
+#include "WifiAwdlCore.h"
+#include <cerrno>
+#include <cstdio>
+#include <mutex>
+#include <sched.h>
+#include <thread>
+typedef std::mutex IOLock;
+static void nap() { static std::atomic<unsigned> next{1}; static thread_local unsigned s = next.fetch_add(2654435761u); s = s * 1103515245u + 12345u; if (s >> 28 < 4) sched_yield(); else for (volatile unsigned i = 0; i < (s >> 20 & 255); ++i) {} }
+static void IOLockLock(IOLock *l) { nap(); l->lock(); } static void IOLockUnlock(IOLock *l) { l->unlock(); nap(); }
+static void drainAwdlNodes() {}
+static IOLock gLock, *gAwdlLock = &gLock, *gAwdlNodeLock; static sheng_awdl_nodes *gAwdlNodes;
+static bool gAwdlStarted; static int gAwdlRadioOff; static sheng_awdl_ioctl_state gState, *gAwdlState = &gState;
+static int gLink; static void setLink(void *, int up) { gLink = up; }
+static sheng_awdl_ops make() { sheng_awdl_ops o{}; o.set_link = setLink; return o; } static const sheng_awdl_ops kAwdlOps = make();
+@PARTS@
+int main() {
+    const uint8_t mac[6] = {2, 0, 0, 0, 0, 1};
+    for (unsigned round = 0; round < 20000; ++round) {
+        sheng_awdl_state_init(&gState, mac); gAwdlStarted = false; gAwdlRadioOff = 0; const int last = round & 1;
+        std::atomic<int> ready{0}; auto go = [&] { ready++; while (ready < 2) {} };
+        std::thread a([&] { go(); nap(); __atomic_store_n(&gAwdlStarted, true, __ATOMIC_SEQ_CST); nap(); catchUpWithRadio(); });
+        std::thread b([&] { go(); sheng_wifi_awdl_radio_power(!last); nap(); sheng_wifi_awdl_radio_power(last); });
+        a.join(); b.join();
+        gState.sync_requested = 1; sheng_awdl_sync_hardware(&gState, &kAwdlOps);
+        if (gState.power_on != last || gLink != last) { fprintf(stderr, "FAIL radio order: round %u, Wi-Fi %d, awdl0 %d link %d\n", round, last, gState.power_on, gLink); return 1; }
+    }
+    puts("PASS: radio order");
+}
+"""
+
+
+def body_of(text, start):   # from the line that has start to the closing brace at its indent
+    at = text.rindex("\n", 0, text.index(start)) + 1
+    line = text[at:text.index("\n", at)]
+    indent = line[:len(line) - len(line.lstrip())]
+    return text[at:text.index(f"\n{indent}}}\n", at) + len(indent) + 3]
+
+
 def link_source(text, change=lambda part: part):
-    def body(start):   # from the line that has start to the closing brace at its indent
-        at = text.rindex("\n", 0, text.index(start)) + 1
-        pad = text[at:len(text)].split(start)[0]
-        indent = pad[:len(pad) - len(pad.lstrip())]
-        return text[at:text.index(f"\n{indent}}}\n", at) + len(indent) + 3]
-    inside = "".join(body(s) for s in ("IOReturn enable(IONetworkInterface *)", "void syncLink()"))
+    def body(start):
+        return body_of(text, start)
+    inside = "".join(body(s) for s in ("IOReturn enable(IONetworkInterface *)", "IOReturn disable(IONetworkInterface *)", "void syncLink()"))
     want = re.search(r"^ *bool wantLink\(\) const .*\n", text, re.M).group(0)
     free = "".join(body(s) for s in ('bool sheng_ethernet_wifi_attach(int (*output)', "void sheng_ethernet_wifi_link(bool up)",
                                      'bool sheng_ethernet_awdl_attach(int (*output)', "void sheng_ethernet_awdl_link(bool up)"))
@@ -1400,6 +1461,23 @@ def main():
             r = subprocess.run([str(exe)], capture_output=True, text=True, timeout=60)
             if (r.returncode == 0) != good:
                 raise SystemExit(f"FAIL: link order, {name}: {r.stdout}{r.stderr}")
+            if good:
+                print(r.stdout, end="")
+        text = (ROOT / "package/WifiAwdl.cpp").read_text()
+        parts = "".join(body_of(text, s) for s in ('extern "C" void sheng_wifi_awdl_radio_power(int on) {', "static void catchUpWithRadio() {"))
+        latest = "  on = !__atomic_load_n(&gAwdlRadioOff, __ATOMIC_SEQ_CST);\n"
+        old = "  if (__atomic_load_n(&gAwdlRadioOff, __ATOMIC_SEQ_CST)) sheng_wifi_awdl_radio_power(0);\n"   # as it was: replays a stale "off"
+        replay = parts[:parts.index("static void catchUpWithRadio() {")] + "static void catchUpWithRadio() {\n" + old + "}\n"
+        if parts.count(latest) != 1:
+            raise SystemExit("FAIL: radio order: sheng_wifi_awdl_radio_power looks different")
+        for name, source, good in (("radio", parts, True), ("replay", replay.replace(latest, ""), False)):
+            src, exe = Path(td) / f"{name}.cpp", Path(td) / name
+            src.write_text(RADIO.replace("@PARTS@", source))
+            subprocess.run([compiler, "-std=c++17", "-O1", "-pthread", "-Wall", "-Wno-unused", "-include", "atomic", "-I", str(ROOT / "package"),
+                            "-I", str(Path(os.environ.get("ATH12K_WIFI_DIR") or ROOT / "drivers/Ath12kWifi") / "include"), str(src), "-o", str(exe)], check=True)
+            r = subprocess.run([str(exe)], capture_output=True, text=True, timeout=60)
+            if (r.returncode == 0) != good:
+                raise SystemExit(f"FAIL: radio order, {name}: {r.stdout}{r.stderr}")
             if good:
                 print(r.stdout, end="")
 

@@ -495,7 +495,8 @@ struct sheng_awdl_ioctl_state {
   char country_code[3];
   uint8_t country_explicit;
   uint8_t power_on;
-  uint8_t power_before_sleep;
+  uint8_t power_before_sleep; /* the power wanted: what the last request said, also one made while the system slept */
+  uint8_t system_asleep;      /* between sheng_awdl_system_sleep and the wake: a power request is noted, not carried out */
   uint8_t sleeping;
   uint8_t sync_enabled;
   uint8_t sync_requested;
@@ -1245,6 +1246,13 @@ static inline SHENG_AWDL_NOINLINE void sheng_awdl_handle_sleep(struct sheng_awdl
   }
 }
 
+/* The system goes to sleep; sheng_awdl_handle_wake ends it. (sheng_awdl_handle_sleep alone is also Wi-Fi switched off.) */
+static inline void sheng_awdl_system_sleep(struct sheng_awdl_ioctl_state *st, const struct sheng_awdl_ops *ops) {
+  if (!st || !ops) return;
+  sheng_awdl_handle_sleep(st, ops);
+  st->system_asleep = 1u;
+}
+
 static inline int sheng_awdl_want_active(const struct sheng_awdl_ioctl_state *st) {
   if (!st->power_on || st->sleeping || st->oper_mode == SHENG_AWDL_OPER_MODE_SUSPENDED) {
     return 0;
@@ -1290,12 +1298,13 @@ static inline SHENG_AWDL_NOINLINE void sheng_awdl_sync_hardware(struct sheng_awd
 static inline void sheng_awdl_handle_wake(struct sheng_awdl_ioctl_state *st,
                                           const struct sheng_awdl_ops *ops) {
   if (!st || !ops) return;
+  st->system_asleep = 0u;
   st->sleeping = 0u;
   if (st->power_before_sleep) {
     st->power_on = 1u;
   }
   if (ops->post_event) {
-    uint32_t avail = 1u;
+    uint32_t avail = st->power_on;
     ops->post_event(ops->ctx, SHENG_A80211_EV_DRIVER_AVAILABLE, &avail, sizeof(avail));
   }
   sheng_awdl_sync_hardware(st, ops);
@@ -1305,6 +1314,10 @@ static inline void sheng_awdl_handle_radio_power(struct sheng_awdl_ioctl_state *
                                                  const struct sheng_awdl_ops *ops,
                                                  int on) {
   if (!st || !ops) return;
+  if (st->system_asleep) {
+    st->power_before_sleep = on ? 1u : 0u;
+    return;
+  }
   if (!on) {
     sheng_awdl_handle_sleep(st, ops);
     st->power_before_sleep = 0u;
