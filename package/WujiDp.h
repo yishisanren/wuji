@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
-/* The external display's output (WujiDp.cpp, macOS builds, boot-arg wuji-dp=2): DisplayPort over the middle USB-C port. */
+/* The external display's output (WujiDp.cpp, macOS builds, boot-arg wuji-dp=2 or 3): DisplayPort over the middle USB-C port. */
 #ifndef WUJI_DP_H
 #define WUJI_DP_H
 #include <stdbool.h>
@@ -8,15 +8,16 @@
 extern "C" {
 #endif
 
-/* WujiExtDisplay.cpp, once the second display is there: makes kern.wuji_dpout, and nothing else before somebody writes to it. */
-void wuji_dpout_start(void);
+/* WujiExtDisplay.cpp, once the second display is there: makes kern.wuji_dpout, and nothing else before somebody writes to it. automatic (wuji-dp=3):
+ * from now on whatever monitor is plugged in is lit, as with kern.wuji_dpout=6. */
+void wuji_dpout_start(bool automatic);
 
 /* Whoever stops the built-in display's clocks (WujiDisplayStandby.cpp) first has the output stop: no new use begins, and 0 means that no
  * register of it is used any more, until resume. ETIMEDOUT: it has not stopped, nothing is held, and the clocks must stay on. */
 int wuji_dpout_quiesce(uint32_t ms);
 void wuji_dpout_resume(void);
-/* The output's hardware is in use, or a kern.wuji_dpout is under way. For the machine's sleep (WujiSleep.cpp: refuse) and for whoever
- * wants the combo PHY or the middle port (WujiUsb.cpp's host rounds: EBUSY). Any thread, no lock needed. */
+/* The output's hardware is in use, or a kern.wuji_dpout is under way; not while the automatic one waits for a monitor. For the machine's sleep
+ * (WujiSleep.cpp: refuse) and for whoever wants the combo PHY or the middle port (WujiUsb.cpp's host rounds: EBUSY). Any thread, no lock needed. */
 bool wuji_dpout_busy(void);
 
 /* WujiExtDisplay.cpp's workloop. The scanout is there between the display's plug and unplug, except while the screen is off, the link is trained

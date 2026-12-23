@@ -2,18 +2,25 @@
 // macOS: the external display's output. WujiDpHw.h has the registers, WujiExtDisplay.cpp the display macOS sees, WujiPmicGlink.cpp the plug;
 // here is who does what when.
 //
-// Boot-arg wuji-dp=2 makes kern.wuji_dpout (root) and nothing else: no thread, no mapping, no register before the first write.
+// Boot-arg wuji-dp=2 makes kern.wuji_dpout (root) and nothing else: no thread, no mapping, no register before the first write. wuji-dp=3 is the same with
+// a 6 written to it as it is made.
 //   1   look at the AUX switch's pin                          2   two lanes: PHY up, the PLL locks at four rates, everything back
 //   3   the two pictures' memory: whose it is, a few pages written and read back
 //   4   reserve: once the computer's cable is out and a monitor is in, up to the controller's own test pattern for 5 s
 //   5   reserve: the same, then colour bars from both pages, then macOS' desktop; again at every plug
 //   24  reserve: once the cable is out, 2 with four lanes (it resets what USB 3 has in the PHY)
+//   6   automatic, until 0: whatever is plugged in lights up at once with macOS' desktop, whatever is pulled goes
 //   0   end what is under way, the normal way back
 // 1 to 3 answer when they are through. 4 needs 1 and 2, 5 needs 3 too. A reading tells the state, the levels passed and the first error.
 //
 // A reservation arms a reset (BR_GUARD_DPOUT) before it touches anything, and keeps it until the computer is back on the serial port: the cable is
 // out meanwhile and nobody could help. If nobody comes, it ends before the hardware was touched, and the reset is taken back. If something did
 // not stop (sealed), the reset is left to come: a minute after the computer is back, or at the end of a level's own minute.
+//
+// Automatic has no reservation, and nobody who would take a reset back. Before the first light of a boot it goes through 1, 2 and 3 (and 24 with a plug of
+// four lanes) by itself; if one does not pass, nothing is lit and it is off. A reset is armed only while the hardware is switched on or off, a minute at
+// most each time, not while a picture is on, a monitor is awaited or USB has the port (shield). What did not stop is left alone, without a reset: the
+// built-in screen goes on, and the external one is gone until the next boot. While nothing is plugged in the machine may sleep.
 //
 // USB may use the same port at the same time, as host of what else is on a dock. Only while the PHY and the AUX switch are turned over is the port
 // ours alone (wuji_port0_take).
@@ -50,10 +57,6 @@ boolean_t pmap_valid_page(ppnum_t);                                   // also me
 bool wuji_dpu_ready(void) __attribute__((weak_import));               // WujiDpu.c, which is not in a build without the GPU's firmware
 extern volatile uint32_t wuji_sleep_hold __attribute__((weak_import)); // WujiSleep.h, once it is there: a round of the machine's sleep is on
 }
-// A monitor lights up whenever it is plugged in, without a reservation, a guard or a level before it. For when all of them have passed.
-#ifndef WUJI_DP_AUTO
-#define WUJI_DP_AUTO 0
-#endif
 
 namespace {
 using namespace wuji_dp;
@@ -65,6 +68,9 @@ enum : uint32_t {
     kPatternMs = 5000, kBarsMs = 3000,
     kWatchMs = 100, kStuckMs = 200, kLinkMs = 1000,
     kRelights = 3,
+    kLater = 3, kLaterMs = 3000,                                   // everything has failed: from the beginning again, so often, after so long
+    kRefusals = 2,                                                 // of another mode in a row: it is not offered any more
+    kIdleMs = 500, kSwitchS = 60, kAskMs = 5000, kAskMostMs = 60000,   // automatic: how often it looks; the reset; between two tries at PAN_EN
 };
 // The boot loader's splash memory, 0xfc800000 to 0xff300000 in the device tree: the built-in display's picture, then nothing.
 enum : uint32_t {kSplash = 0xfc800000, kHead = 0xfa0000, kTail = kSplash + kHead, kTailBytes = 0xff300000 - kTail};
@@ -99,6 +105,7 @@ struct Dpout {
     // Under lock.
     bool threaded, answered;
     bool parked;                                 // a reservation is through but for the computer's return
+    bool resting;                                // automatic, and nothing is plugged in that is to be lit
     Flag working, cancel, quiet, busy, sealed;
     uint32_t ask, modeAsked;                     // modeAsked: the index and 1
     int result;
@@ -112,7 +119,8 @@ struct Dpout {
     vm_offset_t window[Wins], tail;
     Out out;
     uint32_t marks;
-    bool reserved;                               // this run is one: it has a time to end
+    bool reserved, always;                       // what this run is: a reservation has a time to end
+    bool late;                                   // a log line has not come to the disk in time
     const char *doing;                           // for the log
     struct wuji_dp_link link;                    // the connection begun with
     bool linked, turned;                         // turned: the AUX switch's pin is ours
@@ -150,7 +158,21 @@ bool landed() {                                  // everything logged so far is 
     if (!&boot_log_ask || !&boot_log_landed) return false;
     const uint32_t ask = boot_log_ask();
     for (unsigned ms = 0; ms < 1200 && !boot_log_landed(ask); ms += 20) IOSleep(20);
+    if (!boot_log_landed(ask)) gOut->late = true;
     return boot_log_landed(ask);
+}
+uint32_t passed() {
+    IOLockLock(gOut->lock);
+    const uint32_t p = gOut->told.passed;
+    IOLockUnlock(gOut->lock);
+    return p;
+}
+// Automatic: a reset while the hardware is switched. A reservation and a level have their own.
+int shield(bool on) {
+    if (!gOut->always) return 0;
+    const int error = boot_reset_guard(BR_GUARD_DPOUT, on ? kSwitchS : 0);
+    if (error && !on) WUJI_LOG("wuji dp: out: the reset CANNOT be taken back: %d\n", error);
+    return error;
 }
 }  // namespace
 
@@ -175,6 +197,11 @@ bool mark(Mark m) {
     if (!landed()) return false;
     gOut->marks |= 1u << m;
     return stay();
+}
+void untrained(const Out &o, const char *stage) {
+    const uint8_t *s = o.status + 2;             // DPCD 0x202 to 0x207
+    WUJI_LOG("wuji dp: out: training, try %u: %u lanes at %u Mbit/s: no %s: status %02x %02x %02x %02x %02x %02x, swing %u, pre-emphasis %u, AUX %x\n", o.tries, o.lanes,
+             kDpPllRates[o.rate].linkKhz / 100, stage, s[0], s[1], s[2], s[3], s[4], s[5], o.swing, o.pre, o.auxError);
 }
 }  // namespace wuji_dp
 
@@ -314,9 +341,14 @@ uint32_t aux(uint32_t *level = nullptr) {        // the AUX switch's pin
 // The hardware back as it was. false: not all of it is.
 bool down() {
     Out &o = gOut->out;
+    (void)shield(true);                          // without one it goes off all the same
     o.quietOff();
     if ((o.stages || gOut->turned) && !o.stuck) {
-        for (bool said = false; wuji_port0_take(kPortMs); said = true) if (!said) WUJI_LOG("wuji dp: out: the PHY goes back once USB is through with the port\n");
+        for (bool said = false; wuji_port0_take(kPortMs); said = true) if (!said) {
+            (void)shield(false);
+            WUJI_LOG("wuji dp: out: the PHY goes back once USB is through with the port\n");
+        }
+        (void)shield(true);
         o.phyOff();
         if (gOut->turned) { wuji_audio_gpio(kAuxPin, 0, 1, 2, -1); (void)aux(); }
         gOut->turned = false;
@@ -326,6 +358,7 @@ bool down() {
     if (o.wrong) WUJI_LOG("wuji dp: out: %u registers are not as they were, the first: window %u + %#x is %08x, was %08x\n", o.wrong, o.wrongAt >> 24, o.wrongAt & 0xffffff, o.wrongIs, o.wrongWas);
     told([&](Told &t) { t.wrong += o.wrong; });
     letGo();
+    (void)shield(false);
     return !o.stuck && !o.wrong;
 }
 void failed(const char *level) {
@@ -334,12 +367,16 @@ void failed(const char *level) {
     WUJI_LOG("wuji dp: out: level %s: FAILED: %s (%x %x %x)\n", level, why, o.detail[0], o.detail[1], o.detail[2]);
     told([&](Told &t) { t.error = why; memcpy(t.detail, o.detail, sizeof t.detail); });
 }
-// The port, then the display's power. What is in the way, or nothing.
+// The port, then the display's power, then the reset. What is in the way, or nothing.
 const char *enter() {
+    static const char dark[] = "dark, as the built-in screen";
+    if (gOut->quiet) return dark;                // without the port: this is asked ten times a second, all night
     if (wuji_port0_take(kPortMs)) return "USB is switching the port over";
-    if (take()) return nullptr;
+    const bool on = take();
+    if (on && !shield(true)) return nullptr;
+    if (on) letGo();
     wuji_port0_give();
-    return "dark, as the built-in screen";
+    return on ? "no reset can be armed" : dark;
 }
 // With the port: four lanes reset the PHY's part that USB 3 shares.
 bool phy(bool four, bool reversed) {
@@ -477,7 +514,7 @@ bool light(uint32_t level, unsigned index, bool first) {
     if (level == 4) return true;
 
     if (first) gOut->doing = "5";
-    if (!landed()) return o.fail("log");
+    if (first && !landed()) return o.fail("log");
     o.bytes = Out::pixelBytes(m, kTailBytes);
     gOut->pageBytes = (static_cast<uint32_t>(m.hdisplay) * m.vdisplay * o.bytes + 4095) & ~4095u;
     paint(0, first ? Bars : Black);
@@ -486,8 +523,10 @@ bool light(uint32_t level, unsigned index, bool first) {
     gOut->flying = false;
     gOut->underruns = 0;
     const bool on = o.pipeOn(pageAt(0), o.bytes);
-    if (o.unflushed) WUJI_LOG("wuji dp: out: CTL_1 had not taken the last stop yet: flush %#x\n", o.unflushed);
+    // What pipeOff() has flushed behind the last frame stays there, for want of another one, until this start: that much is as it should be.
+    if (o.unflushed && o.unflushed != Out::FlushAll) WUJI_LOG("wuji dp: out: CTL_1 had something else to take before this start: flush %#x\n", o.unflushed);
     if (!on) return false;
+    told([&](Told &t) { t.bytes = o.bytes; });
     (void)o.underrun();                          // of the start
     if (!first) return true;
     state("level 5: colour bars");
@@ -503,7 +542,7 @@ bool light(uint32_t level, unsigned index, bool first) {
         if (gOut->flying) return o.fail("the flip is not taken", page);
     }
     WUJI_LOG("wuji dp: out: level 5: good: bars from both pages, %u bytes a pixel, no underrun\n", o.bytes);
-    told([&](Told &t) { t.passed |= L5; t.bytes = o.bytes; });
+    told([](Told &t) { t.passed |= L5; });
     return true;
 }
 // The desktop is on. Everything that can end it.
@@ -522,13 +561,14 @@ End watch() {
         IOLockUnlock(gOut->lock);
         if (other) return Mode;
 
-        const uint64_t now = nowMs();
         IOLockLock(gOut->flip);
-        const uint32_t f = rd(Mdss, Out::Intf0 + Out::IntfFrame);
-        const bool pending = !flippedLocked() && now - gOut->flown > kStuckMs, under = o.underrun();
+        const uint64_t now = nowMs();            // with the lock: a flip made while it was waited for is not older than this
+        const uint32_t f = rd(Mdss, Out::Intf0 + Out::IntfFrame), flush = rd(Mdss, Out::Ctl1 + Out::Flush);
+        const uint32_t age = flippedLocked() ? 0 : static_cast<uint32_t>(now - gOut->flown);
+        const bool pending = age > kStuckMs, under = o.underrun();
         IOLockUnlock(gOut->flip);
         if (f != frame) { frame = f; moved = now; }
-        if (pending || now - moved > kStuckMs) { o.why = nullptr; o.fail(pending ? "a flip is not taken" : "no frames", f); return Failed; }
+        if (pending || now - moved > kStuckMs) { o.why = nullptr; o.fail(pending ? "a flip is not taken" : "no frames", f, flush, age); return Failed; }
         if (under && ++gOut->underruns <= 3) WUJI_LOG("wuji dp: out: underrun %u\n", gOut->underruns);
         if (under) told([](Told &t) { ++t.underruns; });
 
@@ -541,8 +581,8 @@ End watch() {
         else if (++bad == 2) return Lost;
     }
 }
-int plug(unsigned index) {
-    const struct wuji_ext_monitor m = {gOut->shown, gOut->modes, index, gOut->out.edidRaw, gOut->out.edidLen};
+int plug(unsigned index, bool only) {            // only: with no other mode than that one
+    const struct wuji_ext_monitor m = {gOut->shown + (only ? index : 0), only ? 1 : gOut->modes, only ? 0 : index, gOut->out.edidRaw, gOut->out.edidLen};
     int error = EAGAIN;
     for (unsigned i = 0; error == EAGAIN && i < 20 && stay(); ++i) if ((error = wuji_extdisp_plug(&m)) == EAGAIN) rest(250);
     if (error == ETIMEDOUT) (void)wuji_extdisp_unplug();   // it would come later, to nobody
@@ -552,6 +592,7 @@ int plug(unsigned index) {
 // again. While it is only the output that comes and goes, macOS keeps the display. first: with the levels' pictures.
 int session(uint32_t level, bool first) {
     unsigned index = 0, good = 0, again = 0;     // good: the mode there was a desktop in; again: how often in a row it had to be lit anew
+    unsigned refused = 0, later = 0;             // how often in a row another mode did not come up; how often it was begun anew after everything had failed
     bool plugged = false;
     int error = 0;
     WUJI_LOG("wuji dp: out: plug: pins %c, %u lanes, %s\n", gOut->link.pins + 'A' - 1, gOut->link.lanes, gOut->link.orientation ? "reversed" : "normal");
@@ -571,23 +612,31 @@ int session(uint32_t level, bool first) {
         }
         const uint64_t from = nowMs();
         End end = Shown;
-        if (!light(level, index, first)) {
+        bool out = false;                        // for the rest of the boot
+        const bool lit = light(level, index, first), only = refused >= kRefusals;
+        (void)shield(false);                     // from here on others are waited for
+        if (!lit) {
             end = whyNot();
         } else if (level > 4) {
             scan(true);
             if (plugged) {
                 wuji_extdisp_repaint();
-            } else if ((error = plug(index))) {
+            } else if ((error = plug(index, only))) {
                 gOut->out.fail("macOS does not take the display", static_cast<uint32_t>(error));
+                out = error == EPERM;
             } else {
                 plugged = true;
                 first = false;
                 gOut->doing = "5, later";
             }
-            if (plugged) { good = index; state("desktop"); }
+            if (plugged) {
+                if (index != good) refused = 0;
+                good = index;
+                told([](Told &t) { t.state = "desktop"; if (gOut->always) t.error = nullptr; });   // what it took to get here is in the log
+            }
             end = plugged ? watch() : whyNot();
         }
-        if (nowMs() - from > 10000) again = 0;
+        if (plugged && nowMs() - from > 10000) again = later = 0;
         const bool bad = end == Failed || end == Lost, keep = end == Dark || (bad && again < kRelights);
         // No picture any more, macOS told if it is to know, then the display controller stopped and everything under it.
         scan(false);
@@ -602,7 +651,7 @@ int session(uint32_t level, bool first) {
             const uint32_t asked = gOut->modeAsked - 1;
             gOut->modeAsked = 0;
             IOLockUnlock(gOut->lock);
-            if (asked < gOut->modes) index = asked;
+            if (asked < gOut->modes && !only) index = asked;
             WUJI_LOG("wuji dp: out: macOS wants mode %u\n", index);
             continue;
         }
@@ -612,7 +661,19 @@ int session(uint32_t level, bool first) {
             rest(500);
             continue;
         }
-        if (bad && index != good) { index = good; continue; }   // the mode asked for does not work: back to the one that did
+        if (bad && index != good) {              // the mode asked for does not work: back to the one that did, which macOS may ask for the other one again
+            index = good;
+            if (++refused == kRefusals) WUJI_LOG("wuji dp: out: the other mode does not come up: not offered again until the next plug\n");
+            continue;
+        }
+        if (bad && !out && later < kLater) {
+            ++later;
+            WUJI_LOG("wuji dp: out: from the beginning again in %u s, %u of %u\n", kLaterMs / 1000, later, kLater);
+            state("failed: another try in a moment");
+            index = good = 0;
+            for (const uint64_t until = nowMs() + kLaterMs; nowMs() < until && stay() && !timeUp(); ) rest(kWatchMs);
+            if (!gOut->cancel && here() && !timeUp()) continue;
+        }
         if (end == TakenOut) WUJI_LOG("wuji dp: out: the display was taken out from above: off\n");
         if (end == TimeUp) WUJI_LOG("wuji dp: out: the reservation's time is up: off\n");
         break;
@@ -625,8 +686,15 @@ int session(uint32_t level, bool first) {
 }
 
 // ---- reservations ----
-// 1: it has us configured, 2: the serial port is open; as long as the port is the serial one at all (3), and not host of something.
-bool computer(uint32_t bits) { return wuji_usb_stats[0] == 3 && (wuji_usb_stats[5] & bits) == bits; }
+// The computer's cable is in and has us configured, as long as the port is the serial one at all (3) and not host of something. The controller hears nothing
+// when the cable goes, and [5] says "configured, open" until the next one: so what the port tells of its plug counts too, and a monitor in it.
+bool computer() {
+    struct wuji_dp_link l;
+    return wuji_usb_stats[0] == 3 && (wuji_usb_stats[5] & 1) && !wuji_port0_empty() && wuji_dp_link(&l);
+}
+uint32_t opened() { return wuji_usb_stats[5] >> 2; }   // how often the serial port was, in this boot
+// It is back, with the serial port open, and opened since it was opened `before` times: the bits alone may be of the time before.
+bool returned(uint32_t before) { return computer() && (wuji_usb_stats[5] & 2) && opened() != before; }
 void answer(int result) {
     IOLockLock(gOut->lock);
     gOut->result = result;
@@ -653,15 +721,16 @@ int reserve(uint32_t what) {
 
     const uint64_t deadline = nowMs() + kPlugS * 1000;
     uint64_t since = 0, away = 0, back = 0;
+    uint32_t before = opened();                  // while the computer was there
     struct wuji_dp_link seen = {}, done = {};
     bool touched = false, over = false;
     error = 0;
     while (!over && !gOut->cancel && !gOut->sealed) {
         IOSleep(kWatchMs);
         const uint64_t now = nowMs();
-        if (computer(1)) away = 0; else if (!away) away = now;
+        if (!computer()) { if (!away) away = now; } else { away = 0; if (!touched) before = opened(); }
         const bool out = away && now - away >= kSteadyMs;
-        if (computer(3)) { if (!back) back = now; } else back = 0;
+        if (returned(before)) { if (!back) back = now; } else back = 0;
         if (touched && back && now - back >= 3000) break;
         if (!touched && now > deadline) { WUJI_LOG("wuji dp: out: nobody came: the reservation is over, nothing was touched\n"); break; }
         if (timeUp()) break;
@@ -681,10 +750,7 @@ int reserve(uint32_t what) {
         gOut->link = done = seen;
         gOut->linked = true;
         gOut->marks = 0;
-        IOLockLock(gOut->lock);
-        const uint32_t passed = gOut->told.passed;
-        IOLockUnlock(gOut->lock);
-        if (seen.pins >= 3 && seen.lanes == 4 && !(passed & L2b)) {
+        if (seen.pins >= 3 && seen.lanes == 4 && !(passed() & L2b)) {
             state("level 2b: four lanes");
             error = landed() ? lanes(true, seen.orientation) : EIO;
             if (error == EAGAIN) done.hpd = false;   // the same plug again after the dark
@@ -705,7 +771,7 @@ int reserve(uint32_t what) {
         IOLockWakeup(gOut->lock, &gOut->result, false);
         IOLockUnlock(gOut->lock);
         for (back = 0;; IOSleep(kWatchMs)) {     // or the reset comes: it is not to be taken back in its last second
-            if (!computer(3)) back = 0;
+            if (!returned(before)) back = 0;
             else if (!back) back = nowMs();
             else if (nowMs() - back >= 3000) break;
         }
@@ -719,44 +785,88 @@ int reserve(uint32_t what) {
     WUJI_LOG("wuji dp: out: the reservation is over, result %d, the reset %s\n", error, late ? "CANNOT be taken back" : "is taken back");
     return error;
 }
-int run(uint32_t what) {
-    gOut->linked = gOut->reserved = false;
-    gOut->marks = 0;
-    told([](Told &t) { t.error = nullptr; });
-    if (what > 3) return reserve(what);
-    // The machine may stop, and the serial port with it.
+// 1, 2, 3, and 24 without a reservation, for automatic. The machine may stop, and the serial port with it.
+int level(uint32_t what, bool reversed = false) {
     if (boot_reset_guard_left(BR_GUARD_DPOUT)) return EBUSY;
     int error = boot_reset_guard(BR_GUARD_DPOUT, 60);
     if (error) return error;
-    state(what == 1 ? "level 1" : what == 2 ? "level 2a" : "level 3");
-    error = what == 1 ? side() : what == 2 ? lanes(false, false) : picture();
-    if (gOut->sealed) return error;              // the reset is left to come
+    state(what == 1 ? "level 1" : what == 2 ? "level 2a" : what == 3 ? "level 3" : "level 2b: four lanes");
+    error = what == 1 ? side() : what == 3 ? picture() : lanes(what == 24, reversed);
+    if (gOut->sealed) return error;              // the reset is left to come; an automatic one has none any more (down)
     const int over = boot_reset_guard(BR_GUARD_DPOUT, 0);
     return over ? over : error;
 }
-#if WUJI_DP_AUTO
-void lightAlways() {
-    struct wuji_dp_link seen = {}, done = {};
-    uint64_t since = 0;
-    for (int error; (error = picture()); IOSleep(1000)) if (error != EAGAIN) return;   // EAGAIN: the screen is off
-    (void)wuji_dp_command(1);
-    for (;;) {
-        IOSleep(kWatchMs);
-        if (!plugIn(&seen, &since) || (done.hpd && sameLink(seen, done))) continue;
-        gOut->link = done = seen;
-        gOut->linked = true;
-        (void)session(5, false);
-        gOut->linked = false;
-        since = 0;
-        state("off");
-    }
+
+// ---- automatic ----
+void rests() {
+    IOLockLock(gOut->lock);
+    gOut->resting = true;
+    gOut->told.state = "waiting for a monitor";
+    IOLockUnlock(gOut->lock);
 }
-#endif
+bool rouse() {                                   // from here on the machine does not sleep, or it is about to
+    IOLockLock(gOut->lock);
+    const bool may = !machineSleeps();
+    if (may) gOut->resting = false;
+    IOLockUnlock(gOut->lock);
+    return may;
+}
+// The levels a light needs and this boot has not passed yet. 0, EAGAIN: no verdict, later; else the one that failed is told.
+int checks(const struct wuji_dp_link &l) {
+    static const struct {uint32_t what, bit;} need[] = {{1, L1}, {2, L2a}, {3, L3}, {24, L2b}};
+    for (const auto &n : need) {
+        if ((passed() & n.bit) || (n.what == 24 && l.lanes != 4)) continue;
+        gOut->late = false;
+        const int error = !landed() ? EAGAIN : level(n.what, l.orientation);
+        if (!error) continue;
+        if (!gOut->sealed && (gOut->late || error == EAGAIN || error == EBUSY || error == BR_GUARD_NOBODY)) return EAGAIN;
+        WUJI_LOG("wuji dp: out: automatic: level %u does not pass (%d): no monitor is lit, until a 6 is written again\n", n.what, error);
+        told([=](Told &t) { if (!t.error) { t.error = "a level does not pass"; t.detail[0] = n.what; t.detail[1] = static_cast<uint32_t>(error); t.detail[2] = 0; } });
+        return error;
+    }
+    return 0;
+}
+int always() {
+    struct wuji_dp_link seen = {}, done = {};
+    uint64_t since = 0, ask = 0;
+    uint32_t wait = kAskMs;
+    int error = 0;
+    gOut->always = true;
+    rests();
+    WUJI_LOG("wuji dp: out: automatic: a monitor lights up when it is plugged in\n");
+    answer(0);
+    while (!error && !gOut->cancel && !gOut->sealed) {
+        IOSleep(since ? kWatchMs : kIdleMs);
+        if (nowMs() >= ask) {                    // the battery's channel comes late in a boot, and may go and come back
+            const int off = wuji_dp_command(1);
+            wait = !off || off == EALREADY || off == ENXIO || off == EBUSY ? kAskMs : wait * 2 < kAskMostMs ? wait * 2 : kAskMostMs;   // the others say so in the log
+            ask = nowMs() + wait;
+        }
+        if (!plugIn(&seen, &since) || (done.hpd && sameLink(seen, done)) || gOut->quiet || !wuji_display_on() || !rouse()) continue;
+        if (seen.pins >= 3) error = checks(seen);   // whether the monitor stays meanwhile does not matter to them
+        if (!error) {
+            gOut->link = done = seen;
+            gOut->linked = true;
+            const int result = session(5, false);
+            WUJI_LOG("wuji dp: out: the monitor's turn is over: result %d\n", result);
+            gOut->linked = false;
+            since = 0;
+        } else if (error == EAGAIN) {
+            IOSleep(1000);
+            error = 0;
+        }
+        rests();
+    }
+    return error;
+}
+int run(uint32_t what) {
+    gOut->linked = gOut->reserved = gOut->always = false;
+    gOut->marks = 0;
+    told([](Told &t) { t.error = nullptr; });
+    return what == 6 ? always() : what > 3 ? reserve(what) : level(what);
+}
 void outThread(void *, wait_result_t) {
     thread_set_thread_name(current_thread(), "wuji dp out");
-#if WUJI_DP_AUTO
-    lightAlways();
-#endif
     for (;;) {
         IOLockLock(gOut->lock);
         while (!gOut->ask) (void)IOLockSleep(gOut->lock, &gOut->ask, THREAD_UNINT);
@@ -769,6 +879,7 @@ void outThread(void *, wait_result_t) {
         gOut->working = false;
         gOut->cancel = false;
         gOut->parked = false;
+        gOut->resting = false;
         gOut->modeAsked = 0;
         gOut->told.state = gOut->sealed ? "sealed: something did not stop" : "off";
         IOLockWakeup(gOut->lock, &gOut->result, false);
@@ -778,7 +889,7 @@ void outThread(void *, wait_result_t) {
 
 int command(uint32_t what) {
     const uint32_t need = what == 4 ? L1 | L2a : what == 5 ? L1 | L2a | L3 : what == 24 ? L2a : 0;
-    if (what > 5 && what != 24) return EINVAL;
+    if (what > 6 && what != 24) return EINVAL;
     uint64_t deadline;
     clock_interval_to_deadline(what ? 60000 : 15000, NSEC_PER_MSEC, &deadline);
     IOLockLock(gOut->lock);
@@ -790,7 +901,7 @@ int command(uint32_t what) {
             if (IOLockSleepDeadline(gOut->lock, &gOut->result, deadline, THREAD_UNINT) == THREAD_TIMED_OUT) error = ETIMEDOUT;
     } else if (gOut->sealed) {
         error = EIO;
-    } else if (gOut->working || WUJI_DP_AUTO || machineSleeps()) {
+    } else if (gOut->working || machineSleeps()) {
         error = EBUSY;
     } else if ((gOut->told.passed & need) != need) {
         error = EPERM;
@@ -871,7 +982,7 @@ extern "C" void wuji_dpout_resume(void) {
 extern "C" bool wuji_dpout_busy(void) {
     if (!gOut) return false;
     IOLockLock(gOut->lock);
-    const bool busy = gOut->working || gOut->busy;
+    const bool busy = (gOut->working && !gOut->resting) || gOut->busy;
     IOLockUnlock(gOut->lock);
     return busy;
 }
@@ -917,7 +1028,7 @@ extern "C" int wuji_dpout_mode(uint32_t index) {
     return 0;
 }
 
-extern "C" void wuji_dpout_start(void) {
+extern "C" void wuji_dpout_start(bool automatic) {
     if (gOut) return;
     Dpout *d = static_cast<Dpout *>(IOMallocZero(sizeof(Dpout)));
     if (!d) return;
@@ -939,9 +1050,5 @@ extern "C" void wuji_dpout_start(void) {
     gDpoutOid.oid_descr = "";
     gDpoutOid.oid_version = SYSCTL_OID_VERSION;
     sysctl_register_oid(&gDpoutOid);
-#if WUJI_DP_AUTO
-    thread_t t;
-    d->threaded = kernel_thread_start(outThread, nullptr, &t) == KERN_SUCCESS;
-    if (d->threaded) thread_deallocate(t);
-#endif
+    if (automatic) (void)command(6);
 }

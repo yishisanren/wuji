@@ -30,6 +30,8 @@ void wr(Win w, uint32_t off, uint32_t value);
 void pause(uint32_t us);
 bool stay(void);                                 // false: another connection than the one begun with, or somebody wants the output off
 bool mark(Mark m);                               // the log line that says what comes next is on the disk
+struct Out;
+void untrained(const Out &o, const char *stage); // a try at training the link has failed: for the log
 
 // What was there before, in the order it was changed. Stages: undo() takes the last one back. A field changed twice in a stage has one entry.
 struct Undo {
@@ -41,7 +43,7 @@ struct Undo {
 };
 
 struct Out {
-    static constexpr unsigned kEntries = 320, kStages = 6;
+    static constexpr unsigned kEntries = 320, kStages = 6, kSameRate = 3;   // tries at training before it goes on slower
     Undo entry[kEntries];
     uint32_t entries, from[kStages], stages;
     bool full;                                   // a change was not made, there was no room to remember it
@@ -482,14 +484,18 @@ struct Out {
         }
         return 2;
     }
-    // Stage 2 (PLL) and 3 (link clocks): the link at the lowest rate that carries the mode, down from there when it does not train.
+    // Stage 2 (PLL) and 3 (link clocks): the link at the lowest rate that carries the mode, down from there when it does not train three times.
+    // The same rate again first, after a pause that grows: a dock that has just been left does not take the first training (T126h), and less than
+    // this rate does not carry the mode. As amdgpu does (link_dp_training.c, perform_link_training_with_retries: 50 ms, 50 more each time); i915
+    // has a second try at the same rate too (intel_dp_link_training.c, seq_train_failures).
     bool train(int start, int most, uint8_t n) {
         rate = start;
         lanes = n;
         (void)dpcdWrite(0x00600, 0x01);          // the sink awake
         if (!begin()) return false;
         const uint32_t stage = stages;
-        for (tries = 1; tries <= 4; ++tries) {
+        unsigned same = 0;                       // failed at this rate, with so many lanes
+        for (tries = 1; tries <= 4 * kSameRate; ++tries) {
             if (tries > 1) {
                 wr(Dp, kDpOffLink + kLinkMainlinkCtrl, rd(Dp, kDpOffLink + kLinkMainlinkCtrl) & ~1u);
                 undo(stage);
@@ -520,9 +526,13 @@ struct Out {
             (void)dpcdWrite(0x00102, 0x00);
             memcpy(status + 2, st, 6);
             if (!stopped) return true;
+            const char *at = stopped == 1 ? "clock recovery" : "equalization";
+            untrained(*this, at);
             if (!stay()) return fail("gone");
+            if (++same < kSameRate) { pause(same * 50000); continue; }
+            same = 0;
             if (!dpTrainFallback(stopped == 2, st, &rate, most, &lanes))
-                return fail(stopped == 1 ? "clock recovery" : "equalization", st[0] | st[1] << 8 | st[2] << 16, static_cast<uint32_t>(rate) << 8 | lanes);
+                return fail(at, st[0] | st[1] << 8 | st[2] << 16, static_cast<uint32_t>(rate) << 8 | lanes);
             pause(2000);
         }
         return fail("training", static_cast<uint32_t>(rate) << 8 | lanes);
