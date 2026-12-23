@@ -247,12 +247,12 @@ static int wuji_guard SYSCTL_HANDLER_ARGS {
 }
 SNS_TEXT(d_guard, "Seconds until the tablet resets itself, 0: not armed");
 SYSCTL_PROC(_kern, OID_AUTO, wuji_guard, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, wuji_guard, "I", d_guard);
-// kern.wuji_usbhost: the steps towards USB host mode (WujiUsb.h). Root writes a word, anybody reads how far the last one is.
+// kern.wuji_usbhost: USB host mode and the single steps towards it (WujiUsb.h). Root writes a word, anybody reads how it stands.
 extern int wuji_usbhost_command(const char *) __attribute__((weak_import));
 extern void wuji_usbhost_text(char *, size_t) __attribute__((weak_import));
 static int wuji_usbhost SYSCTL_HANDLER_ARGS {
 #pragma unused(oidp, arg1, arg2)
-  char text[208] = {0};
+  char text[560] = {0};
   if (!&wuji_usbhost_command) return ENOTSUP;
   if (!req->newptr) {
     wuji_usbhost_text(text, sizeof text);
@@ -262,7 +262,7 @@ static int wuji_usbhost SYSCTL_HANDLER_ARGS {
   const int result = SYSCTL_IN(req, text, req->newlen);
   return result ? result : wuji_usbhost_command(text);
 }
-SNS_TEXT(d_usbhost, "USB host mode steps: stop N, bank, lane, load, each with #ID; 0 ends one; read the last round");
+SNS_TEXT(d_usbhost, "USB host mode: host N, auto, off; its steps: stop N, bank, lane, load, each with #ID; 0 ends one; read the state");
 SYSCTL_PROC(_kern, OID_AUTO, wuji_usbhost, CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, wuji_usbhost, "A", d_usbhost);
 
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX

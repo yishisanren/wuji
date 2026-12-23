@@ -47,7 +47,7 @@ inline uint64_t ucsiNotices(uint32_t has) {
 enum Why : uint8_t {WhyRunning, WhyGood, WhyTimeout, WhyDown, WhyUnsent, WhyReturned, WhyError, WhyUnsupported,
                     WhyCancelled, WhyReset, WhyLength, WhyPorts, WhyLeft, WhyFlags, WhyLost, WhyCount};
 // From StepMore on: what the capabilities allow besides. Both ports have been read then, and how it goes changes nothing for them.
-enum Step : uint8_t {StepNone, StepLook, StepFirst, StepEnable, StepEnableAck, StepCap, StepCapAck, StepStatus, StepStatusAck,
+enum Step : uint8_t {StepNone, StepLook, StepFirst, StepLeftAck, StepEnable, StepEnableAck, StepCap, StepCapAck, StepStatus, StepStatusAck,
                      StepMore, StepMoreAck, StepPdos, StepPdosAck};
 struct UcsiPort {uint32_t status, rdo, pdo[4]; uint8_t pdos; bool read;};
 struct Ucsi {
@@ -58,6 +58,7 @@ struct Ucsi {
     uint16_t version;
     uint32_t bytes, has;          // of the PPM's buffer, 0 before the first good look; capability bits
     uint32_t cci, returned, message[4];   // the last look, also one that is refused
+    uint32_t left;                // the flags of the old completion the round began with
     UcsiPort at[kPorts];
 };
 
@@ -110,8 +111,15 @@ inline uint32_t ucsiAdvance(Ucsi &u, uint8_t *out) {
     if (flags == kCciBusy) return 0;
     if (u.step > StepEnable && (flags & kCciReset)) {ucsiEnd(u, WhyReset); return 0;}
     if (u.step == StepFirst) {
-        // An old completion nobody has acknowledged would be taken for ours; old acknowledgements and resets cannot be.
-        if (flags & ~(kCciAck | kCciReset)) {ucsiEnd(u, WhyLeft); return 0;}
+        // An old completion would be taken for ours, so it is acknowledged first: a round that broke off leaves one, and every later one would
+        // find it there. Old acknowledgements and resets are never taken for ours.
+        if (flags & kCciBusy) {ucsiEnd(u, WhyFlags); return 0;}   // with anything else
+        u.left = flags & ~(kCciAck | kCciReset);
+        return u.left ? ucsiIssue(u, StepLeftAck, kAckCommand, out) : ucsiIssue(u, StepEnable, kNoticesFirst, out);
+    }
+    if (u.step == StepLeftAck) {
+        if (flags & u.left) return 0;   // not replaced yet
+        if (flags != kCciAck) {ucsiEnd(u, WhyLeft); return 0;}
         return ucsiIssue(u, StepEnable, kNoticesFirst, out);
     }
     const bool ack = u.step == StepEnableAck || u.step == StepCapAck || u.step == StepStatusAck || u.step == StepMoreAck || u.step == StepPdosAck;
@@ -139,7 +147,10 @@ inline uint32_t ucsiAdvance(Ucsi &u, uint8_t *out) {
     case StepCapAck: return ucsiStatus(u, 1, out);
     case StepStatus:
         *at = UcsiPort{u.message[0], u.message[1], {}, 0, true};
-        return ucsiIssue(u, StepStatusAck, kAckCommand | (cciChange(cci) == u.port ? kAckChange : 0), out);
+        // The PPM tells of a change until it is acknowledged. This completion need not say so once a notice has; the status does, in its low
+        // half (UCSI, Connector Status Change). On the tablet it kept 0204 there and told of port 1 anew in nearly every round. With another
+        // port in the CCI it is not said whose change would be acknowledged: that waits for the next round.
+        return ucsiIssue(u, StepStatusAck, kAckCommand | (cciChange(cci) == u.port || (!cciChange(cci) && (u.message[0] & 0xffff)) ? kAckChange : 0), out);
     case StepStatusAck:
         if (u.port < kPorts && u.port < u.ports) return ucsiStatus(u, u.port + 1u, out);
         return ucsiIssue(u, StepMore, ucsiNotices(u.has), out);

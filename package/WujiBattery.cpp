@@ -109,6 +109,7 @@ uint32_t gAskTaken, gAskCycle, gAskDone;
 IOInterruptEventSource *gInbox;
 #endif
 }
+extern "C" void boot_reset_watchdog_stop(void) __attribute__((weak_import));   // BootReset.c
 extern "C" void wuji_autoreset_note_reboot(void) __attribute__((weak_import));   // 0035 (bsd/kern/kern_xxx.c): reset 5 s later
 extern "C" int sync(void *p, void *uap, int32_t *retval);                         // bsd/vfs/vfs_syscalls.c: every mount, MNT_NOWAIT
 
@@ -147,6 +148,10 @@ void guardThread(void *, wait_result_t) {
     }
     __atomic_store_n(&gGuardState, (uint32_t)GuardSyncing, __ATOMIC_RELEASE);
     WUJI_LOG("wuji battery guard: grace over; sync (at most %u ms)\n", kGuardSyncMs);
+    // The reset is certain from here on: no more pings, so that it comes whatever hangs below.
+    int autoreset = 0;
+    PE_parse_boot_argn(kGuardAutoreset, &autoreset, sizeof autoreset);
+    if (autoreset > 0 && &boot_reset_watchdog_stop) boot_reset_watchdog_stop();
     const uint64_t from = uptimeNs();
     thread_t syncer = nullptr;
     if (kernel_thread_start(guardSyncThread, nullptr, &syncer) == KERN_SUCCESS) thread_deallocate(syncer);
@@ -154,8 +159,6 @@ void guardThread(void *, wait_result_t) {
     for (uint32_t waited = 0; waited < kGuardSyncMs && !__atomic_load_n(&gGuardSyncDone, __ATOMIC_ACQUIRE); waited += 100) IOSleep(100);
     const bool done = __atomic_load_n(&gGuardSyncDone, __ATOMIC_ACQUIRE) != 0;
     WUJI_LOG("wuji battery guard: sync %s after %llu ms\n", done ? kGuardDone : kGuardSyncLate, (uptimeNs() - from) / 1000000ull);
-    int autoreset = 0;
-    PE_parse_boot_argn(kGuardAutoreset, &autoreset, sizeof autoreset);
     __atomic_store_n(&gGuardState, (uint32_t)GuardDone, __ATOMIC_RELEASE);
     if (autoreset > 0 && &wuji_autoreset_note_reboot) {
         WUJI_LOG("wuji battery guard: low battery: resetting through wuji-autoreset (log flush, PSCI reset in 5 s)\n");

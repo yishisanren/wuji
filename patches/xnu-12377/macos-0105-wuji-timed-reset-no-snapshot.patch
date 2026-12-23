@@ -1,0 +1,18 @@
+# wuji-autoreset: when its time is up the tablet resets, without the crash-loop snapshot first. Taking the screen back faulted
+# (switch_to_old_console, "fault in kernel static region"), so every timed reset ended as a panic and left out stopping sound and modem.
+--- a/bsd/kern/kern_xxx.c
++++ b/bsd/kern/kern_xxx.c
+@@ -607,11 +607,9 @@
+ 		}
+ 		if (now >= (uint64_t)wuji_autoreset_secs * NSEC_PER_SEC) {
+ 			if (&boot_reset_watchdog_stop) {
+-				boot_reset_watchdog_stop();     /* before the snapshot, its locks and the log */
+-			}
+-			if (!wuji_snapshot_taken) {
+-				wuji_snapshot();
++				boot_reset_watchdog_stop();     /* before the log */
+ 			}
++			/* No snapshot: PE_initialize_console writes memory that is read-only by now, and the panic took the place of the reset. */
+ 			wuji_autoreset_now("timeout");
+ 		}
+ 	}

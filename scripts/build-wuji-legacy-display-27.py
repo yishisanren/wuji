@@ -833,6 +833,11 @@ wifi_objects = [Path(line.split(' ', 1)[1]) for line in subprocess.check_output(
     ['python3', str(ROOT / 'scripts/build-ath12k-wifi.py'), str(WIFI), str(OUT / 'ath12k-wifi'), '--patches', str(WIFI_PATCHES)],
     text=True).splitlines() if line.startswith('OBJ ')]
 require(len(wifi_objects) > 100, 'Ath12kWifi objects')
+if MACOS:   # the two with the most literals, 53 KB: the kernel's __TEXT had 4.6 KB left in its hole, __DATA_CONST 109 KB
+    literal_heavy = [obj for obj in wifi_objects if obj.name in ('ath12k_wmi.o', 'ath12k_mac.o')]
+    require(len(literal_heavy) == 2, 'the two Ath12kWifi objects whose literals move')
+    for obj in literal_heavy:
+        data_const_strings(obj)
 input_objects += [OUT / 'WujiWifi.o', OUT / 'WujiWifiProbe.o', OUT / 'WifiNet.late.o', *wifi_objects]
 if MACOS:   # awdl0 (AirDrop): UniXNU-sheng 639d6a0 package/WifiAwdl.cpp (but nw_wifi_country_get), on ShengEthernet.cpp's second controller; no classes
     compile_cpp(ROOT / 'kits/wuji/WifiAwdl.cpp', OUT / 'WifiAwdl.o', ('-I', str(WIFI / 'include')))

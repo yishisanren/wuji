@@ -59,7 +59,9 @@ static const char lite_jobs[] __attribute__((section("__DATA_CONST,__const")))=
 // modes are 0 and validation_disables turns the two static keys off (0x10000 preemption, 0x40 interrupts; this takes a kernel whose
 // static keys read the built-in arguments, otherwise only the modes apply). Its bit 0x1000 stops the development kernel from
 // zero-filling every other page a process releases with madvise (madvise_free_debug_sometimes, osfmk/vm/vm_object.c), which a
-// release kernel never does. The checks that find kernel defects (assertions 0x800, mapping list 0x4, process reference tracking
+// release kernel never does. Its bit 0x8000 (KF_IO_TIMEOUT_OVRD) stops the panic on a device or physical memory read that takes longer
+// than 0.5 ms (the interrupt timeout, inherited): one read of the frame buffer under load that took 550 us (what held it up is not
+// known) restarted the tablet. The checks that find kernel defects (assertions 0x800, mapping list 0x4, process reference tracking
 // 0x20000) stay on.
 // The command line wins: validation_disables=0 sched_preemption_disable_debug_mode=1 interrupt-masked-debug-mode=1 traces again.
 // macOS 27.3 also takes here the switches only its kernel reads, which do not fit the command line any more: userspace reads the
@@ -79,11 +81,11 @@ static const char lite_jobs[] __attribute__((section("__DATA_CONST,__const")))=
 // watchdog is programmed for 30 s here, patch 0037), boot-payload-release and armcpu-edge (not tried on this SoC yet; both can be given
 // on the command line), and the switches of drivers this tablet does not have. gpu-owned-coherent is wuji-gpu-coherent here, on by default.
 #if XNU_TARGET_OS_OSX
-char PE_builtin_boot_args[]="sched_preemption_disable_debug_mode=0 interrupt-masked-debug-mode=0 validation_disables=0x11040"
+char PE_builtin_boot_args[]="sched_preemption_disable_debug_mode=0 interrupt-masked-debug-mode=0 validation_disables=0x19040"
     " owner-dataprotect=1 disable-jobs=com.apple.cameracaptured disable-watchdogd=1 offline-legacy-cpu-present=1"
     " timebase-user=1 cs-lazy=1 acm_fastsim=1 gpu-bundle-system=1 vmm-hide=adid,fairplayd,fairplaydeviceidentityd,akd,wifip2pd,rapportd";
 #else
-char PE_builtin_boot_args[]="owner-staged-apps=1 owner-dataprotect=1 uefi-watchdog=1 disable-jobs=com.apple.cameracaptured sched_preemption_disable_debug_mode=0 interrupt-masked-debug-mode=0 validation_disables=0x11040";
+char PE_builtin_boot_args[]="owner-staged-apps=1 owner-dataprotect=1 uefi-watchdog=1 disable-jobs=com.apple.cameracaptured sched_preemption_disable_debug_mode=0 interrupt-masked-debug-mode=0 validation_disables=0x19040";
 #endif
 static char policy[2048],jobs[200],enable_jobs[200];
 volatile int sheng_watchdog_policy_status=-1;
