@@ -131,6 +131,7 @@ MP_STR(kWrite, "write");
 MP_STR(kBadPath, "(a path refused, not printed)");
 MP_STR(kApnOidName, "wuji_cell_apn");
 MP_STR(kApnOidFmt, "A");
+MP_STR(kWantOidName, "wuji_cell_want");
 MP_STR(kInit, "the IPA's handshake");
 MP_STR(kNotAsked, "not asked");
 MP_STR(kNetworkEnd, "the network has ended it");
@@ -361,6 +362,8 @@ struct mp_run {
 		bool began, waiting, open, done, leaving;
 		bool switched, provisioned, lowered, again, with_apn;   /* each once a run */
 		bool chosen;                    /* provisioned with success */
+		bool both;                      /* slot 1 has a card too, and slot 2's was asked for: looked at where it has gone */
+		uint8_t want;                   /* CellWantAny, ... */
 		bool touched;                   /* online was asked for: low power at the end */
 		uint16_t number;
 		uint32_t since, due, asked_at, card_from, online_at, told, handle;
@@ -409,8 +412,9 @@ static int mp_result, mp_undo;           /* what it ended with, before mp_over *
 static uint32_t mp_sent, mp_full;
 static uint64_t mp_sent_bytes;
 static bool mp_dozing;                   /* the thread sleeps longer than 1 ms; also what it waits on */
-LCK_MTX_DECLARE(mp_lock, &mp_grp);       /* mp_gate, mp_apn, mp_live and mp_restart */
+LCK_MTX_DECLARE(mp_lock, &mp_grp);       /* mp_gate, mp_apn, mp_want, mp_live and mp_restart */
 static char mp_apn[CELL_APN_MAX + 1] = {'3', 'g', 'n', 'e', 't'};
+static uint8_t mp_want = CellWantAny;
 LCK_MTX_DECLARE(mp_scm_lock, &mp_grp);
 
 static void
@@ -1803,7 +1807,10 @@ cell_ask(struct mp_run *m, unsigned ask)
 		ipa_put32(ipa_put_tlv(more, 1, 4), m->cell.handle);
 		bytes = 7;
 	}
-	m->cell.switched |= ask == CellSlot;
+	if (ask == CellSlot) {
+		m->cell.switched = true;
+		m->cell.both = m->cell.card.slot[0].card == 1;
+	}
 	m->cell.touched |= ask == CellOnline;
 	if (cell_asks[ask].changes && !mp_quiet) {
 		NEXT("cell: %s", cell_asks[ask].name);
@@ -1827,6 +1834,7 @@ cell_card_told(struct mp_run *m, const QcomQmiMessage *msg)
 		TELL("cell: the card's status: an answer we cannot read");
 		return EIO;
 	}
+	c->primary &= !m->cell.both;    /* it may still be the other card's: slot 1's is asked for all the same */
 	const uint32_t told = 1u << 31 | (uint32_t)c->primary << 24 | (c->slot[0].card & 15u) << 20 | (c->slot[1].card & 15u) << 16 |
 	    (uint32_t)c->slot[0].app << 8 | c->slot[1].app;
 	if (told != m->cell.told) {
@@ -1834,7 +1842,7 @@ cell_card_told(struct mp_run *m, const QcomQmiMessage *msg)
 		TELL("cell: slot 1: card %u, application %u; slot 2: card %u, application %u (255: none); a primary one %d", c->slot[0].card,
 		    c->slot[0].app, c->slot[1].card, c->slot[1].app, c->primary);
 	}
-	const int next = cell_card_next(c, m->cell.switched, m->cell.provisioned, m->cell.chosen);
+	const int next = cell_card_next(c, m->cell.want, m->cell.switched, m->cell.provisioned, m->cell.chosen);
 	if (next == CardStop) {
 		TELL("cell: THE CARD IS LOCKED: application state 2 wants a PIN, 3 a PUK, 4 the operator's code, 5 is blocked, 6 is illegal. "
 		    "Nothing is sent to it");
@@ -1844,6 +1852,30 @@ cell_card_told(struct mp_run *m, const QcomQmiMessage *msg)
 		m->cell.due = ms_since(m->started) + MP_CELL_LOOK_MS;
 	} else {
 		cell_step(m, (unsigned)next, 0);
+	}
+	return 0;
+}
+
+/* Where the physical slots are after CellSlot. Not where we want them: looked at again, until the card's time is over. */
+static int
+cell_slots_told(struct mp_run *m, const QcomQmiMessage *msg)
+{
+	struct cell_slots s;
+	if (!cell_slots_read(msg, &s)) {
+		TELL("cell: the slots' status: an answer we cannot read");
+		return EIO;
+	}
+	const uint32_t told = 1u << 30 | (s.at[0].card & 15u) << 20 | (s.at[1].card & 15u) << 16 | (s.at[0].state & 15u) << 12 |
+	    (s.at[1].state & 15u) << 8 | (s.at[0].logical & 15u) << 4 | (s.at[1].logical & 15u);
+	if (told != m->cell.told) {
+		m->cell.told = told;
+		TELL("cell: physical slot 1: card %u, state %u, logical slot %u; 2: card %u, state %u, logical slot %u (card 2: there, state 1: active)",
+		    s.at[0].card, s.at[0].state, s.at[0].logical, s.at[1].card, s.at[1].state, s.at[1].logical);
+	}
+	if (s.at[1].card == 2 && s.at[1].state == 1 && s.at[1].logical == 1) {
+		cell_step(m, CellCard, 0);
+	} else {
+		m->cell.due = ms_since(m->started) + MP_CELL_LOOK_MS;
 	}
 	return 0;
 }
@@ -1908,6 +1940,10 @@ cell_refused(struct mp_run *m, const QcomQmiMessage *msg, int error)
 		cell_step(m, CellOnline, 0);            /* only told of */
 		return 0;
 	}
+	if (ask == CellSlot && m->cell.both) {          /* for the line of where they are; without the wanted one there it goes no further */
+		cell_step(m, CellSlots, 0);
+		return 0;
+	}
 	if (ask == CellOnline && error == (int)CELL_NOT_READY && !m->cell.lowered) {
 		m->cell.lowered = true;
 		cell_step(m, CellLow, 0);
@@ -1947,6 +1983,8 @@ cell_done(struct mp_run *m, const QcomQmiMessage *msg)
 	switch (ask) {
 	case CellCard:
 		return cell_card_told(m, msg);
+	case CellSlots:
+		return cell_slots_told(m, msg);
 	case CellServing:
 		return cell_serving_told(m, msg);
 	case CellMode: {
@@ -1963,7 +2001,7 @@ cell_done(struct mp_run *m, const QcomQmiMessage *msg)
 		cell_step(m, CellCard, MP_CELL_LOOK_MS);
 		return 0;
 	case CellSlot:
-		cell_step(m, CellCard, MP_CELL_LOOK_MS);
+		cell_step(m, m->cell.both ? CellSlots : CellCard, MP_CELL_LOOK_MS);
 		return 0;
 	case CellOnline:
 		m->cell.online_at = now;
@@ -2426,6 +2464,7 @@ channel_data(void *ctx, QcomGlinkChannel *c, const uint8_t *data, uint32_t lengt
 	(void)c;
 	m->moved_at = mach_absolute_time();
 	(void)qcom_qrtr_receive(&m->qrtr, data, length);
+	memset(m->intents + (data - m->intents), 0, length);    /* it may have told the numbers of the cards */
 }
 
 /* One look at everything the modem may have written. The doorbells to us only have to be enabled: WujiSoccp.cpp's handler clears them. */
@@ -2965,6 +3004,7 @@ run_enter(int value, struct mp_run **run)
 	const int err = !m ? ENOMEM : value >= 3 && !MP_HAS_FS ? ENOTSUP : mp_restart ? ESHUTDOWN : wuji_sleep_holds() ? EBUSY : mpss_gate_enter(&mp_gate, value);
 	if (!err) {
 		memcpy(m->cell.apn, mp_apn, sizeof(mp_apn));
+		m->cell.want = mp_want;
 		m->value = value;
 		mp_live |= value == 8;
 	}
@@ -3162,6 +3202,24 @@ apn_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int a
 	return 0;
 }
 
+/* kern.wuji_cell_want: the card for the next =7 or =8: 1 the one in the tray, 2 the eSIM, 3 the tray's if there is one, else the eSIM. */
+static int
+want_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
+{
+	int want = 0;
+	if (!req->newptr) {
+		return EPERM;
+	}
+	const int err = SYSCTL_IN(req, &want, sizeof(want));
+	if (err || want < CellWant1 || want > CellWantAny) {
+		return err ? err : EINVAL;
+	}
+	lck_mtx_lock(&mp_lock);
+	mp_want = (uint8_t)want;
+	lck_mtx_unlock(&mp_lock);
+	return 0;
+}
+
 /* ---- for WujiIpa.c ---- */
 
 int
@@ -3219,6 +3277,17 @@ static struct sysctl_oid apn_oid = {
 	.oid_version = SYSCTL_OID_VERSION,
 };
 
+static struct sysctl_oid want_oid = {
+	.oid_parent = &sysctl__kern_children,
+	.oid_number = OID_AUTO,
+	.oid_kind = CTLTYPE_INT | CTLFLAG_WR | CTLFLAG_LOCKED | CTLFLAG_OID2,
+	.oid_name = kWantOidName,
+	.oid_handler = want_sysctl,
+	.oid_fmt = kOidFmt,
+	.oid_descr = kEmpty,
+	.oid_version = SYSCTL_OID_VERSION,
+};
+
 /* LegacyDisplayProbe.cpp, once: switched off, nothing is registered, mapped or started. */
 void
 wuji_mpss_init(void)
@@ -3232,6 +3301,7 @@ wuji_mpss_init(void)
 #endif
 		sysctl_register_oid(&mpss_oid);
 		sysctl_register_oid(&apn_oid);
+		sysctl_register_oid(&want_oid);
 		WUJI_LOG("mpss: kern.wuji_mpss is there: 1 checks, 2 starts and stops the modem, 3 serves its files, "
 		    "4 sets the IPA up beside it, 5 and 6 let it have the IPA, 30 s and 150 s, "
 		    "7 dials and pings, 8 stays connected, 0 ends that\n");
