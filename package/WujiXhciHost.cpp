@@ -53,7 +53,7 @@ void st32(volatile uint32_t *a, uint32_t v) {__asm__ volatile("str %w0, [%1]\n\t
 template <class T> T get(T &from) {return __atomic_load_n(&from, __ATOMIC_ACQUIRE);}
 template <class T, class V> void put(T &to, V value) {__atomic_store_n(&to, (T)value, __ATOMIC_RELEASE);}
 
-uint32_t gInterrupts, gPolls, gSeen, gServed, gPrimary;     // atomics
+uint32_t gInterrupts, gPolls, gFast, gSeen, gServed, gPrimary;     // atomics; gFast: those polls after which the next came soon
 
 // One driver, from its start until its last reference has gone. That can be long after it has stopped: a program that does not let go of a
 // USB device keeps the device, the device its port, and both the driver (tablet, image 101: two references, for good). So the driver's way to
@@ -81,7 +81,7 @@ class WujiUsbHostNub : public IOService {
     static constexpr int kSources = 3;
     Source source[kSources];
     // Only its own: a driver left behind has nothing to say about the line any more.
-    void mask() {if (get(gActive) == this && &armcpu_spi_mask) (void)armcpu_spi_mask(kLine, !(get(source[0].enabled) && get(source[0].action)));}
+    void mask() {if (get(gActive) == this && &armcpu_spi_mask) (void)armcpu_spi_mask(kLine, !takes(0));}
     void call(int s) {
         // The action first: what unregisterInterrupt takes away it takes away in this order, and then waits. In one order with the mark that
         // it is being served, for all processors: an acquire alone may come before that mark.
@@ -91,10 +91,12 @@ class WujiUsbHostNub : public IOService {
 public:
     static void primary(void *);
     bool polled() {return get(source[1].action) || get(source[2].action);}
-    void secondary() {                      // interrupts masked; from the line's handler and from the poll, one at a time
-        if (__atomic_exchange_n(&gServed, 1u, __ATOMIC_SEQ_CST)) return;
+    bool takes(int s) {return get(source[s].enabled) && get(source[s].action);}
+    bool secondary() {                      // interrupts masked; from the line's handler and from the poll, one at a time; false: not this one
+        if (__atomic_exchange_n(&gServed, 1u, __ATOMIC_SEQ_CST)) return false;
         for (int s = 1; s < kSources; ++s) call(s);
         put(gServed, 0u);
+        return true;
     }
     IOReturn getInterruptType(int s, int *type) override {
         if (s < 0 || s >= kSources || !type) return kIOReturnNoInterrupt;
@@ -210,7 +212,8 @@ WujiXhciHost *gHost;
 Turn *gTurn;                                // gHost's, atomic
 thread_call_t gPoll;
 volatile uint32_t *gRuntime;                // the interrupters' registers, for the poll
-uint64_t gBusyUntil, gHold;
+uint64_t gBusyUntil, gHold, gFastUntil;
+bool gMoved;                                // the last poll found transfers
 uint32_t gHid;                              // of the last look that was whole
 uint32_t gPowered[8], gPoweredCount;        // devices that have had their power state, the last eight
 
@@ -224,15 +227,25 @@ void poll(thread_call_param_t, thread_call_param_t) {
     if (!nub || !nub->polled()) return;
     __atomic_fetch_add(&gPolls, 1u, __ATOMIC_RELAXED);
     const uint32_t interrupts = get(gInterrupts);
-    // IMAN of interrupters 1 and 2: bit 0, pending.
-    const bool busy = interrupts != gSeen || (gRuntime && ((ld32(gRuntime + 0x40 / 4) | ld32(gRuntime + 0x60 / 4)) & 1u));
+    bool busy = interrupts != gSeen, moved = false;
+    for (int s = 1; gRuntime && s <= 2; ++s) {
+        const uint32_t iman = ld32(gRuntime + (s + 1) * 0x20 / 4);      // of interrupter s; bit 0: pending
+        busy |= iman & 1u;
+        moved |= (iman & 1u) && iman != ~0u && nub->takes(s);
+    }
     gSeen = interrupts;
     const boolean_t was = ml_set_interrupts_enabled(FALSE);
-    nub->secondary();
+    moved &= nub->secondary();
     ml_set_interrupts_enabled(was);
     const uint64_t now = mach_absolute_time();
     if (busy) gBusyUntil = now + gHold;
-    if (get(gActive)) pollIn(now < gBusyUntil ? 4 : 20);
+    // Found twice in a row it is a stream, all of whose few buffers wait for the next look: soon, until there was nothing for 4 ms. What comes
+    // now and then, a key, a broadcast, does not get there.
+    if (moved && (gMoved || now < gFastUntil)) gFastUntil = now + gHold / 64;
+    gMoved = moved;
+    const bool fast = now < gFastUntil;
+    __atomic_fetch_add(&gFast, (uint32_t)fast, __ATOMIC_RELAXED);
+    if (get(gActive)) pollIn(fast ? 1 : now < gBusyUntil ? 4 : 20);
 }
 uint32_t instances(const char *name) {
     uint32_t n = 0;
@@ -419,6 +432,8 @@ int wuji_xhci_enter(void) {
     gPoweredCount = 0;
     gSeen = get(gInterrupts);
     gBusyUntil = mach_absolute_time() + gHold;
+    gFastUntil = 0;
+    gMoved = false;
     wuji_pm_usb_host(1);
 
     int step = -3;
@@ -445,7 +460,7 @@ int wuji_xhci_enter(void) {
         if (host) {host->turn = turn; put(turn->used, 1u);}
         if (!host || !host->init()) step = -5;
         else if (!host->attach(nub)) step = -6;
-        else if (!host->start(nub)) {host->detach(nub); step = -7;}
+        else if (!host->start(nub)) {host->detach(nub); host->lost(); step = -7;}      // somebody may keep it
         else {step = 0; gHost = host; host->retain();}
         OSSafeReleaseNULL(host);
     }
@@ -487,8 +502,8 @@ void wuji_xhci_leave(void) {
     OSSafeReleaseNULL(gHost);
     const bool gone = freed(t, ms + kFreeMost, ms);
     put(gTurn, (Turn *)nullptr);
-    WUJI_LOG("wuji xhci: stopped %d after %u ms, with %d references, freed %d, %u ms, %u interrupts, %u polls, %u left behind\n", get(t.stopped), stopped,
-             references, gone, ms, get(gInterrupts), get(gPolls), wuji_xhci_left());
+    WUJI_LOG("wuji xhci: stopped %d after %u ms, with %d references, freed %d, %u ms, %u interrupts, %u polls, %u fast, %u left behind\n", get(t.stopped),
+             stopped, references, gone, ms, get(gInterrupts), get(gPolls), get(gFast), wuji_xhci_left());
     if (!gone) leftOver();
     gNub = nullptr;
     nub->release();
