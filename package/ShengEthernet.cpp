@@ -604,7 +604,7 @@ public:
     }
     IOReturn disable(IONetworkInterface *) override {
         enabled = false;
-        setLinkStatus(kIONetworkLinkValid, nullptr);
+        syncLink();
         return kIOReturnSuccess;
     }
 #endif
@@ -629,22 +629,22 @@ public:
         if (up) setLinkStatus(kIONetworkLinkValid | kIONetworkLinkActive, medium, linkSpeedBps);
         else setLinkStatus(kIONetworkLinkValid, nullptr);
     }
-    // Tells the family what the module last said. enable(), the attach and the module's own link reports run in different threads: whoever
+    // Tells the family what the module last said, "down" once disabled. enable(), disable(), the attach and the module's own link reports run in different threads: whoever
     // told the family an answer that has changed meanwhile tells it again, so an old "down" cannot stay on top of a newer "up".
-    bool wantLink() const { return isAwdl ? (gAwdlOutput && gAwdlLink) : (!gWifiOutput || gWifiLink); }
+    bool wantLink() const { return enabled && (isAwdl ? (gAwdlOutput && gAwdlLink) : (!gWifiOutput || gWifiLink)); }
     void syncLink() {
         bool up;
-        do { up = wantLink(); link(up); __atomic_thread_fence(__ATOMIC_SEQ_CST); } while (up != wantLink());
+        do { __atomic_thread_fence(__ATOMIC_SEQ_CST); up = wantLink(); link(up); __atomic_thread_fence(__ATOMIC_SEQ_CST); } while (up != wantLink());
     }
     void updateSpeed(uint64_t bps) {
         const uint64_t clamped = bps > 1000ULL * 1000 * 1000 ? bps : 1000ULL * 1000 * 1000;
         if (clamped == linkSpeedBps) return;
         linkSpeedBps = clamped;
-        if (enabled && gWifiLink) setLinkStatus(kIONetworkLinkValid | kIONetworkLinkActive, medium, linkSpeedBps);
+        if (enabled && gWifiLink) syncLink();   // up again, with the new speed
     }
     ifnet_t bsdIfnet() const {return interface ? interface->getIfnet() : nullptr;}
     void copyAddress(uint8_t out[6]) const { memcpy(out, address, sizeof address); }
-    bool enabled = false;
+    volatile bool enabled = false;
     IOReturn setPromiscuousMode(bool) override { return kIOReturnSuccess; }
     IOReturn setMulticastMode(bool) override { return kIOReturnSuccess; }
     IOReturn setMulticastList(IOEthernetAddress *, UInt32) override { return kIOReturnSuccess; }
