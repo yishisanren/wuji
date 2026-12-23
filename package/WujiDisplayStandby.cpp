@@ -593,7 +593,7 @@ extern "C" void sheng_display_standby_probe(void) {
 // a wake that failed, and where nobody keeps the state.
 extern "C" bool wuji_display_lit(void) {
     StandbyState *st = __atomic_load_n(&gState, __ATOMIC_ACQUIRE);
-    if (!st || !st->lock) return false;
+    if (!st || !st->lock || !st->workerStarted) return false;
     IOLockLock(st->lock);
     const bool lit = st->state == SHENG_DISP_STATE_AWAKE && !st->wantOff && !st->inSystemSleep && !st->held && !__atomic_load_n(&st->unlit, __ATOMIC_ACQUIRE);
     IOLockUnlock(st->lock);
