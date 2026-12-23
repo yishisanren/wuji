@@ -34,8 +34,8 @@ int g_line;                              /* the test's line, for a failure in he
 /* ---- memory, lock, clock, log ---- */
 unsigned g_allocs; int g_live;
 static inline void turn(void (**who)(void)) { void (*f)(void) = *who; *who = NULL; if (f) f(); }     /* another thread's, once */
-void (*g_allocating)(void);
-static inline void *kzalloc(size_t n, int f) { (void)f; turn(&g_allocating); g_allocs++; g_live++; return calloc(1, n); }
+void (*g_allocating)(void); bool g_no_memory;
+static inline void *kzalloc(size_t n, int f) { (void)f; turn(&g_allocating); if (g_no_memory) return NULL; g_allocs++; g_live++; return calloc(1, n); }
 static inline void *kmalloc(size_t n, int f) { (void)f; g_allocs++; g_live++; return malloc(n); }
 static inline void kfree(const void *p) { if (p) { g_live--; free((void *)p); } }
 typedef struct { int held; } spinlock_t;
@@ -246,7 +246,7 @@ static struct nw_sta_coex_state p2p_coex;
 #define p2p_roc g_roc
 static struct { unsigned operation; } queued_scan;
 static struct { void (*link_lost)(int reason); } nw_events;
-static unsigned links, epoch; static enum nw_roc_end_reason p2p_preempt_reason;
+static unsigned links, assocs = 1, epoch; static enum nw_roc_end_reason p2p_preempt_reason;
 #include "link.inc"
 #undef p2p_roc
 #endif
@@ -259,7 +259,12 @@ void nw_mainline_p2p_coex_get(struct nw_sta_coex_state *out) {
 void nw_wifi_status_get(struct nw_wifi_status *s) { lx_shared_spin_lock(&boundary_lock); *s = status; lx_shared_spin_unlock(&boundary_lock); }
 uint32_t nw_wifi_tx_enqueued(void) { g_samples++; return g_tx_enqueued; }
 unsigned g_reo, g_aid = 1; int g_waiting;      /* the driver's rings: frames taken from REO, what waits in the monitor's */
-void nw_wifi_rx_split(uint32_t *reo, int *waiting) { *reo = g_reo; *waiting = g_waiting; }
+#ifndef WUJI_RIG                         /* with it they are the driver's own (awdl_rig.h) */
+void nw_wifi_rx_split(uint32_t *reo, int *waiting, int *owed) { *reo = g_reo; *waiting = g_waiting; *owed = 0; }
+void nw_wifi_ring_ends(char *b, int n) { snprintf(b, (size_t)n, "monitor 1023/1023 buffers 4095/4095 links 63/63"); }
+int nw_wifi_mon_drain(void) { return 0; }
+int nw_wifi_rx_refill(int *want) { *want = 0; return 0; }
+#endif
 unsigned nw_wifi_aid(void) { return g_aid; }
 #define BIG "4294967295 "
 void nw_wifi_rx_state(char *b, int n) { g_samples++; snprintf(b, (size_t)n, "reo " BIG BIG BIG BIG "err " BIG "push " BIG BIG BIG BIG "dma3=1; refill free 4095; waiting 0 0 0 0; queued 0, dropped 0"); }
