@@ -2,7 +2,7 @@
 // wuji USB host mode, Apple's side: the provider of the original AppleUSBXHCI of macOS 27.3 (26C5035r) for the controller at 0x0a600000, our
 // subclass of it, and the way in and out. From the OPPO Pad Mini port's Opd2515XhciHost.cpp (86ad1cd), which has it from UniXNU-iceland
 // and UniXNU-sheng. Changed: the log, one caller instead of thread calls, an interrupt that is still being served is waited for, more than
-// eight devices in one go, and a driver that does not stop is told to the caller.
+// eight devices in one go, and what is left of a driver is cut off from the controller instead of waited for (Turn).
 // Three interrupt sources, as the driver asks for: 0 is the controller's line (SPI 133, level), 1 and 2 (transfers, isochronous) have none
 // here and are looked at every 4 ms while something moves, else every 20 ms.
 // Built without __mod_init_func: the class registers when wuji_xhci_load runs, after the kext below it.
@@ -13,6 +13,7 @@
 #include <IOKit/IOInterrupts.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IOPlatformExpert.h>
+#include <IOKit/IORegistryEntry.h>
 #include <IOKit/pwr_mgt/IOPM.h>
 #include <kern/clock.h>
 #include <kern/thread_call.h>
@@ -34,13 +35,13 @@ XHCI_TEXT(kNode, "usb-host0");
 XHCI_TEXT(kBus, "bus-number");
 XHCI_TEXT(kPort, "AppleUSBHostPort");
 XHCI_TEXT(kDevice, "IOUSBHostDevice");
-XHCI_TEXT(kHid, "IOUSBHostHIDDevice");
+XHCI_TEXT(kHid, "IOHIDDevice");               // of the kernel's own HID driver as well as of a driver extension (AppleUserHIDDevice), as macOS uses
 XHCI_TEXT(kDisk, "IOUSBMassStorageDriver");
 
 namespace {
 constexpr uint64_t kBase = 0x0a600000;
 constexpr uint32_t kBytes = 0x8000, kLine = 165;        // SPI 133
-constexpr uint32_t kStopMost = 4000, kFreeMost = 10000; // ms
+constexpr uint32_t kStopMost = 4000, kFreeMost = 1000;  // ms
 
 // Gunyah: 32-bit accesses, never of the zero register.
 uint32_t ld32(volatile uint32_t *a) {
@@ -52,8 +53,26 @@ void st32(volatile uint32_t *a, uint32_t v) {__asm__ volatile("str %w0, [%1]\n\t
 template <class T> T get(T &from) {return __atomic_load_n(&from, __ATOMIC_ACQUIRE);}
 template <class T, class V> void put(T &to, V value) {__atomic_store_n(&to, (T)value, __ATOMIC_RELEASE);}
 
-uint32_t gInterrupts, gPolls, gSeen, gStopped, gFreed, gServed, gPrimary;     // atomics
+uint32_t gInterrupts, gPolls, gSeen, gServed, gPrimary;     // atomics
+
+// One driver, from its start until its last reference has gone. That can be long after it has stopped: a program that does not let go of a
+// USB device keeps the device, the device its port, and both the driver (tablet, image 101: two references, for good). So the driver's way to
+// the registers is shut once it has stopped, and what is left is memory, as of a controller in a dock that was pulled out of a Mac: reads give
+// all ones, writes go nowhere, and its hardware state is "gone", which AppleUSBXHCIPort asks before it takes its own way to PORTSC.
+// The next host role gets a driver and a Turn of its own.
+struct Turn {uint32_t used, shut, inside, stopped, freed;};      // atomics
+constexpr uint32_t kTurns = 32;             // shortcut: with 32 left behind there is no host role before a restart; more if somebody gets there
+Turn gTurns[kTurns];
+struct Access {                             // to the registers; open: may be
+    Turn &turn;
+    const bool open;
+    explicit Access(Turn &t) : turn(t), open((__atomic_fetch_add(&t.inside, 1u, __ATOMIC_SEQ_CST), !__atomic_load_n(&t.shut, __ATOMIC_SEQ_CST))) {}
+    ~Access() {__atomic_fetch_sub(&turn.inside, 1u, __ATOMIC_RELEASE);}
+};
+constexpr uint32_t kStateGone = 2;          // what AppleUSBHostController::hardwareException sets; 1 is "runs"
 }
+class WujiUsbHostNub;
+namespace {WujiUsbHostNub *gActive;}        // atomic: whom the line and the poll serve
 
 // The provider: device memory, three interrupt sources, the bus number.
 class WujiUsbHostNub : public IOService {
@@ -61,7 +80,8 @@ class WujiUsbHostNub : public IOService {
     struct Source {IOInterruptAction action; OSObject *target; void *context; bool enabled;};
     static constexpr int kSources = 3;
     Source source[kSources];
-    void mask() {if (&armcpu_spi_mask) (void)armcpu_spi_mask(kLine, !(get(source[0].enabled) && get(source[0].action)));}
+    // Only its own: a driver left behind has nothing to say about the line any more.
+    void mask() {if (get(gActive) == this && &armcpu_spi_mask) (void)armcpu_spi_mask(kLine, !(get(source[0].enabled) && get(source[0].action)));}
     void call(int s) {
         // The action first: what unregisterInterrupt takes away it takes away in this order, and then waits. In one order with the mark that
         // it is being served, for all processors: an acquire alone may come before that mark.
@@ -107,25 +127,41 @@ OSDefineMetaClassAndStructors(WujiUsbHostNub, IOService)
 class WujiXhciHost : public AppleUSBXHCI {
     OSDeclareDefaultStructors(WujiXhciHost)
 public:
+    Turn *turn;                             // set before init
     uint32_t XHCI_DESIRED_POWER() override {return 3;}
+    // Everything AppleUSBXHCI reads and writes goes through these four, but for its ports' PORTSC, which needs the state "runs".
+    uint32_t XHCI_HARDWARE_STATE() override {return get(turn->shut) ? kStateGone : AppleUSBXHCI::XHCI_HARDWARE_STATE();}
+    uint32_t XHCI_READ32(void *base, uint32_t offset) override {
+        const Access a(*turn);
+        return a.open ? AppleUSBXHCI::XHCI_READ32(base, offset) : ~0u;
+    }
+    void XHCI_WRITE32(void *base, uint32_t offset, uint32_t value) override {
+        const Access a(*turn);
+        if (a.open) AppleUSBXHCI::XHCI_WRITE32(base, offset, value);
+    }
     // The DWC3's 64-bit registers: read low then high, written high then low.
     uint64_t XHCI_READ64(void *base, uint32_t offset) override {
+        const Access a(*turn);
+        if (!a.open) return ~0ull;
         volatile uint32_t *at = reinterpret_cast<volatile uint32_t *>(static_cast<uint8_t *>(base) + offset);
         const uint64_t low = ld32(at);
         return low | static_cast<uint64_t>(ld32(at + 1)) << 32;
     }
     void XHCI_WRITE64(void *base, uint32_t offset, uint64_t value) override {
+        const Access a(*turn);
+        if (!a.open) return;
         volatile uint32_t *at = reinterpret_cast<volatile uint32_t *>(static_cast<uint8_t *>(base) + offset);
         st32(at + 1, static_cast<uint32_t>(value >> 32));
         st32(at, static_cast<uint32_t>(value));
     }
     void stop(IOService *provider) override {
         AppleUSBXHCI::stop(provider);
-        put(gStopped, 1u);
+        put(turn->stopped, 1u);
     }
     void free() override {
+        Turn *const mine = turn;            // no member after the next line
         AppleUSBXHCI::free();
-        put(gFreed, 1u);                    // no member after that
+        put(mine->freed, 1u);
     }
     // AppleUSBHostController's own: the array of ports at 0x548, how many at 0x550 (26C5035r).
     void census(uint32_t &made, uint32_t &count) const {
@@ -166,9 +202,9 @@ bool wuji_xhci_load(WujiXhciLoad &result) {
 }
 
 namespace {
-WujiUsbHostNub *gActive;                    // atomic: whom the line and the poll serve
-WujiUsbHostNub *gNub;                       // these two the caller's thread's own
+WujiUsbHostNub *gNub;                       // these three the caller's thread's own
 WujiXhciHost *gHost;
+Turn *gTurn;                                // gHost's, atomic
 thread_call_t gPoll;
 volatile uint32_t *gRuntime;                // the interrupters' registers, for the poll
 uint64_t gBusyUntil, gHold;
@@ -212,10 +248,98 @@ void silence() {
     (void)thread_call_cancel_wait(gPoll);
     while (__atomic_load_n(&gPrimary, __ATOMIC_SEQ_CST)) IODelay(1);
 }
-// All references of the driver gone: only then is nothing of it left that could come back to the controller or to this file. ms: waited so far.
-bool freed(uint32_t &ms) {
-    for (uint32_t i = 0; i < kFreeMost && !get(gFreed); i += 10, ms += 10) IOSleep(10);
-    return get(gFreed);
+// Nothing of this driver comes to the controller from here on, whatever becomes of the driver. An access that is under way is waited for.
+void shut(Turn &t) {
+    __atomic_store_n(&t.shut, 1u, __ATOMIC_SEQ_CST);
+    while (__atomic_load_n(&t.inside, __ATOMIC_SEQ_CST)) IOSleep(1);
+    silence();
+}
+bool freed(Turn &t, uint32_t most, uint32_t &ms) {
+    for (; ms < most && !get(t.freed); ms += 10) IOSleep(10);
+    return get(t.freed);
+}
+
+// For the log, when something is left: the devices, each with a reference of ours while the driver runs, and who from outside the kernel was
+// on it ("pid 123, coreaudiod", or the name of a driver extension).
+struct Guest {IORegistryEntry *device; char who[96];} gGuests[24];
+XHCI_TEXT(kClient, "IOUserClient");
+XHCI_TEXT(kCreator, "IOUserClientCreator");
+XHCI_TEXT(kServer, "IOUserServerName");
+XHCI_TEXT(kVendor, "idVendor");
+XHCI_TEXT(kProduct, "idProduct");
+XHCI_TEXT(kBetween, "; ");
+XHCI_TEXT(kNobody, "nobody seen");
+XHCI_TEXT(kLeft0, "IOUSBHostDevice"); XHCI_TEXT(kLeft1, "IOUSBHostInterface"); XHCI_TEXT(kLeft2, "IOUSBHostPipe");
+XHCI_TEXT(kLeft3, "AppleUSBHostDeviceUserClient"); XHCI_TEXT(kLeft4, "AppleUSBHostInterfaceUserClient");
+XHCI_TEXT(kLeft5, "AppleUSBHostFrameworkDeviceClient"); XHCI_TEXT(kLeft6, "AppleUSBHostFrameworkInterfaceClient");
+const char *const kLeftOver[] = {kLeft0, kLeft1, kLeft2, kLeft3, kLeft4, kLeft5, kLeft6};
+
+// The device something belongs to, noted if it is new; none if there is no room.
+Guest *guestOf(IORegistryEntry *e) {
+    e->retain();
+    while (e && !e->metaCast(kDevice)) {
+        IORegistryEntry *const up = e->copyParentEntry(gIOServicePlane);
+        e->release();
+        e = up;
+    }
+    Guest *room = nullptr;
+    for (Guest &g : gGuests) {
+        if (e && g.device == e) {e->release(); return &g;}
+        if (!g.device && !room) room = &g;
+    }
+    if (e && room) {room->device = e; room->who[0] = 0; return room;}
+    OSSafeReleaseNULL(e);
+    return nullptr;
+}
+// How many HID devices, and notes who is there. False: the tree has changed meanwhile, the next look will tell.
+bool look(uint32_t &hid) {
+    for (Guest &g : gGuests) if (g.device && g.device->getRetainCount() == 1) OSSafeReleaseNULL(g.device);       // unplugged, and nobody else has it
+    IORegistryIterator *it = IORegistryIterator::iterateOver(gHost, gIOServicePlane, kIORegistryIterateRecursively);
+    uint32_t n = 0;
+    while (IORegistryEntry *e = it ? it->getNextObject() : nullptr) {
+        n += e->metaCast(kHid) != nullptr;
+        OSObject *const name = e->copyProperty(e->metaCast(kClient) ? kCreator : kServer);
+        OSString *const who = OSDynamicCast(OSString, name);
+        if (who || e->metaCast(kDevice)) {
+            Guest *const g = guestOf(e);
+            if (g && who && !strnstr(g->who, who->getCStringNoCopy(), sizeof g->who)) {
+                if (g->who[0]) strlcat(g->who, kBetween, sizeof g->who);
+                strlcat(g->who, who->getCStringNoCopy(), sizeof g->who);
+            }
+        }
+        if (name) name->release();
+    }
+    const bool whole = it && it->isValid();
+    OSSafeReleaseNULL(it);
+    if (whole) hid = n;
+    return whole;
+}
+uint32_t number(IORegistryEntry *e, const char *key) {
+    OSObject *const o = e->copyProperty(key);
+    OSNumber *const n = OSDynamicCast(OSNumber, o);
+    const uint32_t v = n ? n->unsigned32BitValue() : 0;
+    if (o) o->release();
+    return v;
+}
+// Our own references go. Those of others get the time to go first, and who has not let go by then is told.
+void dismiss(uint32_t most, uint32_t &ms) {
+    for (Guest &g : gGuests) {
+        if (!g.device) continue;
+        for (; ms < most && g.device->getRetainCount() > 1; ms += 10) IOSleep(10);
+        if (const int others = g.device->getRetainCount() - 1; others > 0)
+            WUJI_LOG("wuji xhci: somebody keeps the device %04x:%04x, %d references; seen on it: %s\n", number(g.device, kVendor),
+                     number(g.device, kProduct), others, g.who[0] ? g.who : kNobody);
+        OSSafeReleaseNULL(g.device);
+    }
+}
+void leftOver() {                           // of all drivers so far
+    for (const char *name : kLeftOver) {
+        const OSSymbol *symbol = OSSymbol::withCString(name);
+        const OSMetaClass *meta = symbol ? OSMetaClass::copyMetaClassWithName(symbol) : nullptr;
+        if (meta && meta->getInstanceCount()) WUJI_LOG("wuji xhci: left: %u %s\n", meta->getInstanceCount(), name);
+        if (meta) meta->releaseMetaClass();
+        OSSafeReleaseNULL(symbol);
+    }
 }
 }
 
@@ -232,7 +356,7 @@ void WujiUsbHostNub::primary(void *) {
 IOReturn WujiUsbHostNub::registerInterrupt(int s, OSObject *owner, IOInterruptAction handler, void *context) {
     static bool attached;                   // the line, for good
     if (s < 0 || s >= kSources || !handler) return kIOReturnNoInterrupt;
-    if (get(source[s].action)) return kIOReturnNoResources;
+    if (get(source[s].action) || get(gActive) != this) return kIOReturnNoResources;
     source[s].target = owner; source[s].context = context;
     put(source[s].enabled, false);
     put(source[s].action, handler);
@@ -255,7 +379,9 @@ IOReturn WujiUsbHostNub::registerInterrupt(int s, OSObject *owner, IOInterruptAc
 
 int wuji_xhci_enter(void) {
     static IOMemoryMap *map;
-    if (gNub) return -1;
+    Turn *turn = nullptr;
+    if (!gHost && wuji_xhci_ready()) for (Turn &t : gTurns) if (!get(t.used) || get(t.freed)) {turn = &t; break;}
+    if (!turn) return -1;
     if (!map) {
         // An access that Gunyah takes a while over is no reason for a panic (500 us otherwise).
         (void)ml_io_increase_timeouts_phys(kBase, kBytes, 50000, 50000);
@@ -269,7 +395,9 @@ int wuji_xhci_enter(void) {
     volatile uint32_t *const registers = reinterpret_cast<volatile uint32_t *>(map->getVirtualAddress());
     const uint32_t runtime = ld32(registers + 0x18 / 4) & ~0x1fu;       // RTSOFF
     gRuntime = runtime && runtime + 0x80 <= kBytes ? registers + runtime / 4 : nullptr;
-    put(gStopped, 0u); put(gFreed, 0u);
+    put(turn->used, 0u);                    // first: others count them
+    put(turn->shut, 0u); put(turn->stopped, 0u); put(turn->freed, 0u);
+    put(gTurn, turn);
     gPoweredCount = 0;
     gSeen = get(gInterrupts);
     gBusyUntil = mach_absolute_time() + gHold;
@@ -296,6 +424,7 @@ int wuji_xhci_enter(void) {
         put(gActive, nub);
         WujiXhciHost *host = OSTypeAlloc(WujiXhciHost);
         made = host;
+        if (host) {host->turn = turn; put(turn->used, 1u);}
         if (!host || !host->init()) step = -5;
         else if (!host->attach(nub)) step = -6;
         else if (!host->start(nub)) {host->detach(nub); step = -7;}
@@ -311,37 +440,56 @@ int wuji_xhci_enter(void) {
     }
     if (attached) nub->terminate(kIOServiceSynchronous);
     uint32_t ms = 0;
-    if (made && !freed(ms)) {               // somebody still has it, a power change that is under way: as wuji_xhci_leave
-        WUJI_LOG("wuji xhci: step %d, and not freed after %u ms\n", step, ms);
-        gNub = nub;
-        return 1;
-    }
-    silence();
+    put(turn->stopped, 1u);                 // it does not run
+    shut(*turn);
+    if (made && !freed(*turn, kFreeMost, ms)) WUJI_LOG("wuji xhci: step %d, and somebody keeps the driver\n", step);
+    put(gTurn, (Turn *)nullptr);
     OSSafeReleaseNULL(nub);
     wuji_pm_usb_host(0);
     return step;
 }
 
-bool wuji_xhci_leave(void) {
+void wuji_xhci_leave(void) {
     WujiUsbHostNub *nub = gNub;
-    if (!nub) return true;
+    if (!nub) return;
+    Turn &t = *gTurn;
     // AppleUSBHostController::didTerminate leaves the last power change, which saves the controller's registers, to a thread call: terminate
-    // comes back before that. The line and the poll go on until the driver has really stopped (OPPO 86ad1cd: a panic otherwise).
+    // comes back before that. The line and the poll go on until the driver has really stopped (OPPO 86ad1cd: a panic otherwise). One that
+    // does not stop in time finds the controller gone, and has the same time again.
     nub->terminate(kIOServiceSynchronous);
     uint32_t ms = 0;
-    for (; ms < kStopMost && !get(gStopped); ms += 10) IOSleep(10);
-    const bool stopped = get(gStopped);
+    for (; ms < 2 * kStopMost && !get(t.stopped); ms += 10) {
+        if (ms == kStopMost) shut(t);
+        IOSleep(10);
+    }
+    shut(t);
+    const uint32_t stopped = ms;
+    dismiss(stopped + kFreeMost, ms);
     const int references = gHost->getRetainCount();     // 1: ours alone
-    if (stopped) OSSafeReleaseNULL(gHost);
-    const bool gone = stopped && freed(ms);
-    WUJI_LOG("wuji xhci: stopped %d with %d references, freed %d, %u ms, %u interrupts, %u polls\n", stopped, references, gone, ms,
-             get(gInterrupts), get(gPolls));
-    if (!gone) return false;                // it still has everything it had, and there is no second one beside it
-    silence();
+    OSSafeReleaseNULL(gHost);
+    const bool gone = freed(t, ms + kFreeMost, ms);
+    put(gTurn, (Turn *)nullptr);
+    WUJI_LOG("wuji xhci: stopped %d after %u ms, with %d references, freed %d, %u ms, %u interrupts, %u polls, %u left behind\n", get(t.stopped), stopped,
+             references, gone, ms, get(gInterrupts), get(gPolls), wuji_xhci_left());
+    if (!gone) leftOver();
     gNub = nullptr;
     nub->release();
     wuji_pm_usb_host(0);
-    return true;
+}
+
+uint32_t wuji_xhci_left(void) {
+    uint32_t n = 0;
+    for (const Turn &t : gTurns) n += get(t.used) && !get(t.freed) && &t != get(gTurn);
+    return n;
+}
+bool wuji_xhci_ready(void) {
+    bool room = false;
+    for (const Turn &t : gTurns) {
+        const bool here = get(t.used) && !get(t.freed);
+        if (here && !get(t.stopped) && &t != get(gTurn)) return false;
+        room |= !here;
+    }
+    return room;
 }
 
 void wuji_xhci_power(void) {
@@ -367,9 +515,12 @@ void wuji_xhci_power(void) {
 }
 
 void wuji_xhci_state(WujiXhciState &s) {
+    static uint32_t hid;
     s = {get(gInterrupts), get(gPolls), 0, 0, 0, 0, 0, 0};
     if (!gHost) return;
     s.power = static_cast<uint32_t>(gHost->getPowerState());
     gHost->census(s.made, s.ports);
-    s.devices = instances(kDevice); s.hid = instances(kHid); s.disks = instances(kDisk);
+    s.devices = instances(kDevice); s.disks = instances(kDisk);
+    (void)look(hid);
+    s.hid = hid;
 }

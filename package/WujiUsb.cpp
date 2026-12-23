@@ -142,7 +142,8 @@ WUJI_USB_TEXT(kUnknown, "unknown");
 WUJI_USB_TEXT(kEmpty, "no device");
 WUJI_USB_TEXT(kDevice, "device");
 WUJI_USB_TEXT(kRole, "; role %s, port %s, auto %s, middle %s, tail %s, typec %d, PORTSC %08x %08x, devices %u hid %u disks %u, seen %d, "
-              "last error %d at %s, returned: %s");
+              "last error %d at %s, returned: %s, left behind %u%s");
+WUJI_USB_TEXT(kRestart, ": no host role before a restart");
 #endif
 WUJI_USB_TEXT(kStageStart, "port starting");
 WUJI_USB_TEXT(kStageHost, "waiting for the host");
@@ -669,10 +670,11 @@ void ended(const char *name, int result) {
 // ready. One thread, one way in, and one way back from whatever step was reached. BR_GUARD_USB is armed from before the first step until the
 // serial port runs again, renewed while the role is held; no answer of the host is asked for, only that a computer that had configured the
 // port does so again. What is not known to be right is held, as above.
-constexpr unsigned kGuardEnter = kLoadMost + 60, kGuardHost = 60;      // s; the latter also for the way back: 14 s for the driver, 9 for the rest
+constexpr unsigned kGuardEnter = kLoadMost + 60, kGuardHost = 60;      // s; the latter also for the way back: 25 s for the driver, 29 for the rest
 constexpr uint64_t kGuardEvery = 10000, kLookEvery = 50, kPowerEvery = 250;     // ms
 constexpr uint64_t kEmptyMost = 15000;  // by itself: that long with nothing on the bus, a display say, and the serial port is worth more
-constexpr uint64_t kAskAgain = 60000;   // by itself: ports that are known are read again
+constexpr uint64_t kAskAgain = 60000;   // by itself: ports that are known are read again; and those that stay unknown after kAsksMost
+constexpr unsigned kAsksSoon = 3, kAsksMost = 8;        // readings in a row without a result: at once, and 4 s apart
 constexpr unsigned kAgainMost = 20;     // s the computer has to configure the port anew, twice at most: with the start in between inside kGuardHost
 constexpr uint64_t kAskAfter = 3000;    // of these: most have by then, and no reading (34 s at most) is needed
 constexpr uint32_t kGctl = 0xc110, kGuctl1 = 0xc11c, kUsb2Phy = 0xc200, kUsb3Pipe = 0xc2c0;
@@ -719,11 +721,12 @@ int plugs(uint64_t now, int host, bool connected) {
     return usbRoleWants(gPlugs, host);
 }
 
-// With "auto": somebody has to read the ports, and again after each notice (WujiPmicGlink.h: ENODATA from then on), which takes seconds. Also
-// when the bus says otherwise, and, for a notice that got lost, once a minute while there is no host or that is still so. And for a question
-// of configuredAgain's, which only a reading that began after it answers.
+// Somebody has to read the ports, at the start and again after each notice (WujiPmicGlink.h: ENODATA from then on), which takes a second or two.
+// The first reading or two after either say EAGAIN: the firmware takes the question itself as the time to tell of the change (tablet, images 100
+// and 101), so those are asked again at once. Also when the bus says otherwise. With "auto", for a notice that got lost, once a minute while
+// there is no host or that is still so. And for a question of configuredAgain's, which only a reading that began after it answers.
 void typecWatch(void *, wait_result_t) {
-    unsigned unread = 0;
+    unsigned unread = 0, fruitless = 0;
     uint32_t answered = 0;
     uint64_t last = uptimeMs();
     bool doubted = false;
@@ -733,15 +736,20 @@ void typecWatch(void *, wait_result_t) {
         gRole.typec = error;
         // EPERM: the power has changed over a command once, and WujiPmicGlink.cpp sends none any more before the next start.
         const uint32_t question = gRole.question;
-        if (!((__atomic_load_n(&gPosted, __ATOMIC_RELAXED) & kPostedAuto) || question) || error == EPERM) gRole.watching = false;
-        const bool on = gRole.watching, doubt = gRole.doubt, first = doubt && !doubted, idle = gRole.port < 0 || doubt;
+        if (error == EPERM) gRole.watching = false;
+        const bool on = gRole.watching, doubt = gRole.doubt, first = doubt && !doubted;
+        const bool idle = (__atomic_load_n(&gPosted, __ATOMIC_RELAXED) & kPostedAuto) && (gRole.port < 0 || doubt);
         IOLockUnlock(gHostLock);
         if (!on) break;
         doubted = doubt;
-        unread = deviceAt(0) < 0 || deviceAt(1) < 0 ? unread + 1 : 0;
+        const bool known = deviceAt(0) >= 0 && deviceAt(1) >= 0;
+        unread = known ? 0 : unread + 1;
+        if (known) fruitless = 0;
         // Four: a second, a plug's notices come in a row.
-        if (unread < 4 && !first && (!question || question == answered) && (!idle || uptimeMs() - last < kAskAgain)) continue;
+        const bool now = first || (question && question != answered) || (fruitless < kAsksMost && unread >= (error == EAGAIN ? 1 : 4));
+        if (!now && ((known && !idle) || uptimeMs() - last < kAskAgain)) continue;
         error = wuji_typec_command(2);  // EBUSY at once while an answer is due, maybe for good: asked again every 4 s
+        if (error && error != EBUSY && error != ENXIO) fruitless++;     // ENXIO: the channel is not up yet
         unread = 0;
         last = uptimeMs();
         struct wuji_typec t;
@@ -752,11 +760,12 @@ void typecWatch(void *, wait_result_t) {
             if (t.partner != 1) gRole.nobody = question;
             IOLockUnlock(gHostLock);
         }
+        if (error == EAGAIN && fruitless <= kAsksSoon) continue;
         if (error || answered != question || deviceAt(0) < 0 || deviceAt(1) < 0) IOSleep(3000);
     }
     thread_terminate(current_thread());
 }
-// typecWatch runs, for what has been asked for before. False: it does not, and "auto" is off.
+// typecWatch runs. False: it does not, and "auto" is off.
 bool watched() {
     IOLockLock(gHostLock);
     const bool start = !gRole.watching;
@@ -892,15 +901,14 @@ int enterHost(unsigned port, HostStep &reached) {
              portsc[0], portsc[1]);
     mine.give();
     stage(kStageDriver);
-    const int driver = wuji_xhci_enter();
-    if (driver) {HOST_LOG("AppleUSBXHCI not started, step %d\n", driver); return driver > 0 ? kHeld : EIO;}
+    if (const int driver = wuji_xhci_enter()) {HOST_LOG("AppleUSBXHCI not started, step %d\n", driver); return EIO;}
     reached = kStepDriver;
     return 0;
 }
-// The driver is gone, then the controller stops, then the translation goes, then the role: in that order. The port is off the bus afterwards,
-// as wuji_usb_cdc_stop left it. fault: the SMMU's, for the record. False: held.
+// The driver is gone or cut off, then the controller stops, then the translation goes, then the role: in that order. The port is off the bus
+// afterwards, as wuji_usb_cdc_stop left it. fault: the SMMU's, for the record. False: held.
 bool leaveHost(HostStep reached, uint32_t &fault) {
-    if (reached == kStepDriver && !wuji_xhci_leave()) {HOST_LOG("AppleUSBXHCI does not stop\n"); return false;}
+    if (reached == kStepDriver) wuji_xhci_leave();
     if (reached >= kStepRole && !hostHalt()) return false;
     if (reached >= kStepBank) {
         const UsbBank &b = wuji_usb_bank();
@@ -1015,7 +1023,7 @@ bool hostSession(Serve &s, int port, uint32_t seconds) {
     IOLockUnlock(gHostLock);
     if (guarded) {
         stage(kStageGuard);
-        result = mayBegin(kHost);
+        result = wuji_xhci_ready() ? mayBegin(kHost) : ENOSPC;
         if (!result && !loaded) result = loadTurn();       // with the port still up
         loaded |= !result;
         if (!result) {
@@ -1181,6 +1189,7 @@ void serve() {
         gServing = true;
         IOLockUnlock(gHostLock);
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+        (void)watched();
         if (kAutoAtStart) (void)setAuto(true);
 #endif
     }
@@ -1374,6 +1383,6 @@ extern "C" void wuji_usbhost_text(char *out, size_t size) {
     n = strlen(out);
     snprintf(out + n, size - n, kRole, r.port < 0 ? kSerial : kHost, r.port < 0 ? kOff : r.port ? kTail : kMiddle, on ? kOn : kOff,
              port(deviceAt(0)), port(deviceAt(1)), r.typec, r.portsc[0], r.portsc[1], r.xhci.devices, r.xhci.hid, r.xhci.disks, r.seen, r.error,
-             r.errorAt, r.ended);
+             r.errorAt, r.ended, wuji_xhci_left(), wuji_xhci_ready() ? kNothing : kRestart);
 #endif
 }

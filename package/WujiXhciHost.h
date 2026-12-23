@@ -13,14 +13,18 @@ struct WujiXhciLoad {bool existed, exists; int32_t kext, registered, postmod;};
 bool wuji_xhci_load(WujiXhciLoad &result);
 
 // After a load that was good, with the controller in the host role and its stream translated: AppleUSBXHCI started on it. 0, or the step that
-// failed, negative; then nothing of it is left and wuji_xhci_leave has nothing to do. 1: failed, and something of it is left: as a false below.
+// failed, negative; then nothing of it comes to the controller any more, and wuji_xhci_leave has nothing to do.
 int wuji_xhci_enter(void);
-// The driver stopped and its last reference gone: only then may the controller be reset or its translation go. False: not in time (4 s, then
-// 10), it may still come to the registers, and wuji_xhci_enter refuses from then on.
-bool wuji_xhci_leave(void);
+// The driver stopped, and cut off from the controller and its interrupt, which may be reset and lose its translation then. Always so, after 25 s
+// at most; what somebody still keeps of the driver is only memory. 15 of the 25 s are terminate's own patience.
+void wuji_xhci_leave(void);
+// How many drivers somebody still keeps; one that is let go later goes by itself. ready: whether there may be another one, that is not too many
+// are left and none that never stopped. Any thread.
+uint32_t wuji_xhci_left(void);
+bool wuji_xhci_ready(void);
 // A device that has come since the last call gets its power state; from time to time while it runs.
 void wuji_xhci_power(void);
-// devices: with those behind hubs. ports: made, of how many.
+// devices, hid: with those behind hubs. ports: made, of how many.
 struct WujiXhciState {uint32_t interrupts, polls, power, made, ports, devices, hid, disks;};
 void wuji_xhci_state(WujiXhciState &state);
 #endif
