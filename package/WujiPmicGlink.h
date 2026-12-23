@@ -22,7 +22,7 @@ struct wuji_typec {
     bool usb;               /* the partner says that it talks USB. Whether the controller is routed to this port, and has a link, is not known here */
 };
 /* 0, EINVAL no such port, ENODATA: not read (kern.wuji_typec=2), failed, or anything has happened since: a notice (also altmode's that
- * nothing is connected), a reset, the channel gone, a message lost, the power changed over a command. Any thread, not an interrupt. */
+ * nothing is connected), a reset, the channel gone, a message lost. Any thread, not an interrupt. */
 int wuji_typec_state(unsigned port, struct wuji_typec *out);
 
 struct wuji_dp_link {
