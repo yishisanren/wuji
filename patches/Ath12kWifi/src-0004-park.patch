@@ -1,0 +1,93 @@
+nw_wifi: the chip in M3 for a while, with the machine awake
+
+For package/WujiWifiPark.h (kern.wuji_wifi_park), which calls the three new functions on the WiFi thread between two steps, with the radio off.
+nw_wifi_park_busy() counts what is under way between the host and the device. nw_wifi_park() asks the firmware (WMI WoW enable, no wake pattern:
+wow.c is not built), waits for its HTC answer, stops the CE and DP interrupts, wants every ring empty and then asks for M3, which the device, the
+MHI core and ath12k have to agree on. nw_wifi_unpark() is the way back. From the request on a crash of the firmware restarts nothing.
+-EBUSY: nothing is changed, it may be asked again. Any other error: the state of the device is not known.
+
+diff --git a/src/nw_wifi.c b/src/nw_wifi.c
+--- a/src/nw_wifi.c
++++ b/src/nw_wifi.c
+@@ -12,6 +12,8 @@
+ #include "nw_cfg80211_control.h"
+ #include "nw_board.h"
+ #include "nw_events.h"
++#include "hif.h"
++#include "mhi.h"
+ #include "nw_control_endpoint.h"
+ #include "pci.h"
+ #include "dp_cmn.h"
+@@ -207,6 +209,72 @@ void nw_wifi_rx_groups(char *b, int n) {
+     struct ath12k_ext_irq_grp *g = &ab->ext_irq_grp[i]; if (!g->num_irq) continue;
+     o += snprintf(b + o, n - o, " %d=%u%s%s%s", i, g->timestamp ? jiffies_to_msecs(jiffies - g->timestamp) : 0,
+                   g->napi_enabled && g->napi.enabled ? "e" : "", g->napi.scheduled ? "s" : "", g->napi.polling ? "p" : ""); } }
++/* ---- parked (kern.wuji_wifi_park, the board's WujiWifiPark.h) ----
++ * The WiFi thread calls these between two steps, with the radio off. Each wait in here runs the dispatcher, so what may not come meanwhile is stopped
++ * before. -EBUSY: the chip is as it was, and may be asked again. Any other error: nobody knows what it does now, and it must be kept off the memory. */
++enum { PARK_MS = 1500, PARK_PM_M3 = BIT(5) };       /* one answer of the firmware or of MHI; MHI_PM_M3 of the MHI core's own internal.h */
++void lx_irq_raise_all(void);
++/* What is on its way between the host and the device: frames sent and not reported back, entries waiting in the rings the device fills (the monitor's
++ * too), and what it has not taken from the copy engines' send rings. */
++int nw_wifi_park_busy(char *b, int n) {
++  if (!g_hw) return -ENODEV;
++  struct ath12k *ar = ath12k_ah_to_ar(g_hw->priv, 0); struct ath12k_base *ab = ar->ab; struct ath12k_dp *dp = ath12k_ab_to_dp(ab);
++  const int data = atomic_read(&ar->dp.num_tx_pending), mgmt = atomic_read(&ar->num_pending_mgmt_tx); int rx = 0, mon = 0, done = 0, ce = 0, sent = 0;
++  struct dp_srng *const one[] = { &dp->reo_except_ring, &dp->rx_rel_ring, &dp->reo_status_ring };
++  for (int i = 0; i < DP_REO_DST_RING_MAX; i++) rx += max(ring_count(ab, &dp->reo_dst_ring[i], 1), 0);
++  for (int i = 0; i < 3; i++) rx += max(ring_count(ab, one[i], 1), 0);
++  for (int i = 0; i < MAX_RXDMA_PER_PDEV; i++) mon += max(ring_count(ab, &dp->rxdma_err_dst_ring[i], 1), 0);
++  for (int i = 0; i < DP_TCL_NUM_RING_MAX; i++) done += max(ring_count(ab, &dp->tx_ring[i].tcl_comp_ring, 1), 0);
++  for (int i = 0; i < ab->hw_params->ce_count; i++) {
++    struct ath12k_ce_pipe *pipe = &ab->ce.ce_pipe[i];
++    if (pipe->status_ring) ce += ath12k_hal_srng_dst_num_free(ab, &ab->hal.srng_list[pipe->status_ring->hal_ring_id], true);
++    if (pipe->src_ring) { struct hal_srng *s = &ab->hal.srng_list[pipe->src_ring->hal_ring_id]; sent += (int)s->num_entries - 1 - ath12k_hal_srng_src_num_free(ab, s, true); } }
++  if (b) snprintf(b, n, "tx %d mgmt %d rx %d mon %d txc %d ce %d/%d", data, mgmt, rx, mon, done, ce, sent);
++  return data + mgmt + rx + mon + done + ce + sent; }
++/* ath12k_wow_enable() and ath12k_wow_wakeup() are not in this build (CONFIG_PM). The firmware agrees to be left alone, or says that it is busy. */
++static int park_ask(struct ath12k *ar, u64 until, int *refused) {
++  struct ath12k_base *ab = ar->ab;
++  for (*refused = 0;; ++*refused) {
++    clear_bit(ATH12K_FLAG_HTC_SUSPEND_COMPLETE, &ab->dev_flags); reinit_completion(&ab->htc_suspend);
++    int r = ath12k_wmi_wow_enable(ar); if (r) return r == -EBUSY ? -EIO : r;
++    if (!wait_for_completion_timeout(&ab->htc_suspend, msecs_to_jiffies(PARK_MS))) return -ETIMEDOUT;
++    if (test_bit(ATH12K_FLAG_HTC_SUSPEND_COMPLETE, &ab->dev_flags)) return 0;
++    if (lx_now_ms() >= until) return -EBUSY;
++    msleep(200); } }
++/* MHI is in M0: the interrupts as before, and the firmware is told that the host is back. */
++static int park_wake(struct ath12k *ar) {
++  struct ath12k_base *ab = ar->ab; reinit_completion(&ab->wow.wakeup_completed);
++  ath12k_hif_ce_irq_enable(ab); ath12k_hif_irq_enable(ab); lx_irq_raise_all();       /* whatever came without one */
++  int r = ath12k_wmi_wow_host_wakeup_ind(ar); if (r) return r == -EBUSY ? -EIO : r;
++  if (!wait_for_completion_timeout(&ab->wow.wakeup_completed, msecs_to_jiffies(2 * PARK_MS))) return -ETIMEDOUT;
++  clear_bit(ATH12K_FLAG_UNREGISTERING, &ab->dev_flags); mod_timer(&ab->rx_replenish_retry, jiffies + ATH12K_CE_RX_POST_RETRY_JIFFIES);
++  return 0; }
++static int park_mhi(struct ath12k_base *ab, bool in, char *b, int n) {
++  struct ath12k_pci *pci = ath12k_pci_priv(ab); struct mhi_controller *mhi = pci->mhi_ctrl; const u32 before = mhi->timeout_ms; const u64 from = lx_now_ms();
++  mhi->timeout_ms = PARK_MS; int r = in ? ath12k_hif_suspend(ab) : ath12k_hif_resume(ab); mhi->timeout_ms = before;
++  /* what the device says, what the MHI core made of its events, and ath12k's own note have to agree */
++  const int device = mhi_get_mhi_state(mhi), host = mhi->dev_state, noted = test_bit(ATH12K_MHI_SUSPEND, &pci->mhi_state);
++  if (!r && (in ? device != MHI_STATE_M3 || host != MHI_STATE_M3 || mhi->pm_state != PARK_PM_M3 || !noted
++                : device < MHI_STATE_M0 || device > MHI_STATE_M2 || (host != MHI_STATE_M0 && host != MHI_STATE_M2) || noted)) r = -EIO;
++  snprintf(b, n, "%s %d in %u ms, mhi %d/%d/%x/%d", in ? "m3" : "m0", r, (unsigned)(lx_now_ms() - from), device, host, mhi->pm_state, noted);
++  return r; }
++int nw_wifi_park(char *b, int n) {
++  struct ath12k *ar = ath12k_ah_to_ar(g_hw->priv, 0); struct ath12k_base *ab = ar->ab; const u64 from = lx_now_ms(), until = from + 2 * PARK_MS;
++  b[0] = 0;
++  if (ath12k_ar_to_ah(ar)->state != ATH12K_HW_STATE_OFF || !test_bit(ATH12K_FLAG_REGISTERED, &ab->dev_flags) || test_bit(ATH12K_FLAG_RECOVERY, &ab->dev_flags)) return -EBUSY;
++  set_bit(ATH12K_FLAG_UNREGISTERING, &ab->dev_flags);       /* from here on a crash of the firmware does not start it again */
++  timer_delete_sync(&ab->rx_replenish_retry);               /* it would wake the device */
++  int refused, r = park_ask(ar, until, &refused), o = snprintf(b, n, "firmware %d in %u ms, busy %d; ", r, (unsigned)(lx_now_ms() - from), refused);
++  if (r == -EBUSY) { clear_bit(ATH12K_FLAG_UNREGISTERING, &ab->dev_flags); mod_timer(&ab->rx_replenish_retry, jiffies + ATH12K_CE_RX_POST_RETRY_JIFFIES); }
++  if (r) return r;
++  ath12k_hif_irq_disable(ab); ath12k_hif_ce_irq_disable(ab);
++  while ((r = nw_wifi_park_busy(NULL, 0) ? -EBUSY : park_mhi(ab, true, b + o, n - o)) == -EBUSY && lx_now_ms() < until) msleep(20);
++  if (r == -EBUSY && (r = park_wake(ar)) == 0) r = -EBUSY;
++  return r; }
++int nw_wifi_unpark(char *b, int n) {
++  struct ath12k *ar = ath12k_ah_to_ar(g_hw->priv, 0); int r = park_mhi(ar->ab, false, b, n); if (r) return r;
++  const u64 from = lx_now_ms(); const int o = strlen(b); r = park_wake(ar);
++  snprintf(b + o, n - o, "; firmware %d in %u ms", r, (unsigned)(lx_now_ms() - from)); return r; }
+ /* The firmware's own statistics (HTT extended stats; 2 is the radio's receive side): asked for on demand, every block of the answer is
+  * logged with its non-zero words. */
+ void nw_wifi_htt_stats(int type) {

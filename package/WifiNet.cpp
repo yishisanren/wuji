@@ -61,6 +61,8 @@ extern "C" volatile uint32_t wuji_wifi_trim;   // WujiWifiProbe.cpp: the WiFi th
 extern "C" void native_wifi_logf(int level, const char *fmt, ...);
 extern "C" int sheng_wifi_file(const char *name, const uint8_t **data, size_t *size);
 extern "C" void sheng_wifi_wake(void);   // WifiProbe.cpp: the WiFi thread sends the queued frame now
+// WujiWifiPark.h: 1 the chip is put aside for a while, and the user's switch is only noted; 2 it is off until the next boot.
+extern "C" {volatile uint32_t wuji_wifi_parked;}
 
 #define SIOCSA80211 0x802869c8UL   // _IOW('i', 200, struct apple80211req)
 #define SIOCGA80211 0xc02869c9UL   // _IOWR('i', 201, struct apple80211req)
@@ -738,7 +740,7 @@ int apple80211(bool set, apple80211req &rq) {
   uint32_t *w = reinterpret_cast<uint32_t *>(out.raw);
   if (set) {
     switch (type) {
-    case kPower: { uint32_t in[6]; if (copy_in(rq, in, sizeof in)) return EFAULT; const bool next = in[2] != 0; gUserJoin = true; nw_wifi_status raw; nw_wifi_status_get(&raw); if (next == gPower && (!next || raw.state != NW_STA_OFF)) { log(6, "wifi-net: power set %u (unchanged, state %u)", in[2], raw.state); post_event(kEvPowerChanged, nullptr, 0); return 0; } gPower = next; log(6, "wifi-net: power set %u", in[2]); if (!gPower) disconnect_user(); nw_wifi_power(gPower); if (sheng_wifi_awdl_radio_power) sheng_wifi_awdl_radio_power(gPower ? 1 : 0); sheng_wifi_wake(); post_event(kEvPowerChanged, nullptr, 0); return 0; }
+    case kPower: { uint32_t in[6]; if (copy_in(rq, in, sizeof in)) return EFAULT; const bool next = in[2] != 0; gUserJoin = true; nw_wifi_status raw; nw_wifi_status_get(&raw); if (next == gPower && (!next || raw.state != NW_STA_OFF)) { log(6, "wifi-net: power set %u (unchanged, state %u)", in[2], raw.state); post_event(kEvPowerChanged, nullptr, 0); return 0; } __atomic_store_n(&gPower, next, __ATOMIC_SEQ_CST); log(6, "wifi-net: power set %u", in[2]); if (__atomic_load_n(&wuji_wifi_parked, __ATOMIC_SEQ_CST)) { post_event(kEvPowerChanged, nullptr, 0); return 0; } if (!gPower) disconnect_user(); nw_wifi_power(gPower); if (sheng_wifi_awdl_radio_power) sheng_wifi_awdl_radio_power(gPower ? 1 : 0); sheng_wifi_wake(); post_event(kEvPowerChanged, nullptr, 0); return 0; }
     case kScanReq: case kScanReqMultiple: {
       if (!gPower) return ENETDOWN;
       if (gLinkSuppressed) {
@@ -877,7 +879,7 @@ int apple80211(bool set, apple80211req &rq) {
     }
   }
   switch (type) {
-  case kPower: w[0] = 1; w[1] = 1; w[2] = gPower && st.state != NW_STA_OFF ? 1 : 0; return copy_out(rq, w, 24);
+  case kPower: w[0] = 1; w[1] = 1; w[2] = gPower && (wuji_wifi_parked == 1 || st.state != NW_STA_OFF) ? 1 : 0; return copy_out(rq, w, 24);
   case kState: return answer_value(rq, static_cast<uint32_t>(gPower ? map_state(st.state) : 0));
   case kOpMode: return answer_value(rq, 1);   // station
   case kAuthType: w[0] = 1; w[1] = 1; w[2] = gKeyed ? 0x10 : 0; w[3] = 0; return copy_out(rq, w, 16);   // {version, lower: open system, upper: WPA2 personal, extension}
@@ -1312,6 +1314,15 @@ extern "C" void sheng_wifi_net_start(const uint8_t mac[6]) {
   log(6, "wifi-net: en0 is up, hardware address %02x:%02x:%02x:%02x:%02x:%02x, capabilities 0x%x", mac[0], mac[1], mac[2], mac[3], mac[4], mac[5],
       ifnet_capabilities_enabled(ifp));
 #endif
+}
+// ---- the chip put aside for a while (WujiWifiPark.h) ----
+extern "C" int sheng_wifi_net_power(void) {return __atomic_load_n(&gPower, __ATOMIC_SEQ_CST);}
+extern "C" void sheng_wifi_net_park(int parked) {
+  if (parked) disconnect_user();
+#if SHENG_WIFI_ETHERNET
+  else if (gPower) post_driver_available();
+#endif
+  else post_event(kEvPowerChanged, nullptr, 0);
 }
 // ---- the whole machine's sleep (WujiSleep.cpp) ----
 // The first version needs an image that never starts the Wi-Fi (wuji-f without 0x2): switched off, the stack says so also when the module did not.

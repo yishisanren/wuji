@@ -72,7 +72,7 @@ extern "C" volatile int32_t wuji_touch_stats[8];   // TouchProbe.cpp: [0] 1..3 w
 // on; negative: the stage that failed. [1] the error. [15] the endpoint's vendor/device word.
 extern "C" {volatile uint32_t native_wifi_stats[29];
 // The stack: [0] 20 platform set, 21 started, 0x8000xxxx start failed (-errno), negative: -11 no arena, -12 no capabilities, -2 no
-// firmware, -30 stopped by the board's health check; [1] stage | scans << 8 | networks << 16.
+// firmware, -30 stopped by the board's health check, -31 by a failed park (WujiWifiPark.h); [1] stage | scans << 8 | networks << 16.
 volatile uint32_t native_wifi_mhi[16];
 volatile uint32_t native_wifi_mhi_ms[8];
 // The WiFi module's messages: a ring of 512 lines, newest at native_wifi_text_n - 1 (heap, see above).
@@ -87,6 +87,7 @@ extern kmod_info_t g_kernel_kmod_info;
 extern "C" void native_wifi_net_static_init(void) __asm__("__GLOBAL__sub_I_WifiNet.cpp") __attribute__((weak_import));
 #endif
 extern "C" void sheng_wifi_net_start(const uint8_t mac[6]) __attribute__((weak_import));
+extern "C" volatile uint32_t wuji_wifi_parked;   // WifiNet.cpp
 namespace {
 constexpr unsigned kTextLines = 512, kNoteLines = 128, kLine = 112;
 constexpr uint32_t kPortDebug0 = 0x728;
@@ -189,12 +190,14 @@ void pSleep(unsigned ms) {
 // wuji: the board's health check, at most every 100 ms, from the worker (the only thread touching the endpoint). A failure parks the worker
 // here, inside the poll, so that the stack makes no further register access (wuji's rule after a fault; a dead link would end in an SError).
 uint64_t gHealthAt;
+[[noreturn]] void parkIsolate(const char *where, int error);
 void boardHealth() {
     const uint64_t now = pNow();
     if (now < gHealthAt) return;
     gHealthAt = now + 100;
     const int err = wuji_wifi_board_health();
     if (!err) return;
+    if (wuji_wifi_parked) parkIsolate(K("the health check"), err);
     native_wifi_mhi[0] = (uint32_t)-30;
     uint32_t f[10] = {};
     if (wuji_wifi_board_fault(f))
@@ -654,6 +657,7 @@ extern "C" {volatile uint32_t wuji_wifi_trim;}
 extern "C" volatile uint32_t wuji_wifi_save;   // WujiDisplayStandby.cpp: the display is off
 extern "C" int nw_ath12k_power_save(bool on);   // patches/Ath12kWifi/0009
 extern "C" void sheng_wifi_wake(void) {__atomic_store_n(&gMsiWake, 1u, __ATOMIC_RELEASE); thread_wakeup(event_t(&gMsiWake));}
+#include "WujiWifiPark.h"
 namespace {
 
 struct ControlClient {uint64_t session; uint32_t unit;};
@@ -848,6 +852,12 @@ void wifiStack(const wuji_wifi_ep &ep, const wuji_wifi_arena &arena) {
             if (changed & 8) native_wifi_logf(6, K("wifi: PCIe L1 %u: %d"), save & 8, wuji_wifi_board_l1((save & 8) != 0));
         }
         msiConfirm();
+        if (const uint32_t seconds = __atomic_load_n(&gParkAsk, __ATOMIC_ACQUIRE); seconds - 1 < 3600) {
+            if (saving & 8) (void)wuji_wifi_board_l1(0);
+            saving = 0;   // both are asked for again once the link is up
+            park(seconds);
+            __atomic_store_n(&gParkAsk, 0u, __ATOMIC_RELEASE);
+        }
         if (!busy) {
             if (msiTrusted()) {const unsigned wait = nw_wifi_wait_ms(1000); if (wait) msiWait(wait);}
             else if (const unsigned wait = idleBackoff(backoff, netDone)) {

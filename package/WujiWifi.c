@@ -1081,7 +1081,7 @@ wuji_wifi_board_master(int on)
 	WIFI_TRY(wifi_wr(W_CFG, 4, value));
 	WIFI_TRY(wifi_rd(W_CFG, 4, &check));
 	if ((check & 0x406u) != (value & 0x406u)) return EIO;
-	if (on) wifi_phase = 5;
+	wifi_phase = on ? 5 : 4;   /* what the health check restores */
 	WUJI_LOG("wuji wifi: endpoint command %#x (bus master %u)\n", check & 0xffffu, on ? 1u : 0u);
 	return 0;
 }
@@ -1180,6 +1180,39 @@ wuji_wifi_board_l1(int on)
 	wifi_sleep(NULL, 1000);
 	wifi_l1 = 0;
 	return 0;
+}
+
+/* The whole of wuji_wifi_board_health at once, nothing remembered, with the table that gives the endpoint its stream. */
+int
+wuji_wifi_board_recheck(void)
+{
+	uint32_t sid;
+	if (!wifi_dmas) return ENODEV;
+	WIFI_TRY(wifi_rd(W_PARF, 0x2000 + 4 * wifi_sid_hash(0x100), &sid));
+	if (sid != 0x01000100) return EIO;
+	wifi_bar_checked = 0;
+	wifi_dmas->check_at = 0;
+	return wuji_wifi_board_health();
+}
+
+/* For good: the fault latch closes, and the endpoint is kept off the memory, with raw accesses that need no latch. The root port first, which is there
+ * without a link: it forwards no memory request from below once its Bus Master Enable is off (PCIe 7.5.1.1.3). 0: either end reads back off. */
+int
+wuji_wifi_board_isolate(void)
+{
+	volatile uint32_t *const dbi = (volatile uint32_t *)wifi_va[W_DBI], *const cfg = (volatile uint32_t *)wifi_va[W_CFG];
+	wifi_fault = 1;
+	if (!dbi || !cfg) return ENODEV;
+	dbi[1] = dbi[1] & 0xfffbu;
+	__asm__ volatile("dsb sy" ::: "memory");
+	uint32_t root = dbi[1], end = ~0u, link = dbi[0x80 / 4];
+	if (link != ~0u && (link & 1u << 29) && (end = cfg[1]) != ~0u) {
+		cfg[1] = end & 0xfffbu;
+		__asm__ volatile("dsb sy" ::: "memory");
+		end = cfg[1];
+	}
+	WUJI_LOG("wuji wifi: put away: root port command %#x, endpoint %#x, link %#x\n", root, end, link);
+	return (root & 4) && (end & 4) ? EIO : 0;
 }
 
 int

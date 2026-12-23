@@ -320,6 +320,22 @@ static int wuji_usbhost SYSCTL_HANDLER_ARGS {
 SNS_TEXT(d_usbhost, "USB host mode: host N, auto, off; its steps: stop N, bank, lane, load, each with #ID; 0 ends one; read the state");
 SYSCTL_PROC(_kern, OID_AUTO, wuji_usbhost, CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, wuji_usbhost, "A", d_usbhost);
 
+// kern.wuji_wifi_park (WujiWifiPark.h): "N" leaves the Wi-Fi chip in its own sleep for N seconds, the machine awake. Read: what came of it; the last
+// line begins with "result".
+extern int wuji_wifi_park_command(const char *) __attribute__((weak_import));
+extern const char *wuji_wifi_park_text(void) __attribute__((weak_import));
+static int wuji_wifi_park SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+  char word[8] = {0};
+  if (!&wuji_wifi_park_command) return ENOTSUP;
+  if (!req->newptr) return SYSCTL_OUT(req, wuji_wifi_park_text(), strlen(wuji_wifi_park_text()) + 1);
+  if (req->newlen >= sizeof word) return EINVAL;
+  const int error = SYSCTL_IN(req, word, req->newlen);
+  return error ? error : wuji_wifi_park_command(word);
+}
+SNS_TEXT(d_wifi_park, "Wi-Fi chip asleep, machine awake: write seconds, read the last result");
+SYSCTL_PROC(_kern, OID_AUTO, wuji_wifi_park, CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, wuji_wifi_park, "A", d_wifi_park);
+
 volatile uint32_t wuji_sleep_hold;     // here, where both systems have it: the drivers ask
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
 // kern.wuji_sleep (WujiSleep.cpp), only with wuji-sleep=1: "N" puts the whole machine to sleep for N seconds, "hang" for good, "ok ROUND
