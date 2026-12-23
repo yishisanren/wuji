@@ -35,6 +35,7 @@
 #include "BootResetCore.h"
 #include "WujiDpu.h"
 #include "WujiLog.h"
+#include "WujiSleep.h"
 #include "WujiUsb.h"
 #include "WujiUsbBank.h"
 #include "WujiUsbCdc.h"
@@ -234,7 +235,7 @@ bool arena(wuji_usb_cdc_platform &p) {
 
 void linkReport(uint32_t &last) {
     wuji_usb_cdc_link l;
-    wuji_usb_cdc_get_link(&l);
+    (void)wuji_usb_cdc_get_link(&l);
     const uint32_t now = (l.configured ? 1u : 0u) | (l.dtr ? 2u : 0u) | (l.opens << 2);
     wuji_usb_stats[5] = now;
     if (now == last) return;
@@ -543,7 +544,7 @@ int laneTurn(Serve &s, uint32_t &configs) {
     // TouchProbe.cpp gpio(): function [5:2], output enable [9], shared with another processor [11] and then ours [12].
     const uint32_t control = rd(gSwitch, 0), io = rd(gSwitch, 4);
     wuji_usb_cdc_link l;
-    wuji_usb_cdc_get_link(&l);
+    (void)wuji_usb_cdc_get_link(&l);
     const bool gone = linkGone();
     HOST_LOG("GPIO 30 control %#x io %#x, host ready %u, link gone %d\n", control, io, l.ready, gone);
     if ((control >> 2 & 0xfu) || !(control & 1u << 9) || ((control & 1u << 11) && !(control & 1u << 12)) || (io & 2u) || !l.ready || gone) return ENODEV;
@@ -633,6 +634,35 @@ bool hostRound(Serve &s) {
     return true;
 }
 
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+// The whole machine's sleep (WujiSleep.cpp) asks for this when the controller did not come through it: off the bus and on again, once, with
+// the steps of "stop N". Its own reset is armed all the while.
+enum : uint32_t {RestartNone, RestartAsked, RestartGood, RestartBad};
+uint32_t gRestart;                  // atomic
+constexpr unsigned kRestartWait = 30;   // s: how long a failed port waits to be asked
+// failed: the core is gone; waits for the question while a round of the sleep is on. True: the port runs again.
+bool restartTurn(Serve &s, bool failed) {
+    for (unsigned ms = 0; __atomic_load_n(&gRestart, __ATOMIC_ACQUIRE) != RestartAsked; ms += 20) {
+        if (!failed || !wuji_sleep_holds() || ms >= kRestartWait * 1000) return !failed;
+        IOSleep(20);
+    }
+    IOLockLock(gHostLock);
+    const char *const was = gHost.stage;
+    IOLockUnlock(gHostLock);
+    uint64_t at = 0;
+    const bool up = stopPort() && startPort(s, at);
+    IOLockLock(gHostLock);
+    gHost.stage = was;                  // the last round's, not this one's
+    IOLockUnlock(gHostLock);
+    if (up) wuji_usb_stats[0] = 3;
+    WUJI_LOG("wuji usb: started again after the sleep: %d\n", up);
+    __atomic_store_n(&gRestart, up ? RestartGood : RestartBad, __ATOMIC_RELEASE);
+    return up;
+}
+#else
+bool restartTurn(Serve &, bool failed) {return !failed;}
+#endif
+
 // Never returns while the core runs.
 void serve() {
     Serve s;
@@ -644,6 +674,7 @@ void serve() {
     for (;;) {
         if (s.pass() < 0) {
             fail(10);
+            if (restartTurn(s, true)) continue;
             // The host may have been told that the last round was good: a tablet that then has no port comes back by itself.
             if (gRound && &boot_reset_guard) {
                 const int armed = boot_reset_guard(BR_GUARD_USB, kGuardRest);
@@ -655,6 +686,7 @@ void serve() {
             break;
         }
         if (__atomic_load_n(&gPosted, __ATOMIC_ACQUIRE) && !hostRound(s)) break;
+        if (!restartTurn(s, false)) break;
     }
     if (!gHostLock) return;
     IOLockLock(gHostLock);
@@ -732,7 +764,7 @@ extern "C" int wuji_usbhost_command(const char *text) {
     int result = 0;
     IOLockLock(gHostLock);
     if (!what) gHost.cancel = gHost.busy;
-    else if (gHost.busy || gHeld) result = EBUSY;
+    else if (gHost.busy || gHeld || wuji_sleep_holds()) result = EBUSY;
     else if (!gServing) result = ENXIO;
     else if (gHost.round && gHost.id == id) result = EEXIST;    // asked twice: the first one was done
     else {
@@ -747,10 +779,27 @@ extern "C" int wuji_usbhost_command(const char *text) {
 extern "C" bool wuji_usb_hold(bool hold) {
     if (!gHostLock) return false;
     IOLockLock(gHostLock);
-    gHeld = hold && gServing && !gHost.busy;
+    gHeld = hold && gServing && !gHost.busy && !wuji_sleep_holds();
     const bool held = gHeld;
     IOLockUnlock(gHostLock);
     return held;
+}
+// WujiSleep.cpp: the serial port runs, and nobody else has the controller.
+extern "C" bool wuji_usb_idle(void) {
+    if (!gHostLock) return false;
+    IOLockLock(gHostLock);
+    const bool idle = gServing && !gHost.busy && !gHeld;
+    IOLockUnlock(gHostLock);
+    return idle;
+}
+extern "C" int wuji_usb_restart(uint32_t limit) {
+    if (!wuji_usb_idle()) return EBUSY;     // and stays so: the sleep holds
+    __atomic_store_n(&gRestart, (uint32_t)RestartAsked, __ATOMIC_RELEASE);
+    for (uint32_t ms = 0; __atomic_load_n(&gRestart, __ATOMIC_ACQUIRE) == RestartAsked; ms += 20) {
+        if (ms >= limit) return ETIMEDOUT;
+        IOSleep(20);
+    }
+    return __atomic_load_n(&gRestart, __ATOMIC_ACQUIRE) == RestartGood ? 0 : EIO;
 }
 extern "C" uint32_t wuji_usb_read(uint32_t at) {return at < kDwc ? rd(gGcc, (uint32_t)(at - kGcc)) : rd(gDwc, (uint32_t)(at - kDwc));}
 #endif

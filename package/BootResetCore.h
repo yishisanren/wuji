@@ -74,6 +74,11 @@ static inline int br_guard_out(uint64_t guards[BR_GUARDS], uint64_t now) {
   }
   return 0;
 }
+// A ping only for a counter that moves: every guard is a tick of it, and with it standing still none would ever run out. after: the counter once
+// the thread has slept ms (by another clock) from before. A sleep may be cut short by nothing, so half of it is far below what one takes.
+static inline int br_counter_moved(uint64_t before, uint64_t after, unsigned ms, uint64_t hz) {
+  return after > before && after - before >= (uint64_t)ms * hz / 2000;
+}
 struct br_arbiter {
   volatile uint32_t *core;   // 0x3000 bytes
   volatile uint32_t *cnfg;   // 0x4000 bytes

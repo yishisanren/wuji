@@ -1,35 +1,87 @@
-wuji: UFS turns new commands away, drains and flushes before a system sleep
+wuji: UFS turns new commands away, drains and flushes before a system sleep, and the volumes are synced with a result
+
+A controller that does not come back as it was gets no further command: all slots answer EIO before anyone waiting is let go.
+wuji_sync_volumes waits for the local volumes and says how it went.
 
 diff --git a/bsd/dev/wuji_ufs.c b/bsd/dev/wuji_ufs.c
-index cb91dc5..d68cfe0 100644
+index cb91dc5..9a62c4c 100644
 --- a/bsd/dev/wuji_ufs.c
 +++ b/bsd/dev/wuji_ufs.c
-@@ -169,6 +169,7 @@ static uint8_t *wuji_slot_region;
+@@ -169,6 +169,9 @@ static uint8_t *wuji_slot_region;
  static uint64_t wuji_slot_region_pa;
  static uint32_t wuji_slot_free;
  static uint32_t wuji_slot_waiters;
 +static boolean_t wuji_slot_frozen;     /* system sleep: no new command takes a slot (wuji_ufs_sleep_quiesce) */
++static boolean_t wuji_ufs_refused;     /* the controller did not come back from a system sleep: every command fails, for good */
++static uint64_t wuji_cmd_deadline;     /* slot 0, with the command lock held: when to stop waiting; 0 = the usual count */
  volatile uint32_t wuji_slot_busy, wuji_slot_peak, wuji_slot_lost, wuji_slot_retries;
  volatile uint64_t wuji_slot_waits;
  static LCK_MTX_DECLARE(wuji_slot_lock, &wuji_ufs_lock_grp);
-@@ -499,7 +500,7 @@ static uint32_t
+@@ -382,6 +385,10 @@ static int
+ ufs_command_unlocked(uint8_t lun, const uint8_t *cdb, unsigned cdb_len,
+     uint32_t length, boolean_t to_device, uint32_t *ocs_out)
+ {
++	if (wuji_ufs_refused) {
++		*ocs_out = 0xff;
++		return EIO;
++	}
+ 	wuji_cmd_op_lba = cdb_len >= 6 ? ((uint64_t)cdb[2] << 24 | (uint64_t)cdb[3] << 16 | (uint64_t)cdb[4] << 8 | cdb[5]) : 0;
+ 	wuji_cmd_op_start = mach_absolute_time();
+ 	wuji_cmd_op = 0x100u | cdb[0];
+@@ -461,6 +468,9 @@ ufs_command_unlocked_raw(uint8_t lun, const uint8_t *cdb, unsigned cdb_len,
+ 			done = TRUE;
+ 			break;
+ 		}
++		if (wuji_cmd_deadline != 0 && mach_absolute_time() >= wuji_cmd_deadline) {
++			break;
++		}
+ 		ufs_spin(2000);
+ 	}
+ 	if (!done) {
+@@ -494,17 +504,21 @@ ufs_command_unlocked_raw(uint8_t lun, const uint8_t *cdb, unsigned cdb_len,
+ 	return 0;
+ }
+ 
+-/* 0049: the slot pool (ShengUfs hostSlotTake/hostSlotGive): the lowest free slot, else wait in line. */
++/* 0049: the slot pool (ShengUfs hostSlotTake/hostSlotGive): the lowest free slot, else wait in line. 0: refused (never pooled). */
+ static uint32_t
  ufs_slot_take(void)
  {
  	lck_mtx_lock(&wuji_slot_lock);
 -	while (wuji_slot_free == 0) {
-+	while (wuji_slot_free == 0 || wuji_slot_frozen) {
++	while ((wuji_slot_free == 0 || wuji_slot_frozen) && !wuji_ufs_refused) {
  		wuji_slot_waiters++;
  		wuji_slot_waits++;
  		(void)lck_mtx_sleep(&wuji_slot_lock, LCK_SLEEP_DEFAULT, (event_t)&wuji_slot_free, THREAD_UNINT);
-@@ -3227,6 +3228,93 @@ wuji_ufs_vsync(void)
+ 		wuji_slot_waiters--;
+ 	}
++	if (wuji_ufs_refused) {
++		lck_mtx_unlock(&wuji_slot_lock);
++		return 0;
++	}
+ 	uint32_t s = (uint32_t)__builtin_ctz(wuji_slot_free);
+ 	wuji_slot_free &= ~(1U << s);
+ 	if (++wuji_slot_busy > wuji_slot_peak) {
+@@ -662,6 +676,9 @@ ufs_slot_rw(uint64_t lba, uint32_t run, uint8_t *buf, boolean_t write, boolean_t
+ 		(uint8_t)(lba >> 24), (uint8_t)(lba >> 16), (uint8_t)(lba >> 8), (uint8_t)lba,
+ 		0, (uint8_t)(run >> 8), (uint8_t)run, 0 };
+ 	uint32_t s = ufs_slot_take();
++	if (s == 0) {
++		return EIO;
++	}
+ 	if (ufs_read(UFS_UTRLDBR) & (1U << s)) {
+ 		os_atomic_inc(&wuji_slot_lost, relaxed);   /* 0082: the controller still owns it: out of the pool, its data untouched */
+ 		return EBUSY;
+@@ -3227,6 +3244,101 @@ wuji_ufs_vsync(void)
  	return ufs_command(0, cdb, sizeof(cdb), 0, FALSE, &ocs);
  }
  
 +/*
 + * System sleep (the board's timed sleep, on the PM work loop, before the cores stop). Quiesce turns new slot commands away, waits
-+ * for the ones in flight, takes the command lock, which keeps slot 0 for itself, and has the device write its cache out; it leaves
-+ * the lock held. Resume runs on the same thread after the wake, asks the controller and the device before anyone else does, and lets
-+ * go. A failed quiesce has already let go. The caller must not touch the disk in between.
++ * for the ones in flight, takes the command lock, which keeps slot 0 for itself, and has the device write its cache out, all of it
++ * within MS; it leaves the lock held. Resume runs on the same thread after the wake, asks the controller and the device before anyone
++ * else does, and lets go; when they do not answer, every command from then on is refused, those that waited included. A failed quiesce
++ * has already let go. The caller must not touch the disk in between.
 + */
 +int wuji_ufs_sleep_quiesce(uint32_t ms);
 +int wuji_ufs_sleep_resume(void);
@@ -80,7 +132,9 @@ index cb91dc5..d68cfe0 100644
 +		}
 +		delay(512);
 +	}
++	wuji_cmd_deadline = deadline;
 +	error = ufs_read(UFS_UTRLDBR) != 0 ? EBUSY : ufs_command_unlocked(0, cdb, sizeof(cdb), 0, FALSE, &ocs);
++	wuji_cmd_deadline = 0;
 +	if (error == 0 && ufs_read(UFS_UTRLDBR) != 0) {
 +		error = EBUSY;
 +	}
@@ -107,6 +161,11 @@ index cb91dc5..d68cfe0 100644
 +			error = ufs_command_unlocked(0, cdb, sizeof(cdb), 0, FALSE, &ocs);
 +		}
 +	}
++	if (error != 0) {
++		lck_mtx_lock(&wuji_slot_lock);
++		wuji_ufs_refused = TRUE;        /* before anyone else gets at the controller */
++		lck_mtx_unlock(&wuji_slot_lock);
++	}
 +	wuji_cmd_unlock();
 +	wuji_slots_thaw();
 +	return error;
@@ -115,3 +174,41 @@ index cb91dc5..d68cfe0 100644
  /* Remove wuji's built-in read-only "apfs" (0007) from the file system table; it has no mounts with native-source-storage=1. */
  extern struct vfsops wuji_apfs_vfsops;
  void wuji_retire_builtin_apfs(void);
+diff --git a/bsd/vfs/vfs_syscalls.c b/bsd/vfs/vfs_syscalls.c
+index c99094c..8e1cf8f 100644
+--- a/bsd/vfs/vfs_syscalls.c
++++ b/bsd/vfs/vfs_syscalls.c
+@@ -3454,6 +3454,33 @@ sync_callback(mount_t mp, void *arg)
+ 	return VFS_RETURNED;
+ }
+ 
++/* wuji: before a system sleep: every local volume that can be written, waited for, the newest first (an image before the volume its file is
++ * on). Returns the first error; a file system without a sync has nothing to write. */
++static int
++wuji_sync_callback(mount_t mp, void *arg)
++{
++	int *first = arg;
++	int error = 0;
++
++	if ((mp->mnt_flag & (MNT_RDONLY | MNT_LOCAL)) == MNT_LOCAL) {
++		error = VFS_SYNC(mp, MNT_WAIT, vfs_context_kernel());
++	}
++	if (*first == 0 && error != ENOTSUP) {
++		*first = error;
++	}
++	return VFS_RETURNED;
++}
++
++int wuji_sync_volumes(void);
++int
++wuji_sync_volumes(void)
++{
++	int first = 0;
++	int error = vfs_iterate(LK_NOWAIT | VFS_ITERATE_TAIL_FIRST, wuji_sync_callback, &first);
++
++	return error ? error : first;
++}
++
+ /* ARGSUSED */
+ int
+ sync(__unused proc_t p, __unused struct sync_args *uap, __unused int32_t *retval)

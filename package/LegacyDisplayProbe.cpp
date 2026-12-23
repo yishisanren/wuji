@@ -24,6 +24,7 @@ static IOService *pendingLegacyDisplay;
 static IOService *activeGOPPresenter,*activeGOPNub;
 // GPU hand-off presenter (fb-gpu=1, phase 4): lives beside the display driver, which offers it frames instead of copying them.
 static IOService *gpuHandoffPresenter;
+extern "C" void native_legacy_gpu_complete(void *display,int status);
 extern "C" bool native_gop_gpu_offer(IOService *,void *display,IOMemoryDescriptor *,uint64_t stride,uint32_t width,uint32_t height,uint32_t format);
 // display120 (WujiDpu.c, WujiDpuPresent.cpp; wuji-f bit 0x8): weak, they are linked with the GPU objects only.
 extern "C" bool wuji_dpu_offer(IOService *,void *,IOMemoryDescriptor *,uint64_t,uint32_t,uint32_t,uint32_t) __attribute__((weak_import));
@@ -77,6 +78,7 @@ volatile int native_legacy_pm_status=-1;
 volatile uint32_t native_legacy_swap_validation_calls,native_legacy_swap_validation_result,native_legacy_swap_validation_reason;
 volatile uint64_t native_legacy_swap_request,native_legacy_swap_surface;
 volatile uint32_t native_legacy_transfer_calls;
+extern "C" {volatile uint32_t native_legacy_transfer_good;}   // of those, the ones that arrived
 volatile int native_legacy_transfer_status=-1;
 volatile uint64_t native_legacy_transfer_bytes,native_legacy_transfer_request;
 volatile uint32_t native_legacy_retirement_calls,native_legacy_retired_generation,native_legacy_presented_generation,native_legacy_retired_frames;
@@ -299,8 +301,18 @@ void native_legacy_copy_timing_observed(uint64_t ticks,uint64_t bytes) {
         printf("sheng-fb: copy %u: %llu bytes in %llu us\n",(unsigned)native_legacy_copy_n,bytes,frequency?ticks*1000000/frequency:0);
     }
 }
+// The whole machine's sleep (WujiDisplayStandby.cpp) stops the pictures here. The display's work loop offers one copy at a time to the GPU and
+// hears of its end below. While frozen the copy it offers waits here, the one before it has ended, and none is made on a dark panel; the
+// thaw hands it on. Without a sleep there is no lock and nothing changes.
+static struct {IOLock *lock;bool on,out;void *display;IOMemoryDescriptor *memory;uint64_t stride;uint32_t width,height,format;} gpuFreeze;
+static void gpuCopyOver() {
+    if(!gpuFreeze.lock)return;
+    IOLockLock(gpuFreeze.lock);gpuFreeze.out=false;IOLockUnlock(gpuFreeze.lock);
+}
 __attribute__((noinline)) void native_legacy_transfer_observed(IOReturn status,const void *request,uint64_t bytes) {
     native_legacy_transfer_calls=native_legacy_transfer_calls+1;
+    gpuCopyOver();
+    if(status==kIOReturnSuccess)native_legacy_transfer_good=native_legacy_transfer_good+1;
     if(status==kIOReturnSuccess)native_legacy_swap_stage(2);
     if(status==kIOReturnSuccess && !wuji_display_dark())wuji_display_frame();   // the copy is done (a GPU swap retires before): the panel gets it, however late
     native_legacy_transfer_status=status;native_legacy_transfer_request=(uintptr_t)request;native_legacy_transfer_bytes=bytes;
@@ -312,9 +324,47 @@ __attribute__((noinline)) void native_legacy_transfer_observed(IOReturn status,c
 }
 bool native_legacy_gpu_offer(void *display,IOMemoryDescriptor *memory,uint64_t stride,uint32_t width,uint32_t height,uint32_t format) {
     if (&wuji_dpu_offer && wuji_dpu_offer(gpuHandoffPresenter,display,memory,stride,width,height,format)) return true;
-    return gpuHandoffPresenter && native_gop_gpu_offer(gpuHandoffPresenter,display,memory,stride,width,height,format);
+    if (!gpuHandoffPresenter || !gpuFreeze.lock)
+        return gpuHandoffPresenter && native_gop_gpu_offer(gpuHandoffPresenter,display,memory,stride,width,height,format);
+    IOLockLock(gpuFreeze.lock);
+    const bool waits=gpuFreeze.on;
+    if (waits) {
+        memory->retain();
+        if (gpuFreeze.memory) gpuFreeze.memory->release();
+        gpuFreeze.display=display;gpuFreeze.memory=memory;gpuFreeze.stride=stride;gpuFreeze.width=width;gpuFreeze.height=height;gpuFreeze.format=format;
+    } else gpuFreeze.out=true;
+    IOLockUnlock(gpuFreeze.lock);
+    if (waits) return true;
+    const bool taken=native_gop_gpu_offer(gpuHandoffPresenter,display,memory,stride,width,height,format);
+    if (!taken) gpuCopyOver();
+    return taken;
+}
+// WujiSleep.cpp, once, before any of the next three.
+extern "C" bool native_legacy_freeze_init(void) {
+    if (!gpuFreeze.lock) gpuFreeze.lock=IOLockAlloc();
+    return gpuFreeze.lock!=nullptr;
+}
+// WujiDisplayStandby.cpp. Returns whether no copy is with the GPU: with on, none will be until the thaw.
+extern "C" bool native_legacy_freeze(void) {
+    if (!gpuFreeze.lock) return false;
+    IOLockLock(gpuFreeze.lock);gpuFreeze.on=true;const bool idle=!gpuFreeze.out;IOLockUnlock(gpuFreeze.lock);
+    return idle;
+}
+extern "C" void native_legacy_thaw(void) {
+    if (!gpuFreeze.lock) return;
+    IOLockLock(gpuFreeze.lock);
+    auto held=gpuFreeze;
+    gpuFreeze.on=false;gpuFreeze.memory=nullptr;
+    if (held.memory) gpuFreeze.out=true;
+    IOLockUnlock(gpuFreeze.lock);
+    if (!held.memory) return;
+    // A copy the GPU does not take is made by the CPU (NativeLegacyDisplay.cpp finishGpuSwap).
+    if (!native_gop_gpu_offer(gpuHandoffPresenter,held.display,held.memory,held.stride,held.width,held.height,held.format))
+        native_legacy_gpu_complete(held.display,kIOReturnUnsupported);
+    held.memory->release();
 }
 void native_legacy_gpu_fallback_observed(int status) {
+    gpuCopyOver();
     native_legacy_gpu_last_status=(uint32_t)status;native_legacy_gpu_fallbacks=native_legacy_gpu_fallbacks+1;
 }
 __attribute__((noinline)) void native_legacy_retirement_observed(IOService *display) {

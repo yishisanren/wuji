@@ -40,6 +40,7 @@
 #include "QcomScm.h"
 #include "WujiAudio.h"
 #include "WujiLog.h"
+#include "WujiSleep.h"
 #include "WujiSnsCore.h"                        /* wsn_smmu_check_tables */
 #include "WujiVideoCore.h"
 #include "WujiVideo.h"
@@ -648,7 +649,7 @@ int
 wuji_video_claim(void)
 {
 	lck_mtx_lock(&vi_lock);
-	const int err = vi.busy ? EBUSY : vi.stuck ? EPERM : vi.on ? 0 : ENXIO;
+	const int err = vi.busy || wuji_sleep_holds() ? EBUSY : vi.stuck ? EPERM : vi.on ? 0 : ENXIO;
 	vi.busy |= !err;
 	lck_mtx_unlock(&vi_lock);
 	return err;
@@ -982,7 +983,7 @@ video(int value)
 	}
 #endif
 	lck_mtx_lock(&vi_lock);
-	int err = vi.busy ? EBUSY : vi.stuck ? EPERM : clip ? (vi.on ? 0 : ENXIO) : vi.on == (value == 1) ? EALREADY : 0;
+	int err = vi.busy || wuji_sleep_holds() ? EBUSY : vi.stuck ? EPERM : clip ? (vi.on ? 0 : ENXIO) : vi.on == (value == 1) ? EALREADY : 0;
 	vi.busy |= !err;
 	lck_mtx_unlock(&vi_lock);
 	if (err) {
@@ -1069,12 +1070,15 @@ static struct sysctl_oid paravirt_oid = {
 };
 #endif
 
-/* For the whole machine's sleep (WujiSleep.cpp): starting, stopping, or a program's session. */
+/* For the whole machine's sleep (WujiSleep.cpp): starting, stopping, a program's session, or left half way. */
 bool wuji_video_busy(void);
 bool
 wuji_video_busy(void)
 {
-	return __atomic_load_n(&vi.busy, __ATOMIC_ACQUIRE);
+	lck_mtx_lock(&vi_lock);
+	const bool busy = vi.busy || vi.stuck;
+	lck_mtx_unlock(&vi_lock);
+	return busy;
 }
 
 /* LegacyDisplayProbe.cpp, once. */

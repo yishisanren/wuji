@@ -28,6 +28,7 @@
 #include <pexpert/pexpert.h>
 #include "WujiLog.h"
 #include "WujiMic.h"
+#include "WujiSleep.h"
 #include "Sm8850Platform/Sm8850Rpmh.h"
 
 extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
@@ -760,7 +761,15 @@ wuji_mic_idle_ms(uint32_t ms)
 int
 wuji_mic_idle(void)
 {
-	return mic->step == StIdle;
+	if (mic->step != StIdle || __atomic_load_n(&mic->ask, __ATOMIC_ACQUIRE) || !lck_mtx_try_lock(&mic_power_lock)) {
+		return 0;
+	}
+	lck_mtx_unlock(&mic_power_lock);
+	if (!lck_mtx_try_lock(&mic_test_lock)) {
+		return 0;
+	}
+	lck_mtx_unlock(&mic_test_lock);
+	return 1;
 }
 
 /* ---- the askers' threads ---- */
@@ -772,7 +781,9 @@ wuji_mic_prepare(void)
 
 	lck_mtx_lock(&mic_power_lock);
 	int err = m->power;
-	if (err) {
+	if (err && wuji_audio_asleep()) {
+		err = EBUSY;                    /* power stays as it was: not tried */
+	} else if (err) {
 		/* On, never off (WujiAudioAmp.c's rule). L11B is also a panel's that this tablet does not have; the one in use has others. */
 		err = wuji_rpmh_vrm_on(kAvdd, 1800, 7);
 		if (!err) {
@@ -813,6 +824,10 @@ mic_command(int value)
 		return err;
 	}
 	if (!lck_mtx_try_lock(&mic_test_lock)) {
+		return EBUSY;
+	}
+	if (wuji_sleep_holds()) {
+		lck_mtx_unlock(&mic_test_lock);
 		return EBUSY;
 	}
 	__atomic_store_n(&m->result, -1, __ATOMIC_RELAXED);

@@ -742,6 +742,7 @@ void liftStalled() {
 // ---- the whole machine's sleep (WujiSleep.cpp) ----
 struct wuji_park gPark;
 volatile int32_t gWoke;   // since the last wake: 0 no frame yet, 1 the first came by itself, 2 after a reset, -1 none
+bool gWanted;             // wuji-touch=2: the loop is to run
 bool detected() {
     static const uint8_t aa[5] __attribute__((section("__DATA_CONST,__const"))) = {0xaa, 0xaa, 0xaa, 0xaa, 0xaa};
     for (unsigned n = 0; n < 3; n++) {
@@ -777,12 +778,12 @@ void touchLoop() {
     uint64_t lastTouch = 0, recent; nanoseconds_to_absolutetime(150ull * 1000 * 1000, &recent);
     uint64_t lastNew = mach_absolute_time(), stall; nanoseconds_to_absolutetime(250ull * 1000 * 1000, &stall);
     unsigned looks = 0, lastIndex = 0x10000u;
-    uint64_t firstFrame; nanoseconds_to_absolutetime(1500ull * 1000 * 1000, &firstFrame);
+    uint64_t firstFrame, wokeAt = 0; nanoseconds_to_absolutetime(1500ull * 1000 * 1000, &firstFrame);
     for (int waking = 0;;) {
-        if (__atomic_load_n(&gPark.want, __ATOMIC_ACQUIRE) && gActive) liftAll();
-        if (wuji_park_point(&gPark)) {looks = 0; lastIndex = 0x10000u; lastNew = lastTouch = mach_absolute_time(); waking = 1;}
-        if (waking && mach_absolute_time() - lastNew > firstFrame) {
-            if (waking == 1) {touchRevive(); waking = 2; lastNew = mach_absolute_time();}
+        // lastIndex stays: the frame of before the sleep, which may still be there with its line low, is no sign of life.
+        if (wuji_park_point(&gPark, [] {if (gActive) liftAll();})) {looks = 0; wokeAt = lastNew = lastTouch = mach_absolute_time(); waking = 1;}
+        if (waking && mach_absolute_time() - wokeAt > firstFrame) {
+            if (waking == 1) {touchRevive(); waking = 2; lastIndex = 0x10000u; wokeAt = mach_absolute_time();}
             else {waking = 0; gWoke = -1;}
         }
         if (looks < 1000) looks++;
@@ -799,12 +800,12 @@ void touchLoop() {
         if (got) {wuji_touch_frames[1] = wuji_touch_frames[1] + 1; IOSleep(got == -5 ? 1 : 8); continue;}
         lastIndex = (unsigned)(frame[1] | frame[2] << 8);
         looks = 0; lastNew = mach_absolute_time();
-        if (waking) {gWoke = waking; waking = 0;}
         wuji_touch_frames[0] = wuji_touch_frames[0] + 1;
         for (unsigned o = 16, k = 0; o + 4 <= n && k < frame[10]; k++) {
             const unsigned plen = frame[o] | frame[o + 1] << 8, ptype = frame[o + 2] | frame[o + 3] << 8;
             if (plen < 4 || o + plen > n) break;
             if (ptype == 0x0a && plen >= 12 + 2 * 28 * 44) {
+                if (waking) {gWoke = waking; waking = 0;}       // a frame of the grid, not just any
                 thpFrame(frame + o + 12, 28, 44);
                 break;
             }
@@ -972,11 +973,13 @@ extern "C" void native_touch_set_sink(void (*sink)(void *), void *context) {
 extern "C" void wuji_touch_probe(void) {
     unsigned enable = 0;
     if (!PE_parse_boot_argn("wuji-touch", &enable, sizeof(enable)) || enable < 1 || enable > 2) return;
+    gWanted = enable == 2;
     tapInit();
     thread_t thread = nullptr;
     if (kernel_thread_start(touchThread, nullptr, &thread) == KERN_SUCCESS) thread_deallocate(thread);
 }
 // The machine's sleep: fingers lifted and the loop stopped between two transfers; then on again, with a look whether frames come.
-extern "C" int wuji_touch_sleep(uint32_t limit) {return wuji_park_ask(&gPark, limit);}
+// 0; ENOTSUP: no touch on this image; ENXIO: it never came up; ETIMEDOUT.
+extern "C" int wuji_touch_sleep(uint32_t limit) {return gWanted ? wuji_park_ask(&gPark, limit) : ENOTSUP;}
 extern "C" void wuji_touch_wake(void) {gWoke = 0; wuji_park_go(&gPark);}
-extern "C" int wuji_touch_woke(void) {return __atomic_load_n(&gPark.alive, __ATOMIC_ACQUIRE) ? gWoke : 1;}
+extern "C" int wuji_touch_woke(void) {return __atomic_load_n(&gPark.alive, __ATOMIC_ACQUIRE) ? gWoke : -1;}

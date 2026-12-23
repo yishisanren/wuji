@@ -49,6 +49,12 @@ bool wuji_pmic_receive(const uint8_t *data, uint32_t length);   /* true: not the
 void wuji_pmic_sent(void *context, uint32_t ticket, int result);
 void wuji_pmic_lost(void *context);
 
+/* WujiSleep.cpp. idle: no command is on, and no answer is due. ask: a reading of a cycle that begins now; answered: it is in. ask gives 0
+ * without a battery channel. */
+bool wuji_pmic_idle(void);
+uint32_t wuji_pmic_ask(void);
+bool wuji_pmic_answered(uint32_t number);
+
 /* BootDiagExport.c: kern.wuji_typec, kern.wuji_dp. The commands wait for what they started; errno. EBUSY of kern.wuji_typec: another
  * command, or an answer is still due from one that ran out, which only the next connection settles if it never comes. */
 int wuji_typec_command(int value);

@@ -9,6 +9,7 @@
 #include <kern/sched.h>
 #include <pexpert/pexpert.h>
 #include "BootResetCore.h"
+#include "WujiLog.h"
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
 #include "BootPower.h"
 #endif
@@ -197,6 +198,8 @@ static void wdt_thread(void *arg, wait_result_t wr) {
   const uint64_t f = wdt_frequency(), start = watchdog_ticks();
   __atomic_store_n(&wdt_pinging, 1, __ATOMIC_RELEASE);
   int out = 0;
+  uint64_t before = 0;   // the counter as the last sleep began, of ms
+  unsigned slept = 0;
   while (!__atomic_load_n(&wdt_stopped, __ATOMIC_ACQUIRE) &&
          (!wdt_deadline || (watchdog_ticks() - start) / f < wdt_deadline)) {
     // The guards before the ping: one that has run out gets no further 30 s.
@@ -205,6 +208,13 @@ static void wdt_thread(void *arg, wait_result_t wr) {
       if ((out = br_guard_out(guards, watchdog_ticks()))) break;
       continue;   // disarmed just now
     }
+    const uint64_t now = watchdog_ticks();
+    if (slept && !br_counter_moved(before, now, slept, f)) {
+      WUJI_LOG("watchdog: the counter stands still (%llu after %u ms): no more pings\n", (unsigned long long)(now - before), slept);
+      break;
+    }
+    before = now;
+    slept = ms;
     wdt_ping();
     IOSleep(ms);
   }
@@ -214,11 +224,13 @@ static void wdt_thread(void *arg, wait_result_t wr) {
 }
 // Platform sleep (WujiSleep.cpp, through ArmCpu's board tick every 10 s): the ping wdt_thread cannot send while the system sleeps, sent
 // from the boot core with interrupts masked. Nothing unless that thread is pinging (the watchdog taken over, not stopped, its deadline
-// not passed) and no guard has run out. 0 taken, 1 a guard has run out, 2 nobody pings any more, else the hypervisor's refusal.
+// not passed) and no guard has run out. 0 taken, 1 a guard has run out, 2 nobody pings any more, 3 the counter has not moved since the last
+// one, else the hypervisor's refusal.
 int boot_reset_watchdog_ping(void) {
-  const uint64_t first = br_guard_first(guards);
-  if (first && first <= watchdog_ticks()) return 1;
+  const uint64_t first = br_guard_first(guards), now = watchdog_ticks();
+  if (first && first <= now) return 1;
   if (!__atomic_load_n(&wdt_pinging, __ATOMIC_ACQUIRE) || __atomic_load_n(&wdt_stopped, __ATOMIC_ACQUIRE)) return 2;
+  if (now <= __atomic_load_n(&wdt_taken_at, __ATOMIC_ACQUIRE)) return 3;
   return wdt_ping();
 }
 int boot_reset_watchdog(uint32_t deadline, char *text, unsigned cap) {

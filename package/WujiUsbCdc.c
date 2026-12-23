@@ -719,13 +719,15 @@ void wuji_usb_cdc_get_status(struct qcom_usb_debug_status *status)
     bytes_copy(status, &native.status, sizeof(*status));
     release(flags);
 }
-void wuji_usb_cdc_get_link(struct wuji_usb_cdc_link *link)
+int wuji_usb_cdc_get_link(struct wuji_usb_cdc_link *link)
 {
     uint64_t flags;
     struct dwc3_snapshot s;
-    if (!link) return;
+    if (!link) return 0;
     bytes_zero(link, sizeof(*link));
-    if (!native.core_initialized || !acquire(&flags)) return;
+    link->failed = -1;
+    if (!native.core_initialized) return 1;
+    if (!acquire(&flags)) return 0;
     if (native.status.phase == QCOM_USB_DEBUG_ACTIVE) {
         dwc3_snapshot(native.core, &s);
         link->ready = (uint32_t)dwc3_ready(native.core);
@@ -735,4 +737,5 @@ void wuji_usb_cdc_get_link(struct wuji_usb_cdc_link *link)
         link->opens = native.opens;
     }
     release(flags);
+    return 1;
 }

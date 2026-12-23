@@ -5817,11 +5817,18 @@ wuji_gpu_quiet(void)
 	return !gpu_ready || (int32_t)(gpu_seqno - gpu_retired()) <= 0;
 }
 
+/* As the wait ends, before any thread runs again: no lock, no log. */
+void wuji_gpu_slept(void);
+void
+wuji_gpu_slept(void)
+{
+	__atomic_store_n(&gpu_slept, true, __ATOMIC_RELEASE);
+}
+
 /* After the wake. false: the GPU, its GMU or its SMMU reports a fault. */
 bool wuji_gpu_woke(void);
 bool
 wuji_gpu_woke(void)
 {
-	__atomic_store_n(&gpu_slept, true, __ATOMIC_RELAXED);
 	return !gpu_ready || !gpu_fault_seen();
 }

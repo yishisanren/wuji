@@ -26,6 +26,7 @@
 #include "WujiLog.h"
 #include "BootResetCore.h"
 #include "WujiPmicGlink.h"
+#include "WujiSleep.h"
 #include "WujiPmicGlinkCore.h"
 
 extern "C" {
@@ -178,7 +179,7 @@ void tick(thread_call_param_t, thread_call_param_t) {
 // ---- the commands ----
 bool begin(bool channel, int &error) {
     IOLockLock(g.lock);
-    error = channel && (!g.up || !g.channel) ? ENXIO : g.busy ? EBUSY : 0;
+    error = channel && (!g.up || !g.channel) ? ENXIO : g.busy || wuji_sleep_holds() ? EBUSY : 0;
     if (!error) g.busy = true;
     IOLockUnlock(g.lock);
     return !error;
@@ -189,14 +190,35 @@ int end(int error) {
     IOLockUnlock(g.lock);
     return error;
 }
-// A battery reading of a cycle that began after this call, on this connection. The work loop does it; this thread waits.
-constexpr uint32_t kPowerNeeds = 0xf;   // voltage, current, online, status
-bool freshPower(uint32_t connection, struct wuji_power *out) {
-    const uint64_t until = inMs(kPowerMs);
+}  // namespace
+extern "C" uint32_t wuji_pmic_ask(void) {
+    if (!ready()) return 0;
     IOLockLock(g.lock);
     const uint32_t number = ++g.asks;
     IOLockUnlock(g.lock);
     wuji_battery_cycle(number);
+    return number;
+}
+extern "C" bool wuji_pmic_answered(uint32_t number) {
+    if (!number || !ready()) return false;
+    IOLockLock(g.lock);
+    const bool in = g.up && g.power.asked >= number;
+    IOLockUnlock(g.lock);
+    return in;
+}
+extern "C" bool wuji_pmic_idle(void) {
+    if (!ready()) return true;
+    IOLockLock(g.lock);
+    const bool idle = !g.busy && !g.asked && !g.due && !g.waiting && !g.ackCount;
+    IOLockUnlock(g.lock);
+    return idle;
+}
+namespace {
+// A battery reading of a cycle that began after this call, on this connection. The work loop does it; this thread waits.
+constexpr uint32_t kPowerNeeds = 0xf;   // voltage, current, online, status
+bool freshPower(uint32_t connection, struct wuji_power *out) {
+    const uint64_t until = inMs(kPowerMs);
+    const uint32_t number = wuji_pmic_ask();
     IOLockLock(g.lock);
     while (g.power.asked < number && g.up && g.connection == connection && mach_absolute_time() < until)
         IOLockSleepDeadline(g.lock, &g.power, until, THREAD_UNINT);

@@ -32,7 +32,7 @@ void wuji_mic_turn(int want, uint32_t gen, int quiet, int gone);
 int wuji_mic_answer(const WarAnswer *a);
 /* How long an idle audio thread may sleep, given what it would sleep without us. */
 uint32_t wuji_mic_idle_ms(uint32_t ms);
-/* No recording, nor one that starts or ends. */
+/* No recording, nor one that starts or ends, none asked for by kern.wuji_mic, and nobody at the supplies. */
 int wuji_mic_idle(void);
 
 /* ---- WujiAudio.cpp ---- */
@@ -40,6 +40,7 @@ int wuji_mic_idle(void);
 int wuji_audio_try_send(const uint8_t *packet, uint32_t length);
 uint64_t wuji_audio_frames(void);        /* the shared timeline's frame that plays now */
 void wuji_audio_wake(void);
+int wuji_audio_asleep(void);             /* the machine goes to sleep, or has not come back: no supply is touched */
 extern volatile int32_t native_audio_stats[16], native_audio_sync[5];
 
 #ifdef __cplusplus

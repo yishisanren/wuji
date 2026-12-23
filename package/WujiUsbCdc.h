@@ -94,7 +94,8 @@ struct wuji_usb_cdc_platform {
 };
 
 /* For the log: whether the host configured the device and opened the port (DTR), and the core's own counters (dwc3_snapshot,
- * which also reads a few DWC3 registers, inside the guard). */
+ * which also reads a few DWC3 registers, inside the guard). Returns 0 when another caller holds the core this instant: *link says nothing
+ * then. failed is -1 when the core is not running at all. */
 struct wuji_usb_cdc_link {
     uint32_t ready, configured, dtr, queued, events, commands, last_event, opens;
     int32_t failed;
@@ -142,7 +143,7 @@ int wuji_usb_cdc_parked(void);
 /* As wuji_usb_cdc_parked; and forget the run that ended, so that wuji_usb_cdc_init does the whole start again. 0: nothing was touched. */
 int wuji_usb_cdc_rearm(void);
 void wuji_usb_cdc_get_status(struct qcom_usb_debug_status *status);
-void wuji_usb_cdc_get_link(struct wuji_usb_cdc_link *link);
+int wuji_usb_cdc_get_link(struct wuji_usb_cdc_link *link);
 #ifdef __cplusplus
 }
 #endif

@@ -13,6 +13,7 @@ extern "C" {
 
 /* WujiCamera.c; with cam_lock held but for wuji_cam_stream_begin() and wuji_cam_off_asked() */
 extern lck_mtx_t cam_lock;
+bool wuji_cam_all_off(void);                            /* no run is on, nothing of the camera was left on; takes no lock along */
 int wuji_cam_stream_begin(void);                        /* takes cam_lock if it returns 0, for the stream's whole life */
 int wuji_cam_stream_up(void *memory);                   /* the checks of a boot's first stream, then all of the camera */
 int wuji_cam_stream_end(bool *left);                    /* the way back, and lets go of cam_lock; left: something would not go back */

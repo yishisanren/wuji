@@ -104,6 +104,7 @@ unsigned wuji_audio_amp_power(int phase);
 /* SYSST and SYSINT of every amplifier that is on: bit per amplifier with a fault (UVLS, BSTOCS, OCDS, OTHS) or a failed read. The
  * caller mutes (WUJI_AMP_DOWN) on any bit; it runs this at least every 100 ms while an amplifier is on. */
 unsigned wuji_audio_amp_check(void);
+unsigned wuji_audio_amps_up(void);      /* a bit for each not known to be powered down, read back (the machine's sleep) */
 
 /* ---- shared state for the boot log (BootLog.c prints these weak symbols; layout in WujiAudio.cpp) ---- */
 extern volatile int32_t native_adsp_stats[16];

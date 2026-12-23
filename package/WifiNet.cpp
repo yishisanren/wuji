@@ -40,6 +40,7 @@ extern "C" {
 #include "WifiScan.h"
 #include "WifiScanResult.h"
 #include "WifiScanPolicy.h"
+#include "WujiSleep.h"
 static_assert(SHENG_WIFI_SCAN_FREQUENCIES == NW_WIFI_SCAN_FREQUENCIES_MAX, "the frequencies a scan request carries");
 
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
@@ -145,7 +146,6 @@ uint8_t gMac[6];
 lck_grp_t *gGrp;
 lck_mtx_t *gLock;
 bool gPower = true;
-volatile bool gAsleep;   // wuji_wifi_sleep: the radio is off for the machine's sleep, gPower keeps what the user wants
 bool gLinkSuppressed;   // hide the old station snapshot while an explicit disconnect drains
 bool gKeepJoin;         // wifi-aj=2: the unattended test join owns the association; the wireless daemon's disconnects are not carried out
 bool gKeyed;   // the last join used a passphrase
@@ -737,7 +737,7 @@ int apple80211(bool set, apple80211req &rq) {
   uint32_t *w = reinterpret_cast<uint32_t *>(out.raw);
   if (set) {
     switch (type) {
-    case kPower: { uint32_t in[6]; if (copy_in(rq, in, sizeof in)) return EFAULT; const bool next = in[2] != 0; gUserJoin = true; if (gAsleep) { gPower = next; return 0; } nw_wifi_status raw; nw_wifi_status_get(&raw); if (next == gPower && (!next || raw.state != NW_STA_OFF)) { log(6, "wifi-net: power set %u (unchanged, state %u)", in[2], raw.state); post_event(kEvPowerChanged, nullptr, 0); return 0; } gPower = next; log(6, "wifi-net: power set %u", in[2]); if (!gPower) disconnect_user(); nw_wifi_power(gPower); if (sheng_wifi_awdl_radio_power) sheng_wifi_awdl_radio_power(gPower ? 1 : 0); sheng_wifi_wake(); post_event(kEvPowerChanged, nullptr, 0); return 0; }
+    case kPower: { uint32_t in[6]; if (copy_in(rq, in, sizeof in)) return EFAULT; const bool next = in[2] != 0; if (next && wuji_sleep_holds()) return EBUSY; gUserJoin = true; nw_wifi_status raw; nw_wifi_status_get(&raw); if (next == gPower && (!next || raw.state != NW_STA_OFF)) { log(6, "wifi-net: power set %u (unchanged, state %u)", in[2], raw.state); post_event(kEvPowerChanged, nullptr, 0); return 0; } gPower = next; log(6, "wifi-net: power set %u", in[2]); if (!gPower) disconnect_user(); nw_wifi_power(gPower); if (sheng_wifi_awdl_radio_power) sheng_wifi_awdl_radio_power(gPower ? 1 : 0); sheng_wifi_wake(); post_event(kEvPowerChanged, nullptr, 0); return 0; }
     case kScanReq: case kScanReqMultiple: {
       if (!gPower) return ENETDOWN;
       if (gLinkSuppressed) {
@@ -1313,28 +1313,16 @@ extern "C" void sheng_wifi_net_start(const uint8_t mac[6]) {
 #endif
 }
 // ---- the whole machine's sleep (WujiSleep.cpp) ----
-// The radio off as the Wi-Fi switch turns it off, and that done. 0 (also without Wi-Fi) or ETIMEDOUT.
-extern "C" int wuji_wifi_sleep(uint32_t limit) {
-  if (!gIf) return 0;
-  gAsleep = true;
-  if (gPower) { disconnect_user(); nw_wifi_power(0); }
-  for (uint32_t ms = 0;; ms += 10) {
-    sheng_wifi_wake();
-    nw_wifi_status s; nw_wifi_status_get(&s);
-    if (s.state == NW_STA_OFF && !nw_wifi_teardown_pending()) return 0;
-    if (ms >= limit) return ETIMEDOUT;
-    IOSleep(10);
-  }
+// The first version stops nothing here: the Wi-Fi has to be switched off, with nothing of it under way, and stays so while a round is on.
+extern "C" bool wuji_wifi_idle(void) {
+  if (!gIf) return true;
+  nw_wifi_status s; nw_wifi_status_get(&s);
+  return !gPower && s.state == NW_STA_OFF && !nw_wifi_teardown_pending();
 }
-extern "C" void wuji_wifi_resume(void) {
-  if (!gIf || !gAsleep) return;
-  gAsleep = false;
-  if (!gPower) return;
-  nw_wifi_power(1); sheng_wifi_wake(); post_event(kEvPowerChanged, nullptr, 0);
-}
-// Whether the radio is as the user wants it.
-extern "C" bool wuji_wifi_ready(void) {
-  nw_wifi_status s; if (gIf) nw_wifi_status_get(&s);
-  return !gIf || !gPower || (s.state != NW_STA_OFF && !nw_wifi_teardown_pending());
+extern "C" bool wuji_awdl_there(void) {
+  ifnet_t ifp = nullptr;
+  if (ifnet_find_by_name("awdl0", &ifp)) return false;
+  ifnet_release(ifp);
+  return true;
 }
 #endif
