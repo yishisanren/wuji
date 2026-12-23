@@ -94,7 +94,10 @@ now_ns(void)
 	return ns;
 }
 
-/* ---- registers: a read that failed is sent again, as ButtonProbe.cpp does; a write is not, the world may have changed ---- */
+/*
+ * ---- registers: a read that failed is sent again, as ButtonProbe.cpp does; a write is not, the world may have changed. Whoever reads the strobe
+ * and finds another lamp in it: nothing is written from there on ----
+ */
 static int
 get(uint8_t reg, uint8_t *value)
 {
@@ -105,6 +108,9 @@ get(uint8_t reg, uint8_t *value)
 		if (rc != 2) {
 			break;
 		}
+	}
+	if (!rc && reg == STROBE && !t.refused && (*value & CHANNELS & ~OURS)) {
+		t.refused = "REFUSED: another lamp is on";
 	}
 	return rc ? EIO : 0;
 }
@@ -124,7 +130,7 @@ set(uint8_t reg, uint8_t mask, uint8_t value)
 {
 	uint8_t was = 0, is = 0;
 	int err = get(reg, &was);
-	err = err ? err : put(reg, (uint8_t)((was & ~mask) | value));
+	err = err ? err : t.refused ? ENOTSUP : put(reg, (uint8_t)((was & ~mask) | value));
 	err = err ? err : get(reg, &is);
 	err = err ? err : (is & mask) != value ? EIO : 0;
 	if (err) {
@@ -165,9 +171,6 @@ sample(void)
 	char text[TEXT];
 	const unsigned was = t.state;
 	t.sampled = !get(MODULE, &t.module) && !get(STROBE, &t.strobe);
-	if (t.sampled && !t.refused && (t.strobe & CHANNELS & ~OURS)) {
-		t.refused = "REFUSED: another lamp is on";
-	}
 	if (t.state < Lit || t.refused) {
 		t.state = !t.sampled ? Unknown : t.refused != other_chip && (t.strobe & CHANNELS) && (t.module & MODULE_ON) ? Found : Off;
 	}
