@@ -423,9 +423,9 @@ struct mp_run {
 		uint8_t why;                    /* WhyNone, ...: there is no session */
 		uint32_t missing;               /* not registered since */
 		/* The last dial, by the service and the number it went out with. out: neither refused nor a session with a handle to hang up by. Until
-		 * it is one of them, or the service goes, there may be a session that nobody can end, and there is no other dial. number: 0 once it is
-		 * one of them; not when the service goes: the next one at that port may have got the dial. handle: of an answer while no service is
-		 * there; the next one's if it is at that port, and nobody's at another. */
+		 * it is one of them, or the service is at another port, or the router new, there may be a session that nobody can end, and there is no
+		 * other dial. A service that goes and is back at that port may have got the dial: it is waited for. number: 0 once nobody answers it
+		 * any more. handle: of an answer while no service is there; the next one's if it is at that port and nobody has ended it by then. */
 		struct {uint32_t node, port, handle; uint16_t number; bool out;} dial;
 		bool said;                      /* the step's "next:" is on the disk */
 		uint32_t unsent;                /* ms from the start: since then GLINK has not taken the request; 0: there is none like that */
@@ -1819,9 +1819,10 @@ ipa_turn(struct mp_run *m)
  *   resume                DPM, WDA or WDS gone, the router: CellPort, until the port, the format and the binding are done anew; a session
  *                         that is there is hung up                                                                   CellPort, behind the check
  *   online_at             DMS gone, the router                                                                       CellMode, behind the check
- *   handle, dial.out      WDS gone; hung up or ended by the network (handle); refused, or a session with a handle (dial.out)     the check
- *   dial.number           refused, or a session with a handle; the next dial                                         -
- *   dial.handle           WDS there again: the handle at the same port, nothing at another                           CellStop
+ *   handle                WDS gone; hung up, or ended by the network                                                 the check
+ *   dial.out              refused, or a session with a handle; WDS at another port; the router                       the check
+ *   dial.number           refused, or a session with a handle; WDS at another port; the next dial                    -
+ *   dial.handle           WDS there again: the handle at the same port, nothing at another; ended by the network; the router     CellStop
  *   net                   the next dial                                                                              CellSettings
  *   with_apn, apn_worked, no_apn     a word of the card's service, or it is gone: it may be another card; and refused, or one written: the check
  *   missing, why          registered again; the next check                                                           -
@@ -2035,7 +2036,7 @@ cell_service_moved(struct mp_run *m, uint32_t type, const uint32_t w[4])
 			m->cell.resume = cell_services[s].first >= CellPort ? CellPort : m->cell.resume;
 			m->cell.online_at = s == CellDms ? 0 : m->cell.online_at;
 			m->cell.waiting &= cell_asks[m->cell.asking].service != s;      /* nobody answers that any more */
-			if (s == CellWds && !m->cell.lost && (m->cell.handle || m->cell.dial.out)) {
+			if (s == CellWds && !m->cell.lost && (m->cell.handle || (m->cell.dial.out && m->cell.step == CellStart))) {
 				m->cell.lost = kServiceGone;
 			}
 		} else if (m->cell.at[s].port && (m->cell.step < CellSettings || s == CellWds)) {
@@ -2043,9 +2044,13 @@ cell_service_moved(struct mp_run *m, uint32_t type, const uint32_t w[4])
 			cell_back(m, cell_services[s].first);
 		}
 		if (s == CellWds) {
-			m->cell.handle = w[2] == m->cell.dial.node && w[3] == m->cell.dial.port ? m->cell.dial.handle : 0;    /* else they went with it */
+			const bool there = w[2] == m->cell.dial.node && w[3] == m->cell.dial.port;      /* where it was dialled */
+			m->cell.handle = there ? m->cell.dial.handle : 0;       /* else it went with it */
 			m->cell.dial.handle = 0;
-			m->cell.dial.out = false;
+			if (!gone && !there) {          /* and so did the dial: whatever comes from there yet is nobody's */
+				m->cell.dial.out = false;
+				m->cell.dial.number = 0;
+			}
 		}
 		m->cell.at[s].node = w[2];
 		m->cell.at[s].port = gone ? 0 : w[3];
@@ -2514,6 +2519,9 @@ cell_answered(struct mp_run *m, uint32_t node, uint32_t port, const uint8_t *dat
 		if (m->cell.stays && node == m->cell.at[CellUim].node && port == m->cell.at[CellUim].port) {
 			cell_changed(m, true);          /* none was asked for: whatever it is about */
 		}
+		if (msg.message == CELL_DISCONNECT && v && size && v[0] == 1 && node == m->cell.dial.node && port == m->cell.dial.port) {
+			m->cell.dial.handle = 0;        /* ended before its service was back. A dial without a handle may have a session yet */
+		}
 		if (msg.message == CELL_DISCONNECT && v && size && v[0] == 1 && m->cell.handle && !m->cell.leaving &&
 		    node == m->cell.at[CellWds].node && port == m->cell.at[CellWds].port) {
 			if (!m->cell.stays) {
@@ -2543,11 +2551,11 @@ cell_answered(struct mp_run *m, uint32_t node, uint32_t port, const uint8_t *dat
 	}
 	if (msg.type != QCOM_QMI_RESPONSE || !m->cell.waiting || msg.transaction != m->cell.number || msg.message != cell_asks[ask].message ||
 	    node != m->cell.at[s].node || port != m->cell.at[s].port) {
-		/* Late, twice, or not ours. But a dial given up that has worked after all is hung up before the next one: where it was dialled, and
-		 * by nobody once that service is at another port. */
+		/* Late, twice, or not ours. But a dial given up that has worked after all is hung up before the next one, where it was dialled: a
+		 * service at another port has taken its number with it. */
 		if (handle && m->cell.stays && !m->cell.leaving && !m->cell.at[CellWds].port) {
 			m->cell.dial.handle = handle;
-		} else if (handle && m->cell.stays && !m->cell.leaving && node == m->cell.at[CellWds].node && port == m->cell.at[CellWds].port) {
+		} else if (handle && m->cell.stays && !m->cell.leaving) {
 			m->cell.handle = handle;
 			if (!m->cell.lost) {            /* else that hangs it up */
 				cell_step(m, CellStop, 0);
@@ -2927,7 +2935,9 @@ router_reset(struct mp_run *m)
 		m->question[i].asked = m->question[i].answered;         /* what had no answer is asked again */
 		m->question[i].due = 0;
 	}
-	memset(m->cell.at, 0, sizeof(m->cell.at));      /* a session and an open dial go as WDS comes back */
+	memset(m->cell.at, 0, sizeof(m->cell.at));      /* a session goes as WDS comes back */
+	m->cell.dial.out = false;
+	m->cell.dial.handle = 0;
 	ipa_forget(m);
 }
 
@@ -3163,6 +3173,9 @@ cell_ends(const struct mp_run *m, unsigned ask)
 static void
 cell_down(struct mp_run *m)
 {
+	if (m->linked && told_to_stop(m)) {
+		service(m);                     /* what was there before that word counts: it may be the handle to hang up by */
+	}
 	stage(m, StageStopping);
 	(void)cell_over(m);
 	mp_quiet = false;
