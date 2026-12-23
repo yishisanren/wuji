@@ -24,7 +24,15 @@ void wuji_usb_start(void);
 // bits 2 and up: how many times the host opened the port), [6] passes, [7] bytes skipped because the console ring lapped the
 // reader while the port was open.
 extern volatile uint32_t wuji_usb_stats[8];
-// kern.wuji_usbhost: one round each time, once. "stop N #ID" takes the serial port off the bus for N (1 to 30) seconds and starts it again;
+// kern.wuji_usbhost, the USB host role (macOS), USB 2.0:
+//   "host N"  host for N seconds (5 to 600), then the serial port again. On the port that has a device as far as kern.wuji_typec knows, else on
+//             the tail port.
+//   "auto"    host whenever a device is in either port, serial otherwise; the middle port first, a device before a computer in the other port.
+//             Off at the start (kAutoAtStart). A device that did not work is tried again once it was unplugged, or with another "auto".
+//   "off"     no more of that, and back to serial if it is host now. "0" ends only what is running, as a failure of that plug-in.
+// The serial port is gone meanwhile. BR_GUARD_USB is armed from before the first step until the port runs again and then taken away, without
+// an answer from the computer; what goes wrong on the way back is left to it. No machine sleep meanwhile (wuji_usb_stats[0] is 4).
+// The single steps before that, one round each time, once. "stop N #ID" takes the serial port off the bus for N (1 to 30) seconds and starts it again;
 // "bank #ID" the same with the controller's SMMU bank switched to the identity map for a second meanwhile; "lane #ID" switches the USB
 // lines to the other port for 3 s, right after the host has answered "usbh-ack NUMBER mark" to a line that asks for it, good only if the
 // controller saw them go and the host saw the device go within those 3 s; "load #ID" loads AppleUSBXHCI and registers our subclass; "0"
@@ -36,9 +44,11 @@ extern volatile uint32_t wuji_usb_stats[8];
 // before is worth nothing then. R: 0, or an errno (ENODEV: not begun, not as the boot loader left it; EAGAIN: not begun, the display is not
 // up; EIO: done, not good). Without a guard nothing is begun, and there is no question: EPERM kern.wuji_guard has too little left, ENXIO
 // nobody pings the watchdog, or a reset is on its way (ETIMEDOUT too).
-// Returns 0, or EINVAL, EBUSY (one is running, or was given up), EEXIST (that ID was the last round's), ENXIO (no serial port).
+// Returns 0, or EINVAL, EBUSY (one is running, or was given up), EEXIST (that ID was the last round's), ENXIO (no serial port), ENOMEM.
 // text: the last round, "#ID round N: WORD COUNT: STAGE, result R, T ms", or "no round yet; watchdog status 0, time 0, enable 0", each with
-// what the guards rest on: "; pings P taken, F refused, last S s ago", P one more every 10 s, S -1 before the first.
+// what the guards rest on: "; pings P taken, F refused, last S s ago", P one more every 10 s, S -1 before the first. Once the host role was
+// asked for also "; role host|serial, port ..., auto on|off, middle ..., tail ..., typec E, PORTSC A B, devices N hid H disks D, last error E at
+// STAGE, returned: WHY": what kern.wuji_typec knows of each port and said last, the controller's two ports, what macOS has made of it.
 int wuji_usbhost_command(const char *text);
 void wuji_usbhost_text(char *out, size_t size);
 #ifdef __cplusplus

@@ -450,6 +450,8 @@ static int handle_event(struct dwc3 *d, uint32_t event)
         trace(d, DWC3_TRACE_BAD_EVENT, event, 1); return 0;
     }
     if (type == DWC3_DEPEVT_XFERCOMPLETE) {
+        /* wuji: while stopping, end_transfer has cleared active already, and the error is still one. */
+        if (d->stopping && (status & DEPEVT_STATUS_BUSERR)) return -8;
         if (!d->active[ep]) return 0;
         sync(d, trb(d, ep), 64, DWC3_FROM_DEVICE);
         residual = trb(d, ep)->size & DWC3_TRB_SIZE_MASK;
@@ -684,6 +686,7 @@ static void drain(struct dwc3 *d, int *fault)
         for (left = bytes; left >= 4; left -= 4) {
             event = next_event(d);
             if ((event & 0xffu) == 1u && (((event >> 8) & 15u) == DWC3_DEVT_EVNTOVERFLOW || ((event >> 8) & 15u) == DWC3_DEVT_ERRTICERR)) ret = -7;
+            if (!(event & 1u) && ((event >> 6) & 15u) == DWC3_DEPEVT_XFERCOMPLETE && ((event >> 12) & DEPEVT_STATUS_BUSERR)) ret = -8;
         }
         wr(d, DWC3_GEVNTCOUNT(0), bytes);
     }
@@ -699,6 +702,19 @@ int dwc3_parked(struct dwc3 *d)
         if ((rd(d, DWC3_GEVNTSIZ(ep)) & (1u << 31 | 0xffffu)) != 1u << 31 || (rd(d, DWC3_GEVNTCOUNT(ep)) & DWC3_GEVNTCOUNT_MASK) ||
             rd(d, DWC3_GEVNTADRLO(ep)) || rd(d, DWC3_GEVNTADRHI(ep))) return 0;
     return 1;
+}
+/* wuji: DCTL as OPPO's enterHostInternal: no RUN, no link state asked for (bits 8:5). */
+int dwc3_repark(struct dwc3 *d)
+{
+    unsigned interrupts;
+    if (!d || !d->initialized || d->running) return -1;
+    interrupts = (rd(d, DWC3_GHWPARAMS1) >> 15) & 63u;
+    if (!interrupts || interrupts > 32) return -2;
+    wr(d, DWC3_DCTL, (rd(d, DWC3_DCTL) & ~(DWC3_DCTL_RUN_STOP | 0xfu << 5)) | DWC3_DCTL_CSFTRST);
+    if (reset_again(d)) return -3;
+    wr(d, DWC3_DEVTEN, 0); wr(d, DWC3_DALEPENA, 0);
+    park_events(d, interrupts);
+    return dwc3_parked(d) ? 0 : -3;
 }
 /* wuji: in the order of Linux dwc3_gadget_soft_disconnect and __dwc3_gadget_stop. Not 0: something did not come to its end, or failed on
  * the way, and nothing after it was touched. A core that had failed before it was told to stop can still stop well. */

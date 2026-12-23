@@ -143,6 +143,8 @@ int wuji_usb_cdc_stop(void);
 /* After a stop that returned 1, asked of the controller itself, reads only. 1: it is powered, halted and off the memory: the DMA mapping
  * may be changed. */
 int wuji_usb_cdc_parked(void);
+/* After a stop that returned 1, around the host role: dwc3_repark. 1: parked again. Sleeps, up to about 0.2 s. */
+int wuji_usb_cdc_repark(void);
 /* As wuji_usb_cdc_parked; and forget the run that ended, so that wuji_usb_cdc_init does the whole start again. 0: nothing was touched. */
 int wuji_usb_cdc_rearm(void);
 void wuji_usb_cdc_get_status(struct qcom_usb_debug_status *status);

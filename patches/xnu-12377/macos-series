@@ -96,3 +96,6 @@ macos-0096-wuji-ufs-sleep.patch
 macos-0097-wuji-psci-sleep-query.patch
 macos-0098-wuji-governor-after-sleep.patch
 macos-0099-oppo-vm-align-64bit-user-va-16k.patch
+macos-0102-wuji-usb-host-pm.patch
+macos-0103-wuji-idle-hold.patch
+macos-0104-wuji-panic-no-ping.patch
