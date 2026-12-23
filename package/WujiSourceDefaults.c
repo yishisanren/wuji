@@ -48,6 +48,13 @@ nw_awdl_diag_rxcfg(int set, int value)
 }
 
 WEAK size_t
+sheng_wifi_awdl_diag_text(char *buffer, size_t bytes)
+{
+	(void)buffer; (void)bytes;
+	return 0;
+}
+
+WEAK size_t
 sheng_cpufreq_lut_snapshot_copy(void *buffer, size_t bytes)
 {
 	(void)buffer; (void)bytes;

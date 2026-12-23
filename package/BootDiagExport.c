@@ -129,6 +129,25 @@ static const char d_awdl_rxcfg[] __attribute__((section("__DATA_CONST,__const"))
 SYSCTL_PROC(_kern, OID_AUTO, unixnu_awdl_rxcfg, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
             NULL, 0, unixnu_awdl_rxcfg, "I", d_awdl_rxcfg);
 
+// What AWDL (awdl=1 only) was asked for and did with the radio: WifiAwdlDiag.h, then patches/Ath12kWifi's nw_awdl_diag.h. Counts,
+// times and classes, no address or name. Read with `sysctl -n kern.unixnu_awdl_diag`; ENOENT before awdl0 has started.
+extern size_t sheng_wifi_awdl_diag_text(char *out, size_t cap) __attribute__((weak_import));
+static int unixnu_awdl_diag SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+  unsigned awdl = 0;
+  if (!&sheng_wifi_awdl_diag_text || !PE_parse_boot_argn("awdl", &awdl, sizeof awdl) || awdl != 1) return ENOTSUP;
+  const size_t capacity = 24 * 1024;
+  char *text = IOMallocData(capacity);
+  if (!text) return ENOMEM;
+  const size_t length = sheng_wifi_awdl_diag_text(text, capacity);
+  const int error = length ? SYSCTL_OUT(req, text, length) : ENOENT;
+  IOFreeData(text, capacity);
+  return error;
+}
+static const char d_awdl_diag[] __attribute__((section("__DATA_CONST,__const"))) = "What AWDL was asked for and did with the radio";
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_awdl_diag, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, unixnu_awdl_diag, "A",
+            d_awdl_diag);
+
 // The tablet's sensors (WujiSns.c, WujiSensors.c, wuji-f 0x40). kern.wuji_orientation: the display rotation the tablet is held for,
 // 0/90/180/270, -1 unknown (off, no samples, flat since the start); polled by wuji-rotated. kern.wuji_accel: "x y z samples", mm/s^2 in
 // the display frame. kern.wuji_sns: reads the step reached (negative: failed in it), root writes a command (WujiSns.h wuji_sns_command).
