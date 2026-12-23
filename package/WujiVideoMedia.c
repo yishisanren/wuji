@@ -12,7 +12,7 @@
  * The end decides about the memory, as in the self test, but stricter: the picture port's STOP, the bitstream port's STOP and CLOSE have
  * to be answered, each within a second, and the SMMU has to let go of every page. Then it all goes back to the system. If one of them
  * fails, or the firmware reports a system error, or the SMMU a fault, the core is lost: nothing is returned, and nothing runs on it until
- * the reboot. A session the firmware itself has given up (a stream it does not take) has no ports to stop: CLOSE alone decides then.
+ * the reboot. A session the firmware itself has given up (a stream it does not take, a STOP it refuses) has no ports to stop: CLOSE alone decides then.
  */
 #include <sys/param.h>
 #include <sys/systm.h>
@@ -430,9 +430,8 @@ wuji_media_close(struct wuji_media *m)
 		NEXT("session %u: STOP and CLOSE", m->s.session_id);
 	}
 	for (unsigned input = 0; input < 2; input++) {
-		if (!wuji_video_is_lost() && m->s.state == (input ? QcomIrisInputStreaming : QcomIrisStreaming) &&
-		    qcom_iris_session_stop(&m->s, input) && !wuji_video_is_lost()) {
-			lost(m, HFI_SYSTEM_ERROR_BEGIN);
+		if (!wuji_video_is_lost() && m->s.state == (input ? QcomIrisInputStreaming : QcomIrisStreaming)) {
+			(void)qcom_iris_session_stop(&m->s, input);     /* refused: CLOSE decides about all of it */
 		}
 	}
 	if (qcom_iris_session_close(&m->s) && !wuji_video_is_lost()) {
@@ -490,10 +489,7 @@ picture_side(struct wuji_media *m)
 	if (m->streaming) {
 		NEXT("session %u: the stream changes: the picture port's STOP", m->s.session_id);
 		if (qcom_iris_session_stop(&m->s, false)) {
-			if (!wuji_video_is_lost()) {
-				lost(m, HFI_SYSTEM_ERROR_BEGIN);
-			}
-			return EIO;
+			return EIO;                     /* no answer: the core is lost by now; refused: the firmware may have the buffers until CLOSE */
 		}
 		m->streaming = false;
 		m->arrivals = 0;

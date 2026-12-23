@@ -22,6 +22,10 @@
 // most each time, not while a picture is on, a monitor is awaited or USB has the port (shield). What did not stop is left alone, without a reset: the
 // built-in screen goes on, and the external one is gone until the next boot. While nothing is plugged in the machine may sleep.
 //
+// A monitor begins with the mode it prefers. Another one that macOS wants is lit without an unplug: the display macOS sees has it already, and
+// WindowServer answers every plug with the mode it has saved, so an unplug for that would never come to an end. If the other mode does not hold, or macOS does
+// not come to rest between the two, there is one unplug: the display comes back with the mode that works as its only one.
+//
 // USB may use the same port at the same time, as host of what else is on a dock. Only while the PHY and the AUX switch are turned over is the port
 // ours alone (wuji_port0_take).
 //
@@ -69,7 +73,11 @@ enum : uint32_t {
     kWatchMs = 100, kStuckMs = 200, kLinkMs = 1000,
     kRelights = 3,
     kLater = 3, kLaterMs = 3000,                                   // everything has failed: from the beginning again, so often, after so long
-    kRefusals = 2,                                                 // of another mode in a row: it is not offered any more
+    kRefusals = 2,                                                 // tries at another mode that does not hold: it is not offered any more
+    kHeldMs = 10000,                                               // a mode that was on for so long is one to go back to
+    kSettleMs = 300,                                               // macOS wants another mode, and then maybe the first one again: the last word counts
+    kChanges = 24, kChangesMs = 60000,                             // more of those in so long are nobody's hand
+    kPreferred = UINT32_MAX,                                       // the mode's index, until the monitor's modes are read
     kIdleMs = 500, kSwitchS = 60, kAskMs = 5000, kAskMostMs = 60000,   // automatic: how often it looks; the reset; between two tries at PAN_EN
     kBusyAskMs = 1000, kBusyMs = 15000,                            // while the ports are being read: a few seconds
 };
@@ -108,7 +116,9 @@ struct Dpout {
     bool parked;                                 // a reservation is through but for the computer's return
     bool resting;                                // automatic, and nothing is plugged in that is to be lit
     Flag working, cancel, quiet, busy, sealed;
-    uint32_t ask, modeAsked;                     // modeAsked: the index and 1
+    uint32_t ask;
+    uint32_t want, changes;                      // the mode macOS' display has; how often it got another one since `counted`
+    uint64_t wanted, counted;                    // wanted: when it got it
     int result;
     Told told;
     // Under flip.
@@ -438,7 +448,7 @@ int picture() {
 }
 
 // ---- a monitor ----
-enum End {Failed, Lost, Gone, Cancelled, Dark, Mode, TakenOut, TimeUp, Shown};
+enum End {Failed, Lost, Gone, Cancelled, Dark, Mode, Restless, TakenOut, TimeUp, Shown};
 End whyNot() { return gOut->cancel ? Cancelled : gOut->quiet ? Dark : here() ? Failed : Gone; }
 // The rest of a reservation is the computer's, to come back.
 bool timeUp() { return gOut->reserved && boot_reset_guard_left(BR_GUARD_DPOUT) < kBackS; }
@@ -454,10 +464,10 @@ bool hold(uint32_t ms) {
 void readMonitor() {
     Out &o = gOut->out;
     gOut->modes = o.modes(gOut->mode, kDpPllRates[o.fastest()].bwCode, o.mostLanes(), kTailBytes);
+    bzero(gOut->shown, sizeof gOut->shown);
     for (unsigned i = 0; i < gOut->modes; ++i) {
         const DpTimingMode &m = gOut->mode[i];
         struct ext_mode &e = gOut->shown[i];
-        bzero(&e, sizeof e);
         e.w = m.hdisplay; e.hfront = m.hfp; e.hsync = m.hsync; e.hback = m.hbp;
         e.h = m.vdisplay; e.vfront = m.vfp; e.vsync = m.vsync; e.vback = m.vbp;
         e.clock = m.pclkKhz * 1000;
@@ -487,7 +497,7 @@ bool lead() {
 }
 // From nothing to the test pattern (4) and on to the display controller's picture (5). `first`: with the levels' pictures and their verdicts.
 // Gives the port back.
-bool light(uint32_t level, unsigned index, bool first) {
+bool light(uint32_t level, unsigned &index, bool first) {
     Out &o = gOut->out;
     gOut->doing = first ? "4" : "5, again";
     state("lighting up");
@@ -495,6 +505,7 @@ bool light(uint32_t level, unsigned index, bool first) {
     wuji_port0_give();
     if (!led || !o.controllerOn() || !o.identify()) return false;
     readMonitor();
+    if (index == kPreferred && gOut->modes) index = gOut->modes - 1;
     if (index >= gOut->modes) return o.fail("no mode for it", o.edid.modeCount, index);
     const DpTimingMode &m = gOut->mode[index];
     if (!o.train(pickMinRateIdxForMode(m.pclkKhz, o.fastest(), o.mostLanes()), o.fastest(), o.mostLanes())) return false;
@@ -547,8 +558,8 @@ bool light(uint32_t level, unsigned index, bool first) {
     told([](Told &t) { t.passed |= L5; });
     return true;
 }
-// The desktop is on. Everything that can end it.
-End watch() {
+// The desktop is on. Everything that can end it. only: macOS has no other mode to want.
+End watch(unsigned index, bool only) {
     Out &o = gOut->out;
     uint32_t heard = gOut->link.interrupts, frame = rd(Mdss, Out::Intf0 + Out::IntfFrame);
     uint64_t moved = nowMs(), asked = moved;
@@ -559,9 +570,13 @@ End watch() {
         if (!wuji_extdisp_plugged()) return TakenOut;
         if (timeUp()) return TimeUp;
         IOLockLock(gOut->lock);
-        const bool other = gOut->modeAsked;
+        const bool other = gOut->want != index && nowMs() - gOut->wanted >= kSettleMs, restless = gOut->changes > kChanges;
         IOLockUnlock(gOut->lock);
-        if (other) return Mode;
+        if (!only && (restless || wuji_extdisp_refuses())) {
+            WUJI_LOG("wuji dp: out: %s\n", restless ? "macOS does not come to rest between the modes" : "macOS does not draw for the mode it wants");
+            return Restless;
+        }
+        if (!only && other) return Mode;
 
         IOLockLock(gOut->flip);
         const uint64_t now = nowMs();            // with the lock: a flip made while it was waited for is not older than this
@@ -585,18 +600,25 @@ End watch() {
 }
 int plug(unsigned index, bool only) {            // only: with no other mode than that one
     const struct wuji_ext_monitor m = {gOut->shown + (only ? index : 0), only ? 1 : gOut->modes, only ? 0 : index, gOut->out.edidRaw, gOut->out.edidLen};
-    int error = EAGAIN;
-    for (unsigned i = 0; error == EAGAIN && i < 20 && stay(); ++i) if ((error = wuji_extdisp_plug(&m)) == EAGAIN) rest(250);
+    IOLockLock(gOut->lock);
+    gOut->want = index;                          // macOS may want another one before we are back here
+    IOLockUnlock(gOut->lock);
+    int error = EAGAIN;                          // EBUSY: maybe only the last frames of the display before
+    for (unsigned i = 0; (error == EAGAIN || error == EBUSY) && i < 20 && stay(); ++i) if ((error = wuji_extdisp_plug(&m)) == EAGAIN || error == EBUSY) rest(250);
     if (error == ETIMEDOUT) (void)wuji_extdisp_unplug();   // it would come later, to nobody
     return error;
 }
 // One monitor, from its plug to its unplug, with everything in between: the screen off and on, another mode, a link that has to be trained
 // again. While it is only the output that comes and goes, macOS keeps the display. first: with the levels' pictures.
 int session(uint32_t level, bool first) {
-    unsigned index = 0, good = 0, again = 0;     // good: the mode there was a desktop in; again: how often in a row it had to be lit anew
-    unsigned refused = 0, later = 0;             // how often in a row another mode did not come up; how often it was begun anew after everything had failed
-    bool plugged = false;
+    unsigned index = kPreferred, good = 0;       // good: the mode to go back to
+    unsigned again = 0, refused = 0, later = 0;  // since one held: lit anew; another mode than the good one did not; begun anew after everything had failed
+    bool plugged = false, only = false, restless = false;   // only: macOS has no mode but the good one; restless: for that reason, until the next plug
+    struct ext_mode known[2];                    // the modes macOS has been told of
     int error = 0;
+    IOLockLock(gOut->lock);
+    gOut->changes = 0;
+    IOLockUnlock(gOut->lock);
     WUJI_LOG("wuji dp: out: plug: pins %c, %u lanes, %s\n", gOut->link.pins + 'A' - 1, gOut->link.lanes, gOut->link.orientation ? "reversed" : "normal");
     told([](Told &t) { ++t.plugs; t.pins = gOut->link.pins; t.lanes = gOut->link.lanes; t.reversed = gOut->link.orientation; });
     if (gOut->link.pins < 3) {                   // A and B: other lanes, which nothing here knows
@@ -612,15 +634,25 @@ int session(uint32_t level, bool first) {
             IOSleep(kWatchMs);
             continue;
         }
-        const uint64_t from = nowMs();
+        if (plugged && !only) {                  // macOS may have asked in the dark, too
+            IOLockLock(gOut->lock);
+            index = gOut->want;
+            IOLockUnlock(gOut->lock);
+        }
         End end = Shown;
         bool out = false;                        // for the rest of the boot
-        const bool lit = light(level, index, first), only = refused >= kRefusals;
+        const bool lit = light(level, index, first);
+        const uint64_t from = nowMs();
         (void)shield(false);                     // from here on others are waited for
         if (!lit) {
             end = whyNot();
         } else if (level > 4) {
             scan(true);
+            if (plugged && memcmp(known, gOut->shown, sizeof known)) {
+                WUJI_LOG("wuji dp: out: the monitor has other modes than before\n");
+                (void)wuji_extdisp_unplug();
+                plugged = false;
+            }
             if (plugged) {
                 wuji_extdisp_repaint();
             } else if ((error = plug(index, only))) {
@@ -628,18 +660,22 @@ int session(uint32_t level, bool first) {
                 out = error == EPERM;
             } else {
                 plugged = true;
+                memcpy(known, gOut->shown, sizeof known);
+                good = index;                    // so far
                 first = false;
                 gOut->doing = "5, later";
             }
-            if (plugged) {
-                if (index != good) refused = 0;
-                good = index;
-                told([](Told &t) { t.state = "desktop"; if (gOut->always) t.error = nullptr; });   // what it took to get here is in the log
-            }
-            end = plugged ? watch() : whyNot();
+            if (plugged) told([](Told &t) { t.state = "desktop"; if (gOut->always) t.error = nullptr; });   // what it took to get here is in the log
+            end = plugged ? watch(index, only) : whyNot();
         }
-        if (plugged && nowMs() - from > 10000) again = later = 0;
-        const bool bad = end == Failed || end == Lost, keep = end == Dark || (bad && again < kRelights);
+        if (plugged && nowMs() - from > kHeldMs) { good = index; again = refused = later = 0; }
+        const bool bad = end == Failed || end == Lost, other = index != good && index != kPreferred;
+        if (end == Restless) { restless = true; good = index; }
+        if (end == Restless || (bad && plugged && other && refused + 1 >= kRefusals)) {
+            only = true;
+            WUJI_LOG("wuji dp: out: %u x %u is the only mode from here on\n", gOut->shown[good].w, gOut->shown[good].h);
+        }
+        const bool keep = end == Dark || end == Mode || (bad && (other ? !only : again < kRelights));
         // No picture any more, macOS told if it is to know, then the display controller stopped and everything under it.
         scan(false);
         if (plugged && !keep) { (void)wuji_extdisp_unplug(); plugged = false; }
@@ -647,32 +683,24 @@ int session(uint32_t level, bool first) {
         if (bad || !undone) failed(gOut->doing);
         error = bad || !undone ? EIO : 0;
         if (gOut->sealed) break;
-        if (end == Dark) continue;
-        if (end == Mode) {
-            IOLockLock(gOut->lock);
-            const uint32_t asked = gOut->modeAsked - 1;
-            gOut->modeAsked = 0;
-            IOLockUnlock(gOut->lock);
-            if (asked < gOut->modes && !only) index = asked;
-            WUJI_LOG("wuji dp: out: macOS wants mode %u\n", index);
-            continue;
-        }
+        if (end == Mode) WUJI_LOG("wuji dp: out: macOS wants another mode\n");
+        if (end == Dark || end == Mode || end == Restless) continue;
         if (bad && plugged) {
-            ++again;
+            ++(other ? refused : again);
             told([](Told &t) { ++t.relights; });
             rest(500);
             continue;
         }
-        if (bad && !out && index != good) {      // the mode asked for does not work: back to the one that did, which macOS may ask for the other one again
-            index = good;
-            if (++refused == kRefusals) WUJI_LOG("wuji dp: out: the other mode does not come up: not offered again until the next plug\n");
-            continue;
-        }
+        if (bad && !out && other) { index = good; continue; }   // before any plug with both modes, else alone
         if (bad && !out && later < kLater) {
             ++later;
             WUJI_LOG("wuji dp: out: from the beginning again in %u s, %u of %u\n", kLaterMs / 1000, later, kLater);
             state("failed: another try in a moment");
-            index = good = 0;
+            if (!restless) {                     // it was not the other mode's fault
+                only = false;
+                refused = 0;
+                if (index != kPreferred) index = good = 0;
+            }
             for (const uint64_t until = nowMs() + kLaterMs; nowMs() < until && stay() && !timeUp(); ) rest(kWatchMs);
             if (!gOut->cancel && here() && !timeUp()) continue;
         }
@@ -681,9 +709,6 @@ int session(uint32_t level, bool first) {
         break;
     }
     if (plugged) (void)wuji_extdisp_unplug();    // from the dark
-    IOLockLock(gOut->lock);
-    gOut->modeAsked = 0;                         // of this monitor, not of the next one
-    IOLockUnlock(gOut->lock);
     return error;
 }
 
@@ -713,8 +738,9 @@ bool plugIn(struct wuji_dp_link *seen, uint64_t *since) {
     return nowMs() - *since >= kSteadyMs;
 }
 int reserve(uint32_t what) {
-    int error;
-    for (const uint64_t until = nowMs() + kBusyMs; (error = wuji_dp_command(1)) == EBUSY && nowMs() < until && !gOut->cancel; ) IOSleep(kWatchMs);   // a round of the ports
+    int error = 0;
+    for (const uint64_t until = nowMs() + kBusyMs; !gOut->cancel && (error = wuji_dp_command(1)) == EBUSY && nowMs() < until; ) IOSleep(kWatchMs);   // a round of the ports
+    if (gOut->cancel) return ECANCELED;
     if (error && error != EALREADY) return error;
     if ((error = boot_reset_guard(BR_GUARD_DPOUT, kPlugS + kLevelsS + (what == 24 ? 0 : kDeskS) + kBackS))) return error;
     gOut->reserved = true;
@@ -840,6 +866,7 @@ int always() {
     answer(0);
     while (!error && !gOut->cancel && !gOut->sealed) {
         IOSleep(since ? kWatchMs : kIdleMs);
+        if (gOut->cancel) break;
         if (nowMs() >= ask) {                    // the battery's channel comes late in a boot, and may go and come back
             const int off = wuji_dp_command(1);
             wait = !off || off == EALREADY || off == ENXIO || off == EBUSY ? kAskMs : wait * 2 < kAskMostMs ? wait * 2 : kAskMostMs;   // the others say so in the log
@@ -883,7 +910,6 @@ void outThread(void *, wait_result_t) {
         gOut->cancel = false;
         gOut->parked = false;
         gOut->resting = false;
-        gOut->modeAsked = 0;
         gOut->told.state = gOut->sealed ? "sealed: something did not stop" : "off";
         IOLockWakeup(gOut->lock, &gOut->result, false);
         IOLockUnlock(gOut->lock);
@@ -1004,13 +1030,13 @@ extern "C" bool wuji_dpout_tick(struct wuji_dpout_tick *t) {
     IOLockUnlock(gOut->flip);
     return on;
 }
-extern "C" int wuji_dpout_show(const uint32_t *picture) {
+extern "C" int wuji_dpout_show(const uint32_t *picture, uint32_t w, uint32_t h) {
     if (!gOut) return ENXIO;
     IOLockLock(gOut->flip);
-    const int error = !gOut->scanning ? ENXIO : flippedLocked() ? 0 : EBUSY;
+    const DpTimingMode &m = gOut->out.mode;
+    const int error = !gOut->scanning || w != m.hdisplay || h != m.vdisplay ? ENXIO : flippedLocked() ? 0 : EBUSY;
     if (!error) {
         const unsigned page = !gOut->page;
-        const uint32_t w = gOut->out.mode.hdisplay, h = gOut->out.mode.vdisplay;
         const uint64_t from = mach_absolute_time();
         for (uint32_t y = 0; y < h; ++y) paintRow(pageRow(page, y), picture + static_cast<size_t>(y) * w, w, gOut->out.bytes);
         drained();
@@ -1022,13 +1048,14 @@ extern "C" int wuji_dpout_show(const uint32_t *picture) {
     IOLockUnlock(gOut->flip);
     return error;
 }
-extern "C" int wuji_dpout_mode(uint32_t index) {
-    if (!gOut) return ENXIO;
+extern "C" void wuji_dpout_mode(uint32_t index) {
+    if (!gOut) return;
     IOLockLock(gOut->lock);
-    gOut->modeAsked = index + 1;
-    IOLockWakeup(gOut->lock, &gOut->ask, false);
+    gOut->want = index;
+    gOut->wanted = nowMs();
+    if (gOut->wanted - gOut->counted > kChangesMs) { gOut->counted = gOut->wanted; gOut->changes = 0; }
+    ++gOut->changes;
     IOLockUnlock(gOut->lock);
-    return 0;
 }
 
 extern "C" void wuji_dpout_start(bool automatic) {
