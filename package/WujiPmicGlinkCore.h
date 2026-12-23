@@ -156,10 +156,10 @@ inline uint32_t ucsiAdvance(Ucsi &u, uint8_t *out) {
     case StepCapAck: return ucsiStatus(u, 1, out);
     case StepStatus:
         *at = UcsiPort{u.message[0], u.message[1], {}, 0, true};
-        // The PPM tells of a change until it is acknowledged. This completion need not say so once a notice has; the status does, in its low
-        // half (UCSI, Connector Status Change). On the tablet it kept 0204 there and told of port 1 anew in nearly every round. With another
-        // port in the CCI it is not said whose change would be acknowledged: that waits for the next round.
-        return ucsiIssue(u, StepStatusAck, kAckCommand | (cciChange(cci) == u.port || (!cciChange(cci) && (u.message[0] & 0xffff)) ? kAckChange : 0), out);
+        // Only a change the CCI tells of is acknowledged, as Linux does, and only as its own port's: with another port there it is not said whose
+        // it would be, and that waits for the next round. One that only the status shows is not: acknowledged all the same, this tablet's PPM says
+        // of the port from then on that it is empty (boots 88 to 92), with the computer in it. On boot 82 it had said the truth every time.
+        return ucsiIssue(u, StepStatusAck, kAckCommand | (cciChange(cci) == u.port ? kAckChange : 0), out);
     case StepStatusAck:
         if (u.port < kPorts && u.port < u.ports) return ucsiStatus(u, u.port + 1u, out);
         return u.brief ? ucsiPdos(u, 0, out) : ucsiIssue(u, StepMore, ucsiNotices(u.has), out);
