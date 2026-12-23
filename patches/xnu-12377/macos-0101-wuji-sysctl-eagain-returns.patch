@@ -7,7 +7,7 @@
  		error = sysctl_root(FALSE, string_is_canonical, namestring, namestringlen, name, namelen, &req2);
 -	} while (error == EAGAIN);
 +		/* wuji: once. With EAGAIN looped on, a "not yet" of one of our own knobs keeps this thread here, unkillable,
-+		 * and runs the knob again and again. Nothing else in this kernel answers EAGAIN to have it repeated. */
++		 * and runs the knob again and again. Besides them only kern.perf_compressor answers EAGAIN: busy, not repeated. */
 +	} while (0);
  
  	if (error && error != ENOMEM) {
