@@ -36,7 +36,7 @@ enum {
 //   BR_GUARD_OVER      ETIMEDOUT: a guard, this or another, has run out, or a reset has been asked for (boot_reset_watchdog_stop). It is on its
 //                      way and nothing takes it back: begin nothing, and do not report the step as good.
 // Every caller has to look at it, at the disarming above all.
-enum {BR_GUARD_USER, BR_GUARD_USB, BR_GUARD_DISPLAY, BR_GUARD_SLEEP, BR_GUARDS};
+enum {BR_GUARD_USER, BR_GUARD_USB, BR_GUARD_DISPLAY, BR_GUARD_SLEEP, BR_GUARD_DPOUT, BR_GUARDS};
 enum {BR_GUARD_DONE = 0, BR_GUARD_NOBODY = 6, BR_GUARD_INVALID = 22, BR_GUARD_OVER = 60};
 static inline uint64_t br_guard_first(const uint64_t at[BR_GUARDS]) {
   uint64_t first = 0;

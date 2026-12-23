@@ -63,6 +63,11 @@ size_t wuji_dp_text(char *text, size_t room);
 int wuji_clocks_take(uint32_t ms);
 void wuji_clocks_give(void);
 bool wuji_display_on(void);                         /* WujiDisplayStandby.cpp: known to be on, and nobody wants it off */
+/* What the middle port's plug leads to, against two who switch it over at the same moment: the display's side (the QMP PHY's common part, its
+ * lanes, the redriver) and USB's (the controller's role and the clock it takes for PIPE). Only while switching: afterwards both run side by side.
+ * Threads only, and no lock held. take: 0, or ETIMEDOUT: the other side is at it, try again later. The first host role of a boot takes seconds. */
+int wuji_port0_take(uint32_t ms);
+void wuji_port0_give(void);
 /* WujiUsb.cpp. hold(true): the port is served, and until hold(false) nobody takes the controller's clocks, reset or domain away: no round of
  * kern.wuji_usbhost starts, and whoever stops the port, also after an error, first sees to it that no hold is given any more and then waits for
  * the one that is out. false: nothing is held, and there is nothing to let go. The holder has the census' own permit already (wuji_clocks_take
