@@ -377,8 +377,10 @@ void standbyWorkerThread(void *arg, wait_result_t) {
                 continue;
             }
             const bool targetSleep = st->wantOff || st->inSystemSleep;
+            // After the machine's sleep it is lit once, whatever is asked for by now: else nothing thaws, and the reset takes the tablet for stuck.
+            const bool due = st->frozen && !st->held && st->state == SHENG_DISP_STATE_ASLEEP;
             const struct sheng_disp_standby_decision d = sheng_disp_standby_plan(
-                st->mode, st->state, st->wantOff ? 1 : 0, st->inSystemSleep ? 1 : 0, st->audit.consec_timeouts);
+                st->mode, st->state, st->wantOff && !due ? 1 : 0, st->inSystemSleep ? 1 : 0, st->audit.consec_timeouts);
 
             if (d.action == SHENG_DISP_ACTION_ENTER_SOFT || d.action == SHENG_DISP_ACTION_ENTER_CLKGATE) {
                 // Honor 500 ms debounce on screen-off (skip debounce on urgent system WillSleep).
