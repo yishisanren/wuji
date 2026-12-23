@@ -951,7 +951,7 @@ int wuji_sns_sleep(uint32_t limit_ms)
         if (l->dead) return EIO;
         const int32_t now = wuji_sensors_accel[3];
         const uint32_t work = __atomic_load_n(&l->work, __ATOMIC_ACQUIRE);
-        quiet = __atomic_load_n(&l->asleep, __ATOMIC_ACQUIRE) == Still && now == seen && work == l->still_work ? quiet + 20 : 0;
+        quiet = __atomic_load_n(&l->asleep, __ATOMIC_ACQUIRE) == Still && now == seen && work == l->still_work && settled(l) ? quiet + 20 : 0;
         seen = now;
         l->still_work = work;
         l->still_at = (uint32_t)now;

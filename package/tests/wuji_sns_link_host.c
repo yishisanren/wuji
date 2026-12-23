@@ -196,6 +196,7 @@ static struct {
     uint32_t hold;                                               /* this request, counted from 1, does not come by itself */
     uint32_t handle[2];                                          /* what opening the old listener and listener1 gives, 0x55 when 0 */
     bool zeroHandle, unsentNext;
+    uint32_t slow;                                               /* ms until the next piece of a long request comes */
     int stopSays;                                                /* the answer to a stream's stop: the error, -1 none */
     /* what happened */
     uint32_t attaches, early, answersLeft, requests, lookups, streams, stops, listener1, bytes;
@@ -363,7 +364,7 @@ static void rpcMessage(const uint8_t *m, uint32_t length)
         assert(nin == 1 && n == 3 && len[2] == want && offset + want <= gDsp.bytes);
         wr32(IN(1), gDsp.bytes);
         memcpy(IN(2), gRequest + offset, want);
-        answer(context, 0, 2);
+        answer(context, 0, gDsp.slow ? gDsp.slow : 2); gDsp.slow = 0;
         return;
     }
     assert(method == 4 + shift && nin == 2 && n == 4 && len[0] == 16 && len[2] == 16 && len[3] == 16384 && rd32(IN(0) + 12) == 16384);
@@ -749,6 +750,25 @@ static void crossHook(void)
         assert(settled(gL)); gWatch = false; wuji_sns_wake();
     }
 }
+/* The DSP asks in the 300 quiet ms, and its request hangs for 1.5 s: nothing moves, and yet it is not quiet. */
+static void stuckHook(void)
+{
+    static char stack[1 << 18];
+    const uint64_t t = gNow - 45000;
+    if (t == 8000) {
+        getcontext(&gCaller); gCaller.uc_stack.ss_sp = stack; gCaller.uc_stack.ss_size = sizeof stack;
+        makecontext(&gCaller, sleeper, 0); gCallerAt = gNow;
+    }
+    if (t == 8200) {assert(gL->asleep == Still && gSlept == -1); gDsp.hold = 0; gDsp.longRequest = true; gDsp.slow = 1500; request(); assert(!gDsp.waiting);}
+    if (t == 9000) assert(gL->work & 1 && gSlept == -1);
+    if (t > 8200 && !gDsp.waiting) assert(gSlept == -1);
+    if (t == 11000) {assert(gSlept == 0 && gSleptAt >= 45000 + 10000 && wuji_sns_still()); wuji_sns_wake();}
+}
+static void sleepStuck(void)
+{
+    gDsp.hold = 3; gDsp.late = true; pack(); gHook = stuckHook; play(20000);
+    assert(gSlept == 0 && gDsp.requests == 5 && step() == 12 && gDsp.streams == 2 && wuji_sns_woke() == 1);
+}
 static void sleepCrossed(void)
 {
     gDsp.hold = 3; gDsp.late = true; pack(); gHook = crossHook; play(20000);
@@ -797,6 +817,7 @@ int main(void)
         {"the machine sleeps: the stream off with the DSP's yes, and on again", sleeps},
         {"the DSP refuses to stop the stream: not still", sleepRefused}, {"no answer to the stop: not still", sleepUnanswered},
         {"messages while it is being asked, and after: not still", sleepCrossed},
+        {"a request that hangs in the quiet time: not quiet", sleepStuck},
     };
     int bad = 0;
     for (unsigned i = 0; i < sizeof all / sizeof all[0]; ++i) {
