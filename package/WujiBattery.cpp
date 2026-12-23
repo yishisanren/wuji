@@ -189,6 +189,33 @@ class WujiBattery : public IOPMPowerSource {
     struct wuji_cell cell = {};                 // the last cycle's, and when it ended; 0: it lacked a part, or the channel went. With ringLock
     uint64_t cellAt = 0;
     uint32_t connection = 0;                    // the one the codec asks on
+    // For the sleep's judgement only. The codec takes a question's answer by its name; one that was given up on may still come, and is then taken for
+    // the next question's of that name. So the answers still owed are counted, and a reading taken while another was owed is in doubt.
+    struct {uint32_t opcode, property, count;} owed[BmFields] = {};
+    uint32_t doubted = 0;
+    static constexpr uint32_t kCellFields = 1u << BmCapacity | 1u << BmGauge1Remaining | 1u << BmGauge1Full | 1u << BmGauge2Remaining |
+                                            1u << BmGauge2Full | 1u << BmTemperature | 1u << BmUsbOnline;
+    void questionSent(const uint8_t *out) {
+        if (!bm.in_flight) return;              // it was a setting
+        auto &o = owed[bm.cursor];
+        memcpy(&o.opcode, out + 8, 4);
+        memcpy(&o.property, out + 16, 4);
+        o.count++;
+    }
+    void answerCame(const uint8_t *data, uint32_t length) {   // before the codec has it
+        uint32_t w[6];
+        if (length < sizeof w) return;
+        memcpy(w, data, sizeof w);
+        if (w[0] != SHENG_BATTMGR_OWNER || w[1] != SHENG_BATTMGR_TYPE_REQUEST) return;
+        for (unsigned i = 0; i < BmFields; ++i) {
+            auto &o = owed[i];
+            if (!o.count || o.opcode != w[2] || o.property != w[3]) continue;
+            o.count--;
+            if (bm.in_flight && bm.cursor == i) doubted = o.count ? doubted | 1u << i : doubted & ~(1u << i);
+            return;
+        }
+    }
+    bool cellSure() const {return !(doubted & kCellFields);}
 #endif
 
     // sheng's reset of the codec after a lost channel, with the settings it must keep.
@@ -196,6 +223,10 @@ class WujiBattery : public IOPMPowerSource {
         sheng_battmgr_init(&bm);
         bm.sdp_limit_ua = sdpLimit;
         bm.qti_ids = qtiIds;
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+        memset(owed, 0, sizeof owed);           // what the old connection owed does not come any more
+        doubted = 0;
+#endif
         __atomic_store_n(&native_battery_at, 0ull, __ATOMIC_RELEASE);
     }
     // At the end of a cycle, whose unanswered fields are not valid any more, and after the statistics words.
@@ -247,7 +278,7 @@ class WujiBattery : public IOPMPowerSource {
     // For the machine's sleep: charge, temperature, outer power and time of one and the same cycle, or nothing. The snapshot's external_known may be
     // an earlier cycle's. After a drop nothing, as in stamp.
     void keepCell(const ShengBatterySnapshot &s) {
-        const bool whole = s.charge_known && s.temperature_valid && ((bm.valid >> BmUsbOnline) & 1);
+        const bool whole = s.charge_known && s.temperature_valid && ((bm.valid >> BmUsbOnline) & 1) && cellSure();
         IOSimpleLockLock(ringLock);
         cell = {s.percent, s.temperature, s.external != 0};
         cellAt = whole && !__atomic_load_n(&channelLost, __ATOMIC_ACQUIRE) ? mach_absolute_time() : 0;
@@ -271,6 +302,9 @@ class WujiBattery : public IOPMPowerSource {
         const uint32_t n = sheng_battmgr_next(&bm, out);
         if (!n) return;
         if (sheng_adsp_send(channel, out, n)) native_battery_stats[15] = native_battery_stats[15] + 1;  // the timer skips the field
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+        else questionSent(out);
+#endif
         request->setTimeoutMS(kRequestMs);
     }
     void number(const char *key, int64_t value) {
@@ -490,7 +524,7 @@ class WujiBattery : public IOPMPowerSource {
         ShengBatterySnapshot cell;
         sheng_battmgr_snapshot(&bm, &cell);
         // The current as the snapshot has it: positive while the cell takes charge.
-        const struct wuji_power p = {gAskDone, bm.cycles_done, valid, v[0] / 1000, -v[1] / 1000, v[2], v[3], v[4], v[5] / 1000, v[6] / 1000, cell.charge_known && cell.temperature_valid,
+        const struct wuji_power p = {gAskDone, bm.cycles_done, valid, v[0] / 1000, -v[1] / 1000, v[2], v[3], v[4], v[5] / 1000, v[6] / 1000, cell.charge_known && cell.temperature_valid && cellSure(),
                                      connection};
         wuji_pmic_power(&p);
     }
@@ -565,6 +599,9 @@ class WujiBattery : public IOPMPowerSource {
             }
             IOSimpleLockUnlock(self->ringLock);
             if (!length) break;
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+            self->answerCame(data, length);
+#endif
             const int result = sheng_battmgr_receive(&self->bm, data, length);
             if (result == BmAnswer || result == BmCycleDone) self->request->cancelTimeout();
             self->handle(result);

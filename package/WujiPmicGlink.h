@@ -39,7 +39,7 @@ struct wuji_dp_link {
 int wuji_dp_link(struct wuji_dp_link *out);
 
 /* WujiBattery.cpp, which owns the channel. Values as the battery manager has them; valid: bit n for the nth value. */
-struct wuji_power {uint32_t asked, cycle, valid; int32_t mv, ma, online, status, usb_type, usb_mv, usb_ma; bool cell;   /* cell: its charge and temperature were read in this cycle too */
+struct wuji_power {uint32_t asked, cycle, valid; int32_t mv, ma, online, status, usb_type, usb_mv, usb_ma; bool cell;   /* cell: its charge and temperature were read in this cycle too, and no older answer can be among them */
                    uint32_t connection;};               /* the one it was asked on */
 uint32_t wuji_pmic_connection(void);
 void wuji_battery_cycle(uint32_t number);           /* a whole new cycle; the reading after it has asked >= number */
