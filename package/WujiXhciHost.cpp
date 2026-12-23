@@ -40,6 +40,7 @@ XHCI_TEXT(kDisk, "IOUSBMassStorageDriver");
 namespace {
 constexpr uint64_t kBase = 0x0a600000;
 constexpr uint32_t kBytes = 0x8000, kLine = 165;        // SPI 133
+constexpr uint32_t kStopMost = 4000, kFreeMost = 10000; // ms
 
 // Gunyah: 32-bit accesses, never of the zero register.
 uint32_t ld32(volatile uint32_t *a) {
@@ -62,8 +63,10 @@ class WujiUsbHostNub : public IOService {
     Source source[kSources];
     void mask() {if (&armcpu_spi_mask) (void)armcpu_spi_mask(kLine, !(get(source[0].enabled) && get(source[0].action)));}
     void call(int s) {
-        // The action first: what unregisterInterrupt takes away it takes away in this order, and then waits.
-        if (const IOInterruptAction action = get(source[s].action); action && get(source[s].enabled)) action(source[s].target, source[s].context, this, s);
+        // The action first: what unregisterInterrupt takes away it takes away in this order, and then waits. In one order with the mark that
+        // it is being served, for all processors: an acquire alone may come before that mark.
+        if (const IOInterruptAction action = __atomic_load_n(&source[s].action, __ATOMIC_SEQ_CST); action && get(source[s].enabled))
+            action(source[s].target, source[s].context, this, s);
     }
 public:
     static void primary(void *);
@@ -84,8 +87,9 @@ public:
         put(source[s].enabled, false);
         if (s == 0) mask();
         __atomic_store_n(&source[s].action, (IOInterruptAction)nullptr, __ATOMIC_SEQ_CST);
-        // Whoever has read the action before that is in it now, on another processor, and its owner is about to go.
-        for (uint32_t i = 0; i < 100000 && __atomic_load_n(s ? &gServed : &gPrimary, __ATOMIC_SEQ_CST); ++i) IODelay(1);
+        // Whoever has read the action before that is in it now, on another processor, and its owner is about to go: as long as it takes. One
+        // that never comes out ends in the guard's reset.
+        while (__atomic_load_n(s ? &gServed : &gPrimary, __ATOMIC_SEQ_CST)) IODelay(1);
         return kIOReturnSuccess;
     }
     IOReturn enableInterrupt(int s) override {return enable(s, true);}
@@ -188,7 +192,7 @@ void poll(thread_call_param_t, thread_call_param_t) {
     ml_set_interrupts_enabled(was);
     const uint64_t now = mach_absolute_time();
     if (busy) gBusyUntil = now + gHold;
-    pollIn(now < gBusyUntil ? 4 : 20);
+    if (get(gActive)) pollIn(now < gBusyUntil ? 4 : 20);
 }
 uint32_t instances(const char *name) {
     uint32_t n = 0;
@@ -199,12 +203,19 @@ uint32_t instances(const char *name) {
     OSSafeReleaseNULL(match);
     return n;
 }
-// Nobody comes from the line or the poll any more.
+// Nobody comes from the line or the poll any more, however long that takes.
 void silence() {
     __atomic_store_n(&gActive, (WujiUsbHostNub *)nullptr, __ATOMIC_SEQ_CST);
     if (&armcpu_spi_mask) (void)armcpu_spi_mask(kLine, true);
-    if (gPoll) thread_call_cancel_wait(gPoll);
-    for (uint32_t i = 0; i < 100000 && __atomic_load_n(&gPrimary, __ATOMIC_SEQ_CST); ++i) IODelay(1);
+    // With THREAD_CALL_OPTIONS_ONCE it waits for the one that runs, too, and not only if none was queued. One that this one still queues finds
+    // nobody above.
+    (void)thread_call_cancel_wait(gPoll);
+    while (__atomic_load_n(&gPrimary, __ATOMIC_SEQ_CST)) IODelay(1);
+}
+// All references of the driver gone: only then is nothing of it left that could come back to the controller or to this file. ms: waited so far.
+bool freed(uint32_t &ms) {
+    for (uint32_t i = 0; i < kFreeMost && !get(gFreed); i += 10, ms += 10) IOSleep(10);
+    return get(gFreed);
 }
 }
 
@@ -251,7 +262,7 @@ int wuji_xhci_enter(void) {
         IODeviceMemory *memory = IODeviceMemory::withRange(kBase, kBytes);
         map = memory ? memory->map(kIOMapAnywhere | kIOMapInhibitCache | kIOMapReadOnly) : nullptr;
         OSSafeReleaseNULL(memory);
-        gPoll = map ? thread_call_allocate(poll, nullptr) : nullptr;
+        gPoll = map ? thread_call_allocate_with_options(poll, nullptr, THREAD_CALL_PRIORITY_HIGH, THREAD_CALL_OPTIONS_ONCE) : nullptr;
         nanoseconds_to_absolutetime(250000000, &gHold);
     }
     if (!map || !gPoll) return -2;
@@ -272,7 +283,7 @@ int wuji_xhci_enter(void) {
     const uint32_t zero = 0;
     OSData *bus = OSData::withBytes(&zero, sizeof zero);
     IOService *platform = IOService::getPlatform();
-    bool attached = false;
+    bool attached = false, made = false;
     if (nub && nub->init() && ranges && bus && platform) {
         nub->setDeviceMemory(ranges);
         nub->setName(kNode);
@@ -284,6 +295,7 @@ int wuji_xhci_enter(void) {
         nub->registerService();
         put(gActive, nub);
         WujiXhciHost *host = OSTypeAlloc(WujiXhciHost);
+        made = host;
         if (!host || !host->init()) step = -5;
         else if (!host->attach(nub)) step = -6;
         else if (!host->start(nub)) {host->detach(nub); step = -7;}
@@ -297,8 +309,14 @@ int wuji_xhci_enter(void) {
         gNub = nub;
         return 0;
     }
-    silence();
     if (attached) nub->terminate(kIOServiceSynchronous);
+    uint32_t ms = 0;
+    if (made && !freed(ms)) {               // somebody still has it, a power change that is under way: as wuji_xhci_leave
+        WUJI_LOG("wuji xhci: step %d, and not freed after %u ms\n", step, ms);
+        gNub = nub;
+        return 1;
+    }
+    silence();
     OSSafeReleaseNULL(nub);
     wuji_pm_usb_host(0);
     return step;
@@ -311,14 +329,14 @@ bool wuji_xhci_leave(void) {
     // comes back before that. The line and the poll go on until the driver has really stopped (OPPO 86ad1cd: a panic otherwise).
     nub->terminate(kIOServiceSynchronous);
     uint32_t ms = 0;
-    for (; ms < 4000 && !get(gStopped); ms += 10) IOSleep(10);
+    for (; ms < kStopMost && !get(gStopped); ms += 10) IOSleep(10);
     const bool stopped = get(gStopped);
-    if (stopped) {
-        OSSafeReleaseNULL(gHost);
-        for (uint32_t i = 0; i < 500 && !get(gFreed); i += 10, ms += 10) IOSleep(10);
-    }
-    WUJI_LOG("wuji xhci: stopped %d, freed %u, %u ms, %u interrupts, %u polls\n", stopped, get(gFreed), ms, get(gInterrupts), get(gPolls));
-    if (!stopped) return false;             // it still has everything it had
+    const int references = gHost->getRetainCount();     // 1: ours alone
+    if (stopped) OSSafeReleaseNULL(gHost);
+    const bool gone = stopped && freed(ms);
+    WUJI_LOG("wuji xhci: stopped %d with %d references, freed %d, %u ms, %u interrupts, %u polls\n", stopped, references, gone, ms,
+             get(gInterrupts), get(gPolls));
+    if (!gone) return false;                // it still has everything it had, and there is no second one beside it
     silence();
     gNub = nullptr;
     nub->release();
