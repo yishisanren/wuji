@@ -27,7 +27,8 @@ extern volatile uint32_t wuji_usb_stats[8];
 // kern.wuji_usbhost, the USB host role (macOS), USB 2.0:
 //   "host N"  host for N seconds (5 to 600), then the serial port again. On the port that has a device as far as kern.wuji_typec knows, else on
 //             the tail port.
-//   "auto"    host whenever a device is in either port, serial otherwise; the middle port first, a device before a computer in the other port.
+//   "auto"    host whenever a device is in either port, serial otherwise; a device before a computer in the other port. The port that is host
+//             keeps the role until its device is unplugged; then, and at the start, the middle port first.
 //             Off at the start (kAutoAtStart). A device that did not work is tried again once it was unplugged, or with another "auto".
 //   "off"     no more of that, and back to serial if it is host now. "0" ends only what is running, as a failure of that plug-in.
 // The serial port is gone meanwhile. BR_GUARD_USB is armed from before the first step until the port runs again and then taken away, without

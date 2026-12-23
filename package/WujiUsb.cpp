@@ -692,15 +692,19 @@ int deviceAt(unsigned port) {
     struct wuji_typec t;
     return wuji_typec_state(port, &t) ? -1 : usbRoleDevice(t.connected, t.partner);
 }
-// The port to be host on, or -1.
-int plugs(uint64_t now) {
+// The port to be host on, or -1. host: the one that is now, or -1.
+int plugs(uint64_t now, int host) {
     const int seen[2] = {deviceAt(0), deviceAt(1)};
     IOLockLock(gHostLock);
     const uint32_t asked = gRole.asked;
     IOLockUnlock(gHostLock);
-    if (asked != gPlugsAsked) {gPlugs = {}; gPlugsAsked = asked;}      // a new "auto" tries again what has failed
+    if (asked != gPlugsAsked) {         // a new "auto" tries again what has failed; what is in use goes on
+        gPlugsAsked = asked;
+        if (host < 0) gPlugs = {};
+        else for (UsbRolePort &p : gPlugs.port) p.failed = false;
+    }
     for (unsigned i = 0; i < 2; i++) usbRoleSee(gPlugs, i, seen[i], now);
-    return usbRoleWants(gPlugs);
+    return usbRoleWants(gPlugs, host);
 }
 
 // With "auto": somebody has to read the ports, and again after each notice (WujiPmicGlink.h: ENODATA from then on), which takes seconds.
@@ -717,7 +721,7 @@ void typecWatch(void *, wait_result_t) {
         if (!on) break;
         unread = deviceAt(0) < 0 || deviceAt(1) < 0 ? unread + 1 : 0;
         if (unread < 4) continue;       // a second: a plug's notices come in a row
-        error = wuji_typec_command(2);
+        error = wuji_typec_command(2);  // EBUSY at once while an answer is due, maybe for good: asked again every 4 s
         unread = 0;
         if (error || deviceAt(0) < 0 || deviceAt(1) < 0) IOSleep(3000);
     }
@@ -885,11 +889,15 @@ const char *stayHost(int port, uint32_t seconds, bool &again) {
             }
             connected = here;
         }
-        const int wanted = plugs(now), wants = seconds ? port : wanted;
+        const int wanted = plugs(now, port), wants = seconds ? port : wanted;
         if (cancelled()) {again = false; return kEndAsked;}
         if (seconds && now - from >= seconds * 1000ull) return kEndTime;
         if (wants != port) return wants < 0 ? kEndGone : kEndOther;
-        if (!seconds && now - there >= kEmptyMost) {again = false; return kEndEmpty;}
+        if (!seconds && now - there >= kEmptyMost) {
+            again = deviceAt((unsigned)port) < 0;           // kern.wuji_typec=2 may say EBUSY for good: unplugged, and nobody can say so
+            if (again) usbRoleGone(gPlugs, (unsigned)port);
+            return kEndEmpty;
+        }
     }
 }
 // One session, from the guard to the port running again. seconds: 0 as long as the port has a device. False: held.
@@ -955,7 +963,7 @@ bool autoTurn(Serve &s) {
     const uint64_t now = uptimeMs();
     if (now - looked < kLookEvery) return true;
     looked = now;
-    const int port = plugs(now);
+    const int port = plugs(now, -1);
     // Not yet, and no failure: the display is on its way, or nobody pings the watchdog.
     if (port < 0 || displayComing() || !&boot_reset_watchdog_alive || !boot_reset_watchdog_alive(15)) return true;
     IOLockLock(gHostLock);
