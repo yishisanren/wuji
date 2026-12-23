@@ -23,7 +23,7 @@ struct wuji_cell_session {
 /* The interface, made now if it is not yet, link down; it stays. May take seconds. false: there is none, nor will be before a restart. */
 bool wuji_cell_prepare(void);
 /* The session came up, changed or (NULL) is over; *s is copied before the return. NULL also ends a wait for wuji_cell_room(): what waited
- * is dropped, but for one packet that a thread may be at: wuji_cell_transmit() may be called once more, at any time. While
+ * is dropped; a thread may still be at one packet: wuji_cell_transmit() refuses it, whenever that comes. While
  * kern.wuji_cell_loop runs, a real session ends the loop first. */
 void wuji_cell_session(const struct wuji_cell_session *s);
 /* One IP packet from the modem; copied before the return. */
@@ -35,8 +35,9 @@ void wuji_cell_room(void);
 
 /* The modem side, called by WujiCell.cpp from the network stack's threads, several at once; a weak reference there too. Copies the
  * packet; neither waits nor allocates. 0, ENOBUFS (the ring is
- * full: the stack keeps the packet and stalls until wuji_cell_room()), ENETDOWN (no session), EMSGSIZE. */
-int wuji_cell_transmit(const uint8_t *packet, size_t length);
+ * full: the stack keeps the packet and stalls until wuji_cell_room()), ENETDOWN (no session, or *turns, the count of the sessions, is not
+ * `turn` any more), EMSGSIZE. */
+int wuji_cell_transmit(const uint8_t *packet, size_t length, const uint32_t *turns, uint32_t turn);
 
 #ifdef __cplusplus
 }

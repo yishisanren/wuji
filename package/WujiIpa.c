@@ -739,13 +739,13 @@ act(unsigned what, unsigned arg)
 
 /* ---- packets ---- */
 static int
-send(const uint8_t head[IPA_QMAP], const uint8_t *data, uint32_t length)
+send(const uint8_t head[IPA_QMAP], const uint8_t *data, uint32_t length, const uint32_t *turns, uint32_t turn)
 {
 	const struct ipa_channel *c = &ipa_channels[ChOut];
 	struct ipa_ring *r = &ip.rings[ChOut];
 	int err = 0;
 	lck_mtx_lock(&ip_send_lock);
-	if (!ip_out.open || r->broken) {
+	if (!ip_out.open || r->broken || (turns && __atomic_load_n(turns, __ATOMIC_RELAXED) != turn)) {
 		err = ENETDOWN;
 	} else if (!ipa_send_put((volatile uint32_t *)ip.pool, c, r, head, data, length)) {
 		ip_out.full = true;
@@ -760,13 +760,19 @@ send(const uint8_t head[IPA_QMAP], const uint8_t *data, uint32_t length)
 }
 
 int
-wuji_ipa_transmit(const uint8_t *packet, size_t length)
+wuji_ipa_transmit_in(const uint8_t *packet, size_t length, const uint32_t *turns, uint32_t turn)
 {
 	if (!length || length > IPA_OUT_BUFFER - IPA_QMAP) {
 		return EMSGSIZE;
 	}
 	const uint8_t head[IPA_QMAP] = {0, IPA_MUX, (uint8_t)(length >> 8), (uint8_t)length};
-	return send(head, packet, (uint32_t)length);
+	return send(head, packet, (uint32_t)length, turns, turn);
+}
+
+int
+wuji_ipa_transmit(const uint8_t *packet, size_t length)
+{
+	return wuji_ipa_transmit_in(packet, length, NULL, 0);
 }
 
 static void
@@ -775,7 +781,7 @@ command_frame(const struct ipa_frame *f)
 	uint8_t answer[IPA_COMMAND_MAX];
 	const uint8_t head[IPA_QMAP] = {IPA_QMAP_COMMAND, f->mux, (uint8_t)(f->length >> 8), (uint8_t)f->length};
 	ip.commands++;
-	if (ipa_command_ack(f, answer) && !send(head, answer, f->length)) {
+	if (ipa_command_ack(f, answer) && !send(head, answer, f->length, NULL, 0)) {
 		ip.acks++;
 	}
 }

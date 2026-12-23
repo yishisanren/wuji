@@ -177,17 +177,14 @@ cell_card_primary(const struct cell_card *c)
 }
 /* Which card is wanted, as kern.wuji_cell_want has it: the one in physical slot 1, the eSIM in physical slot 2, or slot 1's if there is one. */
 enum { CellWant1 = 1, CellWant2, CellWantAny };
-/* Is the wanted card at logical slot 1? Not known; taken for granted: CellWantAny, as long as there is one card and its service has not gone;
- * or CellSlots has said so since. */
-enum { CellMapUnknown, CellMapTaken, CellMapSeen };
 /* What to do about it: look again later, CellSlot, CellSlots, CellProvision, on with CellMode, or stop: it wants a PIN or PUK, is locked or
  * refused. The modem starts with either physical slot at the logical one of its number. switched, provisioned: it was asked for, that is once
- * a run, whatever the answer was. Never another card than the wanted one: nothing is done with logical slot 1 before `map` allows it. */
+ * a run, whatever the answer was. mapped: the wanted card is known to be at logical slot 1; nothing is done with that one before. */
 enum { CardWait = -1, CardStop = -2 };
 static inline int
-cell_card_next(const struct cell_card *c, unsigned want, unsigned map, bool switched, bool provisioned)
+cell_card_next(const struct cell_card *c, unsigned want, bool mapped, bool switched, bool provisioned)
 {
-	const unsigned s = want == CellWantAny ? c->slot[0].card != 1 : map == CellMapUnknown;
+	const unsigned s = want == CellWantAny ? c->slot[0].card != 1 : !mapped;
 	const uint8_t app = c->slot[s].app;
 	if (c->slot[s].card != 1 || app == CELL_NO_APP) {
 		return CardWait;
@@ -198,7 +195,7 @@ cell_card_next(const struct cell_card *c, unsigned want, unsigned map, bool swit
 	if (s) {
 		return switched || want == CellWant1 ? CardWait : CellSlot;
 	}
-	if (map == CellMapUnknown) {
+	if (!mapped) {
 		return CellSlots;
 	}
 	if (cell_card_primary(c)) {
