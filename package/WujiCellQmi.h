@@ -177,8 +177,8 @@ cell_card_primary(const struct cell_card *c)
 }
 /* Which card is wanted, as kern.wuji_cell_want has it: the one in physical slot 1, the eSIM in physical slot 2, or slot 1's if there is one. */
 enum { CellWant1 = 1, CellWant2, CellWantAny };
-/* Is the wanted card at logical slot 1? Not known; taken for granted: CellWantAny, as long as there is one card and its service has not gone;
- * or CellSlots has said so since. */
+/* Is the wanted card at logical slot 1? Not known; taken for granted: CellWantAny in =7, as long as there is one card and its service has not
+ * gone; or CellSlots has said so since. */
 enum { CellMapUnknown, CellMapTaken, CellMapSeen };
 /* What to do about it: look again later, CellSlot, CellSlots, CellProvision, on with CellMode, or stop: it wants a PIN or PUK, is locked or
  * refused. The modem starts with either physical slot at the logical one of its number. switched, provisioned: it was asked for, that is once
