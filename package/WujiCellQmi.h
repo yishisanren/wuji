@@ -4,8 +4,8 @@
  *
  * Service, message and TLV numbers and their values are facts read out of ios-hyper's mpss.c and nas.c (the same SoC under XNU) and
  * libqmi's enumerations, none of their text is here:
- *   UIM 0x0b  0x2f card status: 0x10 {u16 primary GW application, 3 more, u8 slots, per slot {card, 4 bytes, applications, each {type,
- *             state, 4 bytes, AID with its length, 7 bytes}}}
+ *   UIM 0x0b  0x2f card status: 0x10 {primary GW application {u8 its number in the slot, u8 the logical slot, both from 0}, 3 more, u8
+ *             slots, per slot {card, 4 bytes, applications, each {type, state, 4 bytes, AID with its length, 7 bytes}}}
  *             0x46 switch slot: 0x01 u8 logical slot, 0x02 u32 physical slot, from 1
  *             0x47 slot status: 0x10 {u8 slots, per physical slot {u32 card, 2 there, u32 state, 1 active, u8 logical slot, from 1, ICCID
  *             with its length}}; the EID is in another TLV that is not read
@@ -123,9 +123,10 @@ cell_number(const QcomQmiMessage *m, uint8_t type)
 /* ---- the card ---- */
 #define CELL_NO_APP 0xffu
 struct cell_card {
-	bool primary;                   /* some application is the primary one */
+	uint8_t primary, primary_slot;  /* the primary application's number in its logical slot, both from 0; 0xff 0xff: none */
 	struct {
 		uint8_t card, app;      /* card 1: there; app: the state of its first SIM or USIM application */
+		uint8_t number;         /* that application's */
 		uint8_t aid_bytes, aid[CELL_AID_MAX];   /* never printed */
 	} slot[2];
 };
@@ -138,7 +139,8 @@ cell_card_read(const uint8_t *v, uint32_t size, struct cell_card *c)
 	if (!v || size < at || v[8] > 8) {
 		return false;
 	}
-	c->primary = v[0] != 0xff || v[1] != 0xff;
+	c->primary = v[0];
+	c->primary_slot = v[1];
 	for (unsigned slot = 0; slot < v[8]; slot++) {
 		if (at + 6 > size) {
 			return false;
@@ -154,6 +156,7 @@ cell_card_read(const uint8_t *v, uint32_t size, struct cell_card *c)
 			}
 			if (slot < 2 && c->slot[slot].app == CELL_NO_APP && (v[at] == 1 || v[at] == 2)) {
 				c->slot[slot].app = v[at + 1];
+				c->slot[slot].number = (uint8_t)a;
 				if (v[at + 6] <= CELL_AID_MAX) {
 					c->slot[slot].aid_bytes = v[at + 6];
 					memcpy(c->slot[slot].aid, v + at + 7, v[at + 6]);
@@ -164,16 +167,25 @@ cell_card_read(const uint8_t *v, uint32_t size, struct cell_card *c)
 	}
 	return true;
 }
+/* Is the application we go by, of logical slot 1, the primary one? That one the modem registers and dials with. */
+static inline bool
+cell_card_primary(const struct cell_card *c)
+{
+	return c->slot[0].app != CELL_NO_APP && c->primary_slot == 0 && c->primary == c->slot[0].number;
+}
 /* Which card is wanted, as kern.wuji_cell_want has it: the one in physical slot 1, the eSIM in physical slot 2, or slot 1's if there is one. */
 enum { CellWant1 = 1, CellWant2, CellWantAny };
-/* What to do about it: look again later, CellSlot, CellProvision, on with CellMode, or stop: it wants a PIN or PUK, is locked or refused.
- * The modem starts with either physical slot at the logical one of its number. switched, provisioned: it was asked for, that is once a run;
- * chosen: with success. Never another card than the wanted one. */
+/* Is the wanted card at logical slot 1? Not known; taken for granted: CellWantAny, as long as there is one card and its service has not gone;
+ * or CellSlots has said so since. */
+enum { CellMapUnknown, CellMapTaken, CellMapSeen };
+/* What to do about it: look again later, CellSlot, CellSlots, CellProvision, on with CellMode, or stop: it wants a PIN or PUK, is locked or
+ * refused. The modem starts with either physical slot at the logical one of its number. switched, provisioned: it was asked for, that is once
+ * a run, whatever the answer was. Never another card than the wanted one: nothing is done with logical slot 1 before `map` allows it. */
 enum { CardWait = -1, CardStop = -2 };
 static inline int
-cell_card_next(const struct cell_card *c, unsigned want, bool switched, bool provisioned, bool chosen)
+cell_card_next(const struct cell_card *c, unsigned want, unsigned map, bool switched, bool provisioned)
 {
-	const unsigned s = want == CellWant1 ? 0 : want == CellWant2 ? !switched : c->slot[0].card != 1;
+	const unsigned s = want == CellWantAny ? c->slot[0].card != 1 : map == CellMapUnknown;
 	const uint8_t app = c->slot[s].app;
 	if (c->slot[s].card != 1 || app == CELL_NO_APP) {
 		return CardWait;
@@ -182,12 +194,15 @@ cell_card_next(const struct cell_card *c, unsigned want, bool switched, bool pro
 		return CardStop;
 	}
 	if (s) {
-		return switched ? CardWait : CellSlot;
+		return switched || want == CellWant1 ? CardWait : CellSlot;
 	}
-	if (!c->primary && !provisioned && c->slot[0].aid_bytes && (app == 7 || app == 1)) {
-		return CellProvision;
+	if (map == CellMapUnknown) {
+		return CellSlots;
 	}
-	return app == 7 && (c->primary || chosen) ? CellMode : CardWait;
+	if (cell_card_primary(c)) {
+		return app == 7 ? CellMode : CardWait;
+	}
+	return !provisioned && c->slot[0].aid_bytes && (app == 7 || app == 1) ? CellProvision : CardWait;
 }
 static inline uint32_t
 cell_put_aid(uint8_t *out, const struct cell_card *c)
@@ -220,6 +235,13 @@ cell_slots_read(const QcomQmiMessage *m, struct cell_slots *s)
 		at += 10u + v[at + 9];
 	}
 	return true;
+}
+/* The physical slot that is active at logical slot 1, from 1; 0: none, or both say so. */
+static inline unsigned
+cell_slots_first(const struct cell_slots *s)
+{
+	const bool one = s->at[0].state == 1 && s->at[0].logical == 1, two = s->at[1].state == 1 && s->at[1].logical == 1;
+	return one == two ? 0 : one ? 1 : 2;
 }
 
 /* ---- the network ---- */
