@@ -514,6 +514,10 @@ void startAgain() {
     uint32_t number = 0;
     IOLockLock(s->lock);
     good = good && !faults() && !__atomic_load_n(&gSyncBusy, __ATOMIC_ACQUIRE) && !__atomic_load_n(&gCrossBusy, __ATOMIC_ACQUIRE);
+    if (good && asked(Gpu) && !wuji_gpu_woke()) {              // once more: the last copy has taken its time
+        good = false;
+        if (!s->why) s->why = kParts[Gpu];
+    }
     // The machine never stopped: nothing for the computer to judge. A reset that has run out stays, and so does the round.
     if (good) {
         good = s->slept ? boot_reset_guard_left(BR_GUARD_SLEEP) != 0 : !boot_reset_guard(BR_GUARD_SLEEP, 0);
@@ -689,7 +693,7 @@ int lastLooks() {
     // Last of all, for all of this took its time. A shutdown that has come meanwhile waits for this round to end.
     if (IOPMRootDomainGetWillShutdown()) {because(SC("shutdown")); return ECANCELED;}
     if (batteryBad(s->w.seconds, 150)) {because(kParts[Battery]); return EBUSY;}
-    if (const int err = keyQuiet(false)) {because(SC("key")); return err;}   // from here on it is the wait that finds it
+    if (const int key = keyQuiet(false)) {because(SC("key")); return key;}   // from here on it is the wait that finds it
     armcpu_sleep_stats.last_reason = 0;                        // the last round's
     if (armcpu_sleep_set_seconds(s->hang ? kNever : s->w.seconds) || (s->hang && armcpu_sleep_register(&kHang))) {because(kParts[Cores]); return ENXIO;}
     return 0;

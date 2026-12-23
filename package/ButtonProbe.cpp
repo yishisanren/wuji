@@ -249,9 +249,9 @@ bool setup() {
 // ---- the power key's interrupt, for the machine's sleep only (boot-arg wuji-sleep=1) ----
 // As Linux's spmi-pmic-arb.c and qcom-pdc.c have it: a press latches in the PON, the arbiter takes it over into IRQ_STATUS of the PON's read-write
 // channel and raises SPI 746 through PDC pin 1. That line is on at the GIC only while the boot core waits (ArmCpu); awake the keys are polled as
-// ever. Written: of the PON only the power key's bit in LATCHED_CLR, EN_SET and EN_CLR, of the arbiter only this channel, of the PDC only pin 1.
-// All of it is gone with the power, and what triggers the key (0x11 to 0x13) is looked at and left as it is. Nothing is written before the line is
-// ours at the GIC (armcpu_spi_take), and if a later step fails, everything goes back and is read again.
+// ever. Written: of the PON only the power key's bit in SET_TYPE, POL_HIGH, LATCHED_CLR, EN_SET and EN_CLR, of the arbiter only this channel, of the
+// PDC only pin 1. All of it is gone with the power. Nothing is written before the line is ours at the GIC (armcpu_spi_take), and if a later step
+// fails, everything goes back and is read again.
 constexpr uint64_t kChannels = 0x0c900000, kSummary = 0x0c8c0000, kPdc = 0x0b220000;
 constexpr unsigned kAccEnable = 0x100 / 4, kIrqStatus = 0x104 / 4, kIrqClear = 0x108 / 4, kPdcVersion = 0x1000 / 4, kPdcPin1 = 0x114 / 4;
 constexpr uint32_t kPdc32 = 0x30200, kPdcHighOn = 0xc;   // from version 3.2 on: bit 3 on, bits 2:0 a high level
@@ -260,7 +260,8 @@ constexpr unsigned kGicTries = 3000;                     // polls, 20 to 50 ms a
 Window gChannel, gSummary, gPdc;
 volatile uint32_t *gKeyCh;                               // the PON's read-write channel
 volatile bool gRang;                                     // the line was up as it was attached
-uint8_t gKeyOn;                                          // the PON's own enable bits as they were found
+uint8_t gKeyOn, gKeyType, gKeyHigh;                      // the PON's own enable and trigger bits as they were found
+bool gKeyTyped;                                          // the trigger has been written to
 
 // With gPonLock held.
 int ponRead(uint8_t reg, uint8_t *value) {
@@ -282,6 +283,26 @@ int keyForget() {
     __asm__ volatile("dsb osh" ::: "memory");
     return ponWrite(kLatchedClr);
 }
+// A press has to latch, an edge: this tablet's loader leaves the trigger at 0, Linux sets it at every start (qpnpint_irq_set_type). The type first: a
+// level of a key that is down would latch at once. What is there already is not written.
+bool keyTrigger() {
+    for (uint8_t reg = kSetType; reg <= kPolHigh; ++reg) {
+        uint8_t now = 0;
+        if (ponRead(reg, &now)) return false;
+        if (now & kPowerBit) continue;
+        if (!ponOurs()) return false;
+        const uint8_t was = now, want = now | kPowerBit;
+        gKeyTyped = true;
+        const int rc = spmiWrite(gKeyCh, kPonPpid, reg, want), unread = ponRead(reg, &now);
+        WUJI_LOG("wuji key: PON %#x was %#x, %#x written (%d), reads %#x (%d)\n", reg, was, want, rc, now, unread);
+        if (rc || unread || now != want) return false;
+    }
+    return true;
+}
+void keyTriggerBack(uint8_t reg, uint8_t was) {
+    uint8_t now = 0;
+    if (gKeyTyped && (ponRead(reg, &now) || now != was) && ponOurs()) (void)spmiWrite(gKeyCh, kPonPpid, reg, was);
+}
 // 0: the key is up and nothing of it has been kept; 1: it is down, or has been since the last keyForget; -EIO.
 int keyNews() {
     uint8_t rt = 0, latched = 0;
@@ -300,17 +321,21 @@ int lineTakenBy() {
 void keyLine(void *) {(void)armcpu_spi_mask(WUJI_KEY_INTID, true); gRang = true;}   // awake nobody serves it
 // Everything as it was found, and read again. enabled: the key's own bit was set here. The step that failed, for keyReady.
 int keyUndo(int step, uint32_t pin, uint32_t acc, bool enabled) {
-    uint8_t on = 0;
+    uint8_t on = 0, type = 0, high = 0;
     IOLockLock(gPonLock);
-    const bool cleared = !enabled || !ponWrite(kEnClr), known = !ponRead(kEnSet, &on);
+    const bool cleared = !enabled || !ponWrite(kEnClr);
+    keyTriggerBack(kPolHigh, gKeyHigh);
+    keyTriggerBack(kSetType, gKeyType);
+    const bool known = !(ponRead(kSetType, &type) | ponRead(kPolHigh, &high) | ponRead(kEnSet, &on));
     if (gKeyCh[kAccEnable] != acc && ponOurs()) gKeyCh[kAccEnable] = acc;
     if (gPdc.va[kPdcPin1] != pin) gPdc.va[kPdcPin1] = pin;
     const uint32_t accNow = gKeyCh[kAccEnable], pinNow = gPdc.va[kPdcPin1];
     IOLockUnlock(gPonLock);
     const int rc = armcpu_spi_give_back(WUJI_KEY_INTID);
-    const bool same = cleared && known && !((on ^ gKeyOn) & kPowerBit) && accNow == acc && pinNow == pin && !rc;
-    WUJI_LOG("wuji key: step %d failed, %s: PON enable %#x of %#x%s, channel %#x of %#x, PDC pin %#x of %#x, GIC %#x\n", step,
-             same ? KC("all as it was") : KC("NOT all as it was"), on, gKeyOn, known ? KC("") : KC(" (unknown)"), accNow, acc, pinNow, pin, (unsigned)rc);
+    const bool same = cleared && known && type == gKeyType && high == gKeyHigh && !((on ^ gKeyOn) & kPowerBit) && accNow == acc && pinNow == pin && !rc;
+    WUJI_LOG("wuji key: step %d failed, %s: PON type %#x of %#x, high %#x of %#x, enable %#x of %#x%s, channel %#x of %#x, PDC pin %#x of %#x, GIC %#x\n", step,
+             same ? KC("all as it was") : KC("NOT all as it was"), type, gKeyType, high, gKeyHigh, on, gKeyOn, known ? KC("") : KC(" (unknown)"), accNow,
+             acc, pinNow, pin, (unsigned)rc);
     return step;
 }
 // 1: ready; 0: not yet, ask again at the next poll; below: the step that failed, and the machine does not sleep.
@@ -344,9 +369,9 @@ int keyReady() {
         WUJI_LOG("wuji key: PDC %#x pin %#x, line taken by %d, channel on %#x status %#x, PON type %#x high %#x low %#x on %#x (%d)\n", version, pin,
                  taken, acc, status, type, high, low, on, error);
         if (version < kPdc32) return -3;
-        if (error || !(type & high & kPowerBit)) return -4;   // a press has to latch
-        if (taken >= 0) return -9;                            // and nobody quiets it for us
-        gKeyOn = on;
+        if (error) return -4;
+        if (taken >= 0) return -9;                            // nobody quiets it for us
+        gKeyOn = on; gKeyType = type; gKeyHigh = high;
         gKeyCh = gChannel.va + (pa & 0xfffu) / 4;
     }
     static unsigned tries;
@@ -370,12 +395,12 @@ int keyReady() {
     }
     // The first look is some time ago: nothing is written, not even a clear, while another peripheral holds the line.
     IOLockLock(gPonLock);
-    const bool taken = lineTakenBy() >= 0;
-    const int news = taken || keyForget() ? -EIO : keyNews();
+    const bool taken = lineTakenBy() >= 0, latches = !taken && keyTrigger();
+    const int news = !latches || keyForget() ? -EIO : keyNews();
     IOLockUnlock(gPonLock);
     if (news > 0) return 0;                              // pressed just now
     const uint32_t pin = gPdc.va[kPdcPin1], acc = gKeyCh[kAccEnable];
-    if (news) return keyUndo(taken ? -9 : -6, pin, acc, false);
+    if (news) return keyUndo(taken ? -9 : latches ? -6 : -10, pin, acc, false);
     gPdc.va[kPdcPin1] = (pin & ~0xfu) | kPdcHighOn;
     (void)armcpu_spi_mask(WUJI_KEY_INTID, false);
     IOSleep(1);                                          // a line that is up already rings now, and no sleep would last
