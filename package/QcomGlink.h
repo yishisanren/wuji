@@ -52,6 +52,7 @@ struct QcomGlinkChannel {
     char name[QCOM_GLINK_NAME];
     uint16_t lcid, rcid;
     uint8_t used, initiator, open_sent, open_acked, remote_open, up, intent_asked;
+    uint8_t wipes;   /* set by the owner: what came in is cleared from storage once it has been handled, or dropped */
     QcomGlinkClient client;
     void *context;
     /* Our receive intents: count buffers of size bytes in storage (count * size). */

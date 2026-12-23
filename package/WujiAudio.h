@@ -50,6 +50,8 @@ void wuji_audio_publish(void);
 /* The reboot and panic paths (patch 0069): both amplifiers' reset pins low, one TLMM write each through windows mapped at start; no
  * lock, mapping or I2C, so it is safe in panic context. Nothing when the bit is clear. */
 void wuji_audio_quiesce(void);
+/* 1: the sound is up, has given up or is switched off; 0: it is on its way. From any thread. */
+int wuji_audio_settled(void);
 
 /* ---- WujiAudioPas.c ---- */
 /* Waits (up to wait_s seconds) for the Data volume with the GPU addon's files (native_gpu_addon_stage >= 1). 0 or EAGAIN. */

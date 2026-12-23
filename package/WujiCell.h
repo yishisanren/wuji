@@ -18,11 +18,13 @@ struct wuji_cell_session {
 };
 
 /* Neither side calls the other with a lock of its own held: the stack may answer from inside wuji_cell_receive_flush() and
- * wuji_cell_room(), with a wuji_cell_transmit(). The modem side calls the four below from one thread at a time, and through weak
+ * wuji_cell_room(), with a wuji_cell_transmit(). The modem side calls the five below from one thread at a time, and through weak
  * references: without WujiCell.cpp they are NULL. */
-/* The session came up, changed or (NULL) is over; *s is copied before the return. The interface is made at the first session, not at
- * boot; it stays, link down. NULL also ends a wait for wuji_cell_room(): what waited is dropped. While kern.wuji_cell_loop runs, a real
- * session ends the loop first. */
+/* The interface, made now if it is not yet, link down; it stays. May take seconds. false: there is none, nor will be before a restart. */
+bool wuji_cell_prepare(void);
+/* The session came up, changed or (NULL) is over; *s is copied before the return. NULL also ends a wait for wuji_cell_room(): what waited
+ * is dropped, but for one packet that a thread may be at: wuji_cell_transmit() may be called once more, at any time. While
+ * kern.wuji_cell_loop runs, a real session ends the loop first. */
 void wuji_cell_session(const struct wuji_cell_session *s);
 /* One IP packet from the modem; copied before the return. */
 void wuji_cell_receive(const uint8_t *packet, size_t length);

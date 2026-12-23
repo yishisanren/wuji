@@ -1573,6 +1573,12 @@ extern "C" bool wuji_audio_busy(void) {
     return !__atomic_load_n(&g->serving, __ATOMIC_ACQUIRE) || (g->mic && !wuji_mic_idle()) ||
            (__atomic_load_n(&g->want, __ATOMIC_ACQUIRE) & (ShengAudioOutputRunning | ShengAudioInputRunning));
 }
+// For kern.wuji_cell (WujiMpss.c).
+extern "C" int wuji_audio_settled(void) {
+    uint32_t flags = 0;
+    if (!g) return !PE_parse_boot_argn(kBootArg, &flags, sizeof flags) || !(flags & WUJI_F_AUDIO);
+    return __atomic_load_n(&g->dead, __ATOMIC_ACQUIRE) || __atomic_load_n(&g->serving, __ATOMIC_ACQUIRE);
+}
 extern "C" bool wuji_audio_still(void) {return __atomic_load_n(&gAsleep, __ATOMIC_ACQUIRE) == AsStill;}
 extern "C" int wuji_audio_asleep(void) {
     const uint32_t s = __atomic_load_n(&gAsleep, __ATOMIC_ACQUIRE);

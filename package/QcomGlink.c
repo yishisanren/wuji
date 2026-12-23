@@ -209,11 +209,19 @@ int qcom_glink_owes(const QcomGlink *g)
     return 0;
 }
 
+/* Our receive buffer holds nothing any more. */
+static void forget(QcomGlinkChannel *c, unsigned index)
+{
+    for (uint32_t i = 0; c->wipes && i < c->local[index].fill; ++i) c->storage[(size_t)index * c->intent_size + i] = 0;
+    c->local[index].fill = 0;
+}
+
 static void reset_channel(QcomGlinkChannel *c)
 {
+    for (unsigned i = 0; i < c->intent_count; ++i) forget(c, i);
     c->open_acked = c->remote_open = c->up = c->intent_asked = 0;
     c->open_sent = c->initiator ? 0 : 2;
-    for (unsigned i = 0; i < QCOM_GLINK_MAX_LOCAL_INTENTS; ++i) c->local[i].advertised = c->local[i].busy = c->local[i].owed = 0, c->local[i].fill = 0;
+    for (unsigned i = 0; i < QCOM_GLINK_MAX_LOCAL_INTENTS; ++i) c->local[i].advertised = c->local[i].busy = c->local[i].owed = 0;
     for (unsigned i = 0; i < QCOM_GLINK_MAX_REMOTE_INTENTS; ++i) c->remote[i].valid = 0;
 }
 
@@ -262,23 +270,23 @@ static int handle_data(QcomGlink *g, uint16_t cmd, uint32_t rcid, uint32_t liid,
     if (!c || !liid || index >= c->intent_count || !c->local[index].advertised) {
         g->dropped++;
     } else {
-        uint32_t fill = cmd == QCOM_GLINK_TX_DATA ? 0 : c->local[index].fill;
+        if (cmd == QCOM_GLINK_TX_DATA) forget(c, index);
+        const uint32_t fill = c->local[index].fill;
         if ((uint64_t)fill + chunk + left > c->intent_size) {
             g->dropped++;
-            fill = 0;
+            forget(c, index);
         } else {
             rx_peek(&g->rx, 16, c->storage + (size_t)index * c->intent_size + fill, chunk);
-            fill += chunk;
+            c->local[index].fill = fill + chunk;
             if (!left) {
                 c->local[index].busy = 1;
                 g->rx_data++;
-                if (c->client.receive) c->client.receive(c->context, c, c->storage + (size_t)index * c->intent_size, fill);
+                if (c->client.receive) c->client.receive(c->context, c, c->storage + (size_t)index * c->intent_size, fill + chunk);
                 c->local[index].busy = 0;
-                fill = 0;
+                forget(c, index);
                 (void)give_back(g, c, index);
             }
         }
-        c->local[index].fill = fill;
     }
     rx_advance(&g->rx, align8(16 + chunk));
     return 1;

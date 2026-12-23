@@ -4,7 +4,8 @@
 // later), runs DHCP on it and routes through it. Behind it is a router that does not exist (WujiCellNet.h): its ARP and DHCP answers are
 // made here from what the network told the modem, everything else IPv4 for its MAC goes to the modem side (WujiCell.h). No IPv6.
 //
-// The interface is made at the first session, not before, and then stays: without a session its link is down.
+// The interface is made when the modem side asks for it (wuji_cell_prepare(): before it starts the modem), at the latest at the first
+// session, and then stays: without a session its link is down.
 //
 // kern.wuji_cell_loop=1 (root; unless boot-arg wuji-mpss=0, as kern.wuji_mpss) makes a session without a modem, whose far end answers pings and
 // nothing else; =0 ends it. EBUSY while the modem has a session; a session of the modem's ends the test.
@@ -295,13 +296,7 @@ void change(const struct wuji_cell_session *s, bool loop)
     IOLockUnlock(gLock);
     if (same) return;
     if (had) {
-        drain();                    // without a session: drops what waits
-        for (bool busy = true; busy;) {   // whoever is at it is done: nothing of the old session goes to the modem side after this
-            IOLockLock(gLock);
-            busy = gDraining;
-            IOLockUnlock(gLock);
-            if (busy) IOSleep(1);
-        }
+        drain();                    // without a session: drops what waits. Whoever is at it already has one packet left
         gCell->link();
         WUJI_LOG("cell: down; %u sent, %u answered here, %u not carried, %u too long, %u with the queue full; %u received, %u bad, %u with the "
                  "interface off, %u without a buffer\n", gCount.sent, gCount.answered, gCount.dropped, gCount.tooLong, gCount.full,
@@ -312,6 +307,12 @@ void change(const struct wuji_cell_session *s, bool loop)
     // keep the old address.
     if (had) IOSleep(500);
     IOLockLock(gLock);
+    // By now that one is gone, too. Should the stack keep its thread, the packets behind it are the new session's: the network drops them.
+    for (unsigned ms = 0; gDraining && ms < 1000; ms++) {
+        IOLockUnlock(gLock);
+        IOSleep(1);
+        IOLockLock(gLock);
+    }
     gNet = net;
     gLoop = loop;
     IOLockUnlock(gLock);
@@ -339,6 +340,15 @@ int loopSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
 struct sysctl_oid gLoopOid;
 
 }  // namespace
+
+extern "C" bool wuji_cell_prepare(void)
+{
+    if (!gGate) return false;
+    IOLockLock(gGate);
+    const bool made = make();
+    IOLockUnlock(gGate);
+    return made;
+}
 
 extern "C" void wuji_cell_session(const struct wuji_cell_session *s)
 {
@@ -380,7 +390,7 @@ extern "C" void wuji_cell_room(void)
     drain();
 }
 
-// LegacyDisplayProbe.cpp, once: with wuji-mpss=0 nothing is registered; the interface is made at the first session.
+// LegacyDisplayProbe.cpp, once: with wuji-mpss=0 nothing is registered. The interface is not made here.
 extern "C" void wuji_cell_init(void)
 {
     static const char kFmt[] = "I";
