@@ -19,7 +19,7 @@ extern volatile uint32_t wuji_sleep_hold;           /* BootDiagExport.c */
 /* The power key, macOS only. ButtonProbe.cpp's thread asks the first three; WujiSleep.cpp the others, of the key's interrupt. */
 bool wuji_sleep_key_on(void);                       /* a short press sleeps the machine */
 int wuji_sleep_key(void);
-bool wuji_sleep_key_down(void);
+int wuji_sleep_key_down(void);                      /* 1: a round is on its way, 2: one waits for the computer's "ok", 0: neither */
 #define WUJI_KEY_INTID 778u                         /* PDC pin 1: the SPMI arbiter's interrupt (SPI 746) */
 extern volatile int32_t wuji_key_state;             /* 1: ready; 0: not yet, or not asked for; below: the step that failed */
 int wuji_key_news(bool clear);                      /* 0: up, and not pressed since it was last cleared; 1: down, or pressed; -errno. Any thread */

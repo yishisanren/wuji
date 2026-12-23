@@ -107,8 +107,8 @@ MACOS_CONSTANTS = ('#define NATIVE_LEGACY_MACOS 1\n'
     f"static constexpr unsigned kLegacyCurrentSwap={D['current']};\n"
     f"static constexpr unsigned kRequestDropReasons={R.get('drop_reasons', 0)},kRequestSwapInfoA={R.get('swap_info_a', 0)},kRequestSwapInfoB={R.get('swap_info_b', 0)},kRequestSwapID={R.get('swap_id', 0)};\n"
     f"static constexpr unsigned kLegacySwapInfoTime={D.get('swap_info_time', 0)},kLegacySwapInfoHeld={D.get('swap_info_held', 0)},kLegacyLastSwapID={D.get('last_swap_id', 0)};\n"
-    f"static constexpr unsigned kLegacyNeedSwapClients={D.get('need_swap_clients', 0)},kLegacyCommandGate={D.get('command_gate', 0)};\n"
     f"static constexpr unsigned kNotifyAsyncReference={N.get('async_reference', 0)},kNotifyMask={N.get('mask', 0)},kNotifyLastTime={N.get('last_time', 0)};\n"
+    f"static constexpr unsigned kLegacyNeedSwapClients={D.get('need_swap_clients', 0)},kLegacyCommandGate={D.get('command_gate', 0)};\n"
     ) if MACOS else ''
 header = f'''// SPDX-License-Identifier: BSD-2-Clause-Patent
 // Opaque ABI storage for the original iPadOS 27 (24A446) class, generated from {ABI_PATH.name}. Each original slot is declared

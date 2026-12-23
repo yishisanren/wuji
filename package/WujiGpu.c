@@ -5838,7 +5838,7 @@ pudding_gpu_init(void)
 
 /* ---- the whole machine's sleep (WujiSleep.cpp) ---- */
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
-static uint32_t gpu_held_seqno;   /* the last submission before the hold ended */
+static uint32_t gpu_held_seqno;   /* what it had finished as the hold ended */
 #endif
 /* on: from the return, no submission gets on the ring; they wait for the off. */
 void wuji_gpu_hold(bool on);
@@ -5848,7 +5848,7 @@ wuji_gpu_hold(bool on)
 	lck_mtx_lock(&gpu_lock);
 	gpu_held = on;
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
-	gpu_held_seqno = gpu_seqno;
+	gpu_held_seqno = gpu_ready ? gpu_retired() : 0;
 #endif
 	thread_wakeup((event_t)&gpu_held);
 	lck_mtx_unlock(&gpu_lock);
@@ -5879,12 +5879,12 @@ wuji_gpu_up(void)
 	return gpu_ready && !gpu_fault_seen();
 }
 
-/* It has finished something that was submitted after the hold ended. */
+/* It does not stand still: since the hold ended nothing was submitted, or some of it is done. */
 bool wuji_gpu_worked(void);
 bool
 wuji_gpu_worked(void)
 {
-	return gpu_ready && (int32_t)(gpu_retired() - gpu_held_seqno) > 0;
+	return !gpu_ready || (int32_t)(gpu_seqno - gpu_held_seqno) <= 0 || (int32_t)(gpu_retired() - gpu_held_seqno) > 0;
 }
 #endif
 

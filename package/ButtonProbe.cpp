@@ -39,7 +39,6 @@ extern "C" {
 extern "C" int armcpu_spi_take(uint32_t, void (*)(void *), void *, uint32_t *, uint64_t *) __attribute__((weak_import));
 extern "C" int armcpu_spi_give_back(uint32_t) __attribute__((weak_import));
 extern "C" int armcpu_spi_mask(uint32_t, bool) __attribute__((weak_import));
-extern "C" int wuji_spmi_write8(uint32_t ppid, uint8_t reg, uint8_t value);   // below
 extern "C" {volatile int32_t wuji_key_state;}
 #endif
 
@@ -64,6 +63,7 @@ constexpr unsigned kSleepAfterMs = 300;
 volatile unsigned gSleepInMs;   // a short press sleeps the machine then, 0: none
 uint64_t gPressedAt;            // when a press that may ask for that began, 0: none
 volatile bool gBrief;           // such a press is over, and its release not reported yet
+volatile bool gDarkOnly;        // the last one began while a round waited for the computer's "ok": it may darken the display, and sleeps nothing
 bool gGaveUp;                   // the sleep was given up for a press that the next poll finds: it asks for nothing
 IOLock *gPonLock;               // the PON's channels take one command at a time
 volatile bool gSwallow;         // the press that woke the machine is not told to macOS as well
@@ -110,6 +110,28 @@ int findApid(uint32_t ppid, uint32_t count) {
     return found;
 }
 
+// One register written through a read-write channel (wuji_spmi_write8 below).
+int spmiWrite(volatile uint32_t *ch, uint32_t ppid, uint8_t reg, uint8_t value) {
+    int rc = 0;
+    for (unsigned n = 0; n < kSpmiTries; ++n) {     // as wuji_spmi_read8: the same byte to the same register again
+        ch[0x10 / 4] = value;
+        __asm__ volatile("dmb oshst" ::: "memory");
+        ch[0] = ((uint32_t)reg << 4) | 0u;
+        __asm__ volatile("dsb osh" ::: "memory");
+        IODelay(BR_SETTLE_US);
+        rc = -6;
+        uint32_t st = 0;
+        for (unsigned i = 0; rc == -6 && i < 1000; ++i) {
+            st = ch[0x08 / 4];
+            if (st & 1u) rc = (st & 0x7eu) ? -5 : 0;
+            else IODelay(1);
+        }
+        if (rc != -5) break;                        // done, or no answer at all
+        WUJI_LOG("wuji spmi: write %#x of %#x: status %#x\n", reg, ppid, st);
+    }
+    return rc;
+}
+
 // Every report goes out here. macOS sleeps the whole system on a short press with the display lit, and system sleep is off on wuji, so
 // nothing would happen: such a press is counted in kern.wuji_power_lit, and wuji-rotated (the user's session) sleeps the display when
 // the count moves. After the release, or the release would wake it again. A longer hold stays loginwindow's.
@@ -121,7 +143,7 @@ void sendReport(void (*sink)(void *, uint32_t), uint32_t mask) {
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
     if ((mask & kReportPower) || !gBrief) return;
     gBrief = false;
-    const int news = wuji_sleep_key_on() ? wuji_key_news(true) : -1;
+    const int news = !gDarkOnly && wuji_sleep_key_on() ? wuji_key_news(true) : -1;
     if (!news) gSleepInMs = kSleepAfterMs;
     else if (news > 0) gGaveUp = true;
     else (void)__atomic_fetch_add(&wuji_power_lit, 1, __ATOMIC_RELAXED);
@@ -143,8 +165,9 @@ void powerMoved(bool down) {
         return;
     }
     const bool again = __atomic_exchange_n(&gSleepInMs, 0u, __ATOMIC_ACQ_REL) || gGaveUp || (gBrief && wuji_sleep_key_on());
-    const bool round = wuji_sleep_key_down();
-    gPressedAt = again || round || wuji_display_dark() ? 0 : nowNs();
+    const int round = wuji_sleep_key_down();
+    gDarkOnly = round == 2;
+    gPressedAt = again || round == 1 || wuji_display_dark() ? 0 : nowNs();
 }
 #endif
 
@@ -237,6 +260,7 @@ constexpr unsigned kGicTries = 3000;                     // polls, 20 to 50 ms a
 Window gChannel, gSummary, gPdc;
 volatile uint32_t *gKeyCh;                               // the PON's read-write channel
 volatile bool gRang;                                     // the line was up as it was attached
+uint8_t gKeyOn;                                          // the PON's own enable bits as they were found
 
 // With gPonLock held.
 int ponRead(uint8_t reg, uint8_t *value) {
@@ -245,16 +269,18 @@ int ponRead(uint8_t reg, uint8_t *value) {
     return rc;
 }
 // The channel is still the one that was looked at: Linux asks before each command.
-bool ponOurs() {
+__attribute__((noinline)) bool ponOurs() {
     const uint32_t map = gMap.va[gPon];
     return map >> 31 && (map & 0x1fffu) == kPonPpid && (gOwner.va[gPon] & 7u) == gArb.ee &&
            findApid(kPonPpid, (uint32_t)native_buttons_stats[7]) == gPon;
 }
+// Through that channel only: were the PON to get another one meanwhile, that one is nobody's to write to.
+int ponWrite(uint8_t reg) {return ponOurs() ? spmiWrite(gKeyCh, kPonPpid, reg, kPowerBit) : -EIO;}
 int keyForget() {
     if (!ponOurs()) return -EIO;
     gKeyCh[kIrqClear] = kPowerBit;
     __asm__ volatile("dsb osh" ::: "memory");
-    return wuji_spmi_write8(kPonPpid, kLatchedClr, kPowerBit);
+    return ponWrite(kLatchedClr);
 }
 // 0: the key is up and nothing of it has been kept; 1: it is down, or has been since the last keyForget; -EIO.
 int keyNews() {
@@ -272,19 +298,19 @@ int lineTakenBy() {
     return -1;
 }
 void keyLine(void *) {(void)armcpu_spi_mask(WUJI_KEY_INTID, true); gRang = true;}   // awake nobody serves it
-// Everything as it was found, and read again. The step that failed, for keyReady.
+// Everything as it was found, and read again. enabled: the key's own bit was set here. The step that failed, for keyReady.
 int keyUndo(int step, uint32_t pin, uint32_t acc, bool enabled) {
     uint8_t on = 0;
     IOLockLock(gPonLock);
-    const bool off = !enabled || (!wuji_spmi_write8(kPonPpid, kEnClr, kPowerBit) && !ponRead(kEnSet, &on) && !(on & kPowerBit));
-    if (gKeyCh[kAccEnable] != acc) gKeyCh[kAccEnable] = acc;
+    const bool cleared = !enabled || !ponWrite(kEnClr), known = !ponRead(kEnSet, &on);
+    if (gKeyCh[kAccEnable] != acc && ponOurs()) gKeyCh[kAccEnable] = acc;
     if (gPdc.va[kPdcPin1] != pin) gPdc.va[kPdcPin1] = pin;
     const uint32_t accNow = gKeyCh[kAccEnable], pinNow = gPdc.va[kPdcPin1];
     IOLockUnlock(gPonLock);
     const int rc = armcpu_spi_give_back(WUJI_KEY_INTID);
-    const bool same = off && accNow == acc && pinNow == pin && !rc;
-    WUJI_LOG("wuji key: step %d failed, %s: PON enable %#x (%s), channel %#x of %#x, PDC pin %#x of %#x, GIC %#x\n", step,
-             same ? KC("all as it was") : KC("NOT all as it was"), on, off ? KC("off") : KC("NOT off"), accNow, acc, pinNow, pin, (unsigned)rc);
+    const bool same = cleared && known && !((on ^ gKeyOn) & kPowerBit) && accNow == acc && pinNow == pin && !rc;
+    WUJI_LOG("wuji key: step %d failed, %s: PON enable %#x of %#x%s, channel %#x of %#x, PDC pin %#x of %#x, GIC %#x\n", step,
+             same ? KC("all as it was") : KC("NOT all as it was"), on, gKeyOn, known ? KC("") : KC(" (unknown)"), accNow, acc, pinNow, pin, (unsigned)rc);
     return step;
 }
 // 1: ready; 0: not yet, ask again at the next poll; below: the step that failed, and the machine does not sleep.
@@ -320,11 +346,12 @@ int keyReady() {
         if (version < kPdc32) return -3;
         if (error || !(type & high & kPowerBit)) return -4;   // a press has to latch
         if (taken >= 0) return -9;                            // and nobody quiets it for us
+        gKeyOn = on;
         gKeyCh = gChannel.va + (pa & 0xfffu) / 4;
     }
     static unsigned tries;
     static bool held;
-    uint8_t rt = 0, was = 0, on = 0;
+    uint8_t rt = 0, on = 0;
     if (!held) {
         if (!&armcpu_spi_take || !&armcpu_spi_give_back || !&armcpu_spi_mask) return -5;
         IOLockLock(gPonLock);
@@ -341,13 +368,14 @@ int keyReady() {
         held = true;
         if (back != 0xa001 || router) return keyUndo(-7, gPdc.va[kPdcPin1], gKeyCh[kAccEnable], false);   // group 1, off, a level, priority 0xa0, the boot core
     }
+    // The first look is some time ago: nothing is written, not even a clear, while another peripheral holds the line.
     IOLockLock(gPonLock);
-    const int news = keyForget() ? -EIO : keyNews();
-    const int error = ponRead(kEnSet, &was);
+    const bool taken = lineTakenBy() >= 0;
+    const int news = taken || keyForget() ? -EIO : keyNews();
     IOLockUnlock(gPonLock);
     if (news > 0) return 0;                              // pressed just now
     const uint32_t pin = gPdc.va[kPdcPin1], acc = gKeyCh[kAccEnable];
-    if (news || error) return keyUndo(-6, pin, acc, false);
+    if (news) return keyUndo(taken ? -9 : -6, pin, acc, false);
     gPdc.va[kPdcPin1] = (pin & ~0xfu) | kPdcHighOn;
     (void)armcpu_spi_mask(WUJI_KEY_INTID, false);
     IOSleep(1);                                          // a line that is up already rings now, and no sleep would last
@@ -357,11 +385,11 @@ int keyReady() {
     bool good = ponOurs(), enabled = false;
     if (good) {
         if (!(acc & 1)) gKeyCh[kAccEnable] = 1;
-        if (!(was & kPowerBit)) {
+        if (!(gKeyOn & kPowerBit)) {
             // Off until now: what has latched meanwhile must not ring as it goes on.
-            good = !wuji_spmi_write8(kPonPpid, kLatchedClr, kPowerBit);
+            good = !ponWrite(kLatchedClr);
             enabled = good;
-            good = good && !wuji_spmi_write8(kPonPpid, kEnSet, kPowerBit);
+            good = good && !ponWrite(kEnSet);
         }
         good = good && !ponRead(kEnSet, &on) && (on & kPowerBit) && (gKeyCh[kAccEnable] & 1) && (gPdc.va[kPdcPin1] & 0xf) == kPdcHighOn;
     }
@@ -512,24 +540,7 @@ extern "C" int wuji_spmi_write8(uint32_t ppid, uint8_t reg, uint8_t value) {
     const uint64_t pa = 0x0c900000ull + 0x200ull * (uint64_t)apid;
     Window page{};
     if (!mapWindow(page, pa & ~0xfffull, 0x1000)) return -4;
-    volatile uint32_t *ch = page.va + (pa & 0xfffu) / 4;
-    int rc = 0;
-    for (unsigned n = 0; n < kSpmiTries; ++n) {     // as wuji_spmi_read8: the same byte to the same register again
-        ch[0x10 / 4] = value;
-        __asm__ volatile("dmb oshst" ::: "memory");
-        ch[0] = ((uint32_t)reg << 4) | 0u;
-        __asm__ volatile("dsb osh" ::: "memory");
-        IODelay(BR_SETTLE_US);
-        rc = -6;
-        uint32_t st = 0;
-        for (unsigned i = 0; rc == -6 && i < 1000; ++i) {
-            st = ch[0x08 / 4];
-            if (st & 1u) rc = (st & 0x7eu) ? -5 : 0;
-            else IODelay(1);
-        }
-        if (rc != -5) break;                        // done, or no answer at all
-        WUJI_LOG("wuji spmi: write %#x of %#x: status %#x\n", reg, ppid, st);
-    }
+    const int rc = spmiWrite(page.va + (pa & 0xfffu) / 4, ppid, reg, value);
     page.map->release();
     return rc;
 }

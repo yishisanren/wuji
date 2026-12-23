@@ -4,7 +4,7 @@ The board gives each sleep its length (armcpu_sleep_set_seconds), used once. Eve
 that comes back is a fault at once, the enables must go off and come back as read, and Group 1 and the timer PPI must be on; else nothing
 sleeps, the fault hook stops the watchdog ping and the last ping is left out. Going off and coming back are kept apart per core; a core can
 test its own interrupt (armcpu_sleep_self_ipi). armcpu_spi_take and armcpu_spi_give_back lend a level line to one owner: a line in use is
-left alone, one given back reads as it was found.
+left alone, a line taken is shared with nobody, one given back reads as it was found.
 
 --- a/ArmCpu.cpp
 +++ b/ArmCpu.cpp
@@ -357,7 +357,7 @@ left alone, one given back reads as it was found.
    if (readback != nullptr) {
      *readback = ((read32 (gDist, 0x80 + word) & bit) ? 1U : 0U) | ((read32 (gDist, 0x100 + word) & bit) ? 2U : 0U) |
                  (((read32 (gDist, cfg) >> shift) & 1U) << 2) |
-@@ -1361,6 +1516,65 @@
+@@ -1361,6 +1516,64 @@
    IOLockUnlock (lock); return result;
  }
  
@@ -401,7 +401,7 @@ left alone, one given back reads as it was found.
 +  if (intid == 0 || was.intid != intid) { IOLockUnlock (lock); return kIOReturnNotFound; }
 +  const uint32_t word = (intid / 32) * 4, bit = 1U << (intid % 32), cfg = 0xc00 + (intid / 16) * 4, shift = (intid % 16) * 2;
 +  write32 (gDist, 0x180 + word, bit);
-+  const bool off = waitClear (gDist, 0, 1U << 31);
++  const bool off = waitClear (gDist, 0, 1U << 31) && (read32 (gDist, 0x100 + word) & bit) == 0;
 +  if (off) {                                       // a line that may still be on keeps its handler, which turns it off
 +    __atomic_store_n (&gSpiRoutes[intid], 0U, __ATOMIC_RELEASE);
 +    gSpi[was.slot].id = 0;
@@ -415,14 +415,21 @@ left alone, one given back reads as it was found.
 +  uint32_t group, priority, config;
 +  uint64_t router;
 +  spiLine (intid, &group, &priority, &config, &router);
-+  const bool same = off && (read32 (gDist, 0x100 + word) & bit) == 0 && group == was.group && priority == was.priority &&
-+                    config == was.config && router == was.router;
++  const bool same = off && group == was.group && priority == was.priority && config == was.config && router == was.router;
 +  IOLockUnlock (lock); return same ? kIOReturnSuccess : kIOReturnIOError;
 +}
 +
  // Level summary sources acknowledge their own pin/peripheral status. Keep all
  // handlers until platform shutdown, so IRQ dispatch needs no locks or allocation.
  extern "C" IOReturn armcpu_spi_share (uint32_t intid, void (*handler) (void *), void *context)
+@@ -1369,6 +1582,7 @@
+   IOLock *lock = spiRegistrationLock ();
+   if (lock == nullptr) { return kIOReturnNoResources; }
+   IOLockLock (lock);
++  if (gSpiTaken.intid == intid) { IOLockUnlock (lock); return kIOReturnExclusiveAccess; }   // armcpu_spi_take: one owner
+   const uint32_t used = __atomic_load_n (&gSpiUsed, __ATOMIC_ACQUIRE);
+   bool found = false; IOReturn result = kIOReturnSuccess;
+   for (uint32_t slot = 0; slot < used; ++slot) {
 --- a/ArmCpuSleep.h
 +++ b/ArmCpuSleep.h
 @@ -43,6 +43,27 @@
