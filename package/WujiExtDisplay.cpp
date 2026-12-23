@@ -141,6 +141,7 @@ class WujiExtDisplay : public IOMobileFramebufferLegacy {
     uint32_t connection, before;                 // counts the plugs; the last swap ID given out before this one, or when frames went out of sight
     uint64_t period, next;                       // of the refresh; next: the coming one, while the timer is set
     bool armed;
+    bool crowded;                                // more frames in the queue than there are records
     vm_offset_t buffers[2];                      // the picture on show, and the one being made
     vm_size_t bufferBytes;
     unsigned front;
@@ -187,10 +188,12 @@ class WujiExtDisplay : public IOMobileFramebufferLegacy {
             if (a.connection) count(&Stat::received);
         }
         while (n < 8) accepted[n++] = {};
-        if (!r) return;
-        const uint32_t was = before;
-        before = lastSwapID();
-        if (before != was) count(&Stat::overrun);
+        if (r) {
+            const uint32_t was = before;
+            before = lastSwapID();
+            if (before != was || !crowded) count(&Stat::overrun);   // they may all have been begun before the plug
+        }
+        crowded = r;
     }
     uint32_t lastSwapID() const { uint32_t id; memcpy(&id, reinterpret_cast<const uint8_t *>(this) + kLegacyLastSwapID, sizeof id); return id; }
     // Begun since this display was plugged in, and of its size (what compose() relies on): it may have been checked when another one was.
@@ -399,7 +402,7 @@ class WujiExtDisplay : public IOMobileFramebufferLegacy {
         published = to;
         period = ticks(ext_period_ns(m));
         next = 0;
-        armed = false;
+        armed = crowded = false;
         late = failures = 0;
         before = lastSwapID();
         if (!++connection) ++connection;
@@ -513,13 +516,15 @@ public:
     static void makeMonitor(void *me, wait_result_t) {
         WujiExtDisplay *d = static_cast<WujiExtDisplay *>(me);
         const OSReturn loaded = OSKextLoadKextWithIdentifier("com.apple.iokit.IOGraphicsFamily");
-        OSObject *object = loaded == kOSReturnSuccess || loaded == kOSKextReturnStartStopError ? OSMetaClass::allocClassWithName("IODisplay") : nullptr;
+        // IODisplay itself is abstract, there is never one made of it. AppleDisplay adds nothing before its start(), which is not called here.
+        OSObject *object = loaded == kOSReturnSuccess || loaded == kOSKextReturnStartStopError ? OSMetaClass::allocClassWithName("AppleDisplay") : nullptr;
         IOService *display = OSDynamicCast(IOService, object);
-        bool made = display && display->init();
-        if (made) {
+        const char *failed = !display ? "class" : !display->init() ? "init" : nullptr;
+        if (!failed) {
             display->setName("WujiExtMonitor");
-            made = identify(display, EXT_1080P) && display->attach(d);
+            failed = !identify(display, EXT_1080P) ? "EDID" : !display->attach(d) ? "attach" : nullptr;
         }
+        const bool made = !failed;
         IOLockLock(gLock);
         const bool here = gExt == d;
         if (here && made) d->monitor = display;
@@ -528,7 +533,7 @@ public:
         if (made && !here) display->detach(d);
         if (!made || !here) OSSafeReleaseNULL(object);
         if (made) WUJI_LOG("wuji dp: ready for kern.wuji_extdisp\n");
-        else WUJI_LOG("wuji dp: ready for kern.wuji_extdisp, but no IODisplay (%x), the display goes without\n", loaded);
+        else WUJI_LOG("wuji dp: ready for kern.wuji_extdisp, but no IODisplay (%x, %s), the display goes without\n", loaded, failed);
         d->release();
         thread_terminate(current_thread());
     }
