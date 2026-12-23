@@ -1,0 +1,38 @@
+wuji: WFI only while somebody holds the idle states (package/WujiUsb.cpp, USB host role)
+
+diff --git a/osfmk/arm/wuji_cpu_idle.c b/osfmk/arm/wuji_cpu_idle.c
+index 6a81f8b..88f05e4 100644
+--- a/osfmk/arm/wuji_cpu_idle.c
++++ b/osfmk/arm/wuji_cpu_idle.c
+@@ -98,6 +98,7 @@ static uint64_t pidle_late, pidle_stop_late;   /* 1 ms, 50 ms in mach time */
+ static uint32_t pidle_mask;
+ static uint32_t pidle_late_stops;
+ static int pidle_mode;                 /* 0 = WFI, 1 = core retention */
++static int pidle_held;                 /* wuji_cpu_idle_hold: WFI whatever pidle_mode says, which goes on applying afterwards */
+ static int32_t pidle_error;            /* the last PSCI error */
+ 
+ /* SMCCC 1.0 as SweetCPU's CPU_ON: x0 is the signed PSCI result; x1-x17 do not survive. */
+@@ -173,6 +174,14 @@ pandora_idle_start(void)
+ 	printf(fmt, mode == 1 ? on : off, WUJI_F_CPU_RETENTION, PIDLE_STATE_RET, PIDLE_MASK);
+ }
+ 
++/* wuji: while the USB controller is host (package/WujiUsb.cpp). A CPU in retention at this moment leaves it at its next interrupt. */
++void wuji_cpu_idle_hold(int hold);
++void
++wuji_cpu_idle_hold(int hold)
++{
++	__atomic_store_n(&pidle_held, hold != 0, __ATOMIC_RELEASE);
++}
++
+ /* In place of WFI, interrupts masked, the CPU's next timer pop at POP (mach time, EndOfAllTime when none). */
+ void pandora_idle_wfi(unsigned cpu, uint64_t pop);
+ void
+@@ -183,7 +192,7 @@ pandora_idle_wfi(unsigned cpu, uint64_t pop)
+ 		return;
+ 	}
+ 	struct pidle_cpu *pc = &pidle_cpu[cpu];
+-	if (__atomic_load_n(&pidle_mode, __ATOMIC_ACQUIRE) == 1 && (pidle_mask & (1u << cpu))) {
++	if (__atomic_load_n(&pidle_mode, __ATOMIC_ACQUIRE) == 1 && !__atomic_load_n(&pidle_held, __ATOMIC_ACQUIRE) && (pidle_mask & (1u << cpu))) {
+ 		const uint64_t now = mach_absolute_time();
+ 		const unsigned big = ((__builtin_arm_rsr64("MPIDR_EL1") >> 16) & 0xff) != 0;   /* Aff2 1: cpu 6-7 */
+ 		if (pop > now && pop - now >= pidle_res[big]) {

@@ -1,0 +1,20 @@
+wuji: a panic stops the watchdog's pings before anything else it does
+
+As 0093 for the ordered resets: what hangs on the way through a panic is followed by the hardware watchdog within 30 s.
+
+diff --git a/osfmk/kern/debug.c b/osfmk/kern/debug.c
+index 3270a86..27d9f96 100644
+--- a/osfmk/kern/debug.c
++++ b/osfmk/kern/debug.c
+@@ -1304,6 +1304,11 @@ panic_trap_to_debugger(const char *panic_format_str, va_list *panic_args, unsign
+ #endif
+ 
+ 	{
++		/* wuji: first of all no more feeding of the watchdog (package/BootReset.c: one store): whatever below hangs, the tablet resets. */
++		extern void boot_reset_watchdog_stop(void) __attribute__((weak_import));
++		if (&boot_reset_watchdog_stop) {
++			boot_reset_watchdog_stop();
++		}
+ 		/* wuji audio (kits/wuji/WujiAudio.cpp): the speaker amplifiers' reset pins low; two TLMM writes, no lock or I2C. */
+ 		extern void wuji_audio_quiesce(void) __attribute__((weak_import));
+ 		if (&wuji_audio_quiesce) {

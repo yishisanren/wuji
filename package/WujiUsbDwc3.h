@@ -94,6 +94,9 @@ int dwc3_stop(struct dwc3 *dev);
 /* wuji: reads only, after dwc3_stop: 1: the core is halted and none of its event rings points at memory, so its DMA mapping may be
  * changed. */
 int dwc3_parked(struct dwc3 *dev);
+/* wuji: before the core takes the host role and after it has given it back: the device side's reset, which gives the event rings' registers
+ * their own values again, and all of them parked as dwc3_stop left them. Only after dwc3_stop. 0, or it has not come out of its reset. */
+int dwc3_repark(struct dwc3 *dev);
 
 /* Descriptor view for host conformance tests and the firmware USB backend.
  * type uses USB descriptor IDs; full_speed selects bulk wMaxPacketSize=64. */

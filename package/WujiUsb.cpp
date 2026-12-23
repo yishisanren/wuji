@@ -21,8 +21,8 @@
 //     open, restarting from the oldest kept line at each open (serve), and serves controller events: 1 ms passes while anything
 //     moves, 10 ms when idle, 50 ms after 5 s without a host (no interrupt: the DWC3 IRQ is not ours). Interrupts are masked
 //     only inside one pass (bounded by the core's own 10 ms command timeouts).
-//  4. kern.wuji_usbhost (WujiUsb.h): the first steps towards host mode, each asked for by name, done by this same thread between two
-//     passes: hostRound. Without a request that is one load a pass.
+//  4. kern.wuji_usbhost (WujiUsb.h): the host role and the single steps towards it, done by this same thread between two passes: hostRound,
+//     autoTurn. Without a request that is one load a pass.
 #include <IOKit/IOLib.h>
 #include <IOKit/IOService.h>
 #include <IOKit/IOMemoryDescriptor.h>
@@ -41,6 +41,7 @@
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
 #include "WujiXhciHost.h"
 #include "WujiPmicGlink.h"
+#include "WujiUsbRole.h"
 #endif
 
 extern "C" {
@@ -58,6 +59,10 @@ extern "C" uint32_t boot_reset_watchdog_ago(void) __attribute__((weak_import));
 extern "C" volatile int32_t boot_reset_wdt_stats[5] __attribute__((weak_import));
 extern "C" uint32_t wuji_dpu_flags(void) __attribute__((weak_import));   // WujiDpu.h
 extern "C" bool wuji_dpu_ready(void) __attribute__((weak_import));
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+extern "C" void wuji_cpu_idle_hold(int hold);       // patch macos-0103, wuji_cpu_idle.c: WFI only while held
+constexpr bool kAutoAtStart = false;            // true: as if "auto" had been written to kern.wuji_usbhost at the start
+#endif
 
 namespace {
 // WujiUsbSoc.h's windows (that header is C11; these must stay equal to QUD_GCC_BASE/_BYTES, QUD_DWC3_*, QUD_SMMU_*).
@@ -113,6 +118,29 @@ WUJI_USB_TEXT(kStageBank, "bank on");
 WUJI_USB_TEXT(kStageLane, "switch over");
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
 WUJI_USB_TEXT(kStageLoad, "loading");
+WUJI_USB_TEXT(kHost, "host");
+WUJI_USB_TEXT(kAuto, "auto");
+WUJI_USB_TEXT(kStageRole, "taking the host role");
+WUJI_USB_TEXT(kStageDriver, "starting AppleUSBXHCI");
+WUJI_USB_TEXT(kStageHosting, "host");
+WUJI_USB_TEXT(kStageLeaving, "leaving");
+WUJI_USB_TEXT(kEndTime, "time is up");
+WUJI_USB_TEXT(kEndAsked, "asked to");
+WUJI_USB_TEXT(kEndGone, "unplugged");
+WUJI_USB_TEXT(kEndOther, "a device in the other port");
+WUJI_USB_TEXT(kEndEmpty, "nothing on the bus");
+WUJI_USB_TEXT(kEndGuard, "the guard cannot be renewed");
+WUJI_USB_TEXT(kEndFailed, "failed");
+WUJI_USB_TEXT(kEndNone, "never");
+WUJI_USB_TEXT(kOn, "on");
+WUJI_USB_TEXT(kMiddle, "middle");
+WUJI_USB_TEXT(kTail, "tail");
+WUJI_USB_TEXT(kSerial, "serial");
+WUJI_USB_TEXT(kUnknown, "unknown");
+WUJI_USB_TEXT(kEmpty, "no device");
+WUJI_USB_TEXT(kDevice, "device");
+WUJI_USB_TEXT(kRole, "; role %s, port %s, auto %s, middle %s, tail %s, typec %d, PORTSC %08x %08x, devices %u hid %u disks %u, last error %d "
+              "at %s, returned: %s");
 #endif
 WUJI_USB_TEXT(kStageStart, "port starting");
 WUJI_USB_TEXT(kStageHost, "waiting for the host");
@@ -138,6 +166,9 @@ uint32_t rd(const Window &w, uint32_t off) {   // TouchProbe.cpp rd
     uint32_t v = w.va[off / 4];
     __asm__ volatile("dmb oshld" ::: "memory");
     return v;
+}
+void wr(const Window &w, uint32_t off, uint32_t v) {     // Gunyah: not a store of the zero register
+    __asm__ volatile("dsb sy\n\tstr %w0, [%1]\n\tdsb sy" :: "r"(v), "r"(w.va + off / 4) : "memory");
 }
 // Before the first access to each register region (TouchProbe.cpp next): a bus hang leaves the name as the last line. The long
 // pause lets wuji_ufs.c copy the ring to the log file (about once a second) before a hang can stop it.
@@ -267,12 +298,14 @@ struct HostState {
     uint32_t id, round, count;      // id: the asker's own number for it; round: ours, 0: none this boot; count: the word's number
     int32_t result;
     uint64_t begin, end;            // ms of uptime
-    bool busy, cancel;
+    bool busy, cancel, named;       // named: with an ID
 };
 IOLock *gHostLock;                  // atomic, made before the USB thread is; none: nobody can ask, and the serial port is as ever
 HostState gHost;
 bool gServing, gHeld;               // gHeld: wuji_usb_hold
 uint32_t gPosted;                   // atomic: what serve looks at in each pass
+constexpr uint32_t kPostedRound = 1;
+[[maybe_unused]] constexpr uint32_t kPostedAuto = 2;    // stays, for autoTurn
 // The USB thread's own.
 uint32_t gRound, gId;               // the round it is in, or was in last; 0: none this boot
 char gAck[32];                      // what the host has to send back, number and result; empty: nothing has been asked, or not on this link
@@ -534,14 +567,28 @@ int bankTurn() {
     return off != UsbBankOk ? kHeld : b.fsr & USB_BANK_FAULT ? EIO : 0;
 }
 
-// GPIO 30's output bit alone, read back 10 ms later. Gunyah: not a store of the zero register.
-bool switchTo(uint32_t bit) {
-    const uint32_t v = (rd(gSwitch, 4) & ~2u) | bit;
-    __asm__ volatile("dsb sy\n\tstr %w0, [%1]\n\tdsb sy" :: "r"(v), "r"(gSwitch.va + 1) : "memory");
+// GPIO 30, TouchProbe.cpp gpio(): function [5:2], output enable [9], shared with another processor [11] and then ours [12]; its level in at bit
+// 0 and out at bit 1 of the second word. The boot loader leaves it an input with a pull-down (control 0x1), so the output bit alone moves
+// nothing. False: it is not ours to drive. control: as it was found.
+constexpr uint32_t kPinDrive = 1u << 9;
+bool switchFound(uint32_t &control) {
+    if (!gSwitch.va) {
+        if (!mapWindow(gSwitch, kSwitchPin, 0x1000)) return false;
+        next(kWhatSwitch, kSwitchPin, 1200);
+    }
+    control = rd(gSwitch, 0);
+    const uint32_t io = rd(gSwitch, 4);
+    HOST_LOG("GPIO 30 control %#x io %#x\n", control, io);
+    return !(control >> 2 & 0xfu) && (!(control & 1u << 11) || (control & 1u << 12)) && !(io & 2u);
+}
+// The level first, then who drives it; read back 10 ms later.
+bool switchTo(uint32_t port, uint32_t control) {
+    wr(gSwitch, 4, (rd(gSwitch, 4) & ~2u) | port << 1);
+    wr(gSwitch, 0, control);
     IOSleep(10);
-    const uint32_t now = rd(gSwitch, 4);
-    HOST_LOG("GPIO 30 output %u: reads %#x\n", bit >> 1, now);
-    return (now & 2u) == bit;
+    const uint32_t now = rd(gSwitch, 4), as = rd(gSwitch, 0);
+    HOST_LOG("GPIO 30 output %u: control %#x io %#x\n", port, as, now);
+    return as == control && (now & 2u) == port << 1;
 }
 // DSTS.USBLNKST at high speed: 0 on, 3 suspended (no frame for 3 ms), 4 disconnected.
 bool linkGone(wuji_usb_cdc_link &l) {
@@ -553,16 +600,12 @@ bool linkGone(wuji_usb_cdc_link &l) {
 // pin's own value alone a switch that does nothing would pass. A bus that is only suspended looks the same from here: whether the device
 // was gone the host says, by the time since it answered the mark. configs: once they went away the host has to configure the device again.
 int laneTurn(Serve &s, uint32_t &configs) {
-    if (!gSwitch.va) {
-        if (!mapWindow(gSwitch, kSwitchPin, 0x1000)) return ENOMEM;
-        next(kWhatSwitch, kSwitchPin, 1200);
-    }
-    // TouchProbe.cpp gpio(): function [5:2], output enable [9], shared with another processor [11] and then ours [12].
-    const uint32_t control = rd(gSwitch, 0), io = rd(gSwitch, 4);
+    uint32_t control;
+    const bool ours = switchFound(control);
     wuji_usb_cdc_link l;
     const bool gone = linkGone(l);
-    HOST_LOG("GPIO 30 control %#x io %#x, host ready %u, link gone %d\n", control, io, l.ready, gone);
-    if ((control >> 2 & 0xfu) || !(control & 1u << 9) || ((control & 1u << 11) && !(control & 1u << 12)) || (io & 2u) || !l.ready || gone) return ENODEV;
+    HOST_LOG("host ready %u, link gone %d\n", l.ready, gone);
+    if (!ours || !l.ready || gone) return ENODEV;
     gAcked = false;
     snprintf(gAck, sizeof gAck, kMarkFormat, number());
     for (uint64_t from = uptimeMs(), said = 0, now = from; !gAcked; now = uptimeMs()) {
@@ -570,7 +613,7 @@ int laneTurn(Serve &s, uint32_t &configs) {
         if (now - said >= 2000) {said = now; HOST_LOG("lines over next, answer usbh-ack %s\n", gAck);}
         if (s.pass() < 0) return EIO;
     }
-    const bool over = switchTo(2);
+    const bool over = switchTo(1, control | kPinDrive);
     bool up = true, away = false;
     stage(kStageLane);
     for (const uint64_t from = uptimeMs(); over && up && uptimeMs() - from < kLaneHold * 1000 && !cancelled();) {
@@ -578,7 +621,7 @@ int laneTurn(Serve &s, uint32_t &configs) {
         away |= linkGone(l);
     }
     if (away) configs = wuji_usb_cdc_configs(nullptr);
-    const bool back = switchTo(0) || switchTo(0);
+    const bool back = switchTo(0, control) || switchTo(0, control);
     HOST_LOG("route: over %d, lines gone meanwhile %d, back %d\n", over, away, back);
     return !back ? kHeld : over && away && up ? 0 : EIO;
 }
@@ -597,16 +640,16 @@ int loadTurn() {
 #endif
 }
 
+// The display picks an ASID and turns its bank on without the SMMU's lock, once, a few seconds after the start (WujiDpu.c
+// wuji_dpu_scanout_init). shortcut: a display that has given its bank up is not told from one that is not there yet, and the bank stays
+// refused; one lock for both picks when that matters.
+bool displayComing() {return &wuji_dpu_flags && (wuji_dpu_flags() & WUJI_F_DPU_SCANOUT) && !wuji_dpu_ready();}
 // Reads only: whether the round may begin. Held: the controller has no power or no clock, and cannot even carry the refusal.
 int mayBegin(const char *what) {
     if (!wuji_usb_cdc_powered()) return kHeld;
     if (what == kLoad) return 0;
     if (!routeKept()) return ENODEV;
-    // The display picks an ASID and turns its bank on without the SMMU's lock, once, a few seconds after the start (WujiDpu.c
-    // wuji_dpu_scanout_init). shortcut: a display that has given its bank up is not told from one that is not there yet, and "bank" stays
-    // refused; one lock for both picks when that matters.
-    if (what == kBank && &wuji_dpu_flags && (wuji_dpu_flags() & WUJI_F_DPU_SCANOUT) && !wuji_dpu_ready()) return EAGAIN;
-    return 0;
+    return what == kBank && displayComing() ? EAGAIN : 0;
 }
 void ended(const char *name, int result) {
     IOLockLock(gHostLock);
@@ -617,15 +660,336 @@ void ended(const char *name, int result) {
     IOLockUnlock(gHostLock);
 }
 
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+// ---- the host role: "host N" for a time, "auto" whenever a device is plugged in ----
+// From the OPPO Pad Mini port's Opd2515Usb.cpp enterHostInternal, leaveHostInternal and xhciHaltResetNoLock (387e4f2), USB 2.0 only. Not
+// taken: its 5 V boost, its charger and its repeater writes: wuji's PMIC feeds the port by itself, and the boot loader leaves the repeater
+// ready. One thread, one way in, and one way back from whatever step was reached. BR_GUARD_USB is armed from before the first step until the
+// serial port runs again, renewed while the role is held; no answer of the host is asked for. What is not known to be right is held, as above.
+constexpr unsigned kGuardEnter = kLoadMost + 60, kGuardHost = 60;      // s; the latter also for the way back: 5 s for the driver, 9 for the rest
+constexpr uint64_t kGuardEvery = 10000, kLookEvery = 50, kPowerEvery = 250;     // ms
+constexpr uint64_t kEmptyMost = 15000;  // by itself: that long with nothing on the bus, a display say, and the serial port is worth more
+constexpr uint32_t kGctl = 0xc110, kGuctl1 = 0xc11c, kUsb2Phy = 0xc200, kUsb3Pipe = 0xc2c0;
+constexpr uint32_t kGeneral = 0xf8808, kHsPhy = 0xf8810, kSsPhy = 0xf8830;      // QSCRATCH
+constexpr uint32_t kSaved[] = {kGctl, kGuctl1, kUsb2Phy, kUsb3Pipe, kHsPhy, kSsPhy, kGeneral};
+constexpr uint32_t kSavedCount = sizeof kSaved / sizeof kSaved[0];
+enum HostStep : unsigned {kStepNone, kStepStopped, kStepBank, kStepPin, kStepRole, kStepDriver};
+
+struct RoleState {                      // for the text, under gHostLock
+    const char *errorAt, *ended;
+    int32_t error, typec;               // typec: what kern.wuji_typec=2 said last
+    int8_t port;                        // -1: serial
+    bool used, watching;                // used: anybody has asked for the role; watching: typecWatch runs
+    uint32_t asked, portsc[2];          // asked: how many times "auto" was
+    WujiXhciState xhci;
+} gRole = {kNothing, kEndNone, 0, 0, -1, false, false, 0, {0, 0}, {}};
+UsbRole gPlugs;                         // these three the USB thread's own
+uint32_t gPlugsAsked, gHostRegisters[kSavedCount];
+uint32_t gHostPin;
+
+// 1 a device, 0 none, -1 not known now.
+int deviceAt(unsigned port) {
+    struct wuji_typec t;
+    return wuji_typec_state(port, &t) ? -1 : usbRoleDevice(t.connected, t.partner);
+}
+// The port to be host on, or -1. host: the one that is now, or -1.
+int plugs(uint64_t now, int host) {
+    const int seen[2] = {deviceAt(0), deviceAt(1)};
+    IOLockLock(gHostLock);
+    const uint32_t asked = gRole.asked;
+    IOLockUnlock(gHostLock);
+    if (asked != gPlugsAsked) {         // a new "auto" tries again what has failed; what is in use goes on
+        gPlugsAsked = asked;
+        if (host < 0) gPlugs = {};
+        else for (UsbRolePort &p : gPlugs.port) p.failed = false;
+    }
+    for (unsigned i = 0; i < 2; i++) usbRoleSee(gPlugs, i, seen[i], now);
+    return usbRoleWants(gPlugs, host);
+}
+
+// With "auto": somebody has to read the ports, and again after each notice (WujiPmicGlink.h: ENODATA from then on), which takes seconds.
+void typecWatch(void *, wait_result_t) {
+    unsigned unread = 0;
+    for (int error = 0;;) {
+        IOSleep(250);
+        IOLockLock(gHostLock);
+        gRole.typec = error;
+        // EPERM: the power has changed over a command once, and WujiPmicGlink.cpp sends none any more before the next start.
+        if (!(__atomic_load_n(&gPosted, __ATOMIC_RELAXED) & kPostedAuto) || error == EPERM) gRole.watching = false;
+        const bool on = gRole.watching;
+        IOLockUnlock(gHostLock);
+        if (!on) break;
+        unread = deviceAt(0) < 0 || deviceAt(1) < 0 ? unread + 1 : 0;
+        if (unread < 4) continue;       // a second: a plug's notices come in a row
+        error = wuji_typec_command(2);  // EBUSY at once while an answer is due, maybe for good: asked again every 4 s
+        unread = 0;
+        if (error || deviceAt(0) < 0 || deviceAt(1) < 0) IOSleep(3000);
+    }
+    thread_terminate(current_thread());
+}
+int setAuto(bool on) {
+    IOLockLock(gHostLock);
+    const bool possible = gServing || !on;
+    bool start = false;
+    if (possible) {
+        gRole.used = true;
+        if (on) {
+            gRole.asked++;
+            start = !gRole.watching;
+            gRole.watching = true;
+            __atomic_fetch_or(&gPosted, kPostedAuto, __ATOMIC_RELEASE);
+        } else {
+            __atomic_fetch_and(&gPosted, ~kPostedAuto, __ATOMIC_RELEASE);
+            if (gHost.busy && gHost.what == kHost) gHost.cancel = true;
+        }
+    }
+    IOLockUnlock(gHostLock);
+    if (!possible) return ENXIO;
+    WUJI_LOG("wuji usbh: auto %s\n", on ? kOn : kOff);
+    thread_t thread = nullptr;
+    if (!start) return 0;
+    if (kernel_thread_start(typecWatch, nullptr, &thread) == KERN_SUCCESS) {thread_deallocate(thread); return 0;}
+    IOLockLock(gHostLock);
+    gRole.watching = false;
+    IOLockUnlock(gHostLock);
+    return ENOMEM;
+}
+
+void change(uint32_t off, uint32_t clear, uint32_t set) {wr(gDwc, off, (rd(gDwc, off) & ~clear) | set);}
+// xHCI, at the start of the window: the operational registers; 0: not to be believed.
+uint32_t operational() {
+    const uint32_t length = rd(gDwc, 0) & 0xffu;
+    return length < 0x20 || (length & 3u) ? 0 : length;
+}
+bool waitClear(uint32_t off, uint32_t bits, unsigned ms) {
+    for (; rd(gDwc, off) & bits; ms--) {
+        if (!ms) return false;
+        IOSleep(1);
+    }
+    return true;
+}
+bool hostIdle() {                       // under the SMMU lock, after hostHalt: halted, and no reset under way
+    const uint32_t op = wuji_usb_cdc_powered() ? operational() : 0;
+    return op && !(rd(gDwc, op) & 3u) && (rd(gDwc, op + 4) & 1u);
+}
+bool hostHalt() {
+    const uint32_t op = wuji_usb_cdc_powered() ? operational() : 0;
+    if (!op) return false;
+    change(op, 1u, 0);                                      // USBCMD.RUN
+    for (unsigned i = 0; i < 50 && !(rd(gDwc, op + 4) & 1u); i++) IOSleep(1);      // USBSTS.HCH: 16 ms at most, says xHCI
+    if (rd(gDwc, op + 4) & 1u) {
+        change(op, 0, 2u);                                  // USBCMD.HCRST
+        if (waitClear(op, 2u, 100) && waitClear(op + 4, 1u << 11, 100) && hostIdle()) return true;     // USBSTS.CNR
+    }
+    HOST_LOG("the controller does not halt: USBCMD %#x USBSTS %#x\n", rd(gDwc, op), rd(gDwc, op + 4));
+    return false;
+}
+// Linux dwc3_qcom_select_utmi_clk, and its way back: the core's PIPE clock from the UTMI side, so that a USB 2.0 host needs nothing of the
+// QMP PHY, which belongs to the display.
+void pipeClock(uint32_t clear, uint32_t set) {
+    change(kGeneral, 0, 1u << 8);
+    IODelay(100);
+    change(kGeneral, clear, set);
+    IODelay(100);
+    change(kGeneral, 1u << 8, 0);
+}
+// 0, an errno: come back from `reached`, or kHeld.
+int enterHost(unsigned port, HostStep &reached) {
+    static bool before;
+    if (!stopPort()) return kHeld;
+    reached = kStepStopped;
+    wuji_cpu_idle_hold(1);              // OPPO: an inbound transfer while cores are in retention loses data on these chips
+    // Once a boot the log file gets the time to catch up before what could hang, as risky().
+    stage(kStageBank);
+    if (!before) IOSleep(1200);
+    const UsbBank &b = wuji_usb_bank();
+    const UsbBankResult on = wuji_usb_bank_on(gSmmu.va, &gRoute, coreIdle, false);
+    HOST_LOG("bank %u ASID %u: on %d, fsr %#x; last %#x read %#x for %#x\n", b.route.bank, b.asid, on, b.oldFsr, b.at, b.seen, b.wanted);
+    if (on != UsbBankOk) return on == UsbBankClean ? EIO : kHeld;
+    reached = kStepBank;
+    if (!switchFound(gHostPin)) return ENODEV;
+    reached = kStepPin;
+    if (!switchTo(port, gHostPin | kPinDrive)) return EIO;
+    stage(kStageRole);
+    if (!before) IOSleep(1200);
+    before = true;
+    if (!wuji_usb_cdc_powered()) return kHeld;              // asked after each sleep, up to the role
+    for (unsigned i = 0; i < kSavedCount; i++) gHostRegisters[i] = rd(gDwc, kSaved[i]);
+    if (!wuji_usb_cdc_repark()) return kHeld;
+    IOSleep(50);
+    if (!wuji_usb_cdc_powered()) return kHeld;
+    reached = kStepRole;
+    pipeClock(0, 1u << 0 | 1u << 3);
+    change(kGctl, 3u << 12, 1u << 12 | 1u);                 // host, no clock gating
+    change(kUsb2Phy, 1u << 6 | 1u << 8, 0);                 // no suspend
+    change(kUsb3Pipe, 1u << 17 | 1u << 27, 0);
+    change(kGuctl1, 0, 1u << 10);                           // resume of a high-speed device
+    change(kHsPhy, 1u << 20 | 1u << 28, 0);                 // the device role's VBUS
+    change(kSsPhy, 1u << 24, 0);
+    const uint32_t op = operational();
+    if (!op || !waitClear(op + 4, 1u << 11, 100)) return EIO;
+    HOST_LOG("host role: GCTL %#x GENERAL_CFG %#x USBSTS %#x PORTSC %#x %#x\n", rd(gDwc, kGctl), rd(gDwc, kGeneral), rd(gDwc, op + 4),
+             rd(gDwc, op + 0x400), rd(gDwc, op + 0x410));
+    stage(kStageDriver);
+    const int driver = wuji_xhci_enter();
+    if (driver) {HOST_LOG("AppleUSBXHCI not started, step %d\n", driver); return EIO;}
+    reached = kStepDriver;
+    return 0;
+}
+// The driver is gone, then the controller stops, then the translation goes, then the role: in that order. The port is off the bus afterwards,
+// as wuji_usb_cdc_stop left it. fault: the SMMU's, for the record. False: held.
+bool leaveHost(HostStep reached, uint32_t &fault) {
+    if (reached == kStepDriver && !wuji_xhci_leave()) {HOST_LOG("AppleUSBXHCI does not stop\n"); return false;}
+    if (reached >= kStepRole && !hostHalt()) return false;
+    if (reached >= kStepBank) {
+        const UsbBank &b = wuji_usb_bank();
+        const UsbBankResult off = wuji_usb_bank_off(reached >= kStepRole ? hostIdle : coreIdle);
+        HOST_LOG("bank %u: off %d, fault status %#x address %#x:%08x; last %#x read %#x for %#x\n", b.route.bank, off, b.fsr, b.far[1], b.far[0],
+                 b.at, b.seen, b.wanted);
+        if (off != UsbBankOk) return false;
+        fault = b.fsr & USB_BANK_FAULT;
+    }
+    if (reached >= kStepRole) {
+        pipeClock(1u << 0 | 1u << 3, gHostRegisters[kSavedCount - 1] & (1u << 0 | 1u << 3));
+        for (unsigned i = kSavedCount - 1; i-- > 0;) wr(gDwc, kSaved[i], gHostRegisters[i]);       // GCTL, the role, last
+        if (!wuji_usb_cdc_repark()) {HOST_LOG("the controller does not come back to the device role\n"); return false;}
+    }
+    if (reached >= kStepPin && !switchTo(0, gHostPin) && !switchTo(0, gHostPin)) return false;
+    if (reached >= kStepStopped) wuji_cpu_idle_hold(0);
+    return true;
+}
+// While it lasts. Why it is over; again: the same plug-in may be tried again.
+const char *stayHost(int port, uint32_t seconds, bool &again) {
+    const uint32_t op = operational();
+    const uint64_t from = uptimeMs();
+    uint64_t fed = from, powered = 0, counted = 0, there = from;
+    uint32_t connected = ~0u;
+    again = true;
+    for (;;) {
+        IOSleep(kLookEvery);
+        const uint64_t now = uptimeMs();
+        if (now - fed >= kGuardEvery) {
+            if (boot_reset_guard(BR_GUARD_USB, kGuardHost) != BR_GUARD_DONE) return kEndGuard;
+            fed = now;
+        }
+        const uint32_t portsc[2] = {rd(gDwc, op + 0x400), rd(gDwc, op + 0x410)}, here = (portsc[0] | portsc[1]) & 1u;
+        if (here) there = now;
+        if (now - powered >= kPowerEvery) {
+            powered = now;
+            if (here != connected) HOST_LOG("%s: PORTSC %08x %08x\n", here ? kDevice : kEmpty, portsc[0], portsc[1]);
+            wuji_xhci_power();
+            if (here != connected || now - counted >= 2000) {
+                counted = now;
+                WujiXhciState x;
+                wuji_xhci_state(x);
+                IOLockLock(gHostLock);
+                gRole.portsc[0] = portsc[0]; gRole.portsc[1] = portsc[1];
+                gRole.xhci = x;
+                IOLockUnlock(gHostLock);
+            }
+            connected = here;
+        }
+        const int wanted = plugs(now, port), wants = seconds ? port : wanted;
+        if (cancelled()) {again = false; return kEndAsked;}
+        if (seconds && now - from >= seconds * 1000ull) return kEndTime;
+        if (wants != port) return wants < 0 ? kEndGone : kEndOther;
+        if (!seconds && now - there >= kEmptyMost) {
+            again = deviceAt((unsigned)port) < 0;           // kern.wuji_typec=2 may say EBUSY for good: unplugged, and nobody can say so
+            if (again) usbRoleGone(gPlugs, (unsigned)port);
+            return kEndEmpty;
+        }
+    }
+}
+// One session, from the guard to the port running again. seconds: 0 as long as the port has a device. False: held.
+bool hostSession(Serve &s, int port, uint32_t seconds) {
+    static bool loaded;
+    const uint64_t from = uptimeMs();
+    HostStep reached = kStepNone;
+    uint32_t fault = 0;
+    bool again = false;
+    const char *why = kEndFailed;
+    int result = BR_GUARD_NOBODY;
+    if (&boot_reset_watchdog_alive && boot_reset_watchdog_alive(15)) result = displayComing() ? EAGAIN : boot_reset_guard(BR_GUARD_USB, kGuardEnter);
+    const bool guarded = !result;
+    HOST_LOG("host, %s port, %u s: guard %d\n", port ? kTail : kMiddle, seconds, result);
+    IOLockLock(gHostLock);
+    gRole.used = true;
+    if (guarded) gRole.port = (int8_t)port;
+    IOLockUnlock(gHostLock);
+    if (guarded) {
+        stage(kStageGuard);
+        result = mayBegin(kHost);
+        if (!result && !loaded) result = loadTurn();       // with the port still up
+        loaded |= !result;
+        if (!result) {
+            wuji_usb_stats[0] = 4;      // WujiSleep.cpp: any other than 3 is a "no" to the machine's sleep
+            result = enterHost((unsigned)port, reached);
+        }
+    }
+    if (guarded && !result) {
+        stage(kStageHosting);
+        why = stayHost(port, seconds, again);
+        HOST_LOG("%s\n", why);
+    }
+    IOLockLock(gHostLock);
+    const char *const at = gHost.stage;
+    IOLockUnlock(gHostLock);
+    bool back = result != kHeld;
+    if (reached != kStepNone) {
+        uint64_t runAt;
+        stage(kStageLeaving);
+        back = back && boot_reset_guard(BR_GUARD_USB, kGuardHost) == BR_GUARD_DONE && leaveHost(reached, fault) && startPort(s, runAt);
+        if (back) wuji_usb_stats[0] = 3;
+    }
+    if (fault && !result) result = EIO;
+    if (guarded && back) back = boot_reset_guard(BR_GUARD_USB, 0) == BR_GUARD_DONE;
+    if (!again && !seconds) usbRoleFailed(gPlugs, (unsigned)port);
+    const char *const name = !back ? kStageHeld : guarded ? kStageDone : kStageRefused;
+    if (!back && result <= 0) result = EIO;
+    IOLockLock(gHostLock);
+    if (result) {gRole.error = result; gRole.errorAt = back || at != kStageHosting ? at : kStageLeaving;}
+    gRole.ended = why;
+    if (back) gRole.port = -1;
+    gRole.portsc[0] = gRole.portsc[1] = 0;
+    gRole.xhci = {};
+    IOLockUnlock(gHostLock);
+    ended(name, result);
+    HOST_LOG("%s, %s, result %d, %llu ms\n", name, why, result, uptimeMs() - from);
+    return back;
+}
+// Between two passes, with "auto".
+bool autoTurn(Serve &s) {
+    static uint64_t looked;
+    const uint64_t now = uptimeMs();
+    if (now - looked < kLookEvery) return true;
+    looked = now;
+    const int port = plugs(now, -1);
+    // Not yet, and no failure: the display is on its way, or nobody pings the watchdog.
+    if (port < 0 || displayComing() || !&boot_reset_watchdog_alive || !boot_reset_watchdog_alive(15)) return true;
+    IOLockLock(gHostLock);
+    const bool mine = !gHost.busy && !gHeld;
+    if (mine) {
+        gHost = {kHost, kStagePosted, 0, gHost.round + 1, 0, 0, now, 0, true, false, false};
+        gRound = gHost.round;
+        gId = 0;
+    }
+    IOLockUnlock(gHostLock);
+    return !mine || hostSession(s, port, 0);
+}
+#endif
+
 // One request, from the guard to the answer. False: held, and the guard is left to run out.
 bool hostRound(Serve &s) {
     IOLockLock(gHostLock);
-    __atomic_store_n(&gPosted, 0, __ATOMIC_RELAXED);
+    __atomic_fetch_and(&gPosted, ~kPostedRound, __ATOMIC_RELAXED);
     const char *const what = gHost.what;
     const uint32_t count = gHost.count;
     gRound = gHost.round;
     gId = gHost.id;
     IOLockUnlock(gHostLock);
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+    if (what == kHost) return hostSession(s, deviceAt(0) == 1 ? 0 : 1, count);
+#endif
     const uint32_t own = what == kStop ? count : what == kLane ? kLaneMost : what == kBank ? kBankMost : kLoadMost;
     const uint32_t guard = own + kBackWait + 2 * (kStopMost + kStartMost + kHostWait) + kGuardRest;
     const uint64_t from = uptimeMs();
@@ -683,6 +1047,9 @@ void serve() {
         IOLockLock(gHostLock);
         gServing = true;
         IOLockUnlock(gHostLock);
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+        if (kAutoAtStart) (void)setAuto(true);
+#endif
     }
     for (;;) {
         if (s.pass() < 0) {
@@ -701,12 +1068,16 @@ void serve() {
             status(kStopped);
             break;
         }
-        if (__atomic_load_n(&gPosted, __ATOMIC_ACQUIRE) && !hostRound(s)) break;
+        const uint32_t posted = __atomic_load_n(&gPosted, __ATOMIC_ACQUIRE);
+        if ((posted & kPostedRound) && !hostRound(s)) break;
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+        if ((posted & kPostedAuto) && !autoTurn(s)) break;
+#endif
     }
     if (!gHostLock) return;
     IOLockLock(gHostLock);
     gServing = false;
-    if (__atomic_exchange_n(&gPosted, 0, __ATOMIC_RELAXED)) {gHost.busy = false; gHost.result = ENXIO; gHost.stage = kStageRefused; gHost.end = uptimeMs();}
+    if (__atomic_exchange_n(&gPosted, 0, __ATOMIC_RELAXED) & kPostedRound) {gHost.busy = false; gHost.result = ENXIO; gHost.stage = kStageRefused; gHost.end = uptimeMs();}
     IOLockUnlock(gHostLock);
 }
 
@@ -754,7 +1125,13 @@ extern "C" int wuji_usbhost_command(const char *text) {
     if (!__atomic_load_n(&gHostLock, __ATOMIC_ACQUIRE)) return ENXIO;
     const char *what = nullptr;
     uint32_t count = 0, id = 0;
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+    if (!strcmp(text, kAuto)) return setAuto(true);
+    if (!strcmp(text, kOff)) return setAuto(false);
+    const char *const words[] = {kStop, kBank, kLane, kLoad, kHost};
+#else
     const char *const words[] = {kStop, kBank, kLane, kLoad};
+#endif
     for (const char *word : words) {
         const size_t n = strlen(word);
         if (strncmp(text, word, n)) continue;
@@ -762,12 +1139,18 @@ extern "C" int wuji_usbhost_command(const char *text) {
         text += n;
         break;
     }
-    if (what == kStop) {
+    uint32_t least = 1, most = 0;
+    bool named = what != nullptr;
+    if (what == kStop) most = 30;
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+    if (what == kHost) {least = 5; most = 600; named = false;}
+#endif
+    if (most) {
         if (*text++ != ' ') return EINVAL;
-        for (; *text >= '0' && *text <= '9' && count <= 30; text++) count = count * 10 + (uint32_t)(*text - '0');
-        if (!count || count > 30) return EINVAL;
+        for (; *text >= '0' && *text <= '9' && count <= most; text++) count = count * 10 + (uint32_t)(*text - '0');
+        if (count < least || count > most) return EINVAL;
     }
-    if (what) {                         // " #" and exactly eight digits, as the log prints them
+    if (named) {                         // " #" and exactly eight digits, as the log prints them
         if (*text++ != ' ' || *text++ != '#') return EINVAL;
         for (unsigned i = 0; i < 8; i++, text++) {
             if (*text >= '0' && *text <= '9') id = id << 4 | (uint32_t)(*text - '0');
@@ -781,10 +1164,10 @@ extern "C" int wuji_usbhost_command(const char *text) {
     if (!what) gHost.cancel = gHost.busy;
     else if (gHost.busy || gHeld) result = EBUSY;
     else if (!gServing) result = ENXIO;
-    else if (gHost.round && gHost.id == id) result = EEXIST;    // asked twice: the first one was done
+    else if (named && gHost.named && gHost.id == id) result = EEXIST;    // asked twice: the first one was done
     else {
-        gHost = {what, kStagePosted, id, gHost.round + 1, count, 0, uptimeMs(), 0, true, false};
-        __atomic_store_n(&gPosted, 1, __ATOMIC_RELEASE);
+        gHost = {what, kStagePosted, id, gHost.round + 1, count, 0, uptimeMs(), 0, true, false, named};
+        __atomic_fetch_or(&gPosted, kPostedRound, __ATOMIC_RELEASE);
     }
     IOLockUnlock(gHostLock);
     return result;
@@ -811,6 +1194,18 @@ extern "C" void wuji_usbhost_text(char *out, size_t size) {
     if (!h.round) snprintf(out, size, kNever, w ? w[0] : -1, w ? w[1] : -1, w ? w[2] : -1);
     else snprintf(out, size, kState, h.id, h.round, h.what, h.count, h.stage, h.result, (uint32_t)((h.end ? h.end : uptimeMs()) - h.begin),
                   h.cancel ? kCancelled : kNothing);
-    const size_t n = strlen(out);
+    size_t n = strlen(out);
     snprintf(out + n, size - n, kPings, w ? w[3] : 0, w ? w[4] : 0, &boot_reset_watchdog_ago ? (int)boot_reset_watchdog_ago() : -1);
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+    IOLockLock(gHostLock);
+    const RoleState r = gRole;
+    const bool on = __atomic_load_n(&gPosted, __ATOMIC_RELAXED) & kPostedAuto;
+    IOLockUnlock(gHostLock);
+    if (!r.used) return;
+    const auto port = [](int seen) {return seen < 0 ? kUnknown : seen ? kDevice : kEmpty;};
+    n = strlen(out);
+    snprintf(out + n, size - n, kRole, r.port < 0 ? kSerial : kHost, r.port < 0 ? kOff : r.port ? kTail : kMiddle, on ? kOn : kOff,
+             port(deviceAt(0)), port(deviceAt(1)), r.typec, r.portsc[0], r.portsc[1], r.xhci.devices, r.xhci.hid, r.xhci.disks, r.error, r.errorAt,
+             r.ended);
+#endif
 }

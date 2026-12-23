@@ -352,7 +352,9 @@ static int route_kept(void)
     QUSB_BYPASS_LEASE now;
     return QcomUsbBypassPlan(physical_read, 0, native.status.dma_pa, (QUSB_U32)DWC3_DMA_BYTES, &now) == QusbQualified && !now.active &&
            now.slot == native.first.slot && now.bank == native.first.bank && now.original_smr == native.first.original_smr &&
-           now.original_s2cr == native.first.original_s2cr && !((now.original_cr0 ^ native.first.original_cr0) & 0x409u);
+           now.original_s2cr == native.first.original_s2cr && !((now.original_cr0 ^ native.first.original_cr0) & 0x409u) &&
+           now.saved_cbar == native.first.saved_cbar && now.saved_cba2r == native.first.saved_cba2r &&
+           now.saved_sctlr == native.first.saved_sctlr;
 }
 static int acquire_vbus(void)
 {
@@ -705,6 +707,17 @@ int wuji_usb_cdc_parked(void)
     int ret;
     if (!acquire(&flags)) return 0;
     ret = stopped_clean();
+    release(flags);
+    return ret;
+}
+int wuji_usb_cdc_repark(void)
+{
+    uint64_t flags;
+    int ret;
+    if (!acquire(&flags)) return 0;
+    unmask(flags);
+    ret = native.status.phase == QCOM_USB_DEBUG_STOPPED && !native.status.stop_failed && powered() && !dwc3_repark(native.core) &&
+          !native.status.io_failed;
     release(flags);
     return ret;
 }

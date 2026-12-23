@@ -1,0 +1,135 @@
+wuji: IOKit's power management for the original USB host kexts while the USB controller is host
+
+From the OPPO Pad Mini port's patch 0032 (board/opd2515, 387e4f2, BSD-2-Clause-Patent), its IOServicePM.cpp part. Switched on and off by
+package/WujiXhciHost.cpp; off, it costs one load in each of the three places.
+
+diff --git a/iokit/Kernel/IOServicePM.cpp b/iokit/Kernel/IOServicePM.cpp
+index cd18d0d..491966c 100644
+--- a/iokit/Kernel/IOServicePM.cpp
++++ b/iokit/Kernel/IOServicePM.cpp
+@@ -62,6 +62,95 @@
+ #include "IOServicePMPrivate.h"
+ #include "IOKitKernelInternal.h"
+ 
++#if __has_feature(ptrauth_calls)
++#include <ptrauth.h>
++#endif
++
++/*
++ * wuji: while the USB controller is host (package/WujiXhciHost.cpp), and only then, and only for the USB host kexts' own services. From the
++ * OPPO Pad Mini port's patch 0032 (opd2515, BSD-2-Clause-Patent). "Does the subclass override this?" is asked here by comparing two
++ * OSMemberFunctionCast results, which on arm64e says a wrong "no" for the original kexts (found on the OPPO): the driver is then never told of
++ * its power changes. So the vtables' entries are compared here, without their signatures. And an AppleUSBHostPort keeps its highest power state: with no child it goes down and never sees the next plug.
++ */
++#define USBPM_TEXT(name, text) static const char name[] __attribute__((section("__DATA_CONST,__const"))) = text
++USBPM_TEXT(usbpm_kexts, "com.apple.driver.usb.");
++USBPM_TEXT(usbpm_family, "com.apple.iokit.IOUSBHostFamily");
++USBPM_TEXT(usbpm_disk, "com.apple.iokit.IOUSBMassStorageDriver");
++USBPM_TEXT(usbpm_port, "AppleUSBHostPort");
++extern "C" const uintptr_t usbpm_iosvt[] __asm__("__ZTV9IOService");
++extern "C" void usbpm_pcd(void) __asm__("__ZN9IOService15powerChangeDoneEm");
++extern "C" void usbpm_did(void) __asm__("__ZN9IOService21powerStateDidChangeToEmmPS_");
++extern "C" void usbpm_will(void) __asm__("__ZN9IOService22powerStateWillChangeToEmmPS_");
++
++static volatile uint32_t usbpm_active = 0;
++static int usbpm_slot[3] = { -1, -1, -1 };
++
++extern "C" void wuji_pm_usb_host(int active);
++
++extern "C" void
++wuji_pm_usb_host(int active)
++{
++	os_atomic_store(&usbpm_active, active ? 1u : 0u, release);
++}
++
++static bool
++usbpm_service(const IOService *service)
++{
++	if (!os_atomic_load(&usbpm_active, acquire) || !service) {
++		return false;
++	}
++	for (const OSMetaClass *m = service->getMetaClass(); m; m = m->getSuperClass()) {
++		const OSSymbol *kmod = m->getKmodName();
++		const char *k = kmod ? kmod->getCStringNoCopy() : NULL;
++		if (k && (!strncmp(k, usbpm_kexts, sizeof(usbpm_kexts) - 1) ||
++		    !strcmp(k, usbpm_family) ||
++		    !strcmp(k, usbpm_disk))) {
++			return true;
++		}
++	}
++	return false;
++}
++
++static uintptr_t
++usbpm_strip_fn(const void *p)
++{
++#if __has_feature(ptrauth_calls)
++	return (uintptr_t)ptrauth_strip((void *)(uintptr_t)p, ptrauth_key_function_pointer);
++#else
++	return (uintptr_t)p;
++#endif
++}
++
++static bool
++usbpm_overrides(const IOService *service, int which)
++{
++	static void (*const kTarget[3])(void) = { usbpm_pcd, usbpm_did, usbpm_will };
++	if (which < 0 || which >= 3 || !usbpm_service(service)) {
++		return false;
++	}
++	const uintptr_t target = usbpm_strip_fn((const void *)kTarget[which]);
++	if (usbpm_slot[which] == -1) {
++		int found = -2, hits = 0;
++		for (int i = 2; i < 2 + 400; i++) {
++			if (usbpm_strip_fn((const void *)usbpm_iosvt[i]) == target) {
++				found = i;
++				hits++;
++			}
++		}
++		usbpm_slot[which] = (hits == 1) ? found : -2;
++	}
++	if (usbpm_slot[which] < 0) {
++		return false;
++	}
++	const void *vt_raw = *(void * const *)service;
++#if __has_feature(ptrauth_calls)
++	const uintptr_t *vt = (const uintptr_t *)ptrauth_strip((void *)(uintptr_t)vt_raw, ptrauth_key_cxx_vtable_pointer);
++#else
++	const uintptr_t *vt = (const uintptr_t *)vt_raw;
++#endif
++	return usbpm_strip_fn((const void *)vt[usbpm_slot[which] - 2]) != target;
++}
++
+ #if USE_SETTLE_TIMER
+ static void settle_timer_expired(thread_call_param_t, thread_call_param_t);
+ #endif
+@@ -512,6 +601,8 @@ IOService::PMinit( void )
+ 		    OSMemberFunctionCast(void (*)(void),
+ 		    this, &IOService::powerChangeDone)) {
+ 			fPCDFunctionOverride = true;
++		} else if (usbpm_overrides(this, 0)) {
++			fPCDFunctionOverride = true;
+ 		}
+ 
+ #if PM_VARS_SUPPORT
+@@ -1346,7 +1437,8 @@ IOService::handleRegisterPowerDriver( IOPMRequest * request )
+ 		    ((OSMemberFunctionCast(void (*)(void),
+ 		    root, &IOService::powerStateWillChangeTo)) !=
+ 		    ((OSMemberFunctionCast(void (*)(void),
+-		    this, &IOService::powerStateWillChangeTo))))) {
++		    this, &IOService::powerStateWillChangeTo)))) ||
++		    usbpm_overrides(this, 1) || usbpm_overrides(this, 2)) {
+ 			if (fInterestedDrivers->findItem(powerDriver) == NULL) {
+ 				PM_LOCK();
+ 				fInterestedDrivers->appendNewInformee(powerDriver);
+@@ -2914,6 +3006,10 @@ IOService::computeDesiredState( unsigned long localClamp, bool computeOnly )
+ 	newPowerState = StateMax(newPowerState, localClamp);
+ 	newPowerState = StateMax(newPowerState, fTempClampPowerState);
+ 
++	if (newPowerState != fHighestPowerState && usbpm_service(this) && metaCast(usbpm_port)) {
++		newPowerState = fHighestPowerState;
++	}
++
+ 	// Limit check against max power override.
+ 
+ 	newPowerState = StateMin(newPowerState, fOverrideMaxPowerState);
