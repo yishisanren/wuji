@@ -65,6 +65,7 @@ struct wuji_media {
 	struct qcom_iris_session s;
 	void (*wake)(void *);
 	void *context;
+	const bool *cancel;                     /* its user wants no more of it */
 	bool event;                             /* wake is due */
 	bool started, changed, streaming, change_last, draining, last;
 	int err;                                /* the first thing that went wrong */
@@ -109,8 +110,12 @@ failed(struct wuji_media *m, int err)
 }
 
 static bool gone(const struct wuji_media *m) {return m->sealed || wuji_video_is_lost();}
-/* Why it may not go on; to be asked again whenever the lock was free. */
-static int over(const struct wuji_media *m) {return gone(m) ? EIO : m->err;}
+/* Why it may not go on with the buffers it is making; to be asked again whenever the lock was free. EAGAIN: the stream has changed. */
+static int
+over(const struct wuji_media *m)
+{
+	return gone(m) ? EIO : m->err ? m->err : __atomic_load_n(m->cancel, __ATOMIC_ACQUIRE) ? ECANCELED : m->changed ? EAGAIN : 0;
+}
 
 /* The core, for all of them. */
 static void
@@ -266,6 +271,7 @@ op_send(void *context, const void *message, uint32_t size)
 	return 0;
 }
 
+static void pump(void);
 static int
 op_allocate(void *context, uint32_t bytes, uint64_t *address, void **handle)
 {
@@ -274,6 +280,7 @@ op_allocate(void *context, uint32_t bytes, uint64_t *address, void **handle)
 	if (err) {
 		return -err;
 	}
+	pump();                                 /* the settings it is for may have changed meanwhile, and nobody has read it */
 	*address = b->iova;
 	*handle = b;
 	return 0;
@@ -343,8 +350,8 @@ op_settings_change(void *context, __unused struct qcom_iris_session *s, const st
 {
 	struct wuji_media *m = context;
 	m->next = *info;
+	m->change_last &= m->changed;           /* the last picture before this change is still to come, or was the last one's before, too */
 	m->changed = true;
-	m->change_last = false;                 /* the last picture before this change is still to come */
 	m->event = true;
 }
 
@@ -587,7 +594,8 @@ start(struct wuji_media *m, const struct wuji_media_format *f, const struct qcom
 }
 
 int
-wuji_media_open(const struct wuji_media_format *f, uint64_t deadline, void (*wake)(void *), void *context, struct wuji_media **out)
+wuji_media_open(const struct wuji_media_format *f, uint64_t deadline, void (*wake)(void *), void *context, const bool *cancel,
+    struct wuji_media **out)
 {
 	const uint32_t align = f->hevc ? 31 : 15;
 	/* The inputs go by the size that is seen, as when there was one session (3840x2448 as it is coded would need nearly twice as much);
@@ -642,6 +650,7 @@ wuji_media_open(const struct wuji_media_format *f, uint64_t deadline, void (*wak
 	m->used = true;
 	m->wake = wake;
 	m->context = context;
+	m->cancel = cancel;
 	m->bits = f->bits;
 	m->pixels = q.src_width * q.src_height;
 	m->ops = (struct qcom_iris_session_ops){m, op_send, op_allocate, op_release, op_wait, NULL, op_input_done, op_output_done,
@@ -826,12 +835,13 @@ picture_side(struct wuji_media *m)
 		}
 	}
 	PAUSE("session %u: the picture port's START", m->s.session_id);
-	if ((r = over(m)) || m->changed) {
-		return r;                       /* another change while the lock was free: these are not for that, the next step begins anew */
+	if ((r = over(m))) {
+		return r;
 	}
 	m->outs = i->output_min_count;
 	if ((r = qcom_iris_decoder_start_output(&m->s, i->output_width, i->output_height))) {
-		return r;
+		const int why = over(m);
+		return why ? why : r;
 	}
 	m->streaming = true;
 	return outputs_give(m);
@@ -846,6 +856,9 @@ wuji_media_step(struct wuji_media *m, uint32_t *news, struct wuji_media_format *
 	if (!r && !m->arrivals) {
 		if (m->changed && (!m->streaming || m->change_last)) {
 			r = picture_side(m);
+			if (r == EAGAIN || r == ECANCELED) {
+				r = 0;          /* these buffers are not for the stream as it is now, the next step begins anew; or there is none */
+			}
 			*news = WujiMediaResized;
 			m->heard = now_ns();
 		} else if (m->last) {

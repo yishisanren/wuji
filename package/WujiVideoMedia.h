@@ -27,8 +27,9 @@ struct wuji_media_picture {
 /* deadline: of mach_absolute_time() in nanoseconds. EBUSY: there are as many sessions as there may be, or the self test has the core;
  * ENOMEM, ENOSPC: no memory, or none of the decoder's time, for it beside the others. While one is being closed it is asked again until the
  * deadline.
- * wake(context): something to look at with the calls below; called by a thread that holds no lock, until close returns. */
-int wuji_media_open(const struct wuji_media_format *, uint64_t deadline, void (*wake)(void *), void *context, struct wuji_media **);
+ * wake(context): something to look at with the calls below; called by a thread that holds no lock, until close returns.
+ * *cancel: set (atomically) by any thread, once: no more pictures are wanted, and no more memory is asked for. The calls are the same. */
+int wuji_media_open(const struct wuji_media_format *, uint64_t deadline, void (*wake)(void *), void *context, const bool *cancel, struct wuji_media **);
 /* No more pictures are wanted. Whoever finds no room from now on waits for this session's close instead of being refused. */
 void wuji_media_leave(struct wuji_media *);
 /* Also after a failed open, by itself. Tells the log what became of the session's memory. */

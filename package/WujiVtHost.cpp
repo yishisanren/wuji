@@ -163,7 +163,7 @@ void sleepUntil(Session *s, void *event, uint64_t ns) {         // the event loc
 }
 void stop(Session *s) {
     IOLockLock(s->lock);
-    s->stopping = true;
+    __atomic_store_n(&s->stopping, true, __ATOMIC_RELEASE);      // the core looks, without this lock
     IOLockWakeup(s->lock, &s->replied, false);
     kick(s);
     IOLockUnlock(s->lock);
@@ -568,7 +568,7 @@ bool turn(Session *s, wuji_media *m) {
 void worker(void *parameter, wait_result_t) {
     Session *s = static_cast<Session *>(parameter);
     wuji_media *m = nullptr;
-    int r = wuji_media_open(&s->format, s->openBy, wake, s, &m);
+    int r = wuji_media_open(&s->format, s->openBy, wake, s, &s->stopping, &m);
     if (!r && !pixelBuffers(s)) r = EPIPE;
     IOLockLock(s->lock);
     s->opened = true;
