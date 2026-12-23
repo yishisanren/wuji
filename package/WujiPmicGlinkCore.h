@@ -55,7 +55,7 @@ struct UcsiPort {uint32_t status, rdo, pdo[4]; uint8_t pdos; bool read;};
 struct Ucsi {
     Step step;
     Why why, more;                // the ports, and what came after them (WhyRunning: did not come to that)
-    bool full, poll, looked;      // poll: ask for the buffer again before long; looked: what is below is of a look
+    bool full, brief, poll, looked;   // brief: see ucsiStart; poll: ask for the buffer again before long; looked: what is below is of a look
     uint8_t ports, port, changed; // connectors the PPM has; the one being asked, from 1; those that may have changed since they were asked for
     uint16_t version;
     uint32_t bytes, has;          // of the PPM's buffer, 0 before the first good look; capability bits
@@ -64,9 +64,14 @@ struct Ucsi {
     UcsiPort at[kPorts];
 };
 
-inline uint32_t ucsiStart(Ucsi &u, bool full, uint8_t *out) {
+// known: of a full round that was good on this connection. Then the PPM has been told what to tell, and what it can do is known: only the ports are
+// asked for, as Linux does. On boot 89 the round that asked for everything anew found port 1 changed, and the one after it found it empty, with the
+// computer in it.
+inline uint32_t ucsiStart(Ucsi &u, bool full, const Ucsi *known, uint8_t *out) {
+    const Ucsi was = known ? *known : Ucsi{};
     memset(&u, 0, sizeof u);
     u.full = full;
+    if ((u.brief = known != nullptr)) {u.ports = was.ports; u.has = was.has; u.version = was.version; u.bytes = was.bytes;}
     u.step = full ? StepFirst : StepLook;
     return header(out, kOwnerUcsi, kRead);
 }
@@ -104,6 +109,7 @@ inline uint32_t ucsiPdos(Ucsi &u, unsigned after, uint8_t *out) {
     ucsiEnd(u, WhyGood);
     return 0;
 }
+inline uint32_t ucsiFirst(Ucsi &u, uint8_t *out) {return u.brief ? ucsiStatus(u, 1, out) : ucsiIssue(u, StepEnable, kNoticesFirst, out);}
 // One look at the PPM's buffer in a full round: what to send next (0: nothing now). Every command is acknowledged before the next one, and
 // the completion it waits for is never the one of the step before, so what the PPM has not replaced yet is not taken for an answer. Two
 // completions at once, or one with an error, are none, and BUSY and a reset come alone (UCSI 1.2, CCI).
@@ -116,13 +122,14 @@ inline uint32_t ucsiAdvance(Ucsi &u, uint8_t *out) {
         // An old completion would be taken for ours, so it is acknowledged first: a round that broke off leaves one, and every later one would
         // find it there. Old acknowledgements and resets are never taken for ours.
         if (flags & kCciBusy) {ucsiEnd(u, WhyFlags); return 0;}   // with anything else
+        if (flags & kCciReset) u.brief = false;   // of long ago or not: it has forgotten what it was told
         u.left = flags & ~(kCciAck | kCciReset);
-        return u.left ? ucsiIssue(u, StepLeftAck, kAckCommand, out) : ucsiIssue(u, StepEnable, kNoticesFirst, out);
+        return u.left ? ucsiIssue(u, StepLeftAck, kAckCommand, out) : ucsiFirst(u, out);
     }
     if (u.step == StepLeftAck) {
         if (flags & u.left) return 0;   // not replaced yet
         if (flags != kCciAck) {ucsiEnd(u, WhyLeft); return 0;}
-        return ucsiIssue(u, StepEnable, kNoticesFirst, out);
+        return ucsiFirst(u, out);
     }
     const bool ack = u.step == StepEnableAck || u.step == StepCapAck || u.step == StepStatusAck || u.step == StepMoreAck || u.step == StepPdosAck;
     const uint32_t wanted = ack ? kCciAck : kCciDone;
@@ -155,7 +162,7 @@ inline uint32_t ucsiAdvance(Ucsi &u, uint8_t *out) {
         return ucsiIssue(u, StepStatusAck, kAckCommand | (cciChange(cci) == u.port || (!cciChange(cci) && (u.message[0] & 0xffff)) ? kAckChange : 0), out);
     case StepStatusAck:
         if (u.port < kPorts && u.port < u.ports) return ucsiStatus(u, u.port + 1u, out);
-        return ucsiIssue(u, StepMore, ucsiNotices(u.has), out);
+        return u.brief ? ucsiPdos(u, 0, out) : ucsiIssue(u, StepMore, ucsiNotices(u.has), out);
     case StepMore: return ucsiIssue(u, StepMoreAck, kAckCommand, out);
     case StepMoreAck: return ucsiPdos(u, 0, out);
     case StepPdos:
