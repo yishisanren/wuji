@@ -466,9 +466,10 @@ class WujiExtDisplay : public IOMobileFramebufferLegacy {
         size(m);
         mode = to;
         if (!publishMode(to) || !tellMode(real.now)) {   // as it was before
+            mode = published;
+            size(shape(mode));
+            if (!publishMode(mode) || !tellMode(real.now)) WUJI_LOG("wuji dp: nor can the properties of before be set\n");
             mode = EXT_OFF;
-            size(shape(published));
-            if (!publishMode(published)) WUJI_LOG("wuji dp: nor can the properties of before be set\n");
             memoryDown();
             return EIO;
         }

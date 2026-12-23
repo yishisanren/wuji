@@ -125,6 +125,7 @@ struct Dpout {
     Told told;
     // Under flip.
     bool scanning, flying, drawn;                // drawn: macOS has given this scanout a picture
+    bool misfit;                                 // the last picture was of another size than the scanout; read without it
     unsigned page;                               // on show, or on its way
     uint64_t flown;
     uint32_t copyUs;                             // the longest copy of a picture to its page; read without it
@@ -344,6 +345,7 @@ void scan(bool on) {
     IOLockLock(gOut->flip);
     gOut->scanning = on;
     gOut->drawn = false;
+    __atomic_store_n(&gOut->misfit, false, __ATOMIC_RELAXED);
     IOLockUnlock(gOut->flip);
 }
 uint32_t aux(uint32_t *level = nullptr) {        // the AUX switch's pin
@@ -495,6 +497,10 @@ unsigned find(const struct ext_mode &m) {        // among the monitor's modes as
     while (i < gOut->modes && !same(gOut->shown[i], m)) ++i;
     return i;
 }
+struct ext_mode other(const struct ext_mode &m) {   // the monitor's other mode than that one; w 0: it has none
+    for (unsigned i = 0; i < gOut->modes; ++i) if (!same(gOut->shown[i], m)) return gOut->shown[i];
+    return {};
+}
 // The PHY and the AUX switch turned to the monitor, with the port.
 bool lead() {
     const struct wuji_dp_link &l = gOut->link;
@@ -505,9 +511,9 @@ bool lead() {
     const uint32_t is = aux(&level);
     return (is == kAuxDriven && (level & 1) == l.orientation) || gOut->out.fail("the AUX switch's pin does not turn", is, level);
 }
-// From nothing to the test pattern (4) and on to the display controller's picture (5), in the mode `aim`; if the monitor has it no longer, in `good`,
-// else in the one it prefers, and aim is that. `first`: with the levels' pictures and their verdicts. Gives the port back.
-bool light(uint32_t level, struct ext_mode &aim, const struct ext_mode &good, bool first) {
+// From nothing to the test pattern (4) and on to the display controller's picture (5), in the mode `lit`; if the monitor does not have it now, in `good`,
+// else in the one it prefers, and lit is that. `first`: with the levels' pictures and their verdicts. Gives the port back.
+bool light(uint32_t level, struct ext_mode &lit, const struct ext_mode &good, bool first) {
     Out &o = gOut->out;
     gOut->doing = first ? "4" : "5, again";
     state("lighting up");
@@ -516,10 +522,10 @@ bool light(uint32_t level, struct ext_mode &aim, const struct ext_mode &good, bo
     if (!led || !o.controllerOn() || !o.identify()) return false;
     readMonitor();
     if (!gOut->modes) return o.fail("no mode for it", o.edid.modeCount);
-    unsigned index = find(aim);
+    unsigned index = find(lit);
     if (index == gOut->modes) index = find(good);
     if (index == gOut->modes) --index;
-    aim = gOut->shown[index];
+    lit = gOut->shown[index];
     const DpTimingMode &m = gOut->mode[index];
     if (!o.train(pickMinRateIdxForMode(m.pclkKhz, o.fastest(), o.mostLanes()), o.fastest(), o.mostLanes())) return false;
     // A link that came down in training carries less.
@@ -582,25 +588,35 @@ End watch(unsigned want, unsigned offers, bool &drew) {
         if (!stay()) return whyNot();
         if (!wuji_extdisp_plugged()) return TakenOut;
         if (timeUp()) return TimeUp;
+        bool misfit = __atomic_load_n(&gOut->misfit, __ATOMIC_RELAXED);   // first: macOS asks, and then it draws
         IOLockLock(gOut->lock);
-        if (gOut->want == want) gOut->asked = false;   // there and back again
-        const bool other = gOut->asked && nowMs() - gOut->wanted >= kSettleMs, restless = gOut->restless;
+        if (gOut->asked && gOut->want == want) {       // there and back again
+            gOut->asked = misfit = false;
+            __atomic_store_n(&gOut->misfit, false, __ATOMIC_RELAXED);
+        }
+        const bool other = gOut->asked, settled = nowMs() - gOut->wanted >= kSettleMs, restless = gOut->restless;
         IOLockUnlock(gOut->lock);
         // A desktop that rests sends nothing, and nothing is refused then. For the only mode there is no other way to tell macOS: it has its time.
         const uint32_t before = refused;
         refused = wuji_extdisp_refused();
         if (refused < kInRow) refusing = 0;
         else if (refused != before || !drew) ++refusing;
-        if (offers > 1 && (restless || refusing)) return Restless;
-        if (refusing > kHeldMs / kWatchMs) { o.why = nullptr; o.fail("macOS does not draw for the only mode it has", refused); return Refused; }
-        if (other) return Mode;
+        if (offers > 1 && restless) return Restless;
+        if (refusing > (offers > 1 ? 0 : kHeldMs / kWatchMs)) {
+            o.why = nullptr;
+            o.fail(offers > 1 ? "macOS does not draw for the mode it wants" : "macOS does not draw for the only mode it has", refused);
+            return Refused;
+        }
+        if (other && settled) return Mode;
+        if (misfit && !other) { o.why = nullptr; o.fail("macOS has another mode than the one that is on"); return Failed; }
 
         IOLockLock(gOut->flip);
         const uint64_t now = nowMs();            // with the lock: a flip made while it was waited for is not older than this
         const uint32_t f = rd(Mdss, Out::Intf0 + Out::IntfFrame), flush = rd(Mdss, Out::Ctl1 + Out::Flush);
-        const uint32_t age = flippedLocked() ? 0 : static_cast<uint32_t>(now - gOut->flown);
-        const bool pending = age > kStuckMs, under = o.underrun();
-        drew = drew || (gOut->drawn && !age);
+        const bool flipped = flippedLocked(), under = o.underrun();
+        const uint32_t age = flipped ? 0 : static_cast<uint32_t>(now - gOut->flown);
+        const bool pending = age > kStuckMs;
+        drew = drew || (gOut->drawn && flipped);
         IOLockUnlock(gOut->flip);
         if (f != frame) { frame = f; moved = now; }
         if (pending || now - moved > kStuckMs) { o.why = nullptr; o.fail(pending ? "a flip is not taken" : "no frames", f, flush, age); return Failed; }
@@ -629,17 +645,28 @@ int plug(const struct ext_mode *list, unsigned modes, unsigned want) {
 // One monitor, from its plug to its unplug, with everything in between: the screen off and on, another mode, a link that has to be trained
 // again. While it is only the output that comes and goes, macOS keeps the display. first: with the levels' pictures.
 // The modes are kept as timings, not by their place: the monitor is read anew for every light, and may tell of others then.
+//   written by                            is
+// offer, offers    a plug, an unplug      what macOS has been told of. 0: it has no display
+// gOut->want       a plug, macOS          the one of them that macOS has: nothing else says so
+// aim              every round            offer[gOut->want], as long as macOS has a display; without one, what is to be tried next. w 0: what the monitor prefers
+// lit              light(), every round   what the monitor had of aim this once. macOS keeps its display only if it is aim
+// good             a picture, a refusal   the mode to go back to: the last one that held, or the first with a picture; after a refusal the other one
+// list             a mode given up        what macOS is told of: Both; Alone: lit, for now; Settled: lit, until the next plug of the cable
+// theirs           a request, a held one  macOS has asked for aim and would again
+// failures         every failure          of aim; since macOS asked, a mode held or was given up
+// given            a mode given up        the other one was, since macOS asked or everything began anew
+// rounds           a wait                 everything has failed so often since a mode held
+// plugs            a plug                 of macOS' display, for one of the cable
 int session(uint32_t level, bool first) {
-    struct ext_mode offer[2] = {}, aim = {}, good = {};   // those macOS has been told of; the one to be on; the last one that has held, or the first with a picture
-    unsigned offers = 0, want = 0, plugs = 0;    // offers: 0: macOS has no display; want: aim's place among them
-    unsigned failures = 0, given = 0, rounds = 0;   // of aim since it is that; modes given up since the last wait; waits since one has held
-    bool theirs = false;                         // macOS has asked for aim, and it has not held yet
-    bool alone = false, settled = false;         // macOS is told of aim only; settled: and it stays so
+    struct ext_mode offer[2] = {}, aim = {}, good = {};
+    enum {Both, Alone, Settled} list = Both;
+    unsigned offers = 0, plugs = 0, failures = 0, rounds = 0;
+    bool given = false, theirs = false;
     int error = 0;
     gOut->modes = 0;
     IOLockLock(gOut->lock);
     bzero(gOut->changed, sizeof gOut->changed);
-    gOut->restless = false;
+    gOut->restless = gOut->asked = false;
     IOLockUnlock(gOut->lock);
     WUJI_LOG("wuji dp: out: plug: pins %c, %u lanes, %s\n", gOut->link.pins + 'A' - 1, gOut->link.lanes, gOut->link.orientation ? "reversed" : "normal");
     told([](Told &t) { ++t.plugs; t.pins = gOut->link.pins; t.lanes = gOut->link.lanes; t.reversed = gOut->link.orientation; });
@@ -656,55 +683,68 @@ int session(uint32_t level, bool first) {
             IOSleep(kWatchMs);
             continue;
         }
-        IOLockLock(gOut->lock);                  // macOS may have asked in the dark, too
-        if (offers && gOut->asked) {
-            gOut->asked = false;
-            aim = offer[want = gOut->want];
-            theirs = true;
-            failures = given = 0;
-        }
+        IOLockLock(gOut->lock);                  // macOS may have asked in the dark, too, or until its display was out
+        unsigned want = gOut->want;
+        const bool asked = gOut->asked && list != Settled;
+        gOut->asked = false;
         IOLockUnlock(gOut->lock);
+        if (offers || asked) aim = offer[want];
+        if (asked) {
+            list = Both;
+            theirs = true;
+            given = false;
+            failures = 0;
+        }
         End end = Shown;
         bool out = false, drew = false;          // out: for the rest of the boot, or of this plug
-        const bool lit = light(level, aim, good, first);
+        struct ext_mode lit = aim;
+        const bool up = light(level, lit, good, first);
         const uint64_t from = nowMs();
         (void)shield(false);                     // from here on others are waited for
-        if (!lit) {
+        if (!up) {
             end = whyNot();
         } else if (level > 4) {
-            scan(true);
-            const struct ext_mode *list = alone ? &aim : gOut->shown;
-            const unsigned modes = alone ? 1 : gOut->modes;
-            if (offers && (modes != offers || !same(list[0], offer[0]) || !same(list[modes - 1], offer[modes - 1])) && (plugs < kPlugs || !same(aim, offer[want]))) {
+            const struct ext_mode *shown = list == Both ? gOut->shown : &lit;
+            const unsigned modes = list == Both ? gOut->modes : 1;
+            const bool news = modes != offers || !same(shown[0], offer[0]) || !same(shown[modes - 1], offer[modes - 1]);
+            bool late = false;                   // macOS has asked before its display was out
+            if (offers && (!same(lit, aim) || (news && plugs < kPlugs))) {
                 WUJI_LOG("wuji dp: out: the monitor has other modes than before\n");
                 (void)wuji_extdisp_unplug();
                 offers = 0;
+                IOLockLock(gOut->lock);
+                late = gOut->asked;
+                IOLockUnlock(gOut->lock);
             }
+            scan(true);
             if (offers) {
                 wuji_extdisp_repaint();
-            } else if ((error = plugs++ < kPlugs ? plug(list, modes, want = alone ? 0 : find(aim)) : ELOOP)) {
+            } else if (late) {
+                end = Mode;
+            } else if ((error = plugs++ < kPlugs ? plug(shown, modes, want = list == Both ? find(lit) : 0) : ELOOP)) {
                 gOut->out.fail("macOS does not take the display", static_cast<uint32_t>(error));
                 out = error == EPERM || error == ELOOP;
+                end = whyNot();
             } else {
                 offers = modes;
-                offer[0] = list[0];
-                offer[1] = list[modes - 1];
-                if (alone) WUJI_LOG("wuji dp: out: %u x %u is the only mode from here on\n", aim.w, aim.h);
+                offer[0] = shown[0];
+                offer[1] = shown[modes - 1];
+                if (list != Both) WUJI_LOG("wuji dp: out: %u x %u is the only mode from here on\n", lit.w, lit.h);
                 first = false;
                 gOut->doing = "5, later";
             }
             if (offers) told([](Told &t) { t.state = "desktop"; if (gOut->always) t.error = nullptr; });   // what it took to get here is in the log
-            end = offers ? watch(want, offers, drew) : whyNot();
+            if (offers) end = watch(want, offers, drew);
         }
         const bool held = drew && nowMs() - from > kHeldMs;
-        if (held || (drew && !good.w)) good = aim;
-        if (held) { failures = given = rounds = 0; theirs = false; }
+        if (held || (drew && !good.w)) good = lit;
+        if (held) { failures = rounds = 0; theirs = false; }
         IOLockLock(gOut->lock);
         if ((end == Failed || end == Lost) && offers > 1 && gOut->restless) end = Restless;
         const bool stale = offers && gOut->asked;   // macOS wants something else by now: what became of aim does not matter to that
         IOLockUnlock(gOut->lock);
-        const bool bad = end == Failed || end == Lost || end == Refused;
-        const bool over = bad && !stale && (++failures >= (rounds ? 1 : same(aim, good) ? kTries : kTriesNew) || out || end == Refused);
+        const bool bad = end == Failed || end == Lost || end == Refused, only = offers == 1;
+        const bool over = bad && !stale && (++failures >= (!offers && rounds ? 1 : same(lit, good) ? kTries : kTriesNew) || out || end == Refused);
         // No picture any more, macOS told if it is to know, then the display controller stopped and everything under it.
         scan(false);
         if (offers && end != Dark && end != Mode && (!bad || over)) { (void)wuji_extdisp_unplug(); offers = 0; }
@@ -715,11 +755,11 @@ int session(uint32_t level, bool first) {
         if (end == Mode) WUJI_LOG("wuji dp: out: macOS wants another mode\n");
         if (end == Dark || end == Mode || (bad && stale)) continue;
         if (end == Restless) {
-            WUJI_LOG("wuji dp: out: macOS does not %s\n", gOut->restless ? "come to rest between the modes" : "draw for the mode it wants");
-            alone = settled = true;
-            theirs = false;
-            failures = given = 0;
-            if (good.w) aim = good;              // one that macOS has drawn for
+            WUJI_LOG("wuji dp: out: macOS does not come to rest between the modes\n");
+            list = Settled;
+            theirs = given = false;
+            failures = 0;
+            if (good.w) aim = good;
             continue;
         }
         if (bad && !over) {
@@ -727,17 +767,25 @@ int session(uint32_t level, bool first) {
             rest(500);
             continue;
         }
-        if (bad && !out && end != Refused) {
-            alone = alone || theirs;             // macOS would ask for it again
+        if (bad && !out) {
+            const struct ext_mode next = other(lit);
+            const bool refused = end == Refused, last = given || !next.w;
+            if (refused) list = Settled;
+            else if (theirs) list = Alone;   // macOS would ask for it again
             theirs = false;
             failures = 0;
-            if (++given < gOut->modes) { aim = gOut->shown[!find(aim)]; continue; }
-            if (rounds < kLater) {
+            given = true;
+            if (!last || (refused && !only)) {   // the last one that is refused has its time, alone
+                aim = last ? lit : next;
+                if (refused) good = aim;
+                continue;
+            }
+            if (!refused && rounds < kLater) {
                 ++rounds;
                 WUJI_LOG("wuji dp: out: from the beginning again in %u s, %u of %u\n", kLaterMs / 1000, rounds, kLater);
                 state("failed: another try in a moment");
-                given = 0;
-                alone = settled;                 // it was not the one mode's fault
+                given = false;
+                if (list == Alone) list = Both;  // it was not the one mode's fault
                 aim = good;
                 for (const uint64_t until = nowMs() + kLaterMs; nowMs() < until && stay() && !timeUp(); ) rest(kWatchMs);
                 if (!gOut->cancel && here() && !timeUp()) continue;
@@ -1073,7 +1121,9 @@ extern "C" int wuji_dpout_show(const uint32_t *picture, uint32_t w, uint32_t h) 
     if (!gOut) return ENXIO;
     IOLockLock(gOut->flip);
     const DpTimingMode &m = gOut->out.mode;
-    const int error = !gOut->scanning || w != m.hdisplay || h != m.vdisplay ? ENXIO : flippedLocked() ? 0 : EBUSY;
+    const bool misfit = gOut->scanning && (w != m.hdisplay || h != m.vdisplay);
+    const int error = !gOut->scanning || misfit ? ENXIO : flippedLocked() ? 0 : EBUSY;
+    __atomic_store_n(&gOut->misfit, misfit, __ATOMIC_RELAXED);
     if (!error) {
         const unsigned page = !gOut->page;
         const uint64_t from = mach_absolute_time();
