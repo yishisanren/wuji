@@ -45,7 +45,7 @@ struct wuji_ext_monitor {
 int wuji_extdisp_plug(const struct wuji_ext_monitor *);
 int wuji_extdisp_unplug(void);                   /* no picture is given to wuji_dpout_show any more, and macOS has been told */
 bool wuji_extdisp_plugged(void);                 /* still: WindowServer's exit and kern.wuji_extdisp=0 take it out as well */
-bool wuji_extdisp_refuses(void);                 /* macOS sends frames, and for a while not one that fits the display */
+uint32_t wuji_extdisp_refused(void);             /* frames of macOS' that do not fit the display, since one that did or since its mode is another */
 void wuji_extdisp_repaint(void);                 /* the scanout is new: show the last picture again */
 #ifdef __cplusplus
 }

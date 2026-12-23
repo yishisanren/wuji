@@ -57,6 +57,7 @@
 #include "WujiDp.h"
 
 static_assert(kRequestSwapID != 0 && kLegacyLastSwapID != 0, "not in legacy-display-26C5035r.json");
+static_assert(kLegacyHeight == kLegacyWidth + 4 && kLegacyWidth % 8 == 0, "the size is not one word");
 SYSCTL_DECL(_kern);
 extern kmod_info_t g_kernel_kmod_info;
 extern "C" {
@@ -91,13 +92,17 @@ IOReturn extSendAsyncResult(io_user_reference_t *reference, IOReturn result, io_
     __asm("__ZN12IOUserClient28sendAsyncResult64WithOptionsEPyiS0_jj");
 
 class WujiExtDisplay;
+// Slot 296, getDisplayArea(), under the names the header has for it: the original one, and this class' own.
+#define LABEL(prefix, name) __asm__(#prefix name)
+#define SLOT296(prefix, name) LABEL(prefix, "_ZN" name "16opaque296_166493Ev")
+extern "C" IOReturn legacyDisplayArea(WujiExtDisplay *, float *area) SLOT296(__USER_LABEL_PREFIX__, "25IOMobileFramebufferLegacy");
+extern "C" IOReturn extDisplayArea(WujiExtDisplay *, float *area) SLOT296(__USER_LABEL_PREFIX__, "14WujiExtDisplay");
 namespace {
 enum : uint32_t {
     kWaitMs = 2000,             // the writer of kern.wuji_extdisp
     kGpuPollUs = 1000, kGpuWaitUs = 250000,
     kColorID = 100, kTimingID = 2000,            // the built-in display's timing is 1000
     kLogged = 4,                // of each kind of bad frame, a plug
-    kInRow = 30,                // frames refused with none taken in between: macOS does not draw for the mode it asked for
     kRetireTries = 60,          // refreshes; then only a new frame tries again, or the family's 5 s limit clears its queue. After an unplug: the next write
 };
 const char kUuid[] = "57554A49-4558-5444-8053-500000000001";   // IOMFBUUID; without one QuartzCore makes one up at every plug. A monitor: its own
@@ -115,8 +120,10 @@ bool gRepaint;                                   // the monitor's scanout is a n
 // Of one connection, the one that is or the last one. A frame received ends as one of copied, same, dropped and cut (it still waited at the
 // unplug or at a change of the mode); lost: those that did not, known once the queue is empty. missed: never received, begun before the plug or that
 // change, or sent after the unplug. overrun: how often there were more frames in the queue than are kept track of. Only cut and missed may be other
-// than 0 when all is well. inRow: refused since one was received.
-struct Stat { uint32_t mode, width, height, connection, received, copied, same, dropped, cut, missed, refused, inRow, overrun, lost, buffers, gateUs, gateOver; uint64_t digest; } gStat;
+// than 0 when all is well. inRow: refused since one was received. size: the display's, plugged in or not, for whoever asks outside the gate;
+// all of it is the same mode's, and `sets` is another number after every change.
+struct Size { uint32_t width, height, pitch, sets; uint64_t ns; };
+struct Stat { Size size; uint32_t mode, connection, received, copied, same, dropped, cut, missed, refused, inRow, overrun, lost, buffers, gateUs, gateOver; uint64_t digest; } gStat;
 template <typename F> void stat(F change) { IOLockLock(gLock); change(gStat); IOLockUnlock(gLock); }
 Stat statNow() { Stat now; stat([&now](Stat &s) { now = s; }); return now; }
 void count(uint32_t Stat::*field) { stat([field](Stat &s) { ++(s.*field); }); }
@@ -317,7 +324,7 @@ class WujiExtDisplay : public IOMobileFramebufferLegacy {
         }
         tellSwapInfo();
         ending = false;
-        if (!gLock) return;                      // the display is not there yet, nothing is left
+        if (!timer) return;                      // the display is not there yet, nothing is left
         const bool some = left();
         stat([some](Stat &s) {
             gCtl.left = some;
@@ -439,6 +446,13 @@ class WujiExtDisplay : public IOMobileFramebufferLegacy {
         front = 0;
     }
 
+    // The family reads the size itself, too, and whoever submits a frame does it outside the gate: both words with one store.
+    void size(const struct ext_mode *m) {
+        stat([&](Stat &s) {
+            s.size = { m->w, m->h, m->w * 254u / (m->cmw * 100u), s.size.sets + 1, ext_period_ns(m) };
+            __atomic_store_n(reinterpret_cast<uint64_t *>(reinterpret_cast<uint8_t *>(this) + kLegacyWidth), static_cast<uint64_t>(m->h) << 32 | m->w, __ATOMIC_RELEASE);
+        });
+    }
     int plug(uint32_t to) {
         if (left()) return EBUSY;                // drain() has just tried
         if (to == EXT_REAL) {
@@ -449,10 +463,11 @@ class WujiExtDisplay : public IOMobileFramebufferLegacy {
         }
         const struct ext_mode *m = shape(to);
         if (!memoryUp(to)) { memoryDown(); return ENOMEM; }
-        installBootDimensions(m->w, m->h);
-        if (!publishMode(to)) {                  // as it was before
-            const struct ext_mode *was = shape(published);
-            installBootDimensions(was->w, was->h);
+        size(m);
+        mode = to;
+        if (!publishMode(to) || !tellMode(real.now)) {   // as it was before
+            mode = EXT_OFF;
+            size(shape(published));
             if (!publishMode(published)) WUJI_LOG("wuji dp: nor can the properties of before be set\n");
             memoryDown();
             return EIO;
@@ -464,9 +479,7 @@ class WujiExtDisplay : public IOMobileFramebufferLegacy {
         late = failures = 0;
         before = lastSwapID();
         if (!++connection) ++connection;
-        mode = to;
-        stat([this, m](Stat &s) { s = {}; s.mode = mode; s.width = m->w; s.height = m->h; s.connection = connection; s.buffers = 2; });   // here only: the queue is empty, and nothing was taken before
-        tellMode();
+        stat([this](Stat &s) { s = { .size = s.size, .mode = mode, .connection = connection, .buffers = 2 }; });   // here only: the queue is empty, and nothing was taken before
         native_legacy_set_refresh_properties(this);
         native_legacy_hotplug_notify(this, 1);
         arm();
@@ -478,12 +491,13 @@ class WujiExtDisplay : public IOMobileFramebufferLegacy {
     void turn(uint32_t to) {
         real.now = to;
         const struct ext_mode *m = shape(mode);
-        installBootDimensions(m->w, m->h);
+        size(m);
         period = ticks(ext_period_ns(m));
         before = lastSwapID();
         shown = repaint = met = false;
+        failures = 0;                            // what the family could not finish has its tries again
         for (Taken &a : accepted) if (a.r && !a.seen) { a.seen = true; count(a.connection ? &Stat::cut : &Stat::missed); }
-        stat([m](Stat &s) { s.width = m->w; s.height = m->h; s.inRow = 0; });
+        stat([](Stat &s) { s.inRow = 0; });
         native_legacy_set_refresh_properties(this);
         arm();
         WUJI_LOG("wuji dp: %u x %u from here on\n", m->w, m->h);
@@ -491,17 +505,18 @@ class WujiExtDisplay : public IOMobileFramebufferLegacy {
     IOReturn setMode(uint32_t colorID, uint32_t timingID) {
         const uint32_t first = kTimingID + (mode ? mode : EXT_1080P);
         if (colorID != kColorID || timingID < first || timingID >= first + (mode == EXT_REAL ? real.modes : 1)) return kIOReturnBadArgument;
-        const bool other = mode == EXT_REAL && timingID != first + real.now;
-        if (other) turn(timingID - first);
-        tellMode();
-        if (other) wuji_dpout_mode(real.now);
+        const uint32_t was = real.now, to = mode == EXT_REAL ? timingID - first : was;
+        if (!tellMode(to)) { (void)tellMode(was); return kIOReturnNoMemory; }   // before anything is another
+        if (to != was) {
+            turn(to);
+            wuji_dpout_mode(to);
+        }
         return kIOReturnSuccess;
     }
-    void tellMode() {
-        const struct ext_mode *m = shape(mode);
-        setProperty("DisplayWidth", m->w, 32);
-        setProperty("DisplayHeight", m->h, 32);
-        setProperty("DPTimingModeId", kTimingID + (mode ? mode : EXT_1080P) + (mode == EXT_REAL ? real.now : 0), 32);
+    bool tellMode(uint32_t k) {                  // k: which one of a monitor's
+        const struct ext_mode *m = mode == EXT_REAL ? &real.mode[k] : shape(mode);
+        return setProperty("DisplayWidth", m->w, 32) && setProperty("DisplayHeight", m->h, 32) &&
+               setProperty("DPTimingModeId", kTimingID + (mode ? mode : EXT_1080P) + (mode == EXT_REAL ? k : 0), 32);
     }
     void unplug() {
         drains = 0;
@@ -652,7 +667,7 @@ public:
     }
     bool startHardware() override {
         const struct ext_mode *m = ext_mode(EXT_1080P);
-        installBootDimensions(m->w, m->h);
+        size(m);
         if (!installDefaultSurface(m->w, m->h) || !publishMode(EXT_1080P)) return false;
         published = EXT_1080P;
         setProperty("SupportRelbufInfoCb", 1ULL, 32);
@@ -660,6 +675,7 @@ public:
         return true;
     }
     bool start(IOService *provider) override {
+        size(ext_mode(EXT_1080P));               // the family may ask before startHardware()
         if (!IOMobileFramebufferLegacy::start(provider)) return false;
         // The original user clients wait for the powered word, as NativeLegacyDisplay::announcePoweredByFirmware explains.
         OriginalLegacyStateRequest on = { 1, 0, 0, 1, 1, {} };
@@ -731,17 +747,22 @@ public:
     // One fixed rate: the interval in 32.32 seconds and in mach time, shortest and longest.
     bool getRefreshAttributes(uint64_t *words, bool fixed) override {
         if (!IOMobileFramebufferLegacy::getRefreshAttributes(words, fixed) || !words) return false;
-        const uint64_t ns = ext_period_ns(shape(mode));
+        const uint64_t ns = statNow().size.ns;
         words[0] = words[2] = (ns << 32) / 1000000000ull;
         words[1] = words[3] = ticks(ns);
         return true;
     }
     IOReturn getDotPitch(uint32_t *pitch) override {
         if (!pitch) return kIOReturnBadArgument;
-        const struct ext_mode *m = shape(mode);
-        *pitch = m->w * 254u / (m->cmw * 100u);
+        *pitch = statNow().size.pitch;
         return kIOReturnSuccess;
     }
+    void getDisplayDimensions(uint32_t *width, uint32_t *height) override {
+        const Size now = statNow().size;
+        if (width) *width = now.width;
+        if (height) *height = now.height;
+    }
+    void opaque296() override;                   // extDisplayArea()
 
     void kickSwapQueue() override {
         if (!mode) { drain(); return; }          // it was checked before the unplug
@@ -756,7 +777,7 @@ public:
     bool validateSwap(Request r) override {
         const Stat now = statNow();
         if (!now.mode) { count(&Stat::missed); return false; }   // WindowServer has not heard of the unplug yet
-        const uint32_t width = now.width, height = now.height;
+        const uint32_t width = now.size.width, height = now.size.height;
         const uint8_t *q = reinterpret_cast<const uint8_t *>(r);
         auto word = [q](unsigned at) { uint32_t v; memcpy(&v, q + at, sizeof v); return v; };
         uint32_t from[4] = {}, to[4] = {};
@@ -788,7 +809,7 @@ public:
         if (ok) return true;
         bool say = false;                        // another display may have been plugged in meanwhile, or this one's mode be another: no fault of its
         stat([&](Stat &s) {
-            if (s.connection != now.connection || s.width != width || s.height != height) { ++s.missed; return; }
+            if (s.connection != now.connection || s.size.sets != now.size.sets) { ++s.missed; return; }
             say = ++s.refused <= kLogged;
             ++s.inRow;
         });
@@ -892,6 +913,14 @@ public:
     IOReturn swapSetColorMatrix(void *, uint32_t, uint32_t) override { return kIOReturnSuccess; }
 };
 OSDefineMetaClassAndStructors(WujiExtDisplay, IOMobileFramebufferLegacy)
+// The original asks getDotPitch() and then reads the size: once more, if the mode has become another one in between.
+IOReturn extDisplayArea(WujiExtDisplay *me, float *area) {
+    for (;;) {
+        const uint32_t sets = statNow().size.sets;
+        const IOReturn error = legacyDisplayArea(me, area);
+        if (statNow().size.sets == sets) return error;
+    }
+}
 
 namespace {
 int extAsk(uint32_t to, const struct wuji_ext_monitor *monitor = nullptr) {
@@ -965,7 +994,7 @@ bool wuji_extdisp_plugged(void) {
     IOLockUnlock(gLock);
     return in;
 }
-bool wuji_extdisp_refuses(void) { return statNow().inRow >= kInRow; }
+uint32_t wuji_extdisp_refused(void) { return statNow().inRow; }
 void wuji_extdisp_repaint(void) {
     IOLockLock(gLock);
     gRepaint = true;
@@ -999,12 +1028,12 @@ void wuji_extdisp_start(void) {
             inTree = nubStarted && nub->attachToParent(tree, gIODTPlane);
             if (inTree) step = "display";
             attached = inTree && display->probe(nub, &score) == display && display->attach(nub);
+            gLock = lock;                        // the family asks for the size as it starts
             started = attached && display->start(nub);
         }
     }
     if (started) {
         gExt = display;                          // for good, as is the nub
-        gLock = lock;
         WUJI_LOG("wuji dp: second display is there, unplugged\n");
         thread_t thread;
         display->retain();
@@ -1033,6 +1062,7 @@ void wuji_extdisp_start(void) {
         if (nubAttached) nub->detach(parent);
         OSSafeReleaseNULL(display);
         OSSafeReleaseNULL(nub);
+        gLock = nullptr;                         // as the machine starts nobody else has it yet
         if (lock) IOLockFree(lock);
     }
     OSSafeReleaseNULL(tree);
