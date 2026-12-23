@@ -4,7 +4,8 @@
 usage: check-paging-space-host.py XNU_TREE     (a tree with the macOS patches applied)
 
 Takes memorystatus_pick_action() and the health check from kern_memorystatus_policy.c, no_paging_space_action() with its
-process filter from kern_proc.c and the pool sizing from vm_compressor.c as they are, and runs them against stand-ins.
+process filter from kern_proc.c, memstat_evaluate_page_shortage()
+from kern_memorystatus.c and the pool sizing from vm_compressor.c as they are, and runs them against stand-ins.
 Ends with one line per case and exits 1 when one is wrong. --mutate also breaks each rule once and expects a failure."""
 import pathlib, re, subprocess, sys, tempfile
 
@@ -23,6 +24,7 @@ source = {
     "health": cut(policy, "static bool\nmemstat_is_system_healthy(", "\n}\n"),
     "cause": cut(policy, "static uint32_t\nmemorystatus_pick_kill_cause(", "\n}\n"),
     "pick": cut(policy, "memorystatus_action_t\nmemorystatus_pick_action(", "\n}\n"),
+    "short": cut("bsd/kern/kern_memorystatus.c", "bool\nmemstat_evaluate_page_shortage(\n	bool *should_enforce_memlimits,", "\n}\n"),
     "nps": cut("bsd/kern/kern_proc.c", "struct no_paging_space {", "\n};\n"),
     "filter": cut("bsd/kern/kern_proc.c", "static int\nproc_pcontrol_filter(", "\n}\n"),
     "action": cut("bsd/kern/kern_proc.c", "bool\nno_paging_space_action(", "\n}\n"),
@@ -88,6 +90,20 @@ static void absolutetime_to_nanoseconds(uint64_t t, uint64_t *ns) { *ns = t; }
 static int memstat_get_idle_proccnt(void) { return idle_count; }
 static bool vm_swapout_is_running(void) { return false; }
 static bool memorystatus_check_aggressive_jetsam_needed(int *kills) { (void)kills; return false; }
+
+/* the pages */
+static uint32_t memorystatus_available_pages, idle_bucket = 300;
+static bool memorystatus_hwm_candidates = true, memstat_reaper_enabled;
+static uint64_t memstat_reaper_can_run_after_ts_matu, memstat_oldest_reapable_proc_prio_start, memstat_oldest_reapable_proc_will_be_reapable_at_ts_matu;
+#define MEMSTAT_OLDEST_REAPABLE_PROC_PRIO_START_NONE 1
+#define JETSAM_PRIORITY_IDLE 0
+static struct { uint32_t count; } memstat_bucket[1] = { { 300 } };
+static uint32_t memorystatus_get_critical_page_shortage_threshold(void) { return 133000; }
+static uint32_t memorystatus_get_idle_exit_page_shortage_threshold(void) { return 267000; }
+static uint32_t memorystatus_get_soft_memlimit_page_shortage_threshold(void) { return 401000; }
+static uint32_t memorystatus_get_reaper_page_shortage_threshold(void) { return 635000; }
+static void _memstat_reaper_check_oldest_reapable_proc_info_timeout(void) { }
+static void _memstat_reaper_start_sweep(void) { }
 
 /* the pool */
 static uint32_t c_seg_bufsize = 65536, c_seg_allocsize = 65536 + 4096;
@@ -159,6 +175,14 @@ int main(void) {
 		is("full, just acted, zone map: kill", pick(), MEMORYSTATUS_KILL_TOP_PROCESS);
 		is("full, just acted, zone map: cause", cause, kMemorystatusKilledZoneMapExhaustion);
 	}
+	/* few pages: nobody is woken before the last 4 %, and then a kill */
+	uint32_t left[] = { 700000, 390000, 241000, 132999 };
+	for (int i = 0; i < 4; i++) {
+		world(); memorystatus_available_pages = left[i]; idle_count = 300;
+		is("pages left: wake the thread", memstat_evaluate_page_shortage(&health.msh_available_pages_below_soft, &health.msh_available_pages_below_idle,
+		    &health.msh_available_pages_below_critical, &health.msh_available_pages_below_reaper), i == 3);
+		is("pages left: action", pick(), i == 3 ? MEMORYSTATUS_KILL_TOP_PROCESS : MEMORYSTATUS_KILL_NONE);
+	}
 	/* 13.7 and 15.8 GB of RAM: as much address space as before, all of it for segments in memory or on disk */
 	uint64_t rams[] = { 13688111104ull, 15847989248ull };
 	for (int i = 0; i < 2; i++) {
@@ -191,7 +215,7 @@ int main(void) {
 def build(parts):
     # The structure of the compressor sizing is a piece of a function; the rest are whole functions.
     head = HEAD.replace("PICK", "")
-    body = parts["enum"] + parts["acct"] + parts["count"] + parts["limits"] + parts["health"] + parts["cause"]
+    body = parts["enum"] + parts["acct"] + parts["count"] + parts["limits"] + parts["health"] + parts["cause"] + parts["short"]
     tail = TAIL.replace("POOL", parts["size"]).replace("PICK", parts["pick"] + parts["nps"] + parts["filter"]
         + "static int proc_pcontrol_null(__unused proc_t p, __unused void *arg) { return 0; }\n" + parts["action"])
     return head + body + tail
@@ -213,6 +237,8 @@ print(said, end="")
 if code != 0 or "--mutate" not in sys.argv:
     sys.exit(2 if code is None else code)
 broken = [
+    ("short", "#if !XNU_TARGET_OS_OSX\n", "#if 1\n"),
+    ("short", "#if !XNU_TARGET_OS_OSX /*", "#if 1 /*"),
     ("pick", "delta_since_last_no_space_ns > no_paging", "true || no_paging"),
     ("pick", "if (now > last_action_ts)", "if (true)"),
     ("pick", "status.msh_swap_exhausted || status.msh_swap_low_on_space", "false"),

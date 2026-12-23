@@ -10,11 +10,14 @@ near that limit every swap-in killed the first process in priority order and tri
   seconds: the process with more than half of the compressed pages ends, or the user is asked. macOS ends the idle processes first. That is left
   out: they are daemons the system needs.
 - No such process, no application to ask about, and the pool full: the process with most compressed pages ends.
+- Few pages left (8 % of the memory) no longer ends every idle process again and again as launchd starts it: 15600 in 80 seconds on tablet 136,
+  with the pool full. Neither that nor a soft limit wakes the thread. Below 4 % it still kills in priority order.
+- The file cache keeps its share until the pool takes nothing more, as on macOS, not only until it is nearly full.
 
 scripts/check-paging-space-host.py runs the policy, the sizing and the choice of the process as they are in the patched tree.
 
 diff --git a/bsd/kern/kern_memorystatus.c b/bsd/kern/kern_memorystatus.c
-index 036855a..4a56653 100644
+index 036855a..0cd59c8 100644
 --- a/bsd/kern/kern_memorystatus.c
 +++ b/bsd/kern/kern_memorystatus.c
 @@ -1163,7 +1163,8 @@ TUNABLE(bool, jetsam_kill_on_low_swap, "jetsam_kill_on_low_swap", false);
@@ -76,7 +79,39 @@ index 036855a..4a56653 100644
  }
  
  #if CONFIG_JETSAM
-@@ -4906,7 +4907,7 @@ memstat_do_priority_kill(jetsam_state_t state,
+@@ -4396,8 +4397,10 @@ memstat_evaluate_page_shortage(
+ 		 * Only wake the jetsam thread if there are hwm violators to
+ 		 * kill
+ 		 */
++#if !XNU_TARGET_OS_OSX /* memorystatus_pick_action kills nobody for a soft limit on macOS */
+ 		bool hwm_candidates = os_atomic_load(&memorystatus_hwm_candidates, acquire);
+ 		requires_action = requires_action || hwm_candidates;
++#endif /* !XNU_TARGET_OS_OSX */
+ 		if (should_enforce_memlimits) {
+ 			*should_enforce_memlimits = true;
+ 		}
+@@ -4442,6 +4445,12 @@ memstat_evaluate_page_shortage(
+ 			}
+ 		}
+ 	}
++#if !XNU_TARGET_OS_OSX
++	/*
++	 * Not under a macOS userspace: launchd starts its idle daemons again at once (keybagd, tccd), and they come to
++	 * this again. With the compressor and the swap space full, 15600 processes went that way in 80 seconds. Apple's
++	 * macOS kernel has no such threshold.
++	 */
+ 	if (available_page_count < memorystatus_get_idle_exit_page_shortage_threshold()) {
+ 		/*
+ 		 * Only wake the jetsam thread if there are idle processes that
+@@ -4454,6 +4463,7 @@ memstat_evaluate_page_shortage(
+ 			*should_idle_exit = true;
+ 		}
+ 	}
++#endif /* !XNU_TARGET_OS_OSX */
+ 	if (available_page_count < memorystatus_get_critical_page_shortage_threshold()) {
+ 		if (should_jetsam) {
+ 			*should_jetsam = true;
+@@ -4906,7 +4916,7 @@ memstat_do_priority_kill(jetsam_state_t state,
  static bool
  memstat_perform_no_paging_space_action(memorystatus_kill_cause_t cause)
  {
@@ -85,7 +120,7 @@ index 036855a..4a56653 100644
  	uint64_t now = mach_absolute_time();
  	os_atomic_store(&last_no_space_action_ts, now, relaxed);
  
-@@ -4921,10 +4922,10 @@ memstat_perform_no_paging_space_action(memorystatus_kill_cause_t cause)
+@@ -4921,10 +4931,10 @@ memstat_perform_no_paging_space_action(memorystatus_kill_cause_t cause)
  		return false;
  	}
  	return true;
@@ -301,3 +336,16 @@ index 93dadd3..a921550 100644
  
  	if (should_swap == false) {
  		/*
+diff --git a/osfmk/vm/vm_pageout.c b/osfmk/vm/vm_pageout.c
+index a4ad3a5..23b25b9 100644
+--- a/osfmk/vm/vm_pageout.c
++++ b/osfmk/vm/vm_pageout.c
+@@ -2696,7 +2696,7 @@ vps_calculate_filecache_min(void)
+ {
+ 	int divisor = vm_pageout_state.vm_page_filecache_min_divisor;
+ 
+-#if CONFIG_JETSAM
++#if CONFIG_JETSAM && !XNU_TARGET_OS_OSX
+ 	/*
+ 	 * don't let the filecache_min fall below 15% of available memory
+ 	 * on systems with an active compressor that isn't nearing its
