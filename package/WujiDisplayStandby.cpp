@@ -58,7 +58,8 @@ bool wuji_dpu_refresh(bool on);   // WujiDpu.c
 bool wuji_dpu_still(void);
 bool native_legacy_freeze(void);   // LegacyDisplayProbe.cpp
 void native_legacy_thaw(void);
-bool native_legacy_waits(void);
+bool native_legacy_drawn(bool anew);
+void native_legacy_redraw(void);
 extern volatile uint32_t native_legacy_transfer_good;
 void wuji_cam_stream_dark(bool dark);   // WujiCameraStream.c
 void sheng_wifi_wake(void);       // WujiWifiProbe.cpp: its thread looks at wuji_wifi_save now
@@ -430,9 +431,8 @@ void standbyWorkerThread(void *arg, wait_result_t) {
             }
             if (st->frozen && !st->held && (st->state == SHENG_DISP_STATE_AWAKE || st->state == SHENG_DISP_STATE_FAULTED)) {
                 st->frozen = false;
+#if !defined(XNU_TARGET_OS_OSX) || !XNU_TARGET_OS_OSX
                 st->lit = __atomic_load_n(&native_legacy_transfer_good, __ATOMIC_ACQUIRE);
-#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
-                st->lit += native_legacy_waits();   // drawn before the sleep: it says nothing of whoever draws
 #endif
                 IOLockUnlock(st->lock);
                 native_legacy_thaw();       // lit again: the picture that waited comes now
@@ -823,6 +823,22 @@ extern "C" void wuji_display_wake(void) {
     IOLockUnlock(st->lock);
     wuji_display_frame();              // a panel that never went off has its transfers again
 }
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+// The panel is lit and the pictures go again. anew: one that was submitted since has arrived; it is asked for at once, a still screen has none, and again
+// each second. Without: the cores never stopped, whoever draws was only kept waiting, and no copy is stuck.
+extern "C" bool wuji_display_shown(bool anew) {
+    static uint64_t askAgain;
+    StandbyState *st = __atomic_load_n(&gState, __ATOMIC_ACQUIRE);
+    if (!st || !st->lock) return false;
+    IOLockLock(st->lock);
+    const bool lit = st->state == SHENG_DISP_STATE_AWAKE && !st->held && !st->frozen && !__atomic_load_n(&st->unlit, __ATOMIC_ACQUIRE);
+    IOLockUnlock(st->lock);
+    if (!lit) {askAgain = 0; return false;}
+    if (native_legacy_drawn(anew)) return true;
+    if (anew && mach_absolute_time() >= askAgain) {askAgain = deadlineIn(1000); native_legacy_redraw();}
+    return false;
+}
+#else
 // The panel is lit and a picture drawn since has arrived.
 extern "C" bool wuji_display_shown(void) {
     StandbyState *st = __atomic_load_n(&gState, __ATOMIC_ACQUIRE);
@@ -833,3 +849,4 @@ extern "C" bool wuji_display_shown(void) {
     IOLockUnlock(st->lock);
     return shown;
 }
+#endif

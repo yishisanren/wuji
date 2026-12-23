@@ -214,7 +214,8 @@ constexpr uint32_t kPowerNeeds = 0xf;   // voltage, current, online, status
 extern "C" int wuji_pmic_answered(uint32_t number) {
     if (!number || !ready()) return 0;
     IOLockLock(g.lock);
-    const bool in = g.up && g.power.connection == g.connection && g.power.asked >= number, whole = (g.power.valid & kPowerNeeds) == kPowerNeeds && g.power.cell;
+    // All that the low-battery guard goes by; the status is for the reader.
+    const bool in = g.up && g.power.connection == g.connection && g.power.asked >= number, whole = (g.power.valid & 0x7) == 0x7 && g.power.cell;
     IOLockUnlock(g.lock);
     return !in ? 0 : whole ? 1 : -1;
 }

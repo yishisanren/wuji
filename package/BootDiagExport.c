@@ -258,7 +258,12 @@ static int wuji_guard SYSCTL_HANDLER_ARGS {
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
   if (!result && req->newptr && value > 0 && wuji_sleep_holds()) return EBUSY;   // it would run out in the sleep
 #endif
-  return result || !req->newptr ? result : value < 0 ? EINVAL : boot_reset_guard(0, (uint32_t)value);
+  if (result || !req->newptr || value < 0) return result || !req->newptr ? result : EINVAL;
+  const int set = boot_reset_guard(0, (uint32_t)value);
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+  if (value > 0 && wuji_sleep_holds()) {(void)boot_reset_guard(0, 0); return EBUSY;}   // a round has begun since, and may not have seen it
+#endif
+  return set;
 }
 SNS_TEXT(d_guard, "Seconds until the tablet resets itself, 0: not armed");
 SYSCTL_PROC(_kern, OID_AUTO, wuji_guard, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, wuji_guard, "I", d_guard);

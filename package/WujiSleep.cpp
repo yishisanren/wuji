@@ -23,6 +23,7 @@
 #include "fake.h"
 #else
 #include <IOKit/IOLib.h>
+#include <IOKit/IODeviceTreeSupport.h>
 #include <IOKit/IOLocks.h>
 #include <IOKit/IOService.h>
 #include <IOKit/IOMessage.h>
@@ -97,11 +98,11 @@ kern_return_t thread_terminate(thread_t);
 void boot_reset_watchdog_stop(void);
 int boot_reset_watchdog_ping(void), boot_reset_watchdog_alive(uint32_t s);
 int boot_reset_guard(unsigned which, uint32_t seconds);
-uint32_t boot_reset_guard_left(unsigned which), boot_reset_deadline_left(void);
+uint32_t boot_reset_guard_left(unsigned which), boot_reset_deadline_left(void), boot_reset_watchdog_ago(void);
 bool native_legacy_freeze_init(void);
 int wuji_display_sleep(uint32_t limit);
 void wuji_display_wake(void);
-bool wuji_display_shown(void), wuji_dpu_scanout_on(void), wuji_ext_busy(void);
+bool wuji_display_shown(bool anew), wuji_dpu_scanout_on(void), wuji_ext_busy(void);
 int wuji_touch_sleep(uint32_t limit), wuji_touch_woke(void);
 void wuji_touch_wake(void);
 bool wuji_wifi_idle(void), wuji_awdl_there(void);
@@ -109,7 +110,7 @@ bool wuji_audio_busy(void), wuji_audio_still(void);
 int wuji_audio_sleep(uint32_t limit), wuji_audio_woke(void);
 void wuji_audio_resume(void);
 void wuji_gpu_hold(bool on);
-bool wuji_gpu_quiet(void), wuji_gpu_woke(void), wuji_gpu_up(void);
+bool wuji_gpu_quiet(void), wuji_gpu_woke(void), wuji_gpu_up(void), wuji_gpu_worked(void);
 void wuji_gpu_slept(void);
 bool wuji_video_busy(void), wuji_cam_busy(void), wuji_mpss_busy(void);
 int wuji_battery_sleep(uint32_t limit);
@@ -118,6 +119,7 @@ bool wuji_usb_idle(void);
 int wuji_usb_restart(uint32_t limit);
 extern volatile uint32_t wuji_usb_stats[8];
 extern volatile int32_t wuji_power_lit;                        // ButtonProbe.cpp
+extern volatile uint32_t native_legacy_redraws[2];             // LegacyDisplayProbe.cpp
 }
 
 namespace {
@@ -136,7 +138,8 @@ constexpr char kStages[WslStages][12] SL_CONST = {"idle", "queued", "quieting", 
 constexpr uint16_t kStopMs[Parts] SL_CONST = {2000, 3000, 1000, 2500, 3000, 2500, 5000, 1000, 500, 0};
 constexpr uint32_t kAckUs = 28000000, kDiskMs = 3000, kUsbRestartMs = 10000;
 // And to work again. The reset comes WSL_GUARD_AWAKE_S after the wait, the computer's answer included.
-constexpr uint16_t kBackMs[Parts] SL_CONST = {5000, 20000, 4500, 8000, 3000, 8000, 10000, 0, 15000, 5000};
+constexpr uint16_t kBackMs[Parts] SL_CONST = {5000, 20000, 4500, 8000, 3000, 8000, 10000, 5000, 15000, 5000};
+constexpr uint32_t kFedMs = 5000;                              // a ping that the hypervisor takes
 
 struct Clocks {uint64_t counter, mach, continuous;};
 struct Ping {uint32_t at_ms; int32_t rc;};
@@ -217,6 +220,8 @@ void waitEnds() {
     State *s = gS;
     const bool ok = wsl_feed_end(&s->feed, counter());
     notePing(&s->end, !guardShrink(WSL_GUARD_AWAKE_S) && ok);
+    // The key's line is off by now: a press since the wait last looked has woken the machine as well, and is not told to macOS either.
+    if (wuji_key_state == 1) (void)wuji_key_wakes();
     // Before a thread runs again: the governors begin anew instead of taking the sleep for load or idleness.
     __atomic_store_n(&wuji_cpu_slept, 1u, __ATOMIC_RELEASE);
     wuji_gpu_slept();
@@ -386,14 +391,16 @@ bool filesBack() {return !__atomic_load_n(&gSyncBusy, __ATOMIC_ACQUIRE);}
 int partBack(unsigned part, uint32_t limit) {
     switch (part) {
     case Cores: return crossed(limit);
-    case Display: return waitFor(limit, wuji_display_shown);
+    // Without a sleep a still screen is no fault: whoever draws has only been kept waiting.
+    case Display: return waitFor(limit, [] {return wuji_display_shown(gS->slept);});
     case Touch: return waitWoke(limit, wuji_touch_woke);
     case Sensors: return waitWoke(limit, wuji_sns_woke);
     case Audio: return waitWoke(limit, wuji_audio_woke);
     case Battery: return waitFor(limit, batteryBack);
     case Files: return waitFor(limit, filesBack);
     case Disk: return waitFor(limit, diskFree);
-    case Gpu: return wuji_gpu_woke() ? 0 : EIO;
+    // No fault says nothing of a GPU that stands still, and a picture may be the CPU's copy.
+    case Gpu: return !wuji_gpu_woke() ? EIO : gS->own && gS->slept ? waitFor(limit, wuji_gpu_worked) : 0;
     case Usb: {
         int err = waitFor(limit, usbKnown);                    // a broken controller does not mend itself: no waiting for that
         if (usbBack()) return 0;
@@ -439,9 +446,17 @@ void startAgain() {
     State *s = gS;
     const bool own = s->own, idle = armcpu_sleep_stats.last_reason == kWokeByTimer;
     startParts();
+    // The watchdog bites 30 s after the last ping that was taken, whatever else is back. What is not on the disk yet goes there first. After a fault it
+    // is meant to.
+    const bool fed = !s->slept || faults() || !waitFor(kFedMs, [] {return !boot_reset_watchdog_ping();});
+    if (!fed) {
+        because(SC("watchdog"));
+        WUJI_LOG("wuji sleep: round %u: the watchdog takes no ping: %u s since the last\n", s->w.round, boot_reset_watchdog_ago());
+        (void)onThread(&gSyncBusy, syncThread, kBackMs[Files]);
+    }
     // The disk last, when the files' own writes are over: nothing comes between its answer and the guard.
     static const uint8_t order[] SL_CONST = {Cores, Usb, Display, Touch, Gpu, Battery, Sensors, Audio, Files, Disk};
-    bool good = true;
+    bool good = fed;
     for (const uint8_t part : order) {
         if (!asked(part)) continue;
         const uint64_t from = nowMs();
@@ -514,18 +529,32 @@ void stopAll() {
     acknowledge();
     if (err) startAgain();
 }
+// A still screen is drawn again when the display asks for it (native_legacy_redraw) if QuartzCore and SkyLight have registered for that, and they do so with
+// this boot-arg only, which they read from the NVRAM's property as WindowServer starts. Nothing keeps it: this tablet has no NVRAM controller.
+bool drawsWhenAsked() {
+    IORegistryEntry *options = IORegistryEntry::fromPath(SC("/options"), gIODTPlane);
+    if (!options) return false;
+    OSObject *was = options->copyProperty(SC("boot-args"));
+    const OSString *words = OSDynamicCast(OSString, was);
+    const bool done = (!words || !words->getLength()) && options->setProperty(SC("boot-args"), SC("force-esd-support=1"));
+    OSSafeReleaseNULL(was);
+    options->release();
+    return done;
+}
 void worker(void *, wait_result_t) {
     State *s = gS;
     thread_set_thread_name(current_thread(), SC("wuji sleep"));
     // The probes run before ArmCpu and the root domain have started: a minute for each.
     IONotifier *notifier = nullptr;
     int rc = -1;
+    bool draws = false;
     for (unsigned n = 0; n < 480 && (rc || !notifier); ++n) {
+        if (!draws) draws = drawsWhenAsked();
         if (rc) rc = armcpu_sleep_register(&kBoard);
         if (!rc && !notifier && IOService::getPMRootDomain()) notifier = registerPrioritySleepWakeInterest(sleepWake, nullptr, nullptr);
         if (rc || !notifier) IOSleep(250);
     }
-    WUJI_LOG("wuji sleep: %s (ArmCpu %d, notifications %d)\n", !rc && notifier ? SC("ready") : SC("NOT ready"), rc, notifier != nullptr);
+    WUJI_LOG("wuji sleep: %s (ArmCpu %d, notifications %d, redraw %d)\n", !rc && notifier ? SC("ready") : SC("NOT ready"), rc, notifier != nullptr, draws);
     // The hook stays in every case: a system that cannot sleep as asked does not sleep at all.
     if (rc || !notifier) return;
     if ((rc = armcpu_sleep_set_seconds(0))) {WUJI_LOG("wuji sleep: NOT ready: this ArmCpu has no timed sleep (%d)\n", rc); return;}
@@ -706,7 +735,13 @@ int begin(uint32_t seconds, bool hang, uint32_t key) {         // key: 0 the com
     State *s = gS;
     // The round's from here on: the drivers start nothing that admission has looked at. One that is not over, or ended badly, keeps its story.
     uint32_t none = 0;
-    if (!__atomic_compare_exchange_n(&wuji_sleep_hold, &none, 1u, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) return EBUSY;
+    if (!__atomic_compare_exchange_n(&wuji_sleep_hold, &none, 1u, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) {
+        // A press meets the computer's round, or one that is being asked for: the display is that one's. Over but for the "ok", it is the key's.
+        IOLockLock(s->lock);
+        const uint32_t stage = s->w.stage;
+        IOLockUnlock(s->lock);
+        return key && stage != WslAwake && stage != WslFailed ? ECANCELED : EBUSY;
+    }
     IOLockLock(s->lock);
     for (unsigned i = 0; i < Parts; ++i) {s->stopped[i] = s->back[i] = -1; s->stoppedMs[i] = s->backMs[i] = 0;}
     s->own = key == 2;
@@ -723,6 +758,7 @@ int begin(uint32_t seconds, bool hang, uint32_t key) {         // key: 0 the com
         WUJI_LOG("wuji sleep: %u s refused: %s: %d\n", seconds, why ? why : SC("-"), err);
         return err;
     }
+    if (!key) wuji_key_drop();
     const uint32_t round = s->w.round;
     s->before = s->after = Clocks{};
     s->feed = wsl_feed{};
@@ -848,6 +884,7 @@ extern "C" int wuji_sleep_text(char *text, size_t size, size_t *length) {
     putParts(&t, SC("back"), s->back, s->backMs);
     put(&t, SC("key mode=%u off=%s line=%d own=%d noise=%u raised=%u other_reset=%u\n"), s->keyMode, s->keyOff ? s->keyOff : SC("-"), wuji_key_state, s->own,
         s->noise, s->raised, otherReset());
+    put(&t, SC("picture asked=%u heard=%u\n"), native_legacy_redraws[0], native_legacy_redraws[1]);
     IOLockUnlock(s->lock);
     *length = t.n;
     return 0;

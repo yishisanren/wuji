@@ -36,7 +36,8 @@ extern "C" {
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
 #include <sys/errno.h>
 #include "WujiSleep.h"
-extern "C" int armcpu_spi_attach(uint32_t, bool, void (*)(void *), void *, uint32_t *, uint64_t *) __attribute__((weak_import));
+extern "C" int armcpu_spi_take(uint32_t, void (*)(void *), void *, uint32_t *, uint64_t *) __attribute__((weak_import));
+extern "C" int armcpu_spi_give_back(uint32_t) __attribute__((weak_import));
 extern "C" int armcpu_spi_mask(uint32_t, bool) __attribute__((weak_import));
 extern "C" int wuji_spmi_write8(uint32_t ppid, uint8_t reg, uint8_t value);   // below
 extern "C" {volatile int32_t wuji_key_state;}
@@ -58,9 +59,12 @@ constexpr unsigned kBeatMs = 30000, kBeats = 20;
 constexpr uint32_t kReportPower = 1u << 1, kReportVolumeUp = 1u << 2, kReportVolumeDown = 1u << 3;
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
 constexpr unsigned kPowerMinMs = 420;   // loginwindow ignores a press under its 350 ms debounce (UniXNU-sheng)
-constexpr uint64_t kPowerBriefNs = 1000000000;
+constexpr uint64_t kPowerBriefNs = 1000000000, kBlindNs = 500000000;
 constexpr unsigned kSleepAfterMs = 300;
 volatile unsigned gSleepInMs;   // a short press sleeps the machine then, 0: none
+uint64_t gPressedAt;            // when a press that may ask for that began, 0: none
+volatile bool gBrief;           // such a press is over, and its release not reported yet
+bool gGaveUp;                   // the sleep was given up for a press that the next poll finds: it asks for nothing
 IOLock *gPonLock;               // the PON's channels take one command at a time
 volatile bool gSwallow;         // the press that woke the machine is not told to macOS as well
 // A literal of its own in __DATA_CONST: this kernel's __TEXT is full (as WujiSleep.cpp's SC).
@@ -113,29 +117,44 @@ int findApid(uint32_t ppid, uint32_t count) {
 // A little after the release, which is on its way through the programs: it would give the round up. The key's own events are cleared here, at the
 // release; whatever comes from now on is another press, and that one gives the sleep up.
 void sendReport(void (*sink)(void *, uint32_t), uint32_t mask) {
-#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
-    static uint64_t since;   // when a press began with the display lit, 0 none
-    static uint32_t last;
-    const uint32_t changed = (mask ^ last) & kReportPower;
-    uint64_t now = 0;
-    absolutetime_to_nanoseconds(mach_absolute_time(), &now);
-    const bool brief = changed && !(mask & kReportPower) && since && now - since < kPowerBriefNs;
-    if (changed) since = (mask & kReportPower) && !wuji_sleep_key_down() && !wuji_display_dark() ? now : 0;
-    last = mask;
     sink(gSinkContext, mask);
-    if (!brief) return;
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+    if ((mask & kReportPower) || !gBrief) return;
+    gBrief = false;
     const int news = wuji_sleep_key_on() ? wuji_key_news(true) : -1;
     if (!news) gSleepInMs = kSleepAfterMs;
-    else if (news < 0) (void)__atomic_fetch_add(&wuji_power_lit, 1, __ATOMIC_RELAXED);
-#else
-    sink(gSinkContext, mask);
+    else if (news > 0) gGaveUp = true;
+    else (void)__atomic_fetch_add(&wuji_power_lit, 1, __ATOMIC_RELAXED);
 #endif
 }
+
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+uint64_t nowNs() {
+    uint64_t ns = 0;
+    absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+    return ns;
+}
+// The key itself, not its reports: those are held to kPowerMinMs and run two quick presses into one. A second press gives up the sleep that the
+// first has asked for, and asks for nothing.
+void powerMoved(bool down) {
+    if (!down) {
+        gBrief = gPressedAt && nowNs() - gPressedAt < kPowerBriefNs;
+        gPressedAt = 0;
+        return;
+    }
+    const bool again = __atomic_exchange_n(&gSleepInMs, 0u, __ATOMIC_ACQ_REL) || gGaveUp || (gBrief && wuji_sleep_key_on());
+    const bool round = wuji_sleep_key_down();
+    gPressedAt = again || round || wuji_display_dark() ? 0 : nowNs();
+}
+#endif
 
 uint32_t pressed() {
     uint32_t mask = 0;
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
-    static uint8_t last;   // a failed read is no release
+    // A failed read is no release, for so long. Then the keys are let go, and count again only once they have been seen up.
+    static uint8_t last, lost;
+    static uint64_t failing;
+    static bool was;
     uint8_t pon = 0;
     IOLockLock(gPonLock);
     const int error = br_read8(gObs.va, &gArb, gPon, kRtSts, &pon);
@@ -143,11 +162,19 @@ uint32_t pressed() {
     if (error) {
         native_buttons_stats[9] = native_buttons_stats[9] + 1;
         pon = last;
-    } else if (!(pon & kPowerBit)) {
-        gSwallow = false;
+        if (!failing) failing = nowNs();
+        else if (nowNs() - failing >= kBlindNs) {lost |= last; gPressedAt = 0;}
+    } else {
+        failing = 0;
+        lost &= pon;
+        if (!(pon & kPowerBit)) gSwallow = false;
     }
     last = pon;
-    if ((pon & kPowerBit) && !gSwallow) mask |= kReportPower;
+    pon &= (uint8_t)~lost;
+    const bool power = (pon & kPowerBit) && !gSwallow;
+    if (power != was) powerMoved(was = power);
+    if (!error) gGaveUp = false;
+    if (power) mask |= kReportPower;
     if (pon & kResinBit) mask |= kReportVolumeDown;
 #else
     uint8_t pon = 0;
@@ -200,7 +227,8 @@ bool setup() {
 // As Linux's spmi-pmic-arb.c and qcom-pdc.c have it: a press latches in the PON, the arbiter takes it over into IRQ_STATUS of the PON's read-write
 // channel and raises SPI 746 through PDC pin 1. That line is on at the GIC only while the boot core waits (ArmCpu); awake the keys are polled as
 // ever. Written: of the PON only the power key's bit in LATCHED_CLR, EN_SET and EN_CLR, of the arbiter only this channel, of the PDC only pin 1.
-// All of it is gone with the power, and what triggers the key (0x11 to 0x13) is looked at and left as it is.
+// All of it is gone with the power, and what triggers the key (0x11 to 0x13) is looked at and left as it is. Nothing is written before the line is
+// ours at the GIC (armcpu_spi_take), and if a later step fails, everything goes back and is read again.
 constexpr uint64_t kChannels = 0x0c900000, kSummary = 0x0c8c0000, kPdc = 0x0b220000;
 constexpr unsigned kAccEnable = 0x100 / 4, kIrqStatus = 0x104 / 4, kIrqClear = 0x108 / 4, kPdcVersion = 0x1000 / 4, kPdcPin1 = 0x114 / 4;
 constexpr uint32_t kPdc32 = 0x30200, kPdcHighOn = 0xc;   // from version 3.2 on: bit 3 on, bits 2:0 a high level
@@ -216,7 +244,14 @@ int ponRead(uint8_t reg, uint8_t *value) {
     for (unsigned n = 0; n < kSpmiTries && rc; ++n) rc = br_read8(gObs.va, &gArb, gPon, reg, value);
     return rc;
 }
+// The channel is still the one that was looked at: Linux asks before each command.
+bool ponOurs() {
+    const uint32_t map = gMap.va[gPon];
+    return map >> 31 && (map & 0x1fffu) == kPonPpid && (gOwner.va[gPon] & 7u) == gArb.ee &&
+           findApid(kPonPpid, (uint32_t)native_buttons_stats[7]) == gPon;
+}
 int keyForget() {
+    if (!ponOurs()) return -EIO;
     gKeyCh[kIrqClear] = kPowerBit;
     __asm__ volatile("dsb osh" ::: "memory");
     return wuji_spmi_write8(kPonPpid, kLatchedClr, kPowerBit);
@@ -237,18 +272,37 @@ int lineTakenBy() {
     return -1;
 }
 void keyLine(void *) {(void)armcpu_spi_mask(WUJI_KEY_INTID, true); gRang = true;}   // awake nobody serves it
+// Everything as it was found, and read again. The step that failed, for keyReady.
+int keyUndo(int step, uint32_t pin, uint32_t acc, bool enabled) {
+    uint8_t on = 0;
+    IOLockLock(gPonLock);
+    const bool off = !enabled || (!wuji_spmi_write8(kPonPpid, kEnClr, kPowerBit) && !ponRead(kEnSet, &on) && !(on & kPowerBit));
+    if (gKeyCh[kAccEnable] != acc) gKeyCh[kAccEnable] = acc;
+    if (gPdc.va[kPdcPin1] != pin) gPdc.va[kPdcPin1] = pin;
+    const uint32_t accNow = gKeyCh[kAccEnable], pinNow = gPdc.va[kPdcPin1];
+    IOLockUnlock(gPonLock);
+    const int rc = armcpu_spi_give_back(WUJI_KEY_INTID);
+    const bool same = off && accNow == acc && pinNow == pin && !rc;
+    WUJI_LOG("wuji key: step %d failed, %s: PON enable %#x (%s), channel %#x of %#x, PDC pin %#x of %#x, GIC %#x\n", step,
+             same ? KC("all as it was") : KC("NOT all as it was"), on, off ? KC("off") : KC("NOT off"), accNow, acc, pinNow, pin, (unsigned)rc);
+    return step;
+}
 // 1: ready; 0: not yet, ask again at the next poll; below: the step that failed, and the machine does not sleep.
 int keyReady() {
     if (!gKeyCh) {
-        // Who may write to the PON and who gets its interrupts, as Linux settles it: the last of its mappings that has an interrupt owner.
-        int irq = -1, ours = 0;
+        // Who may write to the PON and who gets its interrupts: one of its mappings, and the same. Linux would take the last that has an interrupt
+        // owner; two of them are no basis for a write.
+        int irq = -1, irqs = 0, ours = 0;
         for (int i = 0; i < native_buttons_stats[7]; ++i) {
             const uint32_t map = gMap.va[i];
             if ((map & 0x1fffu) != kPonPpid) continue;
-            if (map >> 31) irq = i;
+            if (map >> 31) {irq = i; ++irqs;}
             ours += (gOwner.va[i] & 7u) == gArb.ee;
         }
-        if (irq != gPon || ours != 1) {WUJI_LOG("wuji key: the PON's interrupt is APID %d's, %d of ours\n", irq, ours); return -2;}
+        if (irq != gPon || irqs != 1 || ours != 1) {
+            WUJI_LOG("wuji key: the PON's interrupt is APID %d's of %d, %d of ours\n", irq, irqs, ours);
+            return -2;
+        }
         const uint64_t pa = kChannels + 0x200ull * (uint64_t)gPon;
         if (!mapWindow(gChannel, pa & ~0xfffull, 0x1000) || !mapWindow(gSummary, kSummary, 0x1000) || !mapWindow(gPdc, kPdc, 0x2000)) return -1;
         next(KC("the PDC"), kPdc + 0x1000);
@@ -265,39 +319,54 @@ int keyReady() {
                  taken, acc, status, type, high, low, on, error);
         if (version < kPdc32) return -3;
         if (error || !(type & high & kPowerBit)) return -4;   // a press has to latch
+        if (taken >= 0) return -9;                            // and nobody quiets it for us
         gKeyCh = gChannel.va + (pa & 0xfffu) / 4;
     }
     static unsigned tries;
-    if (!&armcpu_spi_attach || !&armcpu_spi_mask) return -5;
-    if (armcpu_spi_mask(WUJI_KEY_INTID, true) == (int)kIOReturnNotReady) return ++tries < kGicTries ? 0 : -5;
+    static bool held;
+    uint8_t rt = 0, was = 0, on = 0;
+    if (!held) {
+        if (!&armcpu_spi_take || !&armcpu_spi_give_back || !&armcpu_spi_mask) return -5;
+        IOLockLock(gPonLock);
+        const int error = ponRead(kRtSts, &rt);
+        IOLockUnlock(gPonLock);
+        if (error) return -6;
+        if (rt & kPowerBit) return 0;                    // still down: the press that started the tablet
+        uint32_t back = 0;
+        uint64_t router = 0;
+        const int rc = armcpu_spi_take(WUJI_KEY_INTID, keyLine, nullptr, &back, &router);
+        if (rc == (int)kIOReturnNotReady) return ++tries < kGicTries ? 0 : -5;
+        WUJI_LOG("wuji key: interrupt %u: %#x, readback %#x, router %#llx\n", WUJI_KEY_INTID, (unsigned)rc, back, (unsigned long long)router);
+        if (rc) return -7;                               // somebody else's, and as it was
+        held = true;
+        if (back != 0xa001 || router) return keyUndo(-7, gPdc.va[kPdcPin1], gKeyCh[kAccEnable], false);   // group 1, off, a level, priority 0xa0, the boot core
+    }
     IOLockLock(gPonLock);
     const int news = keyForget() ? -EIO : keyNews();
+    const int error = ponRead(kEnSet, &was);
     IOLockUnlock(gPonLock);
-    if (news) return news > 0 ? 0 : -6;                  // still down: the press that started the tablet
+    if (news > 0) return 0;                              // pressed just now
     const uint32_t pin = gPdc.va[kPdcPin1], acc = gKeyCh[kAccEnable];
+    if (news || error) return keyUndo(-6, pin, acc, false);
     gPdc.va[kPdcPin1] = (pin & ~0xfu) | kPdcHighOn;
-    uint32_t back = 0;
-    uint64_t router = 0;
-    const int rc = armcpu_spi_attach(WUJI_KEY_INTID, false, keyLine, nullptr, &back, &router);
-    IOSleep(1);                                          // a line that is up already rings now
-    if (!rc) (void)armcpu_spi_mask(WUJI_KEY_INTID, true);
-    // Group 1, on, a level, priority 0xa0, the boot core; and quiet, or no sleep would last.
-    int step = rc || back != 0xa003 || router || gRang ? -7 : 1;
-    WUJI_LOG("wuji key: interrupt %u: %#x, readback %#x, router %#llx, already up %d\n", WUJI_KEY_INTID, (unsigned)rc, back, (unsigned long long)router, gRang);
-    uint8_t was = 0, on = 0;
+    (void)armcpu_spi_mask(WUJI_KEY_INTID, false);
+    IOSleep(1);                                          // a line that is up already rings now, and no sleep would last
+    (void)armcpu_spi_mask(WUJI_KEY_INTID, true);
+    if (gRang) return keyUndo(-7, pin, acc, false);
     IOLockLock(gPonLock);
-    if (step > 0 && ponRead(kEnSet, &was)) step = -8;
-    if (step > 0) {
+    bool good = ponOurs(), enabled = false;
+    if (good) {
         if (!(acc & 1)) gKeyCh[kAccEnable] = 1;
-        // Off until now: what has latched meanwhile must not ring as it goes on.
-        if (!(was & kPowerBit) && (wuji_spmi_write8(kPonPpid, kLatchedClr, kPowerBit) || wuji_spmi_write8(kPonPpid, kEnSet, kPowerBit))) step = -8;
-        if (ponRead(kEnSet, &on) || !(on & kPowerBit) || !(gKeyCh[kAccEnable] & 1) || (gPdc.va[kPdcPin1] & 0xf) != kPdcHighOn) step = -8;
-        if (step < 0 && !(was & kPowerBit)) (void)wuji_spmi_write8(kPonPpid, kEnClr, kPowerBit);
-        if (step < 0 && !(acc & 1)) gKeyCh[kAccEnable] = acc;
+        if (!(was & kPowerBit)) {
+            // Off until now: what has latched meanwhile must not ring as it goes on.
+            good = !wuji_spmi_write8(kPonPpid, kLatchedClr, kPowerBit);
+            enabled = good;
+            good = good && !wuji_spmi_write8(kPonPpid, kEnSet, kPowerBit);
+        }
+        good = good && !ponRead(kEnSet, &on) && (on & kPowerBit) && (gKeyCh[kAccEnable] & 1) && (gPdc.va[kPdcPin1] & 0xf) == kPdcHighOn;
     }
-    if (step < 0) gPdc.va[kPdcPin1] = pin;
     IOLockUnlock(gPonLock);
-    return step;
+    return good ? 1 : keyUndo(-8, pin, acc, enabled);
 }
 #endif
 
@@ -335,10 +404,12 @@ void buttonsThread(void *, wait_result_t) {
         }
         IOSleep(period);
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
-        if (const unsigned in = gSleepInMs) {
-            gSleepInMs = in > period ? in - period : 0;
-            const int error = in <= period ? wuji_sleep_key() : 0;
-            if (error && error != ECANCELED) (void)__atomic_fetch_add(&wuji_power_lit, 1, __ATOMIC_RELAXED);   // ECANCELED: pressed again
+        unsigned in = gSleepInMs;
+        if (in && __atomic_compare_exchange_n(&gSleepInMs, &in, in > period ? in - period : 0, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE) &&
+            in <= period) {
+            const int error = wuji_sleep_key();
+            gGaveUp = error == ECANCELED;                // pressed again, or the computer was first
+            if (error && !gGaveUp) (void)__atomic_fetch_add(&wuji_power_lit, 1, __ATOMIC_RELAXED);
         }
         if (sleeps == 1 && !wuji_key_state) {
             const int state = keyReady();
@@ -359,6 +430,7 @@ extern "C" void native_buttons_set_sink(void (*sink)(void *, uint32_t), void *co
 
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
 // ---- for WujiSleep.cpp ----
+extern "C" void wuji_key_drop(void) {gBrief = false; __atomic_store_n(&gSleepInMs, 0u, __ATOMIC_RELEASE);}
 extern "C" int wuji_key_news(bool clear) {
     if (wuji_key_state != 1) return -ENXIO;
     IOLockLock(gPonLock);
@@ -388,8 +460,14 @@ extern "C" bool sheng_buttons_press(uint32_t mask, uint32_t ms) {
     void (*sink)(void *, uint32_t) = __atomic_load_n(&gSink, __ATOMIC_ACQUIRE);
     if (!sink) return false;
     if ((mask & kReportPower) && ms < kPowerMinMs) ms = kPowerMinMs;
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+    if (mask & kReportPower) powerMoved(true);
+#endif
     sendReport(sink, mask);
     IOSleep(ms);
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+    if (mask & kReportPower) powerMoved(false);
+#endif
     sendReport(sink, 0);
     native_buttons_stats[2] = native_buttons_stats[2] + 2;
     return true;

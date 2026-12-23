@@ -23,6 +23,7 @@ bool wuji_sleep_key_down(void);
 #define WUJI_KEY_INTID 778u                         /* PDC pin 1: the SPMI arbiter's interrupt (SPI 746) */
 extern volatile int32_t wuji_key_state;             /* 1: ready; 0: not yet, or not asked for; below: the step that failed */
 int wuji_key_news(bool clear);                      /* 0: up, and not pressed since it was last cleared; 1: down, or pressed; -errno. Any thread */
+void wuji_key_drop(void);                           /* the computer was first: what a press has asked for is off */
 bool wuji_key_wakes(void);                          /* the boot core, interrupts off: the key is the one that raised the line */
 #endif
 static inline int wuji_sleep_holds(void) {return __atomic_load_n(&wuji_sleep_hold, __ATOMIC_SEQ_CST) != 0;}
