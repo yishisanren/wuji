@@ -1331,6 +1331,7 @@ static int (*volatile gWifiKernelRequest)(unsigned long, void *, void *, uint32_
 static int (*volatile gAwdlKernelRequest)(unsigned long, void *, void *, uint32_t);
 static volatile bool gWifiLink, gAwdlLink;
 static void pause(unsigned &seed) { seed = seed * 1103515245u + 12345u; if (seed >> 28 < 4) sched_yield(); else for (volatile unsigned i = 0; i < (seed >> 20 & 255); ++i) {} }
+static std::atomic<int> gUps, gDowns; static void sheng_wifi_awdl_interface(bool up) { (up ? gUps : gDowns)++; }
 #define override
 struct ShengEthernet {
     bool isAwdl = false; volatile bool enabled = false; std::atomic<int> told{-1};
@@ -1359,6 +1360,7 @@ int main() {
         c.disable(nullptr); e.join();
         if (c.told != 0) { fprintf(stderr, "FAIL link order: round %u, %s disabled and up\n", round, awdl ? "awdl0" : "en0"); return 1; }
     }
+    if (gUps != 3000 || gDowns != 3000) { fprintf(stderr, "FAIL link order: awdl0 noted up %d and down %d times in 3000 rounds\n", gUps.load(), gDowns.load()); return 1; }
     puts("PASS: link order");
 }
 """

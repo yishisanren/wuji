@@ -1038,6 +1038,30 @@ static inline SHENG_AWDL_NOINLINE int sheng_awdl_svc_allowed(const uint8_t *name
   return 0;
 }
 
+/* What the stored 120 records are: somebody here looks for a service (0x01), offers one whose name goes on air (0x02), or
+ * neither. Together they are active_service_count. Uses st->svc_name. */
+enum { SHENG_AWDL_KIND_LOOK, SHENG_AWDL_KIND_OFFER, SHENG_AWDL_KIND_OTHER, SHENG_AWDL_KIND_N };
+static inline SHENG_AWDL_NOINLINE void sheng_awdl_svc_kinds(struct sheng_awdl_ioctl_state *st,
+                                                            uint32_t n[SHENG_AWDL_KIND_N]) {
+  memset(n, 0, SHENG_AWDL_KIND_N * sizeof(n[0]));
+  for (size_t cur = 0u; cur + 3u <= st->service_tlvs_len;) {
+    const uint8_t *tlv = st->service_tlvs + cur;
+    const size_t rl = 3u + ((size_t)tlv[1] | ((size_t)tlv[2] << 8));
+    struct sheng_awdl_svc_rec r;
+    size_t name_len = 0u;
+    if (cur + rl > st->service_tlvs_len) break;
+    if (tlv[0] == 0x01u) {
+      n[SHENG_AWDL_KIND_LOOK]++;
+    } else if (sheng_awdl_svc_classify(st, tlv, &r, &name_len) == SHENG_AWDL_SVC_QUEUED &&
+               sheng_awdl_svc_allowed(st->svc_name, name_len)) {
+      n[SHENG_AWDL_KIND_OFFER]++;
+    } else {
+      n[SHENG_AWDL_KIND_OTHER]++;
+    }
+    cur += rl;
+  }
+}
+
 /* Build what goes on air from the stored IOCTL 119/120 state, in st->service_tlvs_scratch (no kernel stack
  * buffers), and push it to Ath12kWifi: 0x06, then 0x10 (if an ip6.arpa PTR is stored), then the 0x02 records.
  * The driver takes the 0x10 host for its own ARPA TLV. */

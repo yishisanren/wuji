@@ -3,14 +3,16 @@
 Usage: build-ath12k-wifi.py <module dir> <output dir> [--patches <dir with series and apply.py>]
 Prints one line "OBJ <path>" per object. The module fetches its pinned public sources with tools/fetch-sources.sh and lays out its generated include trees with tools/prepare.sh first.
 
-wuji: UniXNU-sheng scripts/build-ath12k-wifi.py (639d6a0) with three changes, nothing else:
+wuji: UniXNU-sheng scripts/build-ath12k-wifi.py (639d6a0) with four changes, nothing else:
   1. -Os instead of -O2: the native __TEXT_EXEC of the 24A446 collection has no room for the -O2 objects (1.16 MB of text; -Os is
      1.0 MB; wofficial-build critic, table 4).
   2. --patches: wuji's patches to the prepared tree (patches/Ath12kWifi: WCN7860 "Peach v2" 17cb:110e and two upstream ath12k fixes),
      applied by their apply.py after every tools/prepare.sh (prepare.sh rebuilds out/ath12k-src) and before any compile. The object
      cache below keys on the sha256 of every input, so patched files recompile. WUJI_ATH12K_FLAGS adds -D knobs (apply.py lists them).
   3. A locked git source that is missing (deps/<name>) is checked out at its locked commit before fetch-sources.sh: fetch-sources.py
-     clones the branch tip (FreeBSD releng/15.1 has moved past the lock) and then refuses it."""
+     clones the branch tip (FreeBSD releng/15.1 has moved past the lock) and then refuses it.
+  4. With --patches the component's own src/ and include/ are compiled from out/wuji-src, the patched copy apply.py makes
+     (patches/Ath12kWifi/series-src); objects of files no patch touches come out the same as from the component itself."""
 import hashlib, json, os, shlex, shutil, subprocess, sys
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -37,15 +39,16 @@ subprocess.run(['bash', str(module / 'tools/fetch-sources.sh')], check=True, std
 subprocess.run(['bash', str(module / 'tools/prepare.sh')], check=True, stdout=subprocess.DEVNULL)
 if patches:
     subprocess.run([sys.executable, str(patches / 'apply.py'), str(module)], check=True, stdout=sys.stderr)
+own = module / 'out/wuji-src' if patches else module   # the component's src/ and include/
 clang = subprocess.run(['xcrun', '-f', 'clang'], check=True, capture_output=True, text=True).stdout.strip()
 resource = subprocess.run([clang, '-print-resource-dir'], check=True, capture_output=True, text=True).stdout.strip() + '/include'
 flags = ['-target', TRIPLE, '-mkernel', '-Os', '-g0', '-ffreestanding', '-fno-builtin', '-fno-common', '-fno-strict-aliasing', '-fwrapv',
          '-fno-stack-protector', '-Wno-incompatible-pointer-types', '-Wno-error', '-fno-delete-null-pointer-checks', '-mgeneral-regs-only', '-momit-leaf-frame-pointer', '-std=gnu11', '-w',
-         f'-fmacro-prefix-map={module}=Ath12kWifi',
+         f'-fmacro-prefix-map={module}=Ath12kWifi', *([f'-fmacro-prefix-map={own}=Ath12kWifi'] if patches else []),
          '-DCONFIG_ATH12K_DEBUG', '-DCONFIG_CFG80211=1', '-DCONFIG_MAC80211=1',
          '-DCONFIG_MAC80211_STA_HASH_MAX_SIZE=0', '-DCONFIG_MAC80211_RC_DEFAULT=""',
          '-nostdinc', '-isystem', str(module / 'shim/libc'), '-isystem', resource, '-include', 'lx_pci.h',
-         '-I', str(module / 'shim/include'), '-I', str(module / 'include'), '-I', str(module / 'out/pinned'), '-I', str(module / 'src')]
+         '-I', str(module / 'shim/include'), '-I', str(own / 'include'), '-I', str(module / 'out/pinned'), '-I', str(own / 'src')]
 flags += ['-I', str(module / 'out')]
 flags += shlex.split(os.environ.get('WUJI_ATH12K_FLAGS', ''))
 trees = {'ath12k': ['-I', str(module / 'out/ath12k-src'), '-I', str(module / 'out/ath12k-src/wifi7')],
@@ -71,7 +74,7 @@ for line in (module / 'tools/sources.txt').read_text().splitlines():
     elif tree == 'generated':
         src = module / 'out' / name
     else:
-        src = module / name
+        src = (own if name.startswith('src/') else module) / name
     obj = out / (('w7_' if '/wifi7/' in str(src) else tree + '_' if tree else '') + src.stem + '.o')
     extra = trees.get(tree, trees['ath12k'] if name.startswith('src/') else [])
     if name.startswith('src/nw_cfg80211_') or name == 'src/nw_awdl_bridge.c': extra = trees['cfg80211']
@@ -121,6 +124,7 @@ keep.update({'_nw_wifi_awdl_set_events', '_nw_wifi_awdl_configure', '_nw_wifi_aw
              '_nw_wifi_awdl_tx_action', '_nw_wifi_awdl_set_service_tlvs', '_nw_awdl_diag_rxcfg'})
 keep.add('_nw_wifi_set_platform')
 keep.add('_nw_ath12k_power_save')   # patches/Ath12kWifi/0009, called by package/WujiWifiProbe.cpp
+keep.add('_nw_wifi_awdl_diag_text')   # patches/Ath12kWifi/src-0001, called by package/WifiAwdl.cpp
 objs = [o for _, o, _ in jobs]
 names = set()
 llvm = Path(subprocess.run(['brew', '--prefix', 'llvm'], check=True, capture_output=True, text=True).stdout.strip()) / 'bin'

@@ -30,6 +30,7 @@ extern "C" {
 
 #include "nw_abi.h"
 #include "WifiAwdlCore.h"
+#include "WifiAwdlDiag.h"
 
 #define SHENG_AWDL_SIOCSA80211 0x802869c8UL
 #define SHENG_AWDL_SIOCGA80211 0xc02869c9UL
@@ -44,6 +45,8 @@ extern "C" void native_wifi_logf(int level, const char *fmt, ...);
 extern "C" void sheng_wifi_wake(void);
 extern "C" int sheng_awdl_kev_post(struct kev_msg *) __asm__("_kev_post_msg");
 extern "C" void sheng_bt_set_awdl_coex(int active) __attribute__((weak_import));
+extern "C" size_t nw_wifi_awdl_diag_text(char *out, size_t cap);   // patches/Ath12kWifi/src-0001
+extern "C" void proc_selfname(char *buf, int size);
 // KERNEL_PRIVATE in <net/kpi_interface.h>; signatures as in bsd/net/kpi_interface.c.
 extern "C" errno_t ifnet_notice_node_presence(ifnet_t ifp, struct sockaddr *sa, int32_t rssi, int lqm, int npm,
                                               u_int8_t srvinfo[48]);
@@ -77,6 +80,7 @@ uint32_t gAwdlCtrlLogCount;
 uint32_t gAwdlStateLogCount;
 uint32_t gAwdlTxCount, gAwdlTxDrop, gAwdlRxCount, gAwdlRxDrop;
 uint32_t gAwdlAfRxCount, gAwdlAfRxDrop;
+sheng_awdl_notes gAwdlNotes;  // who asked for what (WifiAwdlDiag.h)
 
 bool isKeyAwdlCtrlType(int32_t type) {
   switch (type) {
@@ -103,6 +107,19 @@ void awdlLog(int level, const char *fmt, ...) {
   vsnprintf(line, sizeof line, fmt, ap);
   va_end(ap);
   native_wifi_logf(level, "%s", line);
+}
+
+uint64_t awdlNowMs() {
+  uint64_t now = 0;
+  clock_get_uptime(&now);
+  absolutetime_to_nanoseconds(now, &now);
+  return now / 1000000u;
+}
+
+uint8_t awdlCaller() {
+  char name[33] = "";
+  proc_selfname(name, sizeof name);
+  return sheng_awdl_who(name);
 }
 
 void postAwdlEvent(void *, uint32_t code, const void *payload, size_t length) {
@@ -431,10 +448,21 @@ int dispatchAwdlRequest(unsigned long cmd, apple80211req_awdl *rq, void *kernelB
   uint32_t outLen = reqLen;
   int rc = 0;
   bool logCtrlSet = false;
+  const int noteRow = isSet ? sheng_awdl_note_row(rq->req_type) : -1;
+  const uint8_t noteWho = noteRow >= 0 ? awdlCaller() : 0;
+  char noteLine[128];
+  int noted = 0;
 
   IOLockLock(gAwdlLock);
+  const sheng_awdl_counts before = noteRow >= 0 ? sheng_awdl_counts_of(gAwdlState) : sheng_awdl_counts{};
+  const int did = noteRow >= 0 ? sheng_awdl_note_did(noteRow, reqVal, buf, reqLen < cap ? reqLen : cap) : 0;
   rc = sheng_awdl_handle_ioctl(gAwdlState, &kAwdlOps, &kAwdlErrnos,
                                isSet ? 1 : 0, rq->req_type, &reqVal, &outLen, buf, cap);
+  if (noteRow >= 0) {
+    const sheng_awdl_counts after = sheng_awdl_counts_of(gAwdlState);
+    noted = sheng_awdl_note_request(&gAwdlNotes, noteRow, did, rc, kernelBuf != nullptr, noteWho, &before, &after, awdlNowMs(),
+                                    noteLine, sizeof noteLine);
+  }
   if (isKeyCtrlSet && gAwdlCtrlLogCount < kAwdlDiagLogLimit) {
     gAwdlCtrlLogCount++;
     logCtrlSet = true;
@@ -453,6 +481,7 @@ int dispatchAwdlRequest(unsigned long cmd, apple80211req_awdl *rq, void *kernelB
 
   if (scratch) IOFreeData(scratch, cap);
 
+  if (noted) awdlLog(6, "%s", noteLine);
   const int type = rq->req_type;
   const bool first = type >= 0 && type < 1024 && !(gAwdlLogged[type / 32] & (1u << (type % 32)));
   if (type >= 0 && type < 1024) gAwdlLogged[type / 32] |= 1u << (type % 32);
@@ -494,6 +523,21 @@ IOReturn awdlSleepInterest(void *, void *, natural_t message, IOService *, void 
 }
 
 }  // namespace
+
+// awdl0 went up or down (ShengEthernet.cpp, one call at a time). Takes no lock: the caller may be inside a request that holds gAwdlLock.
+extern "C" void sheng_wifi_awdl_interface(bool up) {
+  char line[96];
+  if (sheng_awdl_note_interface(&gAwdlNotes, up, awdlCaller(), awdlNowMs(), line, sizeof line)) awdlLog(6, "%s", line);
+}
+
+// kern.unixnu_awdl_diag (BootDiagExport.c): the requests here, then what the module did with the radio.
+extern "C" size_t sheng_wifi_awdl_diag_text(char *out, size_t cap) {
+  if (!__atomic_load_n(&gAwdlStarted, __ATOMIC_ACQUIRE)) return 0;
+  IOLockLock(gAwdlLock);
+  const size_t n = sheng_awdl_notes_text(&gAwdlNotes, gAwdlState, awdlNowMs(), out, cap);
+  IOLockUnlock(gAwdlLock);
+  return n + nw_wifi_awdl_diag_text(out + n, cap - n);
+}
 
 extern "C" bool sheng_awdl_get_is_public(int type) { return sheng_awdl_public_get(type) != 0; }
 

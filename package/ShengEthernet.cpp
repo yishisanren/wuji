@@ -103,6 +103,7 @@ static_assert(sizeof(sheng_awdl_iouc_event_meta) == 0x30u, "IO80211 event pipe m
 static_assert(sizeof(sheng_awdl_iouc_ring_state) == 8u, "IO80211 event pipe ring state size");
 
 extern "C" void sheng_wifi_net_client_opened(void);   // WifiNet.cpp
+extern "C" void sheng_wifi_awdl_interface(bool up);      // WifiAwdl.cpp: awdl0 went up or down
 extern "C" bool sheng_awdl_get_is_public(int type);      // WifiAwdl.cpp: a request on awdl0 that tells nothing about who is near
 extern "C" uint32_t wuji_wifi_board_flags(void);         // WujiWifi.c: wuji-f
 class ShengWifiUserClient;
@@ -599,11 +600,13 @@ public:
     }
     IOReturn enable(IONetworkInterface *) override {
         enabled = true;
+        if (isAwdl) sheng_wifi_awdl_interface(true);
         syncLink();
         return kIOReturnSuccess;
     }
     IOReturn disable(IONetworkInterface *) override {
         enabled = false;
+        if (isAwdl) sheng_wifi_awdl_interface(false);
         syncLink();
         return kIOReturnSuccess;
     }

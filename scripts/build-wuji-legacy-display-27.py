@@ -833,9 +833,9 @@ wifi_objects = [Path(line.split(' ', 1)[1]) for line in subprocess.check_output(
     ['python3', str(ROOT / 'scripts/build-ath12k-wifi.py'), str(WIFI), str(OUT / 'ath12k-wifi'), '--patches', str(WIFI_PATCHES)],
     text=True).splitlines() if line.startswith('OBJ ')]
 require(len(wifi_objects) > 100, 'Ath12kWifi objects')
-if MACOS:   # the two with the most literals, 53 KB: the kernel's __TEXT had 4.6 KB left in its hole, __DATA_CONST 109 KB
-    literal_heavy = [obj for obj in wifi_objects if obj.name in ('ath12k_wmi.o', 'ath12k_mac.o')]
-    require(len(literal_heavy) == 2, 'the two Ath12kWifi objects whose literals move')
+if MACOS:   # the two with the most literals, 53 KB, and the AWDL bridge: the kernel's __TEXT had 4.6 KB left in its hole, __DATA_CONST 109 KB
+    literal_heavy = [obj for obj in wifi_objects if obj.name in ('ath12k_wmi.o', 'ath12k_mac.o', 'nw_awdl_bridge.o')]
+    require(len(literal_heavy) == 3, 'the three Ath12kWifi objects whose literals move')
     for obj in literal_heavy:
         data_const_strings(obj)
 input_objects += [OUT / 'WujiWifi.o', OUT / 'WujiWifiProbe.o', OUT / 'WifiNet.late.o', *wifi_objects]
@@ -1215,7 +1215,7 @@ if MACOS:
     sources += [ROOT / f'kits/wuji/{name}' for name in ('WujiPmicGlink.cpp', 'WujiPmicGlink.h', 'WujiPmicGlinkCore.h', 'WujiDp.cpp', 'WujiDp.h', 'WujiDpHw.h', 'WujiDpProto.h')]
     sources += [*(ROOT / f'kits/wuji/{name}' for name in ('WujiSleep.cpp', 'WujiSleep.h', 'WujiSleepCore.h', 'WujiPark.h')),
                 ROOT / 'kits/wuji/ShengEthernet.cpp', ROOT / 'kits/wuji/WifiAwdlIoucRing.h',
-                ROOT / 'kits/wuji/WifiAwdl.cpp', ROOT / 'kits/wuji/WifiAwdl.h', ROOT / 'kits/wuji/WifiAwdlCore.h',
+                ROOT / 'kits/wuji/WifiAwdl.cpp', ROOT / 'kits/wuji/WifiAwdl.h', ROOT / 'kits/wuji/WifiAwdlCore.h', ROOT / 'kits/wuji/WifiAwdlDiag.h',
                 ROOT / 'kits/wuji/WujiCell.cpp', ROOT / 'kits/wuji/WujiCellNet.h',
                 ROOT / 'kits/wuji/WujiXhciHost.cpp', ROOT / 'kits/wuji/WujiXhciHost.h', ROOT / 'kits/wuji/OriginalUsbXhciABI.h',
                 Path(__file__).resolve().with_name(f'usb-xhci-{BUILD}.json'),
