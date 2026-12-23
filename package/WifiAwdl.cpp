@@ -461,6 +461,7 @@ int dispatchAwdlRequest(unsigned long cmd, apple80211req_awdl *rq, void *kernelB
   const uint8_t noteWho = noteRow >= 0 ? awdlCaller() : 0;
   char noteLine[128];
   int noted = 0;
+  uint32_t unsure = 0;
 
   IOLockLock(gAwdlLock);
   const sheng_awdl_counts before = noteRow >= 0 ? sheng_awdl_counts_of(gAwdlState) : sheng_awdl_counts{};
@@ -471,6 +472,7 @@ int dispatchAwdlRequest(unsigned long cmd, apple80211req_awdl *rq, void *kernelB
     const sheng_awdl_counts after = sheng_awdl_counts_of(gAwdlState);
     noted = sheng_awdl_note_request(&gAwdlNotes, noteRow, did, rc, kernelBuf != nullptr, noteWho, &before, &after, awdlNowMs(),
                                     noteLine, sizeof noteLine);
+    unsure = sheng_awdl_newly_unsure(gAwdlState);
   }
   if (isKeyCtrlSet && gAwdlCtrlLogCount < kAwdlDiagLogLimit) {
     gAwdlCtrlLogCount++;
@@ -491,6 +493,10 @@ int dispatchAwdlRequest(unsigned long cmd, apple80211req_awdl *rq, void *kernelB
   if (scratch) IOFreeData(scratch, cap);
 
   if (noted) awdlLog(6, "%s", noteLine);
+  if (unsure) {
+    sheng_awdl_note_unsure(unsure, noteLine, sizeof noteLine);
+    awdlLog(6, "%s", noteLine);
+  }
   const int type = rq->req_type;
   const bool first = type >= 0 && type < 1024 && !(gAwdlLogged[type / 32] & (1u << (type % 32)));
   if (type >= 0 && type < 1024) gAwdlLogged[type / 32] |= 1u << (type % 32);
@@ -554,6 +560,18 @@ extern "C" size_t sheng_wifi_awdl_diag_text(char *out, size_t cap) {
   const size_t n = sheng_awdl_notes_text(&gAwdlNotes, gAwdlState, awdlNowMs(), out, cap);
   IOLockUnlock(gAwdlLock);
   return n + nw_wifi_awdl_diag_text(out + n, cap - n);
+}
+
+// kern.unixnu_awdl_demand (BootDiagExport.c): the rows of kShengAwdlUse left out, a bit each. -1: no awdl0 yet, or no such row.
+extern "C" int sheng_wifi_awdl_demand(int set, int rows) {
+  if (!__atomic_load_n(&gAwdlStarted, __ATOMIC_ACQUIRE)) return -1;
+  IOLockLock(gAwdlLock);
+  const int rc = set ? sheng_awdl_leave_out(gAwdlState, &kAwdlOps, rows) : 0;
+  rows = static_cast<int>(gAwdlState->use_left_out);
+  const uint32_t by = sheng_awdl_in_use(gAwdlState);
+  IOLockUnlock(gAwdlLock);
+  if (set && rc == 0) awdlLog(6, "wifi-awdl: demand leaves out 0x%x, runs for 0x%x", static_cast<unsigned>(rows), by);
+  return rc ? rc : rows;
 }
 
 extern "C" bool sheng_awdl_get_is_public(int type) { return sheng_awdl_public_get(type) != 0; }

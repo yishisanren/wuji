@@ -166,6 +166,18 @@ BROKEN = [
     (DIAG, 'if (d->connected && memcmp(frame + 16u, d->bssid, sizeof(d->bssid)) == 0) {', 'if (d->connected && freq_mhz == 5180u && memcmp(frame + 16u, d->bssid, sizeof(d->bssid)) == 0) {', 'not-ours'),
     (CORE, 'if (tlv[0] == 0x01u) {\n      n[', 'if (tlv[0] == 0x06u) {\n      n[', 'notes'),
     (CORE, ' == SHENG_AWDL_SVC_QUEUED &&\n               sheng_awdl_svc_allowed(st->svc_name, name_len)) {', ' == SHENG_AWDL_SVC_QUEUED) {', 'notes'),
+    # who counts as using it
+    (CORE, 'SHENG_AWDL_USE_UNSURE, 1u, "look" }', 'SHENG_AWDL_USE_NO, 1u, "look" }', 'demand'),
+    (CORE, 'SHENG_AWDL_USE_UNSURE, 0u, "hint" }', 'SHENG_AWDL_USE_UNSURE, 1u, "hint" }', 'demand'),
+    (CORE, 'SHENG_AWDL_USE_UNSURE, 1u, "other" }', 'SHENG_AWDL_USE_YES, 1u, "other" }', 'demand'),
+    (CORE, 'SHENG_AWDL_USE_YES,    1u, "transfer" }', 'SHENG_AWDL_USE_UNSURE, 1u, "transfer" }', 'demand'),
+    (CORE, 'st->peer_traffic_active - st->explicit_awdl_active, st->active', 'st->peer_traffic_active, st->active', 'demand'),
+    (CORE, ' || (st->use_left_out & (1u << i))) continue;', ') continue;', 'demand'),
+    (CORE, '  st->use_left_out = (uint32_t)rows;\n  sheng_awdl_sync_hardware(st, ops);\n', '  st->use_left_out = (uint32_t)rows;\n  (void)ops;\n', 'demand'),
+    (CORE, '  if (rows < 0 || rows >> SHENG_AWDL_BY_N) return -1;\n', '', 'demand'),
+    (CORE, '  st->use_told |= by;\n', '', 'demand'),
+    (CORE, ' && kShengAwdlUse[i].verdict == SHENG_AWDL_USE_YES) return 0u;', ' && i > 31u) return 0u;', 'demand'),
+    (CORE, '  if (!st->power_on || st->sleeping || st->oper_mode == SHENG_AWDL_OPER_MODE_SUSPENDED) return 0u;\n', '  if (!st->power_on || st->sleeping) return 0u;\n', 'demand'),
     (BOARD, '  if (rc) did = SHENG_AWDL_DID_FAIL;', '  (void)rc;', 'notes'),
     (BOARD, 'return buf[16] | buf[17] ? SHENG_AWDL_DID_DEL : SHENG_AWDL_DID_CLEAR;', 'return SHENG_AWDL_DID_DEL;', 'notes'),
     (BOARD, 'return sheng_awdl_is_zero_mac(buf + 4) ? SHENG_AWDL_DID_ADD : SHENG_AWDL_DID_PEER;', 'return SHENG_AWDL_DID_ADD;', 'notes'),
@@ -313,7 +325,7 @@ def main():
     flags = ['-DWUJI_DIAG', '-DWUJI_STOP']
     must(bridge(OUT / 'bridge', patched, flags)); must(bridge(OUT / 'bridge-plain', plain)); must(requests(OUT / 'requests')); must(asked(OUT / 'asked', patched, flags))
     cases = [(OUT / 'bridge', c) for c in ('off', 'gates', 'rocs', 'runtimes', 'stall', 'text', 'stop', 'down-first', 'quick', 'late', 'whose', 'lost', 'noid', 'power', 'filter', 'midway', 'gate', 'orders',
-                                       'match', 'gone', 'owed', 'restore', 'held', 'marked', 'rescue', 'heals', 'user', 'roams', 'often', 'not-ours')] + [(OUT / 'asked', 'asked')] + [(OUT / 'requests', 'notes')]
+                                       'match', 'gone', 'owed', 'restore', 'held', 'marked', 'rescue', 'heals', 'user', 'roams', 'often', 'not-ours')] + [(OUT / 'asked', 'asked')] + [(OUT / 'requests', c) for c in ('notes', 'demand')]
     exe_of = {case: exe for exe, case in cases}
     with ThreadPoolExecutor(max_workers=min(8, os.cpu_count() or 2)) as pool:
         for exe, case, result in pool.map(lambda c: (*c, run([*c])), cases):

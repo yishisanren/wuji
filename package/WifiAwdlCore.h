@@ -522,6 +522,7 @@ struct sheng_awdl_ioctl_state {
   uint32_t active_service_count;    /* active local service TLVs from IOCTL 120 */
   uint32_t active_advertiser_count; /* active peer advertisers from IOCTL 229 */
   uint32_t userspace_service_count; /* count from IOCTL 395 */
+  uint32_t use_left_out, use_told;  /* a bit per row of kShengAwdlUse: does not count; has been logged as unsure */
   uint32_t mi_bitmap;
   uint64_t p2p_options_flags;
   uint32_t sleep_acks;
@@ -1277,22 +1278,50 @@ static inline void sheng_awdl_system_sleep(struct sheng_awdl_ioctl_state *st, co
   st->system_asleep = 1u;
 }
 
-static inline int sheng_awdl_want_active(const struct sheng_awdl_ioctl_state *st) {
-  if (!st->power_on || st->sleeping || st->oper_mode == SHENG_AWDL_OPER_MODE_SUSPENDED) {
-    return 0;
+/* What counts as somebody using AWDL: this table decides it, nothing else does. "Unsure" counts, as it always has, and is logged the
+ * first time nothing surer keeps awdl0 running. To settle a row, make it YES or NO; to try that on a running system, set its bit in
+ * kern.unixnu_awdl_demand, which leaves the row out. despite_airplay: it still counts while AirPlay goes over the access point. */
+enum { SHENG_AWDL_USE_NO, SHENG_AWDL_USE_UNSURE, SHENG_AWDL_USE_YES };
+enum { SHENG_AWDL_BY_SYNC, SHENG_AWDL_BY_TRANSFER, SHENG_AWDL_BY_LOOK, SHENG_AWDL_BY_OFFER, SHENG_AWDL_BY_OTHER,
+       SHENG_AWDL_BY_COUNT, SHENG_AWDL_BY_HINT, SHENG_AWDL_BY_ADVERT, SHENG_AWDL_BY_N };
+struct sheng_awdl_use { uint16_t type; uint8_t verdict, despite_airplay; char name[12]; };
+static const struct sheng_awdl_use kShengAwdlUse[SHENG_AWDL_BY_N] SHENG_AWDL_DC = {
+  { SHENG_A80211_AWDL_SYNC_ENABLED,     SHENG_AWDL_USE_YES,    1u, "sync" },
+  { SHENG_A80211_AWDL_PEER_TRAFFIC,     SHENG_AWDL_USE_YES,    1u, "transfer" },  /* explicit: AirDrop, Sidecar, Rapport */
+  { SHENG_A80211_AWDL_PEER_SVC_REQ,     SHENG_AWDL_USE_UNSURE, 1u, "look" },      /* the three kinds of sheng_awdl_svc_kinds */
+  { SHENG_A80211_AWDL_PEER_SVC_REQ,     SHENG_AWDL_USE_UNSURE, 1u, "offer" },
+  { SHENG_A80211_AWDL_PEER_SVC_REQ,     SHENG_AWDL_USE_UNSURE, 1u, "other" },
+  { SHENG_A80211_AWDL_UPDATE_SVC_COUNT, SHENG_AWDL_USE_UNSURE, 1u, "count" },
+  { SHENG_A80211_AWDL_PEER_TRAFFIC,     SHENG_AWDL_USE_UNSURE, 0u, "hint" },      /* opportunistic */
+  { SHENG_A80211_AWDL_ADVERTISERS,      SHENG_AWDL_USE_UNSURE, 0u, "advert" },
+};
+
+/* The rows that keep awdl0's schedule running now, one bit each; 0: it does not run. */
+static inline SHENG_AWDL_NOINLINE uint32_t sheng_awdl_in_use(struct sheng_awdl_ioctl_state *st) {
+  uint32_t kinds[SHENG_AWDL_KIND_N], by = 0u;
+  if (!st->power_on || st->sleeping || st->oper_mode == SHENG_AWDL_OPER_MODE_SUSPENDED) return 0u;
+  sheng_awdl_svc_kinds(st, kinds);
+  const uint32_t n[SHENG_AWDL_BY_N] = { st->sync_requested, st->explicit_awdl_active, kinds[SHENG_AWDL_KIND_LOOK],
+    kinds[SHENG_AWDL_KIND_OFFER], kinds[SHENG_AWDL_KIND_OTHER], st->userspace_service_count,
+    st->peer_traffic_active - st->explicit_awdl_active, st->active_advertiser_count };
+  for (uint32_t i = 0u; i < SHENG_AWDL_BY_N; i++) {
+    if (n[i] == 0u || kShengAwdlUse[i].verdict == SHENG_AWDL_USE_NO || (st->use_left_out & (1u << i))) continue;
+    if (kShengAwdlUse[i].despite_airplay || st->infra_airplay_active == 0u) by |= 1u << i;
   }
-  /* Explicit AWDL transfer/service demand always activates awdl0. */
-  if (st->sync_requested ||
-      st->explicit_awdl_active > 0u ||
-      st->active_service_count > 0u ||
-      st->userspace_service_count > 0u) {
-    return 1;
+  return by;
+}
+
+static inline int sheng_awdl_want_active(struct sheng_awdl_ioctl_state *st) { return sheng_awdl_in_use(st) != 0u; }
+
+/* The rows that keep it running now, all of them unsure, that this has not named before. */
+static inline SHENG_AWDL_NOINLINE uint32_t sheng_awdl_newly_unsure(struct sheng_awdl_ioctl_state *st) {
+  uint32_t by = sheng_awdl_in_use(st);
+  for (uint32_t i = 0u; i < SHENG_AWDL_BY_N; i++) {
+    if ((by & (1u << i)) && kShengAwdlUse[i].verdict == SHENG_AWDL_USE_YES) return 0u;
   }
-  /* Infrastructure AirPlay / Media Playing suppresses opportunistic AWDL & BLE hints. */
-  if (st->infra_airplay_active > 0u) {
-    return 0;
-  }
-  return (st->peer_traffic_active > 0u || st->active_advertiser_count > 0u) ? 1 : 0;
+  by &= ~st->use_told;
+  st->use_told |= by;
+  return by;
 }
 
 static inline SHENG_AWDL_NOINLINE void sheng_awdl_sync_hardware(struct sheng_awdl_ioctl_state *st,
@@ -1317,6 +1346,14 @@ static inline SHENG_AWDL_NOINLINE void sheng_awdl_sync_hardware(struct sheng_awd
     uint32_t ev = want ? 2u : 0u;
     ops->post_event(ops->ctx, SHENG_A80211_EV_AWDL_SYNC_STATE, &ev, sizeof(ev));
   }
+}
+
+/* Which rows of kShengAwdlUse do not count from now on, besides its NO rows. */
+static inline int sheng_awdl_leave_out(struct sheng_awdl_ioctl_state *st, const struct sheng_awdl_ops *ops, int rows) {
+  if (rows < 0 || rows >> SHENG_AWDL_BY_N) return -1;
+  st->use_left_out = (uint32_t)rows;
+  sheng_awdl_sync_hardware(st, ops);
+  return 0;
 }
 
 static inline void sheng_awdl_handle_wake(struct sheng_awdl_ioctl_state *st,

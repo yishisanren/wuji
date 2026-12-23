@@ -121,6 +121,15 @@ static inline SHENG_AWDL_NOINLINE int sheng_awdl_note_request(struct sheng_awdl_
   return 1;
 }
 
+/* The line for rows sheng_awdl_newly_unsure() gave: at most one per row and boot. */
+static inline SHENG_AWDL_NOINLINE void sheng_awdl_note_unsure(uint32_t rows, char *line, size_t cap) {
+  int o = snprintf(line, cap, "wifi-awdl: runs, maybe unused:");
+  for (int i = 0; i < SHENG_AWDL_BY_N; i++) {
+    if ((rows & (1u << i)) && o > 0 && (size_t)o < cap)
+      o += snprintf(line + o, cap - (size_t)o, " %u %s", (unsigned)kShengAwdlUse[i].type, kShengAwdlUse[i].name);
+  }
+}
+
 static inline SHENG_AWDL_NOINLINE int sheng_awdl_note_interface(struct sheng_awdl_notes *t, int up, uint8_t who, uint64_t now_ms,
                                                                 char *line, size_t cap) {
   if (up) t->ups++; else t->downs++;
@@ -143,7 +152,9 @@ static inline SHENG_AWDL_NOINLINE size_t sheng_awdl_notes_text(const struct shen
   SHENG_AWDL_OUT("want %u active %u power %u sleeping %u airplay %u services %u/%u/%u traffic %u/%u adverts %u user %u sync %u mode %u\n",
                  c.want, st->sync_enabled, st->power_on, st->sleeping, (unsigned)st->infra_airplay_active, c.svc[0], c.svc[1],
                  c.svc[2], c.expl, c.opp, c.adv, c.user, c.sync, c.mode);
-  SHENG_AWDL_OUT("services look/offer/other; requests %u, lines held %u; type add/del/clear/peer/fail\n", t->seq, t->req_budget.held);
+  SHENG_AWDL_OUT("runs for 0x%x left out 0x%x of", sheng_awdl_in_use(st), st->use_left_out);
+  for (int i = 0; i < SHENG_AWDL_BY_N; i++) SHENG_AWDL_OUT(" %s", kShengAwdlUse[i].name);
+  SHENG_AWDL_OUT("\nservices look/offer/other; requests %u, lines held %u; type add/del/clear/peer/fail\n", t->seq, t->req_budget.held);
   for (int i = 0; i < SHENG_AWDL_Q_N; i++)
     SHENG_AWDL_OUT("%u %u/%u/%u/%u/%u last by %s %llu ms ago\n", (unsigned)kShengAwdlNoteType[i], t->n[i][0], t->n[i][1], t->n[i][2],
                    t->n[i][3], t->n[i][4], t->last_ms[i] ? kShengAwdlWho[t->last_who[i]] : "nobody",

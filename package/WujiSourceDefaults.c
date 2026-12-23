@@ -47,6 +47,13 @@ nw_awdl_diag_rxcfg(int set, int value)
 	return -1;
 }
 
+WEAK int
+sheng_wifi_awdl_demand(int set, int rows)
+{
+	(void)set; (void)rows;
+	return -1;
+}
+
 WEAK size_t
 sheng_wifi_awdl_diag_text(char *buffer, size_t bytes)
 {
