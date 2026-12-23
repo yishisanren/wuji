@@ -707,7 +707,9 @@ int dwc3_parked(struct dwc3 *d)
     uint32_t what = 0, value = 0;
     if (!d || !d->initialized || (rd(d, DWC3_DCTL) & DWC3_DCTL_RUN_STOP) || !(rd(d, DWC3_DSTS) & DWC3_DSTS_DEVCTRLHLT)) return 0;
     interrupts = (rd(d, DWC3_GHWPARAMS1) >> 15) & 63u;
-    if (!interrupts || interrupts > 32 || !(rd(d, DWC3_GEVNTSIZ(0)) & 1u << 31)) return 0;
+    if (!interrupts || interrupts > 32) return 0;
+    if (!((value = rd(d, DWC3_GEVNTSIZ(0))) & 1u << 31)) { trace(d, DWC3_TRACE_LEFT, DWC3_GEVNTSIZ(0), value); return 0; }
+    value = 0;
     left(&what, &value, DWC3_DEVTEN, rd(d, DWC3_DEVTEN), 0);
     left(&what, &value, DWC3_DALEPENA, rd(d, DWC3_DALEPENA), 0);
     for (ep = 0; ep < interrupts; ep++) {

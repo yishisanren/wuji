@@ -743,13 +743,14 @@ void typecWatch(void *, wait_result_t) {
         unread = 0;
         last = uptimeMs();
         struct wuji_typec t;
-        if (!error && !wuji_typec_state(0, &t)) {       // 1: a computer or a charger
+        // Empty, or a device: no computer. 1: a computer or a charger. Anything else says nothing: asked again.
+        if (!error && !wuji_typec_state(0, &t) && (!t.connected || t.role_known)) {
             answered = question;
             IOLockLock(gHostLock);
-            if (!t.connected || t.partner != 1) gRole.nobody = question;
+            if (t.partner != 1) gRole.nobody = question;
             IOLockUnlock(gHostLock);
         }
-        if (error || deviceAt(0) < 0 || deviceAt(1) < 0) IOSleep(3000);
+        if (error || answered != question || deviceAt(0) < 0 || deviceAt(1) < 0) IOSleep(3000);
     }
     thread_terminate(current_thread());
 }
@@ -874,8 +875,10 @@ int enterHost(unsigned port, HostStep &reached) {
     if (clock != (1u << 3 | 1u << 0) || role != 1) {HOST_LOG("not taken: GENERAL_CFG bits %#x role %u\n", clock, role); return role != 1 ? kHeld : EIO;}
     const uint32_t op = operational();
     if (!op || !waitClear(op + 4, 1u << 11, 100)) return EIO;
+    uint32_t portsc[2];
+    (void)onBus(op, portsc);
     HOST_LOG("host role: GCTL %#x GENERAL_CFG %#x USBSTS %#x PORTSC %#x %#x\n", rd(gDwc, kGctl), rd(gDwc, kGeneral), rd(gDwc, op + 4),
-             rd(gDwc, op + 0x400), rd(gDwc, op + 0x410));
+             portsc[0], portsc[1]);
     stage(kStageDriver);
     const int driver = wuji_xhci_enter();
     if (driver) {HOST_LOG("AppleUSBXHCI not started, step %d\n", driver); return driver > 0 ? kHeld : EIO;}

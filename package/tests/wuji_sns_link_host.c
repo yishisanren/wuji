@@ -86,6 +86,7 @@ static void clear_wait(thread_t t, int r) {(void)t; (void)r;}
 static void thread_wakeup(event_t e) {(void)e; gWoken = true;}
 static void tickMs(void);
 static void thread_block(void *c) {(void)c; while (gWait-- && !gWoken) tickMs();}
+static void IOSleep(unsigned ms) {while (ms--) tickMs();}
 static kern_return_t kmem_alloc_contig(void *map, vm_offset_t *va, vm_size_t bytes, vm_offset_t mask, ppnum_t a, ppnum_t b, int f, int tag)
 {
     (void)map; (void)mask; (void)a; (void)b; (void)f; (void)tag;
@@ -371,8 +372,9 @@ static void routerMessage(const uint8_t *m, uint32_t length)
     if (type != 1) return;
     assert(rd32(m + 24) == 5 && rd32(m + 28) == 77 && rd32(m + 12) == SensorPort && length > 60);
     const uint8_t *q = m + 32;
-    bool find = false;
-    for (uint32_t i = 0; i + 5 <= length - 32; ++i) find |= !memcmp(q + i, "accel", 5);
+    bool find = false, light = false;
+    for (uint32_t i = 0; i + 5 <= length - 32; ++i) {find |= !memcmp(q + i, "accel", 5); light |= !memcmp(q + i, "ambient_light", 5);}
+    if (light) return;                                                          /* no such sensor here */
     if (!find) {gDsp.streams++; gSampleAt = gNow + 100; return;}
     gDsp.lookups++;
     if (gDsp.never || (gDsp.requests < 5 && !gDsp.late)) return;                 /* it does not know the sensor before it has read the registry */
