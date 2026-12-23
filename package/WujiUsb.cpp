@@ -675,7 +675,7 @@ constexpr unsigned kGuardEnter = kLoadMost + 60, kGuardHost = 60;      // s; the
 constexpr uint64_t kGuardEvery = 10000, kLookEvery = 50, kPowerEvery = 250;     // ms
 constexpr uint64_t kEmptyMost = 15000;  // by itself: that long with nothing on the bus, a display say, and the serial port is worth more
 constexpr uint64_t kAskAgain = 60000;   // by itself: ports that are known are read again; and those that stay unknown after kAsksMost
-constexpr unsigned kAsksSoon = 3, kAsksMost = 8;        // readings in a row without a result: at once, and 4 s apart
+constexpr unsigned kAsksSoon = 3, kAsksMost = 8;        // readings in a row without a result: at once, and 3.25 s (EAGAIN) or 4 s apart
 constexpr unsigned kAgainMost = 20;     // s the computer has to configure the port anew, twice at most: with the start in between inside kGuardHost
 constexpr uint64_t kAskAfter = 3000;    // of these: most have by then, and no reading (34 s at most) is needed
 constexpr uint32_t kGctl = 0xc110, kGuctl1 = 0xc11c, kUsb2Phy = 0xc200, kUsb3Pipe = 0xc2c0;
@@ -735,13 +735,10 @@ void typecWatch(void *, wait_result_t) {
         IOSleep(250);
         IOLockLock(gHostLock);
         gRole.typec = error;
-        // EPERM: the power has changed over a command once, and WujiPmicGlink.cpp sends none any more before the next start.
         const uint32_t question = gRole.question;
-        if (error == EPERM) gRole.watching = false;
-        const bool on = gRole.watching, doubt = gRole.doubt, first = doubt && !doubted;
+        const bool doubt = gRole.doubt, first = doubt && !doubted;
         const bool idle = (__atomic_load_n(&gPosted, __ATOMIC_RELAXED) & kPostedAuto) && (gRole.port < 0 || doubt);
         IOLockUnlock(gHostLock);
-        if (!on) break;
         doubted = doubt;
         const bool known = deviceAt(0) >= 0 && deviceAt(1) >= 0;
         unread = known ? 0 : unread + 1;
@@ -764,7 +761,6 @@ void typecWatch(void *, wait_result_t) {
         if (error == EAGAIN && fruitless <= kAsksSoon) continue;
         if (error || answered != question || deviceAt(0) < 0 || deviceAt(1) < 0) IOSleep(3000);
     }
-    thread_terminate(current_thread());
 }
 // typecWatch runs. False: it does not, and "auto" is off.
 bool watched() {

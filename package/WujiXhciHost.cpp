@@ -460,7 +460,7 @@ int wuji_xhci_enter(void) {
         if (host) {host->turn = turn; put(turn->used, 1u);}
         if (!host || !host->init()) step = -5;
         else if (!host->attach(nub)) step = -6;
-        else if (!host->start(nub)) {host->detach(nub); step = -7;}
+        else if (!host->start(nub)) {host->detach(nub); host->lost(); step = -7;}      // somebody may keep it
         else {step = 0; gHost = host; host->retain();}
         OSSafeReleaseNULL(host);
     }
