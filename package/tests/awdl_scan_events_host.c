@@ -121,7 +121,7 @@ void __ath12k_mac_scan_finish(struct ath12k *ar);
 /* what the AWDL code hears */
 static struct { unsigned n; u32 a, b, c, d; } g_diag, g_hook, g_roc;
 void nw_awdl_roc_event(u32 type, u32 id, u32 vdev) { g_roc.n++; g_roc.a = type; g_roc.b = id; g_roc.c = vdev; }
-void nw_awdl_scan_fw_event(u32 type, u32 reason, u32 freq) { g_diag.n++; g_diag.a = type; g_diag.b = reason; g_diag.c = freq; }
+void nw_awdl_scan_fw_event(u32 type, u32 reason, u32 freq, u32 id) { g_diag.n++; g_diag.a = type; g_diag.b = reason; g_diag.c = freq; g_diag.d = id; }
 void nw_awdl_scan_event_hook(u32 freq, int foreign, int completed, int error) { g_hook.n++; g_hook.a = freq; g_hook.b = (u32)foreign; g_hook.c = (u32)completed; g_hook.d = (u32)error; }
 #include "wmi_scan.inc"
 
@@ -141,8 +141,8 @@ static void scan(int vdev, bool roc, enum ath12k_scan_state state) {
 }
 static void event_of(u32 id, u32 type, u32 reason, u32 vdev) {
   struct sk_buff skb = { { type, reason, 5745, 1, id, vdev } }; const unsigned n = g_roc.n; const bool numbered = id > ATH12K_SCAN_ID && id <= ATH12K_SCAN_ID + 0xfff, roc = g_ar.scan.is_roc;
-  const struct ath12k_link_vif *of = g_ar.scan.arvif;
-  ath12k_scan_event(&g_ab, &skb); EQ(g_ar.data_lock, 0);
+  const struct ath12k_link_vif *of = g_ar.scan.arvif; const unsigned said = g_diag.n;
+  ath12k_scan_event(&g_ab, &skb); EQ(g_ar.data_lock, 0); if (g_diag.n != said) EQ(g_diag.d, numbered ? id : 0);
   /* the AWDL code hears of every stay, by its id, and of the running one also when the firmware left the id out */
   if (g_roc.n != n) EQ(g_roc.c, vdev);
   if (numbered) { EQ(g_roc.n, n + 1); EQ(g_roc.a, type); EQ(g_roc.b, id); }

@@ -177,7 +177,7 @@ static void case_off(void) {
   nw_wifi_stats.frames = 1; g_beacons = g_data = true;
   for (unsigned i = 0; i < g_bads; i++)
     for (unsigned s = 0; s < AWDL_SRC_N; s++) EQ(nw_awdl_diag_gate(s, g_bad[i].f, g_bad[i].n, 5180), nw_awdl_is_action_frame(g_bad[i].f, g_bad[i].n));
-  nw_awdl_diag_early(2, 1, 0); nw_awdl_scan_fw_event(EV_FOREIGN, 0, 5745); nw_awdl_scan_fw_event(EV_COMPLETED, 0, 5745);
+  nw_awdl_diag_early(2, 1, 0); nw_awdl_scan_fw_event(EV_FOREIGN, 0, 5745, 0xa001); nw_awdl_scan_fw_event(EV_COMPLETED, 0, 5745, 0); nw_awdl_diag_mpdu(2);
   run(60000); g_deaf = true; run(60000); g_deaf = false; run(5000);
   char t[64]; EQ(g_awdl_rescue.tick_ms, 0);
   CHECK(!g_awdl_diag); EQ(nw_wifi_awdl_diag_text(t, sizeof(t)), 0); EQ(g_allocs, 0); EQ(g_samples, 0); EQ(g_lines, 0); EQ(hw.requests, 0);
@@ -314,6 +314,19 @@ static size_t beacon(uint8_t *f, unsigned first, unsigned bits, uint8_t mask, un
   memset(f, 0, 128); f[0] = 0x80; memcpy(f + 16, status.bssid, 6); size_t n = NW_IEEE80211_HDR_LEN + 12u; f[n + 1u] = 6; n += 8u;       /* an SSID before it */
   if (bits) { f[n] = 5; f[n + 1u] = (uint8_t)(3u + bits); f[n + 4u] = (uint8_t)first | 1u; f[n + 4u + bits] = mask; n += 5u + bits; } return n - cut;
 }
+static void mpdus(unsigned n, int fate) { while (n--) nw_awdl_diag_mpdu(fate); }
+static void case_timeout(void) {
+  boot(); nw_wifi_awdl_set_events(&kEvents); hw.ready_ms = 7; g_beacons = g_data = true; nw_wifi_awdl_configure(1, 1, kMac); run(5000);
+  const struct awdl_diag *d = g_awdl_diag; const struct awdl_diag_roc *r;
+  /* it went out, and ath12k gave up on it after 300 ms without an answer: the firmware gets to it all the same, from 320 to 500 ms */
+  { const uint32_t refused = d->all.refused, late = d->late; hw.no_start = true; while (hw.no_start) run(1);
+    r = last(); EQ(d->rocs, hw.requests); EQ(d->all.refused, refused); EQ(r->end, NW_ROC_END_START_TIMEOUT); EQ(r->ready, AWDL_DIAG_NEVER); EQ(nw_awdl_diag_tx_when(), 1);
+    CHECK(until(away, 100)); EQ(nw_awdl_diag_tx_when(), 2); run(150); EQ(r->seq, hw.requests); EQ(r->fw, 0); run(100); EQ(r->ready, 320); EQ(r->dwell, 180); EQ(r->fw, 2); EQ(r->told, 0); EQ(d->late, late + 1); run(3000); EQ(d->rocs, hw.requests); }
+  /* the word about an earlier one, or one without a number from a firmware that has them: this one goes on */
+  CHECK(until(home, 300)); CHECK(until(away, 3000)); run(3); r = last();
+  { const uint32_t late = d->late; nw_awdl_scan_fw_event(EV_EXIT, 0, 5745, hw.id - 1u); nw_awdl_scan_fw_event(EV_COMPLETED, 0, 5745, hw.id - 1u); nw_awdl_scan_fw_event(EV_COMPLETED, 0, 5745, 0);
+    EQ(d->late, late + 2); EQ(r->fw, 0); EQ(d->left_ms, 0); CHECK(until(home, 300)); EQ(r->dwell, r->ask); EQ(r->fw, 1); EQ(r->told, 0); }
+}
 static void case_ways(void) {
   uint8_t f[128];
   EQ(awdl_diag_tim(f, beacon(f, 0, 1, 1u << 5, 0), 5), AWDL_TIM_SET); EQ(awdl_diag_tim(f, beacon(f, 0, 1, 1u << 5, 0), 4), AWDL_TIM_CLEAR); EQ(awdl_diag_tim(f, beacon(f, 0, 0, 0, 0), 5), AWDL_TIM_NONE);
@@ -325,8 +338,8 @@ static void case_ways(void) {
     const struct awdl_diag_sum was = d->all; CHECK(until(home, 200));
     do { CHECK(until(home, 300)); CHECK(until(away, 3000)); run(1); } while (last()->home != own); const struct awdl_diag_roc *r = last();
     EQ(nw_awdl_diag_tx_when(), 2u + own); nw_awdl_diag_tx_done(2u + own, 1); nw_awdl_diag_tx_done(2u + own, 0); nw_awdl_diag_tx_done(2u + own, 1); nw_awdl_diag_tx_done(0, 1); nw_awdl_diag_tx_done(9, 1);
-    g_reo += 5; nw_awdl_mon_dbg(0, 70); nw_awdl_mon_dbg(32, 40); nw_awdl_mon_dbg(33, 1); nw_awdl_mon_dbg(34, 2); nw_awdl_mon_dbg(15, 3); nw_awdl_mon_dbg(35, 9); nw_awdl_mon_stat_hook(6, 0); nw_wifi_stats.frames += 11; g_waiting = 9;
-    CHECK(until(home, 300)); EQ(nw_awdl_diag_tx_when(), 1); g_reo += 2; nw_awdl_mon_dbg(0, 8); g_waiting = 3; CHECK(r->data == AWDL_DIAG_NEVER); nw_wifi_stats.frames += 1; worker();
+    g_reo += 5; mpdus(24, 1); mpdus(40, 2); mpdus(5, 0); mpdus(1, -22); nw_awdl_mon_stat_hook(6, 0); nw_wifi_stats.frames += 11; g_waiting = 9;
+    CHECK(until(home, 300)); EQ(nw_awdl_diag_tx_when(), 1); g_reo += 2; mpdus(8, 1); g_waiting = 3; CHECK(r->data == AWDL_DIAG_NEVER); nw_wifi_stats.frames += 1; worker();
     EQ(r->wait[0], 0); EQ(r->wait[1], 9); EQ(r->wait[2], 3); EQ(r->tim, -1); static const uint16_t in[] = { 5, 6, 70, 40, 6, 11 }, to[] = { 2, 0, 8, 0, 0, 1 }; EQ(memcmp(r->rx[0], in, sizeof(in)) | memcmp(r->rx[1], to, sizeof(to)), 0);
     status.state = NW_STA_UP; run(300); memset(f, 0, sizeof(f)); deliver(0, f, beacon(f, 0, 1, 2, 0), 5220);                      /* its first beacon: g_aid is 1 */
     if (last() == r) EQ(r->tim, AWDL_TIM_SET);
@@ -336,10 +349,14 @@ static void case_ways(void) {
     EQ(d->all.up[1u + own][1] - was.up[1u + own][1], 2); EQ(d->all.up[1u + own][0] - was.up[1u + own][0], 1); EQ(d->all.up[2u - own][1], was.up[2u - own][1]);
     CHECK(d->all.miss[own] > was.miss[own] || d->all.miss[!own] > was.miss[!own]);      /* those before it, with no frame at all */
   }
-  /* not given back: what the driver says of those that would have been counts as dropped */
-  const uint32_t drop = d->mon[AWDL_RX_DROP]; EQ(nw_awdl_diag_rxcfg(1, NW_AWDL_RXCFG_NO_REINJECT), NW_AWDL_RXCFG_NO_REINJECT); nw_awdl_mon_dbg(35, 9); EQ(d->mon[AWDL_RX_DROP], drop + 9u); EQ(nw_awdl_diag_rxcfg(1, 0), 0);
+  /* it says that it leaves the channel, and 19 ms later that it is over: what comes 12 ms after the first is no part of the stay */
+  hw.tail_ms = 19; run(1000);
+  { do { CHECK(until(home, 300)); CHECK(until(away, 3000)); run(1); } while (last()->home); const struct awdl_diag_roc *r = last(); const uint64_t there = hw.last_ready; while (radio_away()) run(1);
+    EQ(r->dwell, g_now - 1u - there); EQ(r->dwell, r->ask); EQ(nw_awdl_diag_tx_when(), 1); EQ(r->fw, 0); EQ(r->told, AWDL_DIAG_NEVER); run(11); g_reo += 2; mpdus(3, 2); nw_wifi_stats.frames++; worker(); EQ(r->fw, 0); run(8);
+    EQ(r->fw, 1); EQ(r->told, 19); EQ(r->data, 12); EQ(r->dwell, r->ask); static const uint16_t none[AWDL_RX_N], after[] = { 2, 0, 3, 3, 0, 1 }; EQ(memcmp(r->rx[0], none, sizeof(none)) | memcmp(r->rx[1], after, sizeof(after)), 0); }
+  hw.tail_ms = 0; run(1000);
   /* something waits, and nothing is taken; beacons that say so, one after the other */
-  const uint32_t idle = d->all.idle_ms, tim = d->all.tim_ms; deliver(0, f, beacon(f, 0, 1, 0, 0), 5220); g_waiting = 4; for (unsigned i = 0; i < 400u; i++) { if (i < 250u) nw_awdl_mon_dbg(0, 1); run(10); if (i % 10u == 0u) deliver(0, f, beacon(f, 0, 1, i < 300u ? 2 : 0, 0), 5220); }
+  const uint32_t idle = d->all.idle_ms, tim = d->all.tim_ms; deliver(0, f, beacon(f, 0, 1, 0, 0), 5220); g_waiting = 4; for (unsigned i = 0; i < 400u; i++) { if (i < 250u) nw_awdl_diag_mpdu(1); run(10); if (i % 10u == 0u) deliver(0, f, beacon(f, 0, 1, i < 300u ? 2 : 0, 0), 5220); }
   CHECK(idle < 1400 && d->all.idle_ms >= 1450 && d->all.idle_ms <= 1550); CHECK(tim < 2500 && d->all.tim_ms >= 2800 && d->all.tim_ms <= 3000); CHECK(d->all.tim[AWDL_TIM_SET] >= 20 && d->all.tim[AWDL_TIM_CLEAR] == 11u);
   g_aid = 0; run(300); deliver(0, f, beacon(f, 0, 1, 2, 0), 5220); EQ(d->all.tim[AWDL_TIM_CUT], 1);
   run(110000); CHECK(logged(" dl own r") >= 1 && logged(" ul home ") >= 1);                                                /* one of ten lines each */
@@ -347,7 +364,7 @@ static void case_ways(void) {
   s.miss[1] = s.home = 120; s.idle_ms = 99999; for (unsigned i = 0; i < 4u; i++) s.tim[i] = 999; s.tim_ms = 99999;
   s.up[0][1] = 20000000; s.up[0][0] = 99999; s.up[1][1] = 99999; s.up[1][0] = 9999; s.up[2][1] = 2400000; s.up[2][0] = 99999;
   if (awdl_diag_text_down(b, sizeof(b), &s, 1023) > 87) FAIL("%zu: %s", strlen(b), b); if (awdl_diag_text_up(b, sizeof(b), &s) > 87) FAIL("%zu: %s", strlen(b), b);
-  static char t[32 * 1024]; CHECK(nw_wifi_awdl_diag_text(t, sizeof(t)) && strstr(t, "\nframes in all reo ") && strstr(t, "\nframes in own stays reo ") && strstr(t, "\nsent acked/not: outside 0/0 own stays 2/1 other stays 2/1;") && strstr(t, " tim ") && strstr(t, "\ntry 0 unanswered 0 "));
+  static char t[32 * 1024]; CHECK(nw_wifi_awdl_diag_text(t, sizeof(t)) && strstr(t, "\nframes in all reo ") && strstr(t, "\nframes in own stays reo ") && strstr(t, "\nsent acked/not: outside 0/0 own stays 2/1 other stays 2/1;") && strstr(t, " tim ") && strstr(t, "\ntry 0\n") && strstr(t, " told 19\n"));
 }
 #endif
 
@@ -567,7 +584,7 @@ static void case_lost(void) {              /* ends that never come, one after th
 }
 static void case_noid(void) {              /* a firmware that does not return the id: the schedule goes on, slowly, and no stop is ever confirmed */
   hw.no_id = true; running(); EQ(logged("does not return the id"), 1); CHECK(g_awdl_radio.noid > 2); EQ(g_awdl_radio.there + g_awdl_radio.ended, 0);
-  const unsigned requests = hw.requests; run(10000); CHECK(hw.requests > requests + 3);
+  const unsigned requests = hw.requests; run(10000); CHECK(hw.requests > requests + 3); CHECK(until(home, 1000)); EQ(last()->fw, 1); CHECK(last()->ready != AWDL_DIAG_NEVER);      /* the record goes by the order then */
   for (int i = 0; i < 5; i++) { stop_it(i % 3); run(3000); CHECK(!radio_away()); EQ(g_awdl_radio.stops, i + 1); EQ(g_awdl_radio.unsure, i + 1); start_it(i % 3); run(2000); }
   EQ(confirmed(), 0); EQ(logged("does not return the id"), 1);
 }
@@ -921,7 +938,8 @@ static void case_rate(void) {
   unsigned from = hw.requests; run(60000); struct own o = own_stays(from); const unsigned others = o.others;
   fprintf(stderr, "rate 0: %u own stays, %llu to %llu ms apart, up to %u ms; %u others\n", o.n, (unsigned long long)o.least, (unsigned long long)o.most, o.ms, o.others);
   CHECK(o.n > 100 && o.least < 200 && o.ms > 50);
-  EQ(nw_awdl_diag_try(1, -1), -EINVAL); EQ(nw_awdl_diag_try(1, 16), -EINVAL); EQ(nw_awdl_diag_try(0, 9), 0);
+  static const int none[] = { -1, 2, 3, 8, 9, 16, 1 << 30 }; for (unsigned i = 0; i < sizeof(none) / sizeof(none[0]); i++) EQ(nw_awdl_diag_try(1, none[i]), -EINVAL);
+  const unsigned lines = g_lines; EQ(nw_awdl_diag_try(1, 5), 5); EQ(nw_awdl_diag_try(0, 9), 5); EQ(g_lines, lines);      /* any thread: the log is the worker's */
   EQ(nw_awdl_diag_try(1, NW_AWDL_TRY_RATE), 1); run(1000); from = hw.requests; run(60000); o = own_stays(from);
   fprintf(stderr, "rate 1: %u own stays, %llu to %llu ms apart, up to %u ms; %u others\n", o.n, (unsigned long long)o.least, (unsigned long long)o.most, o.ms, o.others);
   CHECK(o.n > 50 && o.least >= 1000 && o.most < 1100 && o.ms <= 36); CHECK(o.others + 2u >= others);
@@ -937,18 +955,24 @@ static void case_rate(void) {
     run(300); o = own_stays(from); if (o.n != 1u + (what > 0)) FAIL("%u: %u stays", what, o.n); if (what) CHECK(o.least < 200);
     run(what == 4 ? 60000 : 3000);
   }
+  /* one that went out counts from then, also if ath12k gave up on it: 300 ms without an answer, and its end after 500. One that did not go out does not */
+  for (unsigned way = 0; way < 2u; way++) {
+    if (way) tune(5220); run(8000);
+    for (unsigned i = 0; i < 5u; i++) { from = hw.requests; hw.no_start = true; run(4000); CHECK(!hw.no_start); o = own_stays(from); if (o.n < 3 || o.least < 1000 || o.most >= 1200) FAIL("way %u: %u stays, %llu to %llu ms apart", way, o.n, (unsigned long long)o.least, (unsigned long long)o.most); }
+    next_own(); from = hw.requests; run(900); EQ(own_stays(from).n, 0); hw.refuse = -EBUSY; while (hw.refuse) run(1); const uint64_t t = g_now; next_own(); if (g_now - t > 700) FAIL("way %u: %u ms after one refused", way, (unsigned)(g_now - t));
+  }
 }
+static void thrown(void) { EQ(nw_awdl_diag_try(1, 5), 5); }
 
 static void at_once(void) { around(); hw.sent = fw_tick; }       /* the firmware is there before the request returns */
 static void case_filters(void) {           /* what a stay on en0's channel does to the receive filter, whichever way it is seen to begin */
   tried(0);
   for (unsigned way = 0; way < 4u; way++) {
     g_system = way & 1u ? at_once : around; hw.ready_ms = way & 1u ? 0u : 5u; hw.sent = NULL; if (way == 2u) send(1, 0, NULL);
-    static const int bits[] = { 0, NW_AWDL_TRY_NO_PROMISC, NW_AWDL_TRY_NO_FILTER, NW_AWDL_TRY_NO_PROMISC | NW_AWDL_TRY_NO_FILTER };
-    for (unsigned i = 0; i < 4u; i++) {
-      EQ(nw_awdl_diag_try(1, bits[i]), bits[i]); run(1500); const unsigned from = hw.requests, filters = hw.filters; run(15000); const struct own o = own_stays(from);
-      CHECK(o.n > 20 && o.others > 5); EQ(o.flags, i & 1u); EQ(o.other_flags, 0); CHECK(o.least < 200 && o.ms > 50);
-      if (i & 2u) { EQ(o.writes, 0); CHECK(hw.filters - filters >= 2u * (o.others - 1u)); } else CHECK(o.writes >= 2u * (o.n - 1u));
+    for (unsigned i = 0; i < 2u; i++) {
+      const int bits = i ? NW_AWDL_TRY_NO_FILTER : 0; EQ(nw_awdl_diag_try(1, bits), bits); run(1500); const unsigned from = hw.requests, filters = hw.filters; run(15000); const struct own o = own_stays(from);
+      CHECK(o.n > 20 && o.others > 5); EQ(o.flags | o.other_flags, 0); CHECK(o.least < 200 && o.ms > 50);
+      if (i) { EQ(o.writes, 0); CHECK(hw.filters - filters >= 2u * (o.others - 1u)); } else CHECK(o.writes >= 2u * (o.n - 1u));
       EQ(hw.scans ? 0 : hw.filter, 0);
     }
   }
@@ -958,88 +982,8 @@ static void case_filters(void) {           /* what a stay on en0's channel does 
     const int then = on ? NW_AWDL_TRY_NO_FILTER : 0; EQ(nw_awdl_diag_try(1, then), then); run(3000); next_own(); const unsigned filters = hw.filters, n = hw.requests;
     run(10); EQ(nw_awdl_diag_try(1, NW_AWDL_TRY_NO_FILTER - then), NW_AWDL_TRY_NO_FILTER - then); run(85); EQ(hw.requests, n); EQ(hw.scans, 0); EQ(hw.filters - filters, on ? 0 : 2);
   }
-}
-/* en0 asks and is not answered, though its access point is heard (NW_AWDL_TRY_RESCUE) */
-enum { TCP, PING, ARP, SIX_TCP, SOLICIT, UDP, REPLY };
-static unsigned g_ask, g_ask_ms = 200, g_who; static uint64_t g_ask_at; static bool g_no_answer;
-static size_t en0_frame(uint8_t f[80], unsigned kind, unsigned who, int sent) {
-  static const uint8_t proto[] = { 6, 1, 0, 6, 58, 17, 1 }; const bool six = kind == SIX_TCP || kind == SOLICIT; const uint8_t ip[4] = { 10, 0, 0, (uint8_t)(1u + who) };
-  memset(f, 0, 80); f[0] = f[6] = 2; f[12] = six ? 0x86 : 8; f[13] = six ? 0xdd : kind == ARP ? 6 : 0;
-  if (kind == ARP) { f[21] = sent ? 1 : 2; memcpy(f + (sent ? 38 : 28), ip, 4); return 42; }
-  if (six) { f[20] = proto[kind]; f[sent ? 38 : 22] = 0xfe; memcpy(f + (sent ? 50 : 34), ip, 4); f[54] = sent ? 135 : 136; return 78; }
-  f[14] = 0x45; f[23] = proto[kind]; memcpy(f + (sent ? 30 : 26), ip, 4); f[34] = kind == PING && sent ? 8 : 0; return 60;
-}
-static void answer(unsigned kind, unsigned who) { uint8_t f[80]; nw_awdl_en0_frame(f, en0_frame(f, kind, who, 0), 0); nw_wifi_stats.frames++; }
-static void talking(void) {                /* one question after the other, each answered at once, but for the time the radio is elsewhere */
-  around(); if (status.state == NW_STA_UP && !status.freq_mhz) { status.freq_mhz = 5220; look(); }      /* nw_mainline_link_dead() cleared it */
-  if (g_trace_len > sizeof(g_trace) / 2u) g_trace_len = 0;      /* nobody reads it */
-  if (!g_ask_ms || g_now < g_ask_at || status.state != NW_STA_UP) return;
-  uint8_t f[80]; g_ask_at = g_now + g_ask_ms; nw_awdl_en0_frame(f, en0_frame(f, g_ask, g_who, 1), 1); if (!g_no_answer && !radio_away()) answer(g_ask, g_who);
-}
-static void asking(int bits) { tried(bits); g_system = talking; answer(TCP, 0); run(5000); }
-static void later(unsigned ms) { const unsigned lines = g_lines; for (; ms > 10000u; ms -= 10000u) { run(10000); g_trace_len = 0; g_lines = lines; } run(ms); }      /* nobody looks at what is said meanwhile */
-static bool rests(void) { return g_awdl_deaf.stage != AWDL_DEAF_NO; }
-static unsigned sixes(unsigned from) { unsigned n = 0; for (; from < hw.requests; from++) if (hw.stay[from % 4096u].freq == NW_AWDL_SOCIAL_CH_6_MHZ) { EQ(hw.stay[from % 4096u].ms, 36); n++; } return n; }
-static void case_deaf(void) {
-  asking(0); g_no_answer = true; run(30000); CHECK(!rests() && stays(1000)); EQ(g_awdl_deaf.stalls, 0); EQ(g_lost, 0); EQ(g_awdl_deaf.who[0] | g_awdl_deaf.asked_ms | g_awdl_deaf.answer_ms, 0); g_no_answer = false; run(1000);      /* only when it is asked for */
-  EQ(nw_awdl_diag_try(1, 8), 8); unsigned from = hw.requests; later(300000); EQ(g_awdl_deaf.stalls, 0); CHECK(own_stays(from).n > 500);                          /* and only then */
-  for (unsigned kind = TCP; kind <= SOLICIT; kind++) {
-    /* 3 s: the schedule rests, en0 has its filter; one stay on channel 6, no other; no join given up before 8 s */
-    g_ask = kind; g_who = kind; answer(kind, kind); run(3000); next_own(); run(20); CHECK(radio_away()); g_no_answer = true; const uint64_t t = g_now; const uint32_t stalls = g_awdl_deaf.stalls, six = g_awdl_deaf.sixes, healed = g_awdl_deaf.healed, holds = g_awdl_rescue.holds;
-    unsigned before; do { before = hw.filters; run(1); } while (!rests() && g_now - t < 5000u); CHECK(rests() && hw.filters > before); if (g_now - t < 2750 || g_now - t > 3600) FAIL("kind %u: after %u ms", kind, (unsigned)(g_now - t)); EQ(g_awdl_deaf.stalls, stalls + 1); EQ(hw.scans, 0); EQ(hw.filter, 0); from = hw.requests; const unsigned filters = hw.filters;
-    EQ(data(false), -EAGAIN); EQ(action(), -EAGAIN); run(1500); EQ(sixes(from), 1); EQ(hw.requests, from + 1); EQ(g_awdl_deaf.sixes, six + 1); EQ(g_awdl_deaf.stage, AWDL_DEAF_HELD); CHECK(hw.filters > filters); EQ(hw.filter, 0);
-    run(1000); EQ(hw.requests, from + 1); EQ(g_lost, 0); EQ(data(false), -EAGAIN); CHECK(g_awdl_rescue.held);
-    answer(kind, kind); run(2200); answer(kind, kind); run(1300); CHECK(rests() && g_awdl_rescue.held);       /* two answers, with nothing between them */
-    /* answered again: not before that has gone on for 2 s */
-    g_no_answer = false; const uint64_t back = g_now; run(1800); CHECK(rests()); EQ(hw.requests, from + 1); run(800); CHECK(!rests() && g_now - back < 2700u); EQ(g_awdl_deaf.healed, healed + 1); CHECK(stays(3000)); EQ(data(false), 0); EQ(g_awdl_rescue.holds, holds); run(3000);
-  }
-  EQ(g_lost, 0); EQ(g_awdl_rescue.rejoins, 0); CHECK(logged("stall") >= 5);
-}
-static void case_deaf_joins(void) {        /* 8 s: the system joins again, at most twice in ten minutes, together with those for a silence */
-  asking(8);
-  for (unsigned round = 0; round < 3u; round++) {
-    const unsigned join = links; next_own(); g_no_answer = true; g_lost = 0; const uint64_t t = g_now; run(7700); EQ(g_lost, 0); const unsigned from = hw.requests; run(1200);
-    EQ(g_lost, 1); EQ(g_why, 4); CHECK(g_lost_at - t >= 7750 && g_lost_at - t <= 8800); EQ(g_awdl_rescue.rejoins, round + 1u); run(1600); EQ(links, join + 1);
-    EQ(g_awdl_deaf.asked, 0); EQ(hw.requests, from); run(4000); EQ(hw.requests, from); CHECK(rests()); EQ(g_lost, 1);      /* a new join in which nobody has answered yet: none is given up, and no stays */
-    g_no_answer = false; answer(TCP, 0); run(3000); CHECK(!rests());
-    if (round == 1u) {                     /* twice: no stays for the rest of the ten minutes, so no third either */
-      CHECK(g_awdl_rescue.held && !stays(5000)); EQ(logged("rejoined too often"), 1); g_no_answer = true; run(40000); EQ(g_lost, 1); g_no_answer = false; later(600000);
-    }
-    CHECK(!g_awdl_rescue.held && stays(3000)); run(5000);
-  }
-  /* a silence uses up the same two */
-  later(700000); g_lost = 0; g_deaf = g_no_answer = true; run(9000); EQ(g_lost, 1); run(2000); g_no_answer = false; answer(TCP, 0); run(9000); CHECK(stays(3000));
-  g_no_answer = true; run(9500); EQ(g_lost, 2); run(2000); g_no_answer = false; answer(TCP, 0); run(9000); CHECK(!stays(5000));
-}
-static void nothing_(int line, unsigned ms) { const uint32_t stalls = g_awdl_deaf.stalls; later(ms); g_line = line; if (g_awdl_deaf.stalls != stalls) FAIL("a stall"); EQ(g_lost, 0); g_no_answer = false; g_ask = TCP; g_who = 0; g_ask_ms = 200; g_ask_at = 0; answer(TCP, 0); run(6000); CHECK(!rests() && stays(3000)); }
-#define nothing(ms) nothing_(__LINE__, ms)
-static void case_deaf_not(void) {          /* what is none */
-  asking(8);
-  g_ask_ms = 0; g_no_answer = true; nothing(30000);                                         /* nobody asks */
-  g_no_answer = true; g_ask = UDP; nothing(30000);                                          /* one that need not be answered */
-  g_no_answer = true; g_ask = REPLY; nothing(30000);                                        /* an answer of ours */
-  g_no_answer = true; g_who = 77; nothing(30000);                                           /* somebody who has never answered */
-  g_no_answer = true; g_ask_ms = 100; run(400); g_ask_ms = 0; nothing(30000);                               /* some questions at once, then nothing */
-  g_no_answer = true; g_ask_ms = 1900; g_ask_at = 0; run(2000); g_ask_ms = 0; nothing(30000);       /* two of them, and long enough */
-  g_no_answer = true; g_ask_ms = 11000; nothing(60000);                                     /* one now and then */
-  scan_waiting = g_no_answer = true; run(20000); scan_waiting = false; nothing(2000);       /* a scan: its time does not count */
-  g_no_answer = true; run(2500); status.state = NW_STA_AUTH; run(5000); joined(); nothing(2500);         /* nor what was asked in another join */
-  g_no_answer = true; run(2000); links++; nothing(2500);
-  g_no_answer = true; run(2500); switched(false); run(20000); switched(true); run(1000); joined(); nothing(2500);
-  stop_it(1); later(70000); g_no_answer = true; run(20000); EQ(g_awdl_deaf.stalls, 0); EQ(g_lost, 0); g_no_answer = false; run(3000); start_it(1); CHECK(stays(5000));      /* no stays for a minute: not our doing */
-  /* thrown off meanwhile: the schedule goes on */
-  g_no_answer = true; run(5000); CHECK(rests()); EQ(nw_awdl_diag_try(1, 0), 0); run(500); CHECK(!rests()); CHECK(stays(3000)); EQ(g_lost, 0);
-}
-static void case_deaf_away(void) {         /* the way home is not confirmed: no stay on channel 6, and the join still ends */
-  for (unsigned how = 0; how < 2u; how++) {
-    if (how == 0) asking(8);
-    next_own(); g_lost = 0; g_no_answer = true; const uint32_t six = g_awdl_deaf.sixes, unsure = g_awdl_deaf.unsure; run(1800); next_own(); CHECK(until(away, 100));
-    if (how == 0) hw.mute_stop = true; else hw.filter_rc = -5;
-    CHECK(until(rests, 2000)); const unsigned from = hw.requests; run(3000); EQ(hw.requests, from); EQ(g_awdl_deaf.sixes, six); EQ(g_awdl_deaf.unsure, unsure + 1); EQ(g_awdl_deaf.stage, AWDL_DEAF_HELD);
-    run(3500); EQ(g_lost, 1); hw.mute_stop = false; hw.filter_rc = 0; hw.scans = 0; hw.state = DRV_IDLE; g_no_answer = false; answer(TCP, 0); run(20000); CHECK(!rests()); later(700000); CHECK(stays(3000));
-  }
-  /* nothing of a stall lives on in the next join */
-  g_no_answer = true; CHECK(until(rests, 5000)); const uint32_t six = g_awdl_deaf.sixes; status.state = NW_STA_AUTH; run(1000); g_no_answer = false; joined(); run(300); CHECK(!rests()); CHECK(stays(3000)); EQ(g_awdl_deaf.sixes, six);
+  /* and once for each: thrown on the way to one, all of that one goes by what it was */
+  EQ(nw_awdl_diag_try(1, 0), 0); run(3000); hw.preparing = thrown; next_own(); EQ(last()->tried, 0); EQ(g_awdl_rt->roc_try, 0); EQ(nw_awdl_diag_try(0, 0), 5); next_own(); EQ(last()->tried, 5); EQ(g_awdl_rt->roc_try, 4);
 }
 #endif
 
@@ -1104,13 +1048,10 @@ int main(int argc, char **argv) {
   else if (!strcmp(argv[1], "often")) case_often();
   else if (!strcmp(argv[1], "not-ours")) case_not_ours();
 #ifdef WUJI_TRY
+  else if (!strcmp(argv[1], "timeout")) case_timeout();
   else if (!strcmp(argv[1], "ways")) case_ways();
   else if (!strcmp(argv[1], "rate")) case_rate();
   else if (!strcmp(argv[1], "filters")) case_filters();
-  else if (!strcmp(argv[1], "deaf")) case_deaf();
-  else if (!strcmp(argv[1], "deaf-joins")) case_deaf_joins();
-  else if (!strcmp(argv[1], "deaf-not")) case_deaf_not();
-  else if (!strcmp(argv[1], "deaf-away")) case_deaf_away();
 #endif
 #endif
 #ifdef WUJI_BOARD

@@ -75,6 +75,7 @@ struct {
   unsigned ready_ms, stop_ms;            /* request to foreign channel; stop to completed */
   bool mute_stop, no_ready, dequeues;    /* never says the end of a stopped scan; never gets there; ends one with DEQUEUED */
   bool no_id;                            /* does not return the id of a scan */
+  unsigned tail_ms;                      /* says first that it leaves the channel, and so much later that it is over; 0: only that */
   uint32_t on_vdev;                      /* the interface its events name */
   bool no_start;                         /* the next request gets no answer in ath12k's 150 ms, nor does stopping it */
   int refuse, filter_rc;                 /* error of the next request / of filter changes, 0 = fine */
@@ -94,7 +95,7 @@ static inline bool radio_away(void) { for (unsigned i = 0; i < hw.scans; i++) if
 
 static inline void drv_event(unsigned type, unsigned reason, uint32_t freq, uint32_t id) {   /* wmi.c ath12k_scan_event() */
 #ifdef WUJI_DIAG
-  if (hw.is_roc) nw_awdl_scan_fw_event(type, reason, freq);
+  if (hw.is_roc) nw_awdl_scan_fw_event(type, reason, freq, hw.no_id || id <= 0xa000u || id > 0xafffu ? 0u : id);
 #endif
 #ifdef WUJI_STOP
   const bool numbered = id > 0xa000u && id <= 0xafffu;          /* without a number: another interface's, unless the firmware returns none */
@@ -115,6 +116,7 @@ static inline void fw_tick(void) {       /* what is due now */
   for (unsigned i = 0; i < hw.scans;) {
     struct scan *s = &hw.scan[i];
     if (s->ready_at && g_now >= s->ready_at) { s->ready_at = 0; s->away = true; hw.last_ready = g_now; drv_event(EV_FOREIGN, 0, s->freq, s->id); }
+    if (s->end_at && g_now >= s->end_at && s->away && hw.tail_ms) { s->away = false; s->end_at = g_now + hw.tail_ms; drv_event(EV_EXIT, 0, s->freq, s->id); }
     if (s->end_at && g_now >= s->end_at) {
       unsigned reason = s->reason; uint32_t freq = s->freq, id = s->id;
       memmove(s, s + 1, (size_t)(--hw.scans - i) * sizeof(*s));
