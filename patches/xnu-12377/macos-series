@@ -99,3 +99,6 @@ macos-0099-oppo-vm-align-64bit-user-va-16k.patch
 macos-0100-oppo-hide-zero-cpu-frequency.patch
 macos-0101-wuji-sysctl-eagain-returns.patch
 macos-0105-wuji-timed-reset-no-snapshot.patch
+macos-0106-oppo-system-data-pair.patch
+macos-0107-oppo-one-volume-group.patch
+macos-0108-wuji-no-resource-reports.patch
