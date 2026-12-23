@@ -37,12 +37,13 @@ struct wsl {
 
 static inline void wsl_go(struct wsl *w, uint32_t stage, uint64_t now) {w->stage = stage; w->started = 0; w->since = now;}
 
-/* ---- kern.wuji_sleep's words: "N" sleeps, "ok ROUND NUMBER" confirms, NUMBER as printed (8 digits, 0-9 A-F). Returns 1 or 2, 0 for anything
- * else. ---- */
+/* ---- kern.wuji_sleep's words: "N" sleeps, "ok ROUND NUMBER" confirms, NUMBER as printed (8 digits, 0-9 A-F), "hang" is a sleep of 10 s that
+ * nothing ends. Returns 1, 2 or 3, 0 for anything else. ---- */
 static inline int wsl_parse(const char *t, uint32_t *value, uint32_t *number)
 {
     int what = 1;
     uint32_t v = 0, digits = 0, hex = 0;
+    if (t[0] == 'h' && t[1] == 'a' && t[2] == 'n' && t[3] == 'g' && (!t[4] || (t[4] == '\n' && !t[5]))) {*value = 10; return 3;}
     if (t[0] == 'o' && t[1] == 'k' && t[2] == ' ') {what = 2; t += 3;}
     for (; *t >= '0' && *t <= '9'; ++t) {
         if (++digits > 5) return 0;

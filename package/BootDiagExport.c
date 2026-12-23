@@ -279,8 +279,8 @@ SYSCTL_PROC(_kern, OID_AUTO, wuji_usbhost, CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG
 #include "WujiSleep.h"
 volatile uint32_t wuji_sleep_hold;     // here, where both systems have it: the drivers ask
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
-// kern.wuji_sleep (WujiSleep.cpp), only with wuji-sleep=1: "N" puts the whole machine to sleep for N seconds, "ok ROUND NUMBER" from the
-// computer, with the number the log gave after the wake, takes back the reset that is armed meanwhile. Read: the last round, a line for
+// kern.wuji_sleep (WujiSleep.cpp), only with wuji-sleep=1: "N" puts the whole machine to sleep for N seconds, "hang" for good, "ok ROUND
+// NUMBER" from the computer, with the number the log gave after the wake, takes back the reset that is armed meanwhile. Read: the last round, a line for
 // each part of it.
 static int wuji_sleep SYSCTL_HANDLER_ARGS {
 #pragma unused(oidp, arg1, arg2)

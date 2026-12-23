@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // The whole machine's timed sleep: kern.wuji_sleep, only with the boot-arg wuji-sleep=1. "N" (5..7200) puts the system to sleep for N
-// seconds; the hypervisor's timer wakes it. The rules are WujiSleepCore.h's; this file is who calls whom.
+// seconds; the hypervisor's timer wakes it. "hang" is the same sleep, 10 s of it, without that timer: does the hypervisor's watchdog still end
+// it, when no core runs? The rules are WujiSleepCore.h's; this file is who calls whom.
 //   the sysctl's writer     checks that nothing needs the machine, arms the reset (BR_GUARD_SLEEP), hands the request to the root domain
 //   sleepWake               the root domain's last word to kernel clients: answered once the worker has stopped the drivers
 //   the worker              stops the drivers one after the other, starts them again, looks whether each one works. The only thread that
@@ -140,7 +141,7 @@ constexpr uint32_t kPings = 8;
 struct State {
     IOLock *lock;
     wsl w;
-    bool registered, ackOwed, slept;
+    bool registered, ackOwed, slept, hang;
     volatile uint32_t faults;                                  // the cores (ArmCpu's bits), 0x100 the disk, 0x200 the USB, 0x400 the signals between cores
     void *ackRef;
     const char *why;                                           // what refused or failed, for the reader
@@ -162,6 +163,7 @@ volatile int32_t gSyncError, gSelf[8];                         // of each core's
 #ifndef WUJI_SLEEP_HOST_TEST
 uint64_t counter() {uint64_t v; __asm__ volatile("isb\n\tmrs %0, cntvct_el0" : "=r"(v)); return v;}
 uint64_t counterHz() {uint64_t v; __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(v)); return v ? v : 19200000;}
+void waitOn() {__asm__ volatile("dsb sy\n\twfi" ::: "memory");}
 #endif
 uint64_t absMs(uint64_t t) {uint64_t ns; absolutetime_to_nanoseconds(t, &ns); return ns / 1000000;}
 uint64_t nowMs() {return absMs(mach_absolute_time());}
@@ -201,6 +203,17 @@ void waitEnds() {
 }
 int wakes(uint32_t) {return 0;}                                // no line wakes it: only the timer
 const armcpu_sleep_board kBoard SL_CONST = {waitBegins, wakes, waitEnds, nullptr, 0, waitTick, WSL_TICK_S};
+// "hang": ArmCpu's wait as ever, begun with the same ping, but its timer is 136 years away and nothing ticks. Whatever ends that wait all the same (a
+// storm of interrupts), this core waits on, its timer and its interrupts off, and nobody pings. Only a fault before the wait comes back: the
+// pings have stopped then, and a round that slept and was not woken by the timer is Failed.
+constexpr uint32_t kNever = UINT32_MAX;
+void stays() {
+    for (;;) {
+        waitOn();
+        armcpu_sleep_wfi_count = armcpu_sleep_wfi_count + 1;
+    }
+}
+const armcpu_sleep_board kHang SL_CONST = {waitBegins, wakes, stays, nullptr, 0, nullptr, 0};
 void cpuFault(uint32_t faults) {if (gS) untrusted(faults);}            // also on the boot core with interrupts off
 
 // ---- parts that need a thread of their own ----
@@ -545,7 +558,7 @@ int lastLooks() {
     if (IOPMRootDomainGetWillShutdown()) {because(SC("shutdown")); return ECANCELED;}
     if (batteryBad(false)) {because(kParts[Battery]); return EBUSY;}
     armcpu_sleep_stats.last_reason = 0;                        // the last round's
-    if (armcpu_sleep_set_seconds(s->w.seconds)) {because(kParts[Cores]); return ENXIO;}
+    if (armcpu_sleep_set_seconds(s->hang ? kNever : s->w.seconds) || (s->hang && armcpu_sleep_register(&kHang))) {because(kParts[Cores]); return ENXIO;}
     return 0;
 }
 void diskBack() {
@@ -614,7 +627,7 @@ int admission(uint32_t seconds, const char **why) {
     *why = nullptr;
     return 0;
 }
-int begin(uint32_t seconds) {
+int begin(uint32_t seconds, bool hang) {
     State *s = gS;
     // The round's from here on: the drivers start nothing that admission has looked at. One that is not over, or ended badly, keeps its story.
     uint32_t none = 0;
@@ -639,6 +652,7 @@ int begin(uint32_t seconds) {
     s->begin = s->end = s->first = Ping{0, -1};
     s->pings = s->bad = s->number = s->batteryAsk = 0;
     s->slept = false;
+    s->hang = hang;
     // Under the lock: a round that fails here is over before anyone hears of it.
     err = boot_reset_guard(BR_GUARD_SLEEP, seconds + WSL_GUARD_S);
     bool armed = err == BR_GUARD_OVER;                         // some reset is on its way: nothing takes it back
@@ -655,6 +669,7 @@ int begin(uint32_t seconds) {
     }
     ring();
     IOLockUnlock(s->lock);
+    if (hang) WUJI_LOG("wuji sleep: round %u is not to wake\n", round);
     WUJI_LOG("wuji sleep: round %u: %u s asked: %d\n", round, seconds, err);
     return err;
 }
@@ -694,7 +709,7 @@ extern "C" int wuji_sleep_command(const char *text) {
     if (!gS) return ENOTSUP;
     uint32_t value = 0, number = 0;
     const int what = wsl_parse(text, &value, &number);
-    return !what ? EINVAL : what == 1 ? begin(value) : confirm(value, number);
+    return !what ? EINVAL : what == 2 ? confirm(value, number) : begin(value, what == 3);
 }
 
 // One "name=value" a word, for sleep-trial.sh and wake-check.sh. Parts are errno:milliseconds, pings answer@milliseconds into the wait.
