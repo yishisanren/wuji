@@ -21,8 +21,8 @@ struct wuji_typec {
     bool role_known, host;  /* our data role: the partner is a UFP. A role, not a connection: a plain charger has one too */
     bool usb;               /* the partner says that it talks USB. Whether the controller is routed to this port, and has a link, is not known here */
 };
-/* 0, EINVAL no such port, ENODATA: not read (kern.wuji_typec=2), failed, or anything has happened since: a notice, the channel gone, a
- * message lost, the power changed over a command. Any thread, not an interrupt. */
+/* 0, EINVAL no such port, ENODATA: not read (kern.wuji_typec=2), failed, or anything has happened since: a notice (also altmode's that
+ * nothing is connected), a reset, the channel gone, a message lost, the power changed over a command. Any thread, not an interrupt. */
 int wuji_typec_state(unsigned port, struct wuji_typec *out);
 
 struct wuji_dp_link {
@@ -63,7 +63,11 @@ size_t wuji_dp_text(char *text, size_t room);
 int wuji_clocks_take(uint32_t ms);
 void wuji_clocks_give(void);
 bool wuji_display_on(void);                         /* WujiDisplayStandby.cpp: known to be on, and nobody wants it off */
-/* WujiUsb.cpp. hold: the port is served, and no round of kern.wuji_usbhost starts until it is let go. read: through its own windows. */
+/* WujiUsb.cpp. hold(true): the port is served, and until hold(false) nobody takes the controller's clocks, reset or domain away: no round of
+ * kern.wuji_usbhost starts, and whoever stops the port, also after an error, first sees to it that no hold is given any more and then waits for
+ * the one that is out. false: nothing is held, and there is nothing to let go. The holder has the census' own permit already (wuji_clocks_take
+ * fails meanwhile) and gives that back last; it only reads registers, a few microseconds, without sleeping, logging or a lock. hold(false) must
+ * always be taken, also when the port is not served any more. read: only with the hold, through its own windows. */
 bool wuji_usb_hold(bool hold);
 uint32_t wuji_usb_read(uint32_t at);
 #ifdef __cplusplus

@@ -64,6 +64,7 @@ static void tx_write(QcomGlink *g, const uint8_t *header, uint32_t header_length
     *f->head = head;
     g->tx_messages++;
     g->kick_pending = 1;
+    g->notify_sent = 0;
 }
 
 static int tx(QcomGlink *g, const uint8_t *header, uint32_t header_length, const uint8_t *data, uint32_t data_length)
@@ -179,13 +180,32 @@ static void ask_notify(QcomGlink *g)
     if (g->notify_sent || head >= g->tx.length || tail >= g->tx.length) return;
     const uint8_t m[8] = {QCOM_GLINK_READ_NOTIF, 0, 0, 0, 0, 0, 0, 0};
     const uint32_t raw = tail <= head ? g->tx.length - head + tail : tail - head;
-    if (raw >= FULL_RESERVE + 8) {tx_write(g, m, 8, 0, 0); g->notify_sent = 1;}
+    if (raw >= FULL_RESERVE + 8) {tx_write(g, m, 8, 0, 0); g->notify_sent = 1;}  /* once: the last in the FIFO until something else fits */
+}
+
+/* A CLOSE of the remote's that has not had its answers yet: its CLOSE_ACK, then our own CLOSE; rcid is still the one it closed. Kept in
+ * open_acked, which means nothing until the next OPEN, for owners that open a channel themselves write open_sent. */
+#define OWES_CLOSE_ACK 2u
+#define OWES_CLOSE 4u
+static int finish_close(QcomGlink *g, QcomGlinkChannel *c)
+{
+    if (c->open_acked & OWES_CLOSE_ACK) {
+        if (command(g, QCOM_GLINK_CLOSE_ACK, c->rcid, 0)) return QcomGlinkAgain;
+        c->open_acked &= (uint8_t)~OWES_CLOSE_ACK;
+    }
+    if (c->open_acked & OWES_CLOSE) {
+        if (command(g, QCOM_GLINK_CLOSE, c->lcid, 0)) return QcomGlinkAgain;
+        c->open_acked &= (uint8_t)~OWES_CLOSE;
+    }
+    return QcomGlinkOk;
 }
 
 int qcom_glink_owes(const QcomGlink *g)
 {
-    for (unsigned i = 0; i < QCOM_GLINK_MAX_CHANNELS; ++i)
+    for (unsigned i = 0; i < QCOM_GLINK_MAX_CHANNELS; ++i) {
+        if (g->channel[i].used && g->channel[i].open_acked >= OWES_CLOSE_ACK) return 1;
         for (unsigned k = 0; g->channel[i].used && k < g->channel[i].intent_count; ++k) if (g->channel[i].local[k].owed) return 1;
+    }
     return 0;
 }
 
@@ -205,6 +225,8 @@ static void progress(QcomGlink *g)
         g->version_sent = 1;
     }
     if (!g->version_agreed) return;
+    for (unsigned i = 0; i < QCOM_GLINK_MAX_CHANNELS; ++i)
+        if (g->channel[i].used && finish_close(g, &g->channel[i])) {ask_notify(g); return;}
     /* First: without them the remote has nothing left to send into. */
     for (unsigned i = 0; i < QCOM_GLINK_MAX_CHANNELS; ++i)
         for (unsigned k = 0; g->channel[i].used && k < g->channel[i].intent_count; ++k)
@@ -331,7 +353,7 @@ static int receive_one(QcomGlink *g)
         } else {
             if (c->remote_open && c->up && c->client.state) c->client.state(c->context, c, 0);
             if (c->remote_open) reset_channel(c);
-            if (command(g, QCOM_GLINK_OPEN_ACK, param1, 0)) return 0;
+            if (finish_close(g, c) || command(g, QCOM_GLINK_OPEN_ACK, param1, 0)) return 0;
             c->rcid = param1;
             c->remote_open = 1;
         }
@@ -343,13 +365,14 @@ static int receive_one(QcomGlink *g)
         if ((c = by_lcid(g, param1)) && c->open_sent == 1) c->open_acked = 1;
         break;
     case QCOM_GLINK_CLOSE:
-        if (command(g, QCOM_GLINK_CLOSE_ACK, param1, 0)) return 0;
         if ((c = by_rcid(g, param1))) {
-            const int was = c->up;
-            if (c->open_sent == 1 && command(g, QCOM_GLINK_CLOSE, c->lcid, 0)) return 0;
+            /* Over now, however full the FIFO is; the answers go out when they fit. */
+            const uint8_t was = c->up, owed = c->open_sent == 1 ? OWES_CLOSE_ACK | OWES_CLOSE : OWES_CLOSE_ACK;
             reset_channel(c);
+            c->open_acked = owed;
+            (void)finish_close(g, c);
             if (was && c->client.state) c->client.state(c->context, c, 0);
-        }
+        } else if (command(g, QCOM_GLINK_CLOSE_ACK, param1, 0)) return 0;
         break;
     case QCOM_GLINK_CLOSE_ACK:
         break;
@@ -430,7 +453,6 @@ int qcom_glink_poll(QcomGlink *g)
 {
     if (g->broken) return QcomGlinkCorrupt;
     int handled = 0;
-    g->notify_sent = 0;
     progress(g);
     /* Bounded: at most one FIFO's worth of minimal messages per call. */
     for (uint32_t budget = g->rx.length / 8 + 1; g->rx.data && budget; --budget) {

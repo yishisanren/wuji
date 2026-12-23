@@ -556,7 +556,7 @@ void soccpThread(void *, wait_result_t) {
     ping();
     if (!startGlink()) return;
     // From here on the thread answers doorbells and client sends. With the interrupt it sleeps until one comes, but at most a second
-    // while a send waits for an intent or FIFO room, an intent waits for room to be given back, or a channel waits to be opened, and a minute
+    // while a send waits for an intent or FIFO room, an intent or the answer to a CLOSE for FIFO room, or a channel to be opened, and a minute
     // otherwise (then it services the link whatever rang). Polled, it looks every 1 ms for 30 s after the attach, then every 20 ms.
     for (;;) {
         bool pending = qcom_glink_owes(&gGlink), waiting = false;
