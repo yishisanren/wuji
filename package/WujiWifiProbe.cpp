@@ -853,9 +853,8 @@ void wifiStack(const wuji_wifi_ep &ep, const wuji_wifi_arena &arena) {
         }
         msiConfirm();
         if (const uint32_t seconds = __atomic_load_n(&gParkAsk, __ATOMIC_ACQUIRE); seconds - 1 < 3600) {
-            if (saving & 8) (void)wuji_wifi_board_l1(0);
+            park(seconds, (saving & 8) != 0);
             saving = 0;   // both are asked for again once the link is up
-            park(seconds);
             __atomic_store_n(&gParkAsk, 0u, __ATOMIC_RELEASE);
         }
         if (!busy) {

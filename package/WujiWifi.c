@@ -573,6 +573,14 @@ wifi_pcie_link(void)
  *   0x80 bit 29 DLLLA (as wifi_pcie_link's training poll), each retried for 20 ms (a Recovery pass); the endpoint's command
  *   register: Memory Space Enable. Once: BAR0/BAR1 = 0x40400000/0, PMCSR D0, iATU region 2 enabled MEM 0x40300000-0x43ffffff
  *   -> 0x40300000, root port memory decode on and its window covering BAR0. Anything else: no BAR access, Wi-Fi stops. */
+static int
+wifi_link_there(uint32_t ltssm, uint32_t elbi, uint32_t link)
+{
+	unsigned state = ltssm & 0x3f;
+	return elbi != ~0u && (elbi & 0x400) && link != ~0u && (link & 1u << 29) &&
+	    (state == 0x11 || state == wifi_ltssm_up || (wifi_l1 && state >= 0x12 && state <= 0x14));   /* L0s, on the way to L1, L1 */
+}
+
 /* The root-port half of the gate (also the health check's first step): link up in all three views, retried for ms (a Recovery pass;
  * the health check waits longer, for an endpoint core reset the stack itself starts). */
 static int
@@ -583,10 +591,7 @@ wifi_link_ok(uint32_t *ltssm, uint32_t *elbi, uint32_t *link, unsigned ms)
 		WIFI_TRY(wifi_rd(W_PARF, 0x1b0, ltssm));
 		WIFI_TRY(wifi_rd(W_DBI, 0xf28, elbi));
 		WIFI_TRY(wifi_rd(W_DBI, 0x80, link));
-		unsigned state = *ltssm & 0x3f;
-		if (*elbi != ~0u && (*elbi & 0x400) && *link != ~0u && (*link & 1u << 29) &&
-		    (state == 0x11 || state == wifi_ltssm_up || (wifi_l1 && state >= 0x12 && state <= 0x14)))   /* L0s, on the way to L1, L1 */
-			return 0;
+		if (wifi_link_there(*ltssm, *elbi, *link)) return 0;
 		if (wifi_now(NULL) >= end) {
 			WUJI_LOG("wuji wifi: BAR0 gate: link down: PARF LTSSM %#x (%#x at link-up) ELBI %#x LNKSTA %#x; no BAR0 access\n",
 			    *ltssm, wifi_ltssm_up, *elbi, *link);
@@ -1182,17 +1187,41 @@ wuji_wifi_board_l1(int on)
 	return 0;
 }
 
-/* The whole of wuji_wifi_board_health at once, nothing remembered, with the table that gives the endpoint its stream. */
+/* The whole of wuji_wifi_board_health at once, nothing remembered, with the table that gives the endpoint its stream. Where that one writes back what a
+ * reset of the endpoint took away, this one says so, as it does when its interrupts are not set up as at the first look (again: the second). */
 int
-wuji_wifi_board_recheck(void)
+wuji_wifi_board_recheck(int again)
 {
-	uint32_t sid;
+	static uint32_t msi[4];
+	uint32_t sid, cmd, bar0, bar1, root, v, moved = 0;
 	if (!wifi_dmas) return ENODEV;
 	WIFI_TRY(wifi_rd(W_PARF, 0x2000 + 4 * wifi_sid_hash(0x100), &sid));
 	if (sid != 0x01000100) return EIO;
+	WIFI_TRY(wifi_link_ok(&cmd, &bar0, &bar1, 500));
+	WIFI_TRY(wifi_rd(W_DBI, 4, &root));
+	WIFI_TRY(wifi_rd(W_CFG, 4, &cmd));
+	WIFI_TRY(wifi_rd(W_CFG, 0x10, &bar0));
+	WIFI_TRY(wifi_rd(W_CFG, 0x14, &bar1));
+	for (unsigned i = 0; i < 4; i++) {
+		WIFI_TRY(wifi_rd(W_CFG, wifi_msi_cap + 4 * i, &v));
+		if (again && v != msi[i]) moved |= 1u << i;
+		msi[i] = v;
+	}
+	if ((cmd & 6) != (wifi_phase >= 5 ? 6u : 2u) || (bar0 & ~15u) != 0x40400000u || bar1 || (root & 6) != 6 || moved) {
+		WUJI_LOG("wuji wifi: not as it was left: endpoint command %#x BAR0 %#x/%#x, root port command %#x, MSI words %#x\n", cmd, bar0, bar1, root, moved);
+		return EIO;
+	}
 	wifi_bar_checked = 0;
 	wifi_dmas->check_at = 0;
 	return wuji_wifi_board_health();
+}
+
+/* The endpoint's command register, past the fault latch; ~0 without a link, as nothing is asked for then. */
+uint32_t
+wuji_wifi_board_command(void)
+{
+	volatile uint32_t *const dbi = (volatile uint32_t *)wifi_va[W_DBI], *const parf = (volatile uint32_t *)wifi_va[W_PARF];
+	return dbi && parf && wifi_va[W_CFG] && wifi_link_there(parf[0x1b0 / 4], dbi[0xf28 / 4], dbi[0x80 / 4]) ? ((volatile uint32_t *)wifi_va[W_CFG])[1] : ~0u;
 }
 
 /* For good: the fault latch closes, and the endpoint is kept off the memory, with raw accesses that need no latch. The root port first, which is there
@@ -1205,13 +1234,13 @@ wuji_wifi_board_isolate(void)
 	if (!dbi || !cfg) return ENODEV;
 	dbi[1] = dbi[1] & 0xfffbu;
 	__asm__ volatile("dsb sy" ::: "memory");
-	uint32_t root = dbi[1], end = ~0u, link = dbi[0x80 / 4];
-	if (link != ~0u && (link & 1u << 29) && (end = cfg[1]) != ~0u) {
+	uint32_t root = dbi[1], end = wuji_wifi_board_command();
+	if (end != ~0u) {
 		cfg[1] = end & 0xfffbu;
 		__asm__ volatile("dsb sy" ::: "memory");
-		end = cfg[1];
+		end = wuji_wifi_board_command();
 	}
-	WUJI_LOG("wuji wifi: put away: root port command %#x, endpoint %#x, link %#x\n", root, end, link);
+	WUJI_LOG("wuji wifi: put away: root port command %#x, endpoint %#x, link %#x\n", root, end, dbi[0x80 / 4]);
 	return (root & 4) && (end & 4) ? EIO : 0;
 }
 

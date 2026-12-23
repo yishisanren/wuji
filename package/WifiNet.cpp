@@ -739,6 +739,9 @@ int apple80211(bool set, apple80211req &rq) {
   Out &out = *outp;
   uint32_t *w = reinterpret_cast<uint32_t *>(out.raw);
   if (set) {
+    // The chip is put aside, or off until the next boot: no scan and no join (they would take the place of the radio's own way down).
+    if (const uint32_t parked = __atomic_load_n(&wuji_wifi_parked, __ATOMIC_SEQ_CST);
+        parked && (type == kScanReq || type == kScanReqMultiple || type == kAssociate || type == kDisassociate || type == kDeauth)) return parked == 1 ? EBUSY : ENETDOWN;
     switch (type) {
     case kPower: { uint32_t in[6]; if (copy_in(rq, in, sizeof in)) return EFAULT; const bool next = in[2] != 0; gUserJoin = true; nw_wifi_status raw; nw_wifi_status_get(&raw); if (next == gPower && (!next || raw.state != NW_STA_OFF)) { log(6, "wifi-net: power set %u (unchanged, state %u)", in[2], raw.state); post_event(kEvPowerChanged, nullptr, 0); return 0; } __atomic_store_n(&gPower, next, __ATOMIC_SEQ_CST); log(6, "wifi-net: power set %u", in[2]); if (__atomic_load_n(&wuji_wifi_parked, __ATOMIC_SEQ_CST)) { post_event(kEvPowerChanged, nullptr, 0); return 0; } if (!gPower) disconnect_user(); nw_wifi_power(gPower); if (sheng_wifi_awdl_radio_power) sheng_wifi_awdl_radio_power(gPower ? 1 : 0); sheng_wifi_wake(); post_event(kEvPowerChanged, nullptr, 0); return 0; }
     case kScanReq: case kScanReqMultiple: {
@@ -879,7 +882,7 @@ int apple80211(bool set, apple80211req &rq) {
     }
   }
   switch (type) {
-  case kPower: w[0] = 1; w[1] = 1; w[2] = gPower && (wuji_wifi_parked == 1 || st.state != NW_STA_OFF) ? 1 : 0; return copy_out(rq, w, 24);
+  case kPower: w[0] = 1; w[1] = 1; w[2] = gPower && wuji_wifi_parked != 2 && (wuji_wifi_parked || st.state != NW_STA_OFF) ? 1 : 0; return copy_out(rq, w, 24);
   case kState: return answer_value(rq, static_cast<uint32_t>(gPower ? map_state(st.state) : 0));
   case kOpMode: return answer_value(rq, 1);   // station
   case kAuthType: w[0] = 1; w[1] = 1; w[2] = gKeyed ? 0x10 : 0; w[3] = 0; return copy_out(rq, w, 16);   // {version, lower: open system, upper: WPA2 personal, extension}

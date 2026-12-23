@@ -3,23 +3,24 @@
 // stay off the memory, and does it come back? Included by WujiWifiProbe.cpp, and by the host test with a played chip.
 // It all runs between two steps of the stack. An error once the chip has been asked ends the Wi-Fi until the next boot (parkIsolate).
 extern "C" {
-int nw_wifi_park_busy(char *b, int n);                 // these three: patches/Ath12kWifi/src-0004
+int nw_wifi_park_mgmt(void);                           // these five: patches/Ath12kWifi/src-0004
+int nw_wifi_park_busy(char *b, int n);
 int nw_wifi_park(char *b, int n);
+int nw_wifi_park_still(char *b, int n);
 int nw_wifi_unpark(char *b, int n);
 extern volatile uint32_t wuji_wifi_parked;             // WifiNet.cpp, with the next two
 int sheng_wifi_net_power(void);
 void sheng_wifi_net_park(int parked);
 }
 namespace {
-struct Park {uint64_t sums[WUJI_WIFI_DMA_MIB_MAX << 4]; char text[3072];} *gPark;       // from the first write on; a sum for each 64 KiB
+struct Park {uint64_t sums[WUJI_WIFI_DMA_MIB_MAX << 4]; IOLock *lock; char text[WUJI_WIFI_PARK_TEXT];} *gPark;   // from the first write on; a sum for each 64 KiB
 volatile uint32_t gParkAsk;                            // the seconds; ~0: being written; 0 again once it is over
 
 void parkNote(const char *format, ...) {
-    char *line = gPark->text + strlen(gPark->text);
-    const size_t room = sizeof gPark->text - 1 - (size_t)(line - gPark->text);
-    va_list ap; va_start(ap, format); vsnprintf(line, room, format, ap); va_end(ap);
+    char line[320]; va_list ap; va_start(ap, format); vsnprintf(line, sizeof line, format, ap); va_end(ap);
     WUJI_LOG("wuji wifi: park: %s\n", line);
-    strlcat(gPark->text, K("\n"), sizeof gPark->text);
+    strlcat(line, K("\n"), sizeof line);
+    IOLockLock(gPark->lock); strlcat(gPark->text, line, sizeof gPark->text); IOLockUnlock(gPark->lock);   // a reader has whole lines
 }
 // How many of the window's 64 KiB are not what they were the last time, and the first of them. Any one changed word changes its sum.
 unsigned parkSums(unsigned *first) {
@@ -62,13 +63,14 @@ unsigned parkWatch(unsigned seconds) {
     const unsigned every = seconds < 10 ? 1000 : seconds > 300 ? 30000 : seconds * 100;
     unsigned looks = 0, odd = 0, first = 0;
     uint32_t link = 0, command = 0, msi = 0, f[10] = {};
-    char rings[96] = {};
+    char rings[128] = {};
+    const uint64_t start = pNow();
     (void)parkSums(&first);
     const uint64_t from = pNow(), end = from + seconds * 1000ull;
     for (uint64_t now = from; now < end; now = pNow()) {
         IOSleep(end - now < every ? (unsigned)(end - now) : every);
         const unsigned changed = parkSums(&first);
-        link = gDbi[0x80 / 4]; command = link != ~0u && (link & 1u << 29) ? gCfg[1] : ~0u; msi = gDbi[kMsiStatus0 / 4];
+        link = gDbi[0x80 / 4]; command = wuji_wifi_board_command(); msi = gDbi[kMsiStatus0 / 4];
         (void)wuji_wifi_board_fault(f);
         ++looks;
         if ((changed || (command & 4) || msi || (f[2] & 0xc00001feu)) && ++odd <= 4)
@@ -76,24 +78,28 @@ unsigned parkWatch(unsigned seconds) {
                      link, command, msi, f[2]);
     }
     (void)nw_wifi_park_busy(rings, sizeof rings);
-    parkNote(K("parked %llu ms, %u looks at %zu MiB, %u saw something; link %08x command %08x msi %08x fsr %08x; %s"), pNow() - from, looks,
-             gArena.bytes >> 20, odd, link, command, msi, f[2], rings);
+    parkNote(K("parked %llu ms, %u looks at %zu MiB (%llu ms each), %u saw something; link %08x command %08x msi %08x fsr %08x; %s"), pNow() - from, looks,
+             gArena.bytes >> 20, from - start, odd, link, command, msi, f[2], rings);
     return odd;
 }
-__attribute__((noinline)) void park(unsigned seconds) {   // out of the loop of every other day
+__attribute__((noinline)) void park(unsigned seconds, bool l1) {   // out of the loop of every other day
     char line[200] = {};
     const auto quiet = [] {return !nw_wifi_teardown_pending() && !nw_wifi_park_busy(nullptr, 0);};
     unsigned odd = 0;
     uint64_t from = pNow();
     parkNote(K("park %u s"), seconds);
-    __atomic_store_n(&wuji_wifi_parked, 1u, __ATOMIC_SEQ_CST);
-    // Everything sent is reported back while the radio is still on: turning it off forgets the frames of the management.
+    if (const int stays = l1 ? wuji_wifi_board_l1(0) : 0; stays && stays != ENOTSUP) {   // the health check has the rest
+        parkNote(K("result refused: PCIe L1 stays on (%d)"), stays);
+        return;
+    }
+    __atomic_store_n(&wuji_wifi_parked, 1u, __ATOMIC_SEQ_CST);   // no scan and no join from here on (WifiNet.cpp)
+    // Both ways down forget the frames of the management that the firmware still has: they are waited for before.
+    bool idle = parkUntil(5000, [] {return !nw_wifi_park_mgmt();});
     sheng_wifi_net_park(1);
-    bool idle = parkUntil(5000, quiet);
     if (idle) {nw_wifi_power(0); idle = parkUntil(5000, quiet);}
     (void)nw_wifi_park_busy(line, sizeof line);
     parkNote(K("radio %s in %llu ms: %s"), idle ? K("off") : K("STILL BUSY"), pNow() - from, line);
-    int error = idle ? wuji_wifi_board_recheck() : 0;
+    int error = idle ? wuji_wifi_board_recheck(0) : 0;
     if (error) parkIsolate(K("the check before"), error);
     int refused = idle ? 0 : -EBUSY;
     if (idle) {
@@ -114,10 +120,13 @@ __attribute__((noinline)) void park(unsigned seconds) {   // out of the loop of 
         parkNote(K("off in %llu ms, interrupts %08x dropped"), pNow() - from, late);
         odd = parkWatch(seconds);
         from = pNow();
-        error = wuji_wifi_board_recheck();
+        error = wuji_wifi_board_recheck(1);
         if (!error && (gDbi[kMsiAddrLo / 4] != low || gDbi[kMsiAddrHi / 4] != high || gDbi[kMsiEnable0 / 4] != enable)) error = EIO;
-        if (!error) error = wuji_wifi_board_master(1);
         if (error) parkIsolate(K("the check after"), error);
+        error = nw_wifi_park_still(line, sizeof line);   // a chip that started again meanwhile gets no way to the memory
+        parkNote(K("as it was left %d: %s"), error, line);
+        if (!error) error = wuji_wifi_board_master(1);
+        if (error) parkIsolate(K("the look at the chip"), error);
         gDbi[kMsiMask0 / 4] = mask; parkBarrier();
         error = nw_wifi_unpark(line, sizeof line);     // it takes up what came without an interrupt
         parkNote(K("back %d: %s"), error, line);
@@ -146,10 +155,16 @@ extern "C" int wuji_wifi_park_command(const char *text) {
     if (!sheng_wifi_net_power()) return ENETDOWN;
     uint32_t none = 0;
     if (!__atomic_compare_exchange_n(&gParkAsk, &none, ~0u, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return EBUSY;
-    if (!gPark) gPark = static_cast<Park *>(IOMallocZeroData(sizeof(Park)));
-    if (gPark) gPark->text[0] = 0;
-    __atomic_store_n(&gParkAsk, gPark ? seconds : 0, __ATOMIC_RELEASE);
+    Park *made = gPark;                                // only here, and one at a time
+    if (!made && (made = static_cast<Park *>(IOMallocZeroData(sizeof(Park)))) && !(made->lock = IOLockAlloc())) {IOFreeData(made, sizeof(Park)); made = nullptr;}
+    if (made) {IOLockLock(made->lock); made->text[0] = 0; IOLockUnlock(made->lock); __atomic_store_n(&gPark, made, __ATOMIC_RELEASE);}
+    __atomic_store_n(&gParkAsk, made ? seconds : 0, __ATOMIC_RELEASE);
     sheng_wifi_wake();
-    return gPark ? 0 : ENOMEM;
+    return made ? 0 : ENOMEM;
 }
-extern "C" const char *wuji_wifi_park_text(void) {return gPark ? gPark->text : K("");}
+extern "C" size_t wuji_wifi_park_text(char *to, size_t size) {
+    Park *const p = __atomic_load_n(&gPark, __ATOMIC_ACQUIRE);
+    *to = 0;
+    if (p) {IOLockLock(p->lock); strlcpy(to, p->text, size); IOLockUnlock(p->lock);}
+    return strlen(to);
+}

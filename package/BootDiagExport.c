@@ -281,6 +281,7 @@ SYSCTL_PROC(_kern, OID_AUTO, wuji_dp, CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_LOCK
 #endif
 
 #include "WujiSleep.h"
+#include "WujiWifi.h"
 // kern.wuji_guard: write N and the tablet resets itself N seconds later unless 0 is written before; read the seconds left. For a script to
 // arm before a step that may cost it the console.
 extern int boot_reset_guard(unsigned, uint32_t) __attribute__((weak_import));
@@ -323,12 +324,19 @@ SYSCTL_PROC(_kern, OID_AUTO, wuji_usbhost, CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG
 // kern.wuji_wifi_park (WujiWifiPark.h): "N" leaves the Wi-Fi chip in its own sleep for N seconds, the machine awake. Read: what came of it; the last
 // line begins with "result".
 extern int wuji_wifi_park_command(const char *) __attribute__((weak_import));
-extern const char *wuji_wifi_park_text(void) __attribute__((weak_import));
+extern size_t wuji_wifi_park_text(char *, size_t) __attribute__((weak_import));
 static int wuji_wifi_park SYSCTL_HANDLER_ARGS {
 #pragma unused(oidp, arg1, arg2)
   char word[8] = {0};
   if (!&wuji_wifi_park_command) return ENOTSUP;
-  if (!req->newptr) return SYSCTL_OUT(req, wuji_wifi_park_text(), strlen(wuji_wifi_park_text()) + 1);
+  if (!req->newptr) {
+    char *text = IOMallocData(WUJI_WIFI_PARK_TEXT);
+    if (!text) return ENOMEM;
+    const size_t length = wuji_wifi_park_text(text, WUJI_WIFI_PARK_TEXT);
+    const int error = SYSCTL_OUT(req, text, length + 1);
+    IOFreeData(text, WUJI_WIFI_PARK_TEXT);
+    return error;
+  }
   if (req->newlen >= sizeof word) return EINVAL;
   const int error = SYSCTL_IN(req, word, req->newlen);
   return error ? error : wuji_wifi_park_command(word);
