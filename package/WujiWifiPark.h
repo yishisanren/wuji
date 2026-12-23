@@ -13,7 +13,7 @@ int sheng_wifi_net_power(void);
 void sheng_wifi_net_park(int parked);
 }
 namespace {
-struct Park {uint64_t sums[WUJI_WIFI_DMA_MIB_MAX << 4]; IOLock *lock; char text[WUJI_WIFI_PARK_TEXT];} *gPark;   // from the first write on; a sum for each 64 KiB
+struct Park {uint64_t sums[WUJI_WIFI_DMA_MIB_MAX << 4]; IOLock *lock; uint32_t run; char text[WUJI_WIFI_PARK_TEXT];} *gPark;   // from the first write on; a sum for each 64 KiB
 volatile uint32_t gParkAsk;                            // the seconds; ~0: being written; 0 again once it is over
 
 void parkNote(const char *format, ...) {
@@ -82,21 +82,33 @@ unsigned parkWatch(unsigned seconds) {
              gArena.bytes >> 20, from - start, odd, link, command, msi, f[2], rings);
     return odd;
 }
+// The radio as the user has it by now.
+int parkRadio() {
+    int on;
+    do {on = sheng_wifi_net_power(); nw_wifi_power(on);} while (on != sheng_wifi_net_power());
+    return on;
+}
 __attribute__((noinline)) void park(unsigned seconds, bool l1) {   // out of the loop of every other day
     char line[200] = {};
     const auto quiet = [] {return !nw_wifi_teardown_pending() && !nw_wifi_park_busy(nullptr, 0);};
     unsigned odd = 0;
     uint64_t from = pNow();
-    parkNote(K("park %u s"), seconds);
+    parkNote(K("park #%u: %u s"), ++gPark->run, seconds);   // a script knows by the number that this is not the one before
     if (const int stays = l1 ? wuji_wifi_board_l1(0) : 0; stays && stays != ENOTSUP) {   // the health check has the rest
         parkNote(K("result refused: PCIe L1 stays on (%d)"), stays);
         return;
     }
     __atomic_store_n(&wuji_wifi_parked, 1u, __ATOMIC_SEQ_CST);   // no scan and no join from here on (WifiNet.cpp)
     // Both ways down forget the frames of the management that the firmware still has: they are waited for before.
-    bool idle = parkUntil(5000, [] {return !nw_wifi_park_mgmt();});
+    if (!parkUntil(5000, [] {return !nw_wifi_park_mgmt();})) {
+        __atomic_store_n(&wuji_wifi_parked, 0u, __ATOMIC_SEQ_CST);
+        if (!sheng_wifi_net_power()) {sheng_wifi_net_park(1); (void)parkRadio();}   // the switch was only noted meanwhile
+        parkNote(K("result refused: busy, and the network was left alone"));
+        return;
+    }
     sheng_wifi_net_park(1);
-    if (idle) {nw_wifi_power(0); idle = parkUntil(5000, quiet);}
+    nw_wifi_power(0);
+    const bool idle = parkUntil(5000, quiet);
     (void)nw_wifi_park_busy(line, sizeof line);
     parkNote(K("radio %s in %llu ms: %s"), idle ? K("off") : K("STILL BUSY"), pNow() - from, line);
     int error = idle ? wuji_wifi_board_recheck(0) : 0;
@@ -134,8 +146,7 @@ __attribute__((noinline)) void park(unsigned seconds, bool l1) {   // out of the
     }
     gHealthAt = 0;
     __atomic_store_n(&wuji_wifi_parked, 0u, __ATOMIC_SEQ_CST);
-    int on;                                            // as the user has it now: from here on the switch works by itself again
-    do {on = sheng_wifi_net_power(); nw_wifi_power(on);} while (on != sheng_wifi_net_power());
+    const int on = parkRadio();                        // from here on the switch works by itself again
     const bool there = parkUntil(10000, [] {
         nw_wifi_status now{}; nw_wifi_status_get(&now);
         return !nw_wifi_teardown_pending() && (now.state != NW_STA_OFF || !sheng_wifi_net_power());

@@ -825,6 +825,7 @@ int apple80211(bool set, apple80211req &rq) {
         int error = wait_teardown(); if (error) return error;
         if (!gPower) return ENETDOWN;
       }
+      if (const uint32_t parked = __atomic_load_n(&wuji_wifi_parked, __ATOMIC_SEQ_CST)) return parked == 1 ? EBUSY : ENETDOWN;   // it may have slept since the gate
       char pass[65]; memset(pass, 0, sizeof pass); if (hasKey) memcpy(pass, a.key, a.key_length);
       // cipher 6: the daemon already derived the pairwise master key (32 bytes); the module takes it as 64 hex digits
       unsigned keyLength = a.key_length;
