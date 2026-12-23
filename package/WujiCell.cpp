@@ -34,7 +34,7 @@ static_assert(sizeof(IOEthernetController) == SHENG_ETHERNET_CONTROLLER_SIZE, "I
 
 extern kmod_info_t g_kernel_kmod_info;
 extern "C" void wuji_cell_static_init(void) __asm__("__GLOBAL__sub_I_WujiCell.cpp");
-extern "C" int wuji_cell_transmit(const uint8_t *packet, size_t length) __attribute__((weak_import));
+extern "C" int wuji_cell_transmit(const uint8_t *packet, size_t length, const uint32_t *turns, uint32_t turn) __attribute__((weak_import));
 extern "C" void wuji_cell_init(void);
 SYSCTL_DECL(_kern);
 
@@ -146,18 +146,19 @@ mbuf_t makeFrame(const uint8_t *head, const uint8_t *body, size_t length)
 }
 
 // An answer of our own, from whatever thread sent the question. The family's input queue is the modem thread's (wuji_cell_receive); a
-// packet given as its own parameter goes past that queue (IONetworkInterface::inputPacket, the same in the collection's code).
-void answer(const uint8_t *frame, size_t length)
+// packet given as its own parameter goes past that queue (IONetworkInterface::inputPacket, the same in the collection's code). turn: as in pass().
+void answer(const uint8_t *frame, size_t length, uint32_t turn)
 {
     WujiCell *cell = gCell;
     mbuf_t m = cell && cell->sessionMtu() ? makeFrame(frame, frame + CELL_ETHER, length - CELL_ETHER) : nullptr;
     if (!m) return;
+    if (turn != __atomic_load_n(&gTurn, __ATOMIC_RELAXED)) { mbuf_freem(m); count(gCount.dropped); return; }   // an address of the session before
     cell->interface->inputPacket(m, 0, 0, m);
     count(gCount.answered);
 }
 
 // One frame of the stack's; the caller has set gDraining and keeps the mbuf. ENOBUFS: again later; anything else: done with it. turn: the
-// session it was sent in; one that ends within wuji_cell_transmit() has let it go.
+// session it was sent in; looked at last where it is written to the ring or given to the stack.
 int pass(const cell_net &net, bool loop, uint32_t turn, mbuf_t packet)
 {
     static uint8_t frame[CELL_FRAME_MAX], reply[CELL_REPLY_MAX];
@@ -166,7 +167,7 @@ int pass(const cell_net &net, bool loop, uint32_t turn, mbuf_t packet)
     size_t size = 0;
     const cell_verdict verdict = mbuf_copydata(packet, 0, length, frame) ? CELL_DROP : cell_net_out(&net, frame, length, reply, &size);
     if (verdict == CELL_ANSWER) {
-        answer(reply, size);
+        answer(reply, size, turn);
         if (reply[12] == 8 && !reply[13]) WUJI_LOG("cell: DHCP answered (%u: 2 offer, 5 yes, 6 no)\n", reply[CELL_ETHER + 28 + 242]);
         return 0;
     }
@@ -174,11 +175,11 @@ int pass(const cell_net &net, bool loop, uint32_t turn, mbuf_t packet)
     if (verdict == CELL_SEND && loop) {
         if (cell_echo(ip, size)) {
             cell_ether(frame, cell_mac, 0x0800);
-            answer(frame, CELL_ETHER + size);
+            answer(frame, CELL_ETHER + size, turn);
             return 0;
         }
-    } else if (verdict == CELL_SEND && turn == __atomic_load_n(&gTurn, __ATOMIC_RELAXED)) {
-        error = wuji_cell_transmit(ip, size);
+    } else if (verdict == CELL_SEND) {
+        error = wuji_cell_transmit(ip, size, &gTurn, turn);
     }
     if (!error) count(gCount.sent);
     else if (error != ENOBUFS) count(gCount.dropped);
@@ -325,13 +326,7 @@ void change(const struct wuji_cell_session *s, bool loop)
     // configd reads the link's state some time after it is told of a change: a link that is back at once was never down for it, and it would
     // keep the old address.
     if (had) IOSleep(500);
-    IOLockLock(gLock);
-    // By now the thread that was at it is done, too. Should the stack keep it longer, it has that one packet and no other of the old session's.
-    for (unsigned ms = 0; gDraining && ms < 1000; ms++) {
-        IOLockUnlock(gLock);
-        IOSleep(1);
-        IOLockLock(gLock);
-    }
+    IOLockLock(gLock);      // a thread that is still at a packet of the old session's has the old gTurn with it
     gNet = net;
     gLoop = loop;
     IOLockUnlock(gLock);

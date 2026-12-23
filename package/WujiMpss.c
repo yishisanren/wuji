@@ -2626,9 +2626,9 @@ doze(struct mp_run *m, uint32_t ms)
 
 /* WujiCell.h. The network stack's threads, several at once. */
 int
-wuji_cell_transmit(const uint8_t *packet, size_t length)
+wuji_cell_transmit(const uint8_t *packet, size_t length, const uint32_t *turns, uint32_t turn)
 {
-	const int err = wuji_ipa_transmit(packet, length);
+	const int err = wuji_ipa_transmit_in(packet, length, turns, turn);
 	if (!err) {
 		__atomic_fetch_add(&mp_sent_bytes, length, __ATOMIC_RELAXED);
 	} else if (err == ENOBUFS) {

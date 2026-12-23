@@ -35,6 +35,8 @@ void wuji_ipa_data(bool on);
 /* One bare IP packet to the modem, copied. From any thread, several at once; it neither waits for room nor allocates. 0, ENOBUFS: the
  * ring is full, ENETDOWN, EMSGSIZE. */
 int wuji_ipa_transmit(const uint8_t *packet, size_t length);
+/* The same, but ENETDOWN when *turns is not `turn` any more once the ring is ours. */
+int wuji_ipa_transmit_in(const uint8_t *packet, size_t length, const uint32_t *turns, uint32_t turn);
 /* What has come in since, packet by packet, to `packet`: no lock is held, it may transmit; the bytes are the IPA's and only there until
  * it returns. By one caller, every millisecond or so. true: there is room again after an ENOBUFS. */
 typedef void wuji_ipa_packet(void *ctx, const uint8_t *packet, uint32_t length);
