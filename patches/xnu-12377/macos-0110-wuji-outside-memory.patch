@@ -1,25 +1,26 @@
 The memory outside the managed span on wuji (board.toml owned_memory_outside_ranges):
 - cache_sync_page() knows an adopted page: it cleaned the whole data cache by set and way for each new code page there. A page of an excluded
   range of the span, which has no mapping, no longer passes for memory.
-- wuji-memcheck=1 maps and probes the pages without giving one of them to the VM; kern.wuji_memcheck=fill and =check write a pattern over
-  them and compare it (osfmk/arm64/outside_check.h, tested by scripts/check-outside-memory-host.py). Its map is 34,560 bytes here, more than
-  Z_NOFAIL may ask for: without memory for it the check says so and neither maps nor adopts a page.
+- Only wuji-outside=adopt gives the pages to the VM. Without that word nothing below the span is mapped, probed or adopted.
+- wuji-outside=check maps and probes the pages without giving one of them to the VM; kern.wuji_memcheck=fill and =check write a pattern over
+  them and compare it (osfmk/arm64/outside_check.h, tested by scripts/check-outside-memory-host.py). A page found changed once is remembered
+  until the next boot, whatever is compared later, and nothing is written after it: a fill first looks at the pattern it replaces, and leaves
+  it as it is when that has changed. Nor is anything written unless every page listed is mapped. Its map is 39,168 bytes here
+  (a span of 1,224 MiB), more than Z_NOFAIL may ask for: without memory for it the check says so and neither maps nor adopts a page.
+- A table that lists any of the secure world's 0xd8800000-0xdfda0000 is not used at all: seen before the first page is mapped or read.
 - One line at boot with the window, the pages adopted, refused (from which address), skipped and excluded, and hw.memsize, which must be their
   sum. kern.wuji_memcheck gives the counts and the runs too: the early log is often gone when someone can ask.
 
 diff --git a/bsd/kern/kern_sysctl.c b/bsd/kern/kern_sysctl.c
-index 83f1b7c..3473983 100644
+index 83f1b7c..88eb6cd 100644
 --- a/bsd/kern/kern_sysctl.c
 +++ b/bsd/kern/kern_sysctl.c
-@@ -7247,4 +7247,35 @@ sysctl_boot_payload_memory SYSCTL_HANDLER_ARGS
+@@ -7247,4 +7247,32 @@ sysctl_boot_payload_memory SYSCTL_HANDLER_ARGS
  }
  SYSCTL_PROC(_kern, OID_AUTO, boot_payload_memory, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_KERN | CTLFLAG_LOCKED,
      0, 0, sysctl_boot_payload_memory, "A", "memory of the loader's image by piece, and what was given back");
 +
-+extern bool ml_outside_check_run(bool fill);
-+extern void ml_outside_check_text(char *text, size_t size);
-+
-+/* The memory outside the managed span: what became of it, and with wuji-memcheck=1 its write check ("fill", later "check"). */
++/* The memory outside the managed span: what became of it, and with wuji-outside=check its write check ("fill", later "check"). */
 +static int
 +sysctl_wuji_memcheck SYSCTL_HANDLER_ARGS
 +{
@@ -37,8 +38,8 @@ index 83f1b7c..3473983 100644
 +	if (!error && changed) {
 +		if (strcmp(text, "fill") != 0 && strcmp(text, "check") != 0) {
 +			error = EINVAL;
-+		} else if (!ml_outside_check_run(text[0] == 'f')) {
-+			error = ENOTSUP;
++		} else {
++			error = ml_outside_check_run(text[0] == 'f');
 +		}
 +	}
 +	kfree_data(text, size);
@@ -88,6 +89,24 @@ index cf04544..9cbb6e5 100644
  		vm_offset_t     vaddr = phystokv(paddr);
  		InvalidatePoU_IcacheRegion(vaddr, PAGE_SIZE);
  	}
+diff --git a/osfmk/arm/machine_routines.h b/osfmk/arm/machine_routines.h
+index d4bb03e..c85beaa 100644
+--- a/osfmk/arm/machine_routines.h
++++ b/osfmk/arm/machine_routines.h
+@@ -555,6 +555,13 @@ void ml_phys_write_quad_64(
+ 	addr64_t paddr, uint128_t data);
+ #endif /* BUILD_QUAD_WORD_FUNCS */
+ 
++/* The memory outside the managed span (ml_adopt_outside_memory): its write check (an errno), and what became of it in words. */
++int ml_outside_check_run(
++	bool fill);
++void ml_outside_check_text(
++	char *text,
++	size_t size);
++
+ void ml_static_mfree(
+ 	vm_offset_t,
+ 	vm_size_t);
 diff --git a/osfmk/arm/pmap/pmap.c b/osfmk/arm/pmap/pmap.c
 index 39bd68b..ff37bf2 100644
 --- a/osfmk/arm/pmap/pmap.c
@@ -118,10 +137,18 @@ index 39bd68b..ff37bf2 100644
  }
  
 diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
-index 7e9286e..cd29475 100644
+index 7e9286e..e516835 100644
 --- a/osfmk/arm64/machine_routines.c
 +++ b/osfmk/arm64/machine_routines.c
-@@ -2281,11 +2281,17 @@ ml_static_mfree_prepare(vm_offset_t vaddr, vm_size_t size)
+@@ -59,6 +59,7 @@
+ #include <vm/vm_map_xnu.h>
+ #include <vm/vm_kern_xnu.h>
+ #include <sys/codesign.h>
++#include <sys/errno.h>
+ #include <sys/kdebug.h>
+ #include <kern/coalition.h>
+ #include <pexpert/device_tree.h>
+@@ -2281,11 +2282,18 @@ ml_static_mfree_prepare(vm_offset_t vaddr, vm_size_t size)
   * The free memory outside the managed span (arm_vm_init.c, arm_vm_outside_base: a DRAM bank below the span) becomes
   * VM pages, as pages below the page array do when ml_static_mfree returns them: each is mapped in the physical
   * aperture and marked managed in the pmap, then gets a vm_page and goes to the free list. The pages were never
@@ -130,9 +157,10 @@ index 7e9286e..cd29475 100644
 + * wired or counted, so only the memory sizes grow. kern.wuji_memcheck reports the pages adopted, the pages another
 + * owner's protection refused and the pages skipped for another reason.
 + *
-+ * wuji-memcheck=1 adopts nothing: the pages are mapped and probed the same way, remembered in a map of the check's own,
-+ * and no memory size grows. kern.wuji_memcheck=fill then writes a pattern over them and =check compares it, after
-+ * whatever may have written there in between (modem, audio, video, sleep).
++ * Only wuji-outside=adopt does that. wuji-outside=check adopts nothing: the pages are mapped and probed the same way,
++ * remembered in a map of the check's own, and no memory size grows. kern.wuji_memcheck=fill then writes a pattern over
++ * them and =check compares it, after whatever may have written there in between (modem, audio, video, sleep). Without
++ * either word no page is touched.
   */
  uint32_t ml_outside_memory_pages;
  uint32_t ml_outside_memory_refused;
@@ -141,7 +169,7 @@ index 7e9286e..cd29475 100644
  
  /*
   * Whether a read-only load at a kernel address completes. Memory the firmware's map calls free can belong to
-@@ -2332,27 +2338,152 @@ ml_memory_probe(vm_offset_t va)
+@@ -2332,27 +2340,190 @@ ml_memory_probe(vm_offset_t va)
  }
  
  extern bool arm_vm_outside_range(unsigned int index, pmap_paddr_t *base, pmap_paddr_t *end);
@@ -151,48 +179,71 @@ index 7e9286e..cd29475 100644
 +#define OUTSIDE_CHECK_FLUSH(address)    FlushPoC_DcacheRegion((vm_offset_t)(address), PAGE_SIZE)
 +#include <arm64/outside_check.h>
 +
-+static TUNABLE(bool, ml_outside_check_only, "wuji-memcheck", false);
++static TUNABLE_STR(ml_outside_choice, 8, "wuji-outside", "");
++#define ML_OUTSIDE_CHECK        (strcmp(ml_outside_choice, "check") == 0)
++#define ML_OUTSIDE_ADOPT        (strcmp(ml_outside_choice, "adopt") == 0)
 +static struct outside_check ml_outside_check;
 +static LCK_GRP_DECLARE(ml_outside_check_grp, "outside_check");
 +static LCK_MTX_DECLARE(ml_outside_check_lock, &ml_outside_check_grp);
 +
-+/* fill: write the next pattern over every page of the map; otherwise compare. False without the boot argument or before the first fill. */
-+bool
++static void
++ml_outside_check_compare(struct outside_check *check)
++{
++	pmap_paddr_t base, end;
++
++	check->compared = check->bad = 0;
++	check->first_bad = 0;
++	for (unsigned int i = 0; arm_vm_outside_range(i, &base, &end); i++) {
++		outside_check_compare(check, base, end);
++	}
++	outside_check_remember(check);
++	if (check->bad != 0) {
++		printf("memcheck: *** %u pages are not as written, the first at 0x%llx ***\n", check->bad, check->first_bad);
++	}
++}
++
++/*
++ * fill: write the next pattern over every page of the map, after a last look at the one before; otherwise compare. ENOTSUP without
++ * wuji-outside=check, before the first fill, or for a fill when not every page is mapped or a comparison failed before. EIO for a fill whose
++ * last look finds a page changed: then nothing is written, and the pattern, its number, the count and the address stay for whoever asks.
++ */
++int
 +ml_outside_check_run(bool fill)
 +{
 +	struct outside_check * const check = &ml_outside_check;
 +	pmap_paddr_t base, end;
-+	bool done = false;
++	int error = ENOTSUP;
 +
 +	lck_mtx_lock(&ml_outside_check_lock);
-+	if (check->mapped == 0 || (!fill && check->round == 0)) {
++	if (fill ? !outside_check_may_fill(check) : check->round == 0) {
 +		goto out;
 +	}
-+	check->compared = check->bad = 0;
-+	check->first_bad = 0;
++	if (check->round != 0) {
++		ml_outside_check_compare(check);
++	}
++	if (fill && check->failed != 0) {
++		error = EIO;
++		goto out;
++	}
 +	if (fill) {
 +		check->round = 0;       /* nothing to compare with until every run is written */
-+	}
-+	for (unsigned int i = 0; arm_vm_outside_range(i, &base, &end); i++) {
-+		if (fill) {
++		check->compared = check->bad = 0;
++		check->first_bad = 0;
++		for (unsigned int i = 0; arm_vm_outside_range(i, &base, &end); i++) {
 +			/* A write the system refuses can end the kernel: the line leaves before it. */
 +			printf("memcheck: writing 0x%llx-0x%llx\n", (uint64_t)base, (uint64_t)end);
 +			delay_for_interval(20, NSEC_PER_MSEC);
 +			outside_check_fill(check, base, end, check->fills + 1);
-+		} else {
-+			outside_check_compare(check, base, end);
 +		}
-+	}
-+	if (fill) {
 +		check->round = ++check->fills;
 +		check->checks = 0;
 +	} else {
 +		check->checks++;
 +	}
-+	done = true;
++	error = 0;
 +out:
 +	lck_mtx_unlock(&ml_outside_check_lock);
-+	return done;
++	return error;
 +}
 +
 +/* The boot's account, the check's result, and the runs both are about: the early log is gone by the time anyone can ask. */
@@ -204,12 +255,12 @@ index 7e9286e..cd29475 100644
 +	size_t at;
 +
 +	lck_mtx_lock(&ml_outside_check_lock);
-+	if (!ml_outside_check_only) {
-+		at = scnprintf(text, size, "off: adopted %u", ml_outside_memory_pages);
++	if (!ML_OUTSIDE_CHECK) {
++		at = scnprintf(text, size, "%s: adopted %u", ML_OUTSIDE_ADOPT ? "adopt" : "off", ml_outside_memory_pages);
 +	} else {
-+		at = scnprintf(text, size, "%s: listed %u mapped %u adopted %u fill %u check %u compared %u bad %u first 0x%llx",
-+		    outside_check_good(check) ? "GOOD" : check->bad ? "BAD" : "not good", check->listed, check->mapped,
-+		    ml_outside_memory_pages, check->round, check->checks, check->compared, check->bad, check->first_bad);
++		at = scnprintf(text, size, "%s: listed %u mapped %u adopted %u fill %u check %u compared %u bad %u first 0x%llx failed %u at 0x%llx",
++		    outside_check_good(check) ? "GOOD" : check->failed ? "BAD" : "not good", check->listed, check->mapped,
++		    ml_outside_memory_pages, check->round, check->checks, check->compared, check->bad, check->first_bad, check->failed, check->failed_at);
 +	}
 +	at += scnprintf(text + at, size - at, " refused %u from 0x%llx skipped %u runs", ml_outside_memory_refused,
 +	    ml_outside_memory_first_refused, ml_outside_memory_skipped);
@@ -270,11 +321,26 @@ index 7e9286e..cd29475 100644
 +	uint32_t adopted = 0, refused = 0, skipped = 0;
 +	uint64_t first_refused = 0;
 +
-+	if (ml_outside_check_only && arm_vm_outside_end != 0) {
-+		ml_outside_check_map();
-+		refused = ml_outside_check.refused;
-+		first_refused = ml_outside_check.first_refused;
-+		skipped = ml_outside_check.skipped;
++	/* Before the first page is mapped or read: the whole table, or none of it. */
++	for (unsigned int i = 0; (ML_OUTSIDE_ADOPT || ML_OUTSIDE_CHECK) && arm_vm_outside_range(i, &base, &end); i++) {
++		refused += (uint32_t)atop(end - base);
++		if (first_refused == 0 && outside_never(base, end)) {
++			first_refused = MAX(base, OUTSIDE_NEVER_BASE);
++		}
++	}
++	if (first_refused != 0) {
++		printf("memory outside the span: *** THE TABLE LISTS THE SECURE WORLD'S 0x%llx, nothing is mapped or adopted ***\n", first_refused);
++		goto report;
++	}
++	refused = 0;
++
++	if (!ML_OUTSIDE_ADOPT) {
++		if (ML_OUTSIDE_CHECK && arm_vm_outside_end != 0) {
++			ml_outside_check_map();
++			refused = ml_outside_check.refused;
++			first_refused = ml_outside_check.first_refused;
++			skipped = ml_outside_check.skipped;
++		}
 +		goto report;
 +	}
  
@@ -297,7 +363,7 @@ index 7e9286e..cd29475 100644
  				continue;
  			}
  			vm_page_create_canonical(pn);
-@@ -2368,9 +2499,18 @@ ml_adopt_outside_memory(void)
+@@ -2368,9 +2539,18 @@ ml_adopt_outside_memory(void)
  		sane_size += bytes;
  		machine_info.max_mem += bytes;
  	}
@@ -319,12 +385,12 @@ index 7e9286e..cd29475 100644
  
 diff --git a/osfmk/arm64/outside_check.h b/osfmk/arm64/outside_check.h
 new file mode 100644
-index 0000000..df32ea5
+index 0000000..1ca9dec
 --- /dev/null
 +++ b/osfmk/arm64/outside_check.h
-@@ -0,0 +1,102 @@
+@@ -0,0 +1,133 @@
 +/*
-+ * The write check of the memory outside the managed span (wuji-memcheck=1, ml_adopt_outside_memory): what is written, what is compared and
++ * The write check of the memory outside the managed span (wuji-outside=check, ml_adopt_outside_memory): what is written, what is compared and
 + * what is counted, apart from the kernel so that a host can test it. The includer defines OUTSIDE_CHECK_PAGE(pa), the address a page is
 + * mapped at, and OUTSIDE_CHECK_FLUSH(address), which cleans and invalidates the page's lines down to memory.
 + */
@@ -336,6 +402,16 @@ index 0000000..df32ea5
 +
 +#define OUTSIDE_CHECK_PAGE_SIZE 4096
 +#define OUTSIDE_CHECK_WORDS     (OUTSIDE_CHECK_PAGE_SIZE / 8)
++
++/* The secure world's: a touch there ends the system, and no fault says so first. A table that lists any of it is wrong, and none of it is used. */
++#define OUTSIDE_NEVER_BASE      0xd8800000ULL
++#define OUTSIDE_NEVER_END       0xdfda0000ULL
++
++static inline bool
++outside_never(uint64_t base, uint64_t end)
++{
++	return base < OUTSIDE_NEVER_END && end > OUTSIDE_NEVER_BASE;
++}
 +
 +struct outside_check {
 +	uint64_t  base;         /* the span the map covers */
@@ -352,6 +428,8 @@ index 0000000..df32ea5
 +	uint32_t  compared;
 +	uint32_t  bad;          /* pages that differ */
 +	uint64_t  first_bad;    /* the address of the first word that differs */
++	uint32_t  failed;       /* comparisons of this boot that found such a page; no later comparison or pattern takes it back */
++	uint64_t  failed_at;    /* first_bad of the first of them */
 +};
 +
 +/* A different word at every address, so that two addresses of one cell are seen too. */
@@ -417,11 +495,30 @@ index 0000000..df32ea5
 +	}
 +}
 +
-+/* Every page of every run was mapped (so none was refused or skipped), written and found as written. */
++/*
++ * Whether a pattern may be written: every page of every run is mapped, so none was refused or skipped, and no comparison of this boot failed.
++ * What a failed one found is the only trace of who writes there.
++ */
++static inline bool
++outside_check_may_fill(const struct outside_check *check)
++{
++	return check->listed != 0 && check->mapped == check->listed && check->failed == 0;
++}
++
++/* After a whole comparison: one that found a bad page is remembered. */
++static inline void
++outside_check_remember(struct outside_check *check)
++{
++	if (check->bad != 0 && check->failed++ == 0) {
++		check->failed_at = check->first_bad;
++	}
++}
++
++/* Every page of every run was mapped (so none was refused or skipped), written and found as written, each time since boot. */
 +static inline bool
 +outside_check_good(const struct outside_check *check)
 +{
-+	return check->mapped != 0 && check->mapped == check->listed && check->compared == check->mapped && check->bad == 0;
++	return outside_check_may_fill(check) && check->compared == check->mapped;
 +}
 +
 +#endif /* _ARM64_OUTSIDE_CHECK_H_ */
