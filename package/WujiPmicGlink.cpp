@@ -692,6 +692,13 @@ extern "C" int wuji_dp_link(struct wuji_dp_link *out) {
     IOLockUnlock(g.lock);
     return linked ? 0 : ENODATA;
 }
+extern "C" bool wuji_port0_empty(void) {
+    if (!ready()) return false;
+    IOLockLock(g.lock);
+    const bool empty = g.listening && g.seen[0] && !g.last[0].mux;
+    IOLockUnlock(g.lock);
+    return empty;
+}
 
 // ---- sysctl ----
 extern "C" int wuji_typec_command(int value) {

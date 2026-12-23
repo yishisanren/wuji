@@ -37,6 +37,9 @@ struct wuji_dp_link {
 /* 0, ENODATA: no display that is known of: none since listening began (kern.wuji_dp=1), unplugged, a notice that makes no sense, or an ACK
  * or a message was lost on this connection (then until the next one). */
 int wuji_dp_link(struct wuji_dp_link *out);
+/* The last notice said that nothing is plugged into the middle port. The USB controller does not say so when a computer's cable is pulled.
+ * false: something is, or nothing was heard of it since listening began. */
+bool wuji_port0_empty(void);
 
 /* WujiBattery.cpp, which owns the channel. Values as the battery manager has them; valid: bit n for the nth value. */
 struct wuji_power {uint32_t asked, cycle, valid; int32_t mv, ma, online, status, usb_type, usb_mv, usb_ma; bool cell;   /* cell: its charge and temperature were read in this cycle too, and no older answer can be among them */

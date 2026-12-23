@@ -4,7 +4,7 @@
 // frames go into ordinary memory (compose()). Without a monitor that is all, and they are reported done at 60 Hz; with one the picture then goes
 // to its scanout, and is reported done once that has taken it, by its own frames.
 //
-// Boot-arg wuji-dp=2 makes it, unplugged; without it nothing here runs, not even the class's registration.
+// Boot-arg wuji-dp=2 (3: and WujiDp.cpp lights monitors by itself) makes it, unplugged; without it nothing here runs, not even the class's registration.
 // kern.wuji_extdisp (root): 1 plugs a 1920 x 1080 display in, 2 a 2560 x 1440 one, 0 takes it out; read: state and counters. A change is made
 // on the display's own workloop; the writer waits for it, 2 s at most, and what it asked for goes on without it. 1 and 2 are EAGAIN until
 // makeMonitor's thread is through, so that nothing slow is left for a write. When WindowServer exits with the display plugged in or on its
@@ -895,7 +895,7 @@ struct sysctl_oid gOid;
 }  // namespace
 
 void wuji_extdisp_windowserver_exit(void) {
-    if (!gLock) return;                          // no wuji-dp=2; set long before the first process
+    if (!gLock) return;                          // no wuji-dp; set long before the first process
     IOLockLock(gLock);
     const bool locked = gExt && ext_lock_out(&gCtl, EXT_WINDOWSERVER);
     if (locked) gExt->ring();
@@ -928,7 +928,7 @@ void wuji_extdisp_repaint(void) {
 
 void wuji_extdisp_start(void) {
     uint32_t on = 0;
-    if (gLock || !PE_parse_boot_argn("wuji-dp", &on, sizeof on) || on != 2) return;
+    if (gLock || !PE_parse_boot_argn("wuji-dp", &on, sizeof on) || (on != 2 && on != 3)) return;
     void *handle = OSMetaClass::preModLoad(g_kernel_kmod_info.name);
     if (handle) wuji_extdisp_static_init();
     if (!handle || OSMetaClass::postModLoad(handle)) { WUJI_LOG("wuji dp: the class did not register\n"); return; }
@@ -977,7 +977,7 @@ void wuji_extdisp_start(void) {
         gOid.oid_descr = "";
         gOid.oid_version = SYSCTL_OID_VERSION;
         sysctl_register_oid(&gOid);
-        wuji_dpout_start();
+        wuji_dpout_start(on == 3);
     } else {
         WUJI_LOG("wuji dp: NO second display: %s\n", step);
         if (attached) display->detach(nub);

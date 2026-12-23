@@ -1,7 +1,7 @@
 #!/bin/bash
 # On the tablet, as root, started before kern.wuji_dpout is written to: nohup bash wuji-dpout-log.sh > /dev/null 2>&1 &
 # What kern.wuji_dpout and the port's plug say, once a second, in a file of its own and on the disk each time: the computer's cable is out meanwhile.
-# Ends when what was under way is over or sealed, when there is no such sysctl (no wuji-dp=2, not root), or after 20 minutes. wuji-dpout-log.sh [DIRECTORY]
+# Ends when what was under way is over or sealed, when there is no such sysctl (no wuji-dp, not root), or after 20 minutes, as with the automatic one (6). wuji-dpout-log.sh [DIRECTORY]
 dir=${1:-/private/var/ngpu/dpout}; mkdir -p "$dir" || exit 1
 file=$dir/$(date +%m%d-%H%M%S).txt last='' busy=0
 echo "$file"

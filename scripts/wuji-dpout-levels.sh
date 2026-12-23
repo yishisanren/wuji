@@ -1,6 +1,6 @@
 #!/bin/bash
 # On the tablet, as root; a line for each thing looked at, "good" or "BAD", the last line PASS or FAIL.
-#   wuji-dpout-levels.sh            levels 1, 2 (three times) and 3 of kern.wuji_dpout in one go: under a minute, nobody needed, every cable stays as it is
+#   wuji-dpout-levels.sh            levels 1, 2 (three times) and 3 of kern.wuji_dpout in one go: under a minute, nobody needed, every cable stays as it is; with wuji-dp=3 write a 0 first and a 6 afterwards
 #   wuji-dpout-levels.sh back 2b    after a reservation, once the computer's cable is back: nothing is left over and this level (2b, 4, 5) has passed
 # macOS' sysctl does not always fail when a write does: what it prints and what is read afterwards count.
 bad=0 text=''
