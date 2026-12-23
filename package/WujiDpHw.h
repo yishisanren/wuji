@@ -522,13 +522,15 @@ struct Out {
             if (alternate) (void)dpcdWrite(0x0010a, 0x01);
             uint8_t st[6] = {};
             const int stopped = trainOnce(st);
+            const uint32_t heard = auxError;   // of reading the status, not of what follows
             wr(Dp, kDpOffLink + kLinkStateCtrl, 0);
             (void)dpcdWrite(0x00102, 0x00);
             memcpy(status + 2, st, 6);
             if (!stopped) return true;
             const char *at = stopped == 1 ? "clock recovery" : "equalization";
-            untrained(*this, at);
             if (!stay()) return fail("gone");
+            auxError = heard;
+            untrained(*this, at);
             if (++same < kSameRate) { pause(same * 50000); continue; }
             same = 0;
             if (!dpTrainFallback(stopped == 2, st, &rate, most, &lanes))

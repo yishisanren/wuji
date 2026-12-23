@@ -71,6 +71,7 @@ enum : uint32_t {
     kLater = 3, kLaterMs = 3000,                                   // everything has failed: from the beginning again, so often, after so long
     kRefusals = 2,                                                 // of another mode in a row: it is not offered any more
     kIdleMs = 500, kSwitchS = 60, kAskMs = 5000, kAskMostMs = 60000,   // automatic: how often it looks; the reset; between two tries at PAN_EN
+    kBusyAskMs = 1000, kBusyMs = 15000,                            // while the ports are being read: a few seconds
 };
 // The boot loader's splash memory, 0xfc800000 to 0xff300000 in the device tree: the built-in display's picture, then nothing.
 enum : uint32_t {kSplash = 0xfc800000, kHead = 0xfa0000, kTail = kSplash + kHead, kTailBytes = 0xff300000 - kTail};
@@ -158,8 +159,9 @@ bool landed() {                                  // everything logged so far is 
     if (!&boot_log_ask || !&boot_log_landed) return false;
     const uint32_t ask = boot_log_ask();
     for (unsigned ms = 0; ms < 1200 && !boot_log_landed(ask); ms += 20) IOSleep(20);
-    if (!boot_log_landed(ask)) gOut->late = true;
-    return boot_log_landed(ask);
+    const bool there = boot_log_landed(ask);
+    if (!there) gOut->late = true;
+    return there;
 }
 uint32_t passed() {
     IOLockLock(gOut->lock);
@@ -661,7 +663,7 @@ int session(uint32_t level, bool first) {
             rest(500);
             continue;
         }
-        if (bad && index != good) {              // the mode asked for does not work: back to the one that did, which macOS may ask for the other one again
+        if (bad && !out && index != good) {      // the mode asked for does not work: back to the one that did, which macOS may ask for the other one again
             index = good;
             if (++refused == kRefusals) WUJI_LOG("wuji dp: out: the other mode does not come up: not offered again until the next plug\n");
             continue;
@@ -711,7 +713,8 @@ bool plugIn(struct wuji_dp_link *seen, uint64_t *since) {
     return nowMs() - *since >= kSteadyMs;
 }
 int reserve(uint32_t what) {
-    int error = wuji_dp_command(1);
+    int error;
+    for (const uint64_t until = nowMs() + kBusyMs; (error = wuji_dp_command(1)) == EBUSY && nowMs() < until && !gOut->cancel; ) IOSleep(kWatchMs);   // a round of the ports
     if (error && error != EALREADY) return error;
     if ((error = boot_reset_guard(BR_GUARD_DPOUT, kPlugS + kLevelsS + (what == 24 ? 0 : kDeskS) + kBackS))) return error;
     gOut->reserved = true;
@@ -840,7 +843,7 @@ int always() {
         if (nowMs() >= ask) {                    // the battery's channel comes late in a boot, and may go and come back
             const int off = wuji_dp_command(1);
             wait = !off || off == EALREADY || off == ENXIO || off == EBUSY ? kAskMs : wait * 2 < kAskMostMs ? wait * 2 : kAskMostMs;   // the others say so in the log
-            ask = nowMs() + wait;
+            ask = nowMs() + (off == EBUSY ? kBusyAskMs : wait);
         }
         if (!plugIn(&seen, &since) || (done.hpd && sameLink(seen, done)) || gOut->quiet || !wuji_display_on() || !rouse()) continue;
         if (seen.pins >= 3) error = checks(seen);   // whether the monitor stays meanwhile does not matter to them

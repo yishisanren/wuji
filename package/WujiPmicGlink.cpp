@@ -128,7 +128,7 @@ void withdraw() {
     g.dp.dropped++;
     IOLockWakeup(g.lock, &g.enabling, false);
 }
-void distrust() {g.suspect = true; withdraw(); unlink();}
+void distrust() {g.suspect = true; bzero(g.seen, sizeof g.seen); withdraw(); unlink();}
 
 void request(const uint8_t *out, uint32_t length) {   // what the round wants next
     if (length) {
@@ -622,7 +622,7 @@ extern "C" bool wuji_pmic_receive(const uint8_t *m, uint32_t length) {
         number = ++g.dp.notices;
         const bool good = panParse(m, length, p);
         if (!good) odd(g.dp, m, length);
-        if (g.listening && !good) {unlink(); changed(3);}   // it may have been about the display, or a plug that is out
+        if (g.listening && !good) {unlink(); changed(3); bzero(g.seen, sizeof g.seen);}   // it may have been about the display, or a plug that is out
         else if (g.listening) {
             if (!p.mux) changed(ucsiPorts(p.port + 1u));   // nothing is connected there
             if (!p.port) g.heard = g.dp.notices;
@@ -695,7 +695,7 @@ extern "C" int wuji_dp_link(struct wuji_dp_link *out) {
 extern "C" bool wuji_port0_empty(void) {
     if (!ready()) return false;
     IOLockLock(g.lock);
-    const bool empty = g.listening && g.seen[0] && !g.last[0].mux;
+    const bool empty = g.listening && !g.suspect && g.seen[0] && !g.last[0].mux;
     IOLockUnlock(g.lock);
     return empty;
 }
@@ -721,7 +721,14 @@ extern "C" int wuji_typec_command(int value) {
 extern "C" int wuji_dp_command(int value) {
     if (value < 1 || value > 4) return EINVAL;
     int error = ENXIO;
-    if (!ready() || !begin(value == 1, error)) return error;   // the census needs no channel
+    if (!ready()) return error;
+    if (value == 1) {   // asked every few seconds: with nothing to do it neither waits for a round of the ports nor is in the way of one, or of a sleep
+        IOLockLock(g.lock);
+        const bool already = g.up && (g.listening || g.wanted);
+        IOLockUnlock(g.lock);
+        if (already) return EALREADY;
+    }
+    if (!begin(value == 1, error)) return error;   // the census needs no channel
     return end(value == 1 ? listen() : runCensus(value == 2 ? PartUp : value == 3 ? PartDisplay : PartUsb));
 }
 extern "C" size_t wuji_typec_text(char *text, size_t room) {
