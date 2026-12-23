@@ -27,7 +27,7 @@ CXX = ['clang++', '-std=c++17', '-Wall', '-Wextra', '-Werror', *SAN]
 
 DIAG, BRIDGE, BOARD, CORE, ASKED = 'src/nw_awdl_diag.h', 'src/nw_awdl_bridge.c', 'package/WifiAwdlDiag.h', 'package/WifiAwdlCore.h', 'package/WifiAwdl.cpp'
 PROTO, LINK = 'src/nw_awdl_proto.c', 'link.inc'          # LINK: cut out of src/nw_mainline.c by coex_window()
-WHOLE = ('flood', 'dry', 'thin', 'keys', 'old', 'full')      # these cases run over the driver's own rings
+WHOLE = ('flood', 'dry', 'thin', 'busy', 'keys', 'old', 'full')      # these cases run over the driver's own rings
 LOOK = '  nw_wifi_status_get(&link);\n'
 # file, text (once in it), what it becomes, the case that must notice
 BROKEN = [
@@ -202,12 +202,15 @@ BROKEN = [
     (BRIDGE, 'refilled = put > 0 && put >= want;', 'refilled = true;', 'dry'),
     (BRIDGE, 'refilled = put > 0 && put >= want;', 'refilled = false;', 'keys'),
     (BRIDGE, 'refilled = put > 0 && put >= want;', 'refilled = put > 0;', 'thin'),
-    (BRIDGE, '    g_awdl_rescue.refilled = false; g_awdl_rescue.tries = 0u;\n', '', 'keys'),
+    (BRIDGE, '    g_awdl_rescue.refilled = g_awdl_rescue.missing = false; g_awdl_rescue.tries = 0u;\n', '    g_awdl_rescue.missing = false;\n', 'keys'),
+    (BRIDGE, '    g_awdl_rescue.refilled = g_awdl_rescue.missing = false; g_awdl_rescue.tries = 0u;\n', '    g_awdl_rescue.refilled = false; g_awdl_rescue.tries = 0u;\n', 'busy'),
+    (BRIDGE, '    if (state > 0 && g_awdl_rescue.missing) awdl_refill', '    if (g_awdl_rescue.missing) awdl_refill', 'busy'),
+    (BRIDGE, '  if (state > 0 && g_awdl_rescue.held) awdl_refill', '  if (g_awdl_rescue.held) awdl_refill', 'busy'),
     (BRIDGE, 'g_awdl_rescue.silent = g_awdl_rescue.refilled = false;\n    if (', 'g_awdl_rescue.silent = false;\n    if (', 'dry'),
-    (BRIDGE, '  if (g_awdl_rescue.held) awdl_refill(now, g_awdl_rescue.quiet_ms);', '  awdl_refill(now, g_awdl_rescue.quiet_ms);', 'dry'),
-    (BRIDGE, '  if (g_awdl_rescue.held) awdl_refill(now, g_awdl_rescue.quiet_ms);', '  if (known && g_awdl_rescue.held) awdl_refill(now, g_awdl_rescue.quiet_ms);', 'dry'),
+    (BRIDGE, '  if (state > 0 && g_awdl_rescue.held) awdl_refill(now, g_awdl_rescue.quiet_ms);', '  awdl_refill(now, g_awdl_rescue.quiet_ms);', 'dry'),
+    (BRIDGE, '  if (state > 0 && g_awdl_rescue.held) awdl_refill(now, g_awdl_rescue.quiet_ms);', '  if (known && g_awdl_rescue.held) awdl_refill(now, g_awdl_rescue.quiet_ms);', 'dry'),
     (BRIDGE, '  if (g_awdl_rescue.quiet_ms < NW_AWDL_QUIET_MS) {\n', '  if (g_awdl_rescue.quiet_ms == 0u) {\n', 'dry'),
-    (BRIDGE, '    if (g_awdl_rescue.missing) awdl_refill(now, g_awdl_rescue.quiet_ms);\n', '', 'thin'),
+    (BRIDGE, '    if (state > 0 && g_awdl_rescue.missing) awdl_refill(now, g_awdl_rescue.quiet_ms);\n', '', 'thin'),
     (BRIDGE, 'if (!g_awdl_rescue.missing) g_awdl_rescue.tries = 0u;', 'g_awdl_rescue.tries = 0u;', 'thin'),
     (BRIDGE, 'missing = put < want && g_awdl_rescue.tries < NW_AWDL_REFILL_TRIES;', 'missing = put < want;', 'thin'),
     (BRIDGE, ' || g_awdl_rescue.tries >= NW_AWDL_REFILL_TRIES', '', 'dry'),
@@ -226,12 +229,17 @@ BROKEN = [
     (BRIDGE, '    awdl_diag_say_back(d);\n', '', 'dry'),
     (BRIDGE, '  awdl_say_rings("after");\n', '', 'dry'),
     # its frames in the ring: whose they are, and what becomes of them when it cannot give the link descriptors back
-    (BRIDGE, 'g_awdl_ring.old = g_awdl_ring.now == 0u || ', 'g_awdl_ring.old = ', 'old'),
-    (BRIDGE, '(g_awdl_ring.assoc != 0u && g_awdl_ring.assoc != g_awdl_ring.now)', 'g_awdl_ring.assoc != g_awdl_ring.now', 'old'),
-    (BRIDGE, '(g_awdl_ring.assoc != 0u && g_awdl_ring.assoc != g_awdl_ring.now)', '0', 'old'),
-    (BRIDGE, '  if (left == 0) g_awdl_ring.assoc = g_awdl_ring.now;', '  g_awdl_ring.assoc = g_awdl_ring.now;', 'old'),
+    (BRIDGE, 'return g_awdl_ring.assoc == 0u || g_awdl_ring.old != 0u;', 'return g_awdl_ring.old != 0u;', 'old'),
+    (BRIDGE, 'return g_awdl_ring.assoc == 0u || g_awdl_ring.old != 0u;', 'return g_awdl_ring.assoc == 0u;', 'old'),
+    (BRIDGE, 'g_awdl_ring.old = wait > 0 ? (uint32_t)wait : 0u;', 'g_awdl_ring.old += wait > 0 ? (uint32_t)wait : 0u;', 'old'),
+    (BRIDGE, 'g_awdl_ring.old = wait > 0 ? (uint32_t)wait : 0u;', 'g_awdl_ring.old = wait > 0 ? (uint32_t)wait + 1u : 0u;', 'old'),
+    (BRIDGE, 'unsigned nw_awdl_ring_assoc(void) { return g_awdl_ring.assoc; }', 'unsigned nw_awdl_ring_assoc(void) { return 1u; }', 'old'),
+    (DIAG, '  if (g_awdl_ring.old) g_awdl_ring.old--;\n', '  if (g_awdl_ring.old && fate == 3) g_awdl_ring.old--;\n', 'old'),
+    (DIAG, '  if (g_awdl_ring.old) g_awdl_ring.old--;\n', '  g_awdl_ring.old--;\n', 'old'),
     (DIAG, '  d->old += fate == 3;\n', '', 'old'),
-    (DIAG, '  if (d) d->lost++;\n', '', 'ways'),
+    (DIAG, '++*(lost ? &d->lost : &d->links);', '++d->links;', 'full'),
+    (DIAG, '++*(lost ? &d->lost : &d->links);', '++d->lost;', 'ways'),
+    (DIAG, '  now->links = d->links;\n', '', 'full'),
     (BRIDGE, 'READ_ONCE(rt->rxcfg) & NW_AWDL_RXCFG_NO_REINJECT) == 0) : 1;', 'READ_ONCE(rt->rxcfg) & NW_AWDL_RXCFG_NO_REINJECT) == 0) : 0;', 'flood'),
     (BRIDGE, '  g_awdl_ring.full = left == 2;', '  g_awdl_ring.full = false;', 'full'),
     (BRIDGE, '    if (wait < maximum) maximum = wait;\n', '    (void)wait;\n', 'full'),
@@ -248,11 +256,15 @@ BROKEN = [
     # who is followed
     (PROTO, 'p->rssi_dbm == 0 ? proto->measures : ', 'p->rssi_dbm == 0 ? false : ', 'signal'),
     (PROTO, 'p->rssi_dbm == 0 ? proto->measures : ', 'p->rssi_dbm == 0 ? true : ', 'signal'),
-    (PROTO, 'now_ms - peer->rssi_ms >= NW_AWDL_RSSI_KEEP_MS', 'true', 'signal'),
-    (PROTO, 'now_ms - peer->rssi_ms >= NW_AWDL_RSSI_KEEP_MS', 'false', 'signal'),
+    (PROTO, 'now_ms - p->rssi_ms >= NW_AWDL_RSSI_KEEP_MS', 'true', 'signal'),
+    (PROTO, 'now_ms - p->rssi_ms >= NW_AWDL_RSSI_KEEP_MS', 'false', 'signal'),
+    (PROTO, 'now_ms - p->rssi_ms >= NW_AWDL_RSSI_KEEP_MS', 'p->last_seen_ms == now_ms && now_ms - p->rssi_ms >= NW_AWDL_RSSI_KEEP_MS', 'signal'),
     (PROTO, '    peer->rssi_ms = now_ms;\n', '', 'signal'),
     (BRIDGE, 'signal[meta.rssi_dbm != 0]++', 'signal[0]++', 'signal'),
-    (BRIDGE, '    if (meta.rssi_dbm != 0) g_awdl_radio.measures = true;\n    rt->proto.measures = g_awdl_radio.measures;\n', '    if (meta.rssi_dbm != 0) rt->proto.measures = true;\n', 'signal'),
+    (BRIDGE, '    if (meta.rssi_dbm != 0 && !is_self) g_awdl_radio.measures = true;\n    rt->proto.measures = g_awdl_radio.measures;\n', '    if (meta.rssi_dbm != 0) rt->proto.measures = true;\n', 'signal'),
+    (BRIDGE, 'meta.rssi_dbm != 0 && !is_self) g_awdl_radio.measures', 'meta.rssi_dbm != 0) g_awdl_radio.measures', 'signal'),
+    (BRIDGE, 'if (g_awdl_diag && !is_self) g_awdl_diag->signal', 'if (g_awdl_diag) g_awdl_diag->signal', 'signal'),
+    (BRIDGE, '  if (g_awdl_started < 0) return -ENETDOWN;\n', '', 'nomem'),
     (BRIDGE, 'p->peers[i].rssi_dbm ? p->peers[i].rssi_dbm : -50;', 'p->peers[i].rssi_dbm;', 'signal'),
     # where the frames for en0 went
     (DIAG, 'const unsigned first = f[at + 4u] & 0xfeu;', 'const unsigned first = 0u;', 'ways'),
@@ -420,8 +432,12 @@ DRIVER_BROKEN = [
     (DP_MON, '\tlinks = ath12k_wifi7_dp_mon_max_links(msdu_cnt);', '\tlinks = ath12k_wifi7_dp_mon_max_links(msdu_cnt) - 1;'),
     (DP_MON, '#define MON_MPDU_MORE_BUFS 16\n', '#define MON_MPDU_MORE_BUFS 0\n'),
     (DP_MON, '\t\tif (!ath12k_wifi7_dp_mon_links_fit(dp, ring_entry)) {', '\t\tif (0) {'),
-    (DP_MON, 'num_free >= (int)ath12k_wifi7_dp_mon_max_links(msdu_cnt);', 'num_free > 0;'),
-    (DP_MON, 'num_free >= (int)ath12k_wifi7_dp_mon_max_links(msdu_cnt);', 'num_free > (int)ath12k_wifi7_dp_mon_max_links(msdu_cnt);'),
+    (DP_MON, 'num_free >= (int)ath12k_wifi7_dp_mon_max_links(msdu_cnt) + MON_LINKS_SPARE;', 'num_free > 0;'),
+    (DP_MON, 'num_free >= (int)ath12k_wifi7_dp_mon_max_links(msdu_cnt) + MON_LINKS_SPARE;', 'num_free > (int)ath12k_wifi7_dp_mon_max_links(msdu_cnt) + MON_LINKS_SPARE;'),
+    (DP_MON, '#define MON_LINKS_SPARE 16\n', '#define MON_LINKS_SPARE 0\n'),
+    (DP_MON, 'e->valid && e->assoc == assoc &&', 'e->valid &&'),
+    (DP_MON, '\tath12k_awdl_reinject_dedup[i].assoc = assoc;\n', ''),
+    (DP_RX, '\t\tnw_awdl_diag_link(ret);\n', '\t\tnw_awdl_diag_link(0);\n'),
     (DP_MON, 'ath12k_hal_srng_src_num_free(dp->ab, srng, true);', 'ath12k_hal_srng_src_num_free(dp->ab, srng, false);'),
     (DP_MON, 'nw_awdl_ring_end(no_room ? 2 : !!ring_entry,', 'nw_awdl_ring_end(no_room ? 1 : !!ring_entry,'),
     (DP_MON, '\t\t\t\t rx_bufs_used, rx_bufs_put);', '\t\t\t\t rx_bufs_used, rx_bufs_put ? rx_bufs_used : 0);'),
@@ -471,6 +487,7 @@ def ring_files(src, where):
     sizes = '#define HAVE_DRAIN\n' * (RING_WALK[-1] in src[DP_MON]) + ''.join(re.findall(r'^#define MON_\w+ +\d+\n', src[DP_MON], re.M)) + '#define DP_NOT_PPDU_ID_WRAP_AROUND 20000\n#define MON_DEST_RING_STUCK_MAX_CNT 16\n'
     write(where / 'mon_ring.inc', sizes + function(src[MON], 'u32 ath12k_dp_mon_comp_ppduid(') + ''.join(function(src[DP_MON], p) for p in RING_WALK if p in src[DP_MON]))      # the first ones only since 0013
     deliver = function(src[DP_MON], 'static int\nath12k_wifi7_dp_mon_rx_deliver(').replace('ath12k_wifi7_dp_mon_rx_deliver(', 'deliver_for_real(')
+    write(where / 'dedup.inc', src[DP_MON][(at := src[DP_MON].index('#define ATH12K_AWDL_REINJECT_DEDUP_SLOTS ')):src[DP_MON].index('\n}\n', at) + 3])
     write(where / 'mon_deliver.inc', deliver[:deliver.index('\n\tmon_skb = ath12k_dp_mon_rx_merg_msdus(')] + '\n\treturn -22;\n}\n')
     write(where / 'hal_ring.inc', ''.join(re.search(rf'^\w[^\n;]*{re.escape(f)}[^;]*?\n\{{\n.*?^\}}\n', src[HAL], re.M | re.S)[0] for f in RING_HAL))
     write(where / 'refill.inc', ''.join(function(src[REFILL], f) for f in RING_REFILL))
@@ -503,7 +520,7 @@ def driver_broken(numbered, src):
     i, (f, old, new) = numbered
     if src[f].count(old) != 1:
         return f'{f}: {src[f].count(old)} times, not once: {old!r}'
-    test, changed = TEST_OF.get(f, SCAN), {**src, f: src[f].replace(old, new)}
+    test, changed = RING if f == DP_RX and 'nw_awdl_diag_link' in old else TEST_OF.get(f, SCAN), {**src, f: src[f].replace(old, new)}
     if driver(test, changed, OUT / f'driver{i}').returncode or driver(test, changed, OUT / f'driver{i}', plain=True) != driver(test, src, OUT / f'driver{i}', plain=True):
         return None
     return f'{f}: still passes with {new!r} for {old!r}'
@@ -555,8 +572,8 @@ def main():
     for src in (plain, patched):
         coex_window(src, OUT / 'coex' / src.name)
     texts = {**{f: (patched / f).read_text() for f in (DIAG, BRIDGE, PROTO)}, LINK: (OUT / 'coex' / patched.name / LINK).read_text(), **{f: (ROOT / f).read_text() for f in (BOARD, CORE, ASKED)}}
-    if 'status.state = NW_STA_KEYS; assocs++;' not in (patched / 'src/nw_mainline.c').read_text():       # not in LINK: the tests do this themselves
-        raise SystemExit('FAIL: nw_mainline.c does not count the associations')
+    if 'status.state = NW_STA_KEYS; assocs++; nw_awdl_ring_joined();' not in (patched / 'src/nw_mainline.c').read_text():       # not in LINK: the tests do this themselves
+        raise SystemExit('FAIL: nw_mainline.c does not count the associations, or does not tell of them')
     src = {f: (ATH12K / f).read_text() if (ATH12K / f).is_file() else '' for f in SOURCES}
     prepared = 'nw_awdl_roc_event' in src['wmi.c']
     if prepared:

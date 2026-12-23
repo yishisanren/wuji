@@ -59,7 +59,7 @@ struct hal_reo_entrance_ring { struct ath12k_buffer_addr link; u32 msdus, info1;
 struct hal_rx_msdu_desc_info { u32 msdu_flags, msdu_len; };
 struct hal_rx_msdu_list { struct hal_rx_msdu_desc_info msdu_info[6]; u64 paddr[6]; u32 sw_cookie[6]; u8 rbm[6]; };
 struct hal_rx_msdu_link { struct ath12k_buffer_addr buf_addr_info; struct { u64 paddr; u32 cookie, flags, len; } msdu[6]; };
-struct hal_rx_desc { u32 valid, ppdu; u8 decap; };      /* decap: one more than its number, 0: g_way.decap */
+struct hal_rx_desc { u32 valid, ppdu; u8 decap; u16 seq; };      /* decap: one more than its number, 0: g_way.decap */
 struct ath12k_rx_desc_info { struct list_head list; struct sk_buff *skb; u32 cookie; bool in_use; };
 struct dp_mon_mpdu { struct list_head list; struct sk_buff *head, *tail; u32 err_bitmap; u8 decap_format; };
 struct ath12k_pdev_mon_stats { u32 dest_mpdu_drop, dup_mon_linkdesc_cnt, dup_mon_buf_cnt, dest_mon_not_reaped, dest_mon_stuck, dest_mpdu_done, dest_ppdu_done; };
@@ -87,8 +87,9 @@ enum { ATH12K_DBG_DATA };
 void nw_awdl_mon_dbg(u32 idx, u32 val) { (void)idx; (void)val; }
 static unsigned g_fate[4], g_fates, g_fate_bufs;                 /* what became of each entry: dropped, AWDL's own, given back, or dropped as it was an earlier association's; and the buffers of them all */
 void nw_awdl_diag_mpdu(int fate, unsigned bufs) { g_fates++; g_fate[fate >= 1 && fate <= 3 ? fate : 0]++; g_fate_bufs += bufs; }
-static unsigned g_lost, g_looks; static bool g_old; static struct { int left; unsigned taken, bufs, put; } g_end;
-void nw_awdl_diag_link_lost(void) { g_lost++; }
+static unsigned g_lost, g_linked, g_looks, g_assoc = 1; static bool g_old; static struct { int left; unsigned taken, bufs, put; } g_end;
+void nw_awdl_diag_link(int lost) { ++*(lost ? &g_lost : &g_linked); }
+unsigned nw_awdl_ring_assoc(void) { return g_assoc; }
 void nw_awdl_ring_begin(void) { g_looks++; }
 int nw_awdl_ring_old(void) { return g_old; }
 void nw_awdl_ring_end(int left, unsigned taken, unsigned bufs, unsigned put) { if (!g_looks--) FAIL("a look ends that did not begin"); g_end.left = left; g_end.taken = taken; g_end.bufs = bufs; g_end.put = put; }
@@ -186,7 +187,7 @@ static void reset(void) {
   clear(); memset(g_back, 0, sizeof(g_back)); memset(g_hws, 0, sizeof(g_hws)); memset(g_link, 0, sizeof(g_link)); memset(g_ring, 0, sizeof(g_ring)); memset(g_end_of, 0, sizeof(g_end_of)); g_links = g_bufs = g_posts = g_delivered = g_msdus = g_freed = 0; g_fresh = 0x900000;
   g_links_go = g_memory = ~0u; g_fill_held = false; g_no_memory = 0; for (g_idles = 0; g_idles < LINKS; g_idles++) g_idle[g_idles] = g_idles;
 #ifndef WUJI_RIG
-  g_fates = g_fate_bufs = g_lost = g_looks = 0; g_old = false; memset(g_fate, 0, sizeof(g_fate));
+  g_fates = g_fate_bufs = g_lost = g_linked = g_looks = 0; g_old = false; memset(g_fate, 0, sizeof(g_fate));
 #endif
   g_dp = (struct ath12k_dp){ .ab = &g_ab, .hal = &g_ab.hal, .link_desc_banks = { { g_link, BANK_AT, sizeof(g_link) } }, .rxdma_err_dst_ring = { { g_ring, MON } }, .wbm_desc_rel_ring = { g_way_back, BACK }, .rx_refill_buf_ring = { { g_fill, FILL }, lengthof(g_fill) } };
 #define RING(m, dir, lmac) { .ring_dir = HAL_SRNG_DIR_##dir, .flags = lmac, .entry_size = sizeof(m[0]) / 4, .ring_size = sizeof(m) / 4, .ring_base_vaddr = (u32 *)m }
@@ -196,7 +197,7 @@ static void reset(void) {
   LIST_HEAD(none); FILE *const out = g_out; g_out = NULL; if (ath12k_dp_rx_bufs_replenish(&g_dp, &g_dp.rx_refill_buf_ring, &none, 4095) != 4095) FAIL("the ring is not filled"); g_out = out; g_put = 0; takes();
 }
 static u64 at(unsigned link) { return BANK_AT + link * sizeof(g_link[0]); }
-static unsigned g_per = 3, g_len = 100; static u8 g_decap;     /* MSDUs in each link descriptor: the hardware puts six */
+static unsigned g_per = 3, g_len = 100, g_seq; static u8 g_decap;     /* MSDUs in each link descriptor: the hardware puts six */
 static unsigned waiting(void) { return (head_of(MON) + ring_of(MON)->ring_size - ring_of(MON)->u.dst_ring.tp) % ring_of(MON)->ring_size / ring_of(MON)->entry_size; }
 static unsigned entry(int back) { return (head_of(MON) / ring_of(MON)->entry_size + lengthof(g_ring) - (unsigned)back) % lengthof(g_ring); }      /* 0: where the next one goes; 1: the last one */
 static void told(struct hal_reo_entrance_ring e) { if (waiting() == lengthof(g_ring) - 1) FAIL("no room in the monitor ring"); g_ring[entry(0)] = e; head_of(MON) = (head_of(MON) + ring_of(MON)->entry_size) % ring_of(MON)->ring_size; }
@@ -208,11 +209,13 @@ static unsigned mpdu(unsigned msdus, unsigned ppdu, bool bad, u32 info1) {
   unsigned first = 0, l = 0;
   for (unsigned i = 0; i < msdus; i++) {
     if (i % g_per == 0) { if (!idle()) FAIL("no link descriptors left"); const unsigned n = g_idle[g_links++ % LINKS]; if (i) g_link[l].buf_addr_info = (struct ath12k_buffer_addr){ at(n), 0, 3 }; else first = n; l = n; memset(&g_link[l], 0, sizeof(g_link[l])); g_back[l] = 0; }
-    if (!free_bufs() || g_bufs == g_posts) FAIL("no buffers left"); const unsigned b = g_posted[g_bufs++ % BUFS]; g_hws[b] = 0; *desc_of(b) = (struct hal_rx_desc){ !bad, ppdu, g_decap };
+    if (!free_bufs() || g_bufs == g_posts) FAIL("no buffers left"); const unsigned b = g_posted[g_bufs++ % BUFS]; g_hws[b] = 0; *desc_of(b) = (struct hal_rx_desc){ !bad, ppdu, g_decap, (u16)(g_seq & 0xfffu) };
     g_link[l].msdu[i % g_per].paddr = g_info[b].skb->cb.paddr; g_link[l].msdu[i % g_per].cookie = b; g_link[l].msdu[i % g_per].len = g_len + (g_len == 100 ? i : 0); }
-  told((struct hal_reo_entrance_ring){ { at(first), 0, 3 }, msdus, info1 });
+  told((struct hal_reo_entrance_ring){ { at(first), 0, 3 }, msdus, info1 }); g_seq++;
   return first;
 }
+/* REO's errors and the leftovers of fragments return link descriptors by the same function, and do not look whether there is room */
+static int give_back(void) { if (!idle()) FAIL("no link descriptors left"); const unsigned n = g_idle[g_links++ % LINKS]; struct ath12k_buffer_addr a = { at(n), 0, 3 }; g_back[n] = 0; return ath12k_wifi7_dp_rx_link_desc_return(&g_dp, &a, ACT); }
 static void again(unsigned entry) { told(g_ring[entry]); }       /* the hardware tells it once more */
 static bool kept(unsigned link, unsigned i) { const u32 c = g_link[link].msdu[i].cookie; return g_info[c].skb && !g_info[c].list.next && !g_info[c].skb->cb.unmapped; }      /* still the hardware's */
 static void unlocked(void) { EQ(ring_of(MON)->lock + ring_of(FILL)->lock + ring_of(BACK)->lock + g_ar.dp.mon_data.mon_lock + g_dp.rx_desc_lock, 0); }
@@ -249,9 +252,9 @@ static struct { u8 decap; bool bad_fcs, awdl, data, off, dup; unsigned lost; } g
 #define le16_to_cpu(v) (v)
 #define kmalloc(n, f) malloc(n)
 #define ktime_get_ns() 5ull
-static void ath12k_dp_extract_rx_desc_data(void *hal, struct hal_rx_desc_data *i, struct hal_rx_desc *a, struct hal_rx_desc *b) { (void)hal; i->l3_pad_bytes = (u8)ath12k_dp_rx_h_l3pad(NULL, b); i->decap_type = a->decap ? a->decap - 1 : g_way.decap; i->err_bitmap = g_way.bad_fcs; i->seq_ctl_valid = true; i->seq_no = 7; }
-static void ath12k_dp_rx_desc_get_dot11_hdr(void *hal, struct hal_rx_desc *d, struct ieee80211_hdr *h) { (void)hal; (void)d; h->seq_ctrl = 7 << 4; }
-static bool ath12k_wifi7_awdl_reinject_is_dup(u16 peer, u8 tid, u16 seq, u64 now) { (void)peer; (void)tid; (void)seq; (void)now; return g_way.dup; }
+static void ath12k_dp_extract_rx_desc_data(void *hal, struct hal_rx_desc_data *i, struct hal_rx_desc *a, struct hal_rx_desc *b) { (void)hal; i->l3_pad_bytes = (u8)ath12k_dp_rx_h_l3pad(NULL, b); i->decap_type = a->decap ? a->decap - 1 : g_way.decap; i->err_bitmap = g_way.bad_fcs; i->seq_ctl_valid = true; i->seq_no = a->seq; }
+static void ath12k_dp_rx_desc_get_dot11_hdr(void *hal, struct hal_rx_desc *d, struct ieee80211_hdr *h) { (void)hal; h->seq_ctrl = (u16)(d->seq << 4); }
+#include "dedup.inc"
 #ifdef WUJI_RIG
 #include "awdl_rig.h"
 int ath12k_wifi7_dp_rx_awdl_reinject(struct ath12k_pdev_dp *d, struct napi_struct *n, struct sk_buff *s) { (void)d; (void)n; dev_kfree_skb_any(s); rig_en0(); return 0; }
@@ -268,6 +271,9 @@ int nw_awdl_is_data_frame(const u8 *f, size_t n) { (void)f; (void)n; return g_wa
 int nw_awdl_data_rx_hook(const u8 *f, size_t n, u32 freq, s8 rssi) { (void)f; (void)n; (void)freq; g_hooks++; g_signal = rssi; return 0; }
 int nw_awdl_rxcfg_reinject(void) { return !g_way.off; }
 #endif
+#ifndef WUJI_RIG
+#define ath12k_wifi7_awdl_reinject_is_dup(peer, tid, seq, now) g_way.dup
+#endif
 #pragma clang diagnostic ignored "-Wunused-variable"
 #pragma clang diagnostic ignored "-Wunused-but-set-variable"
 #include "mon_deliver.inc"
@@ -280,13 +286,21 @@ unsigned rig_buffers(void) { return free_bufs(); }
 unsigned rig_links(void) { return idle(); }
 bool rig_put(unsigned msdus) {             /* an A-MSDU for en0, unpacked and checked */
   if (free_bufs() < msdus || !idle() || waiting() >= lengthof(g_ring) - 1u) return false; g_decap = DP_RX_DECAP_TYPE_ETHERNET2_DIX + 1; mpdu(msdus, 1, false, 1); return true; }
-void rig_put_frame(const void *f, size_t n) {       /* a frame of somebody else's, as it was on the air */
-  g_decap = DP_RX_DECAP_TYPE_NATIVE_WIFI + 1; g_len = (unsigned)n; const unsigned l = mpdu(1, 1, false, 1); g_len = 100; if (302 + n > DP_RX_BUFFER_SIZE) FAIL("too long"); memcpy(g_info[g_link[l].msdu[0].cookie].skb->data + 302, f, n); }
+void rig_put_frame(const void *f, size_t n, bool raw) {       /* a frame of somebody else's, as it was on the air */
+  g_decap = (raw ? DP_RX_DECAP_TYPE_RAW : DP_RX_DECAP_TYPE_NATIVE_WIFI) + 1; g_len = (unsigned)n; const unsigned l = mpdu(1, 1, false, 1); g_len = 100; if (302 + n > DP_RX_BUFFER_SIZE) FAIL("too long"); memcpy(g_info[g_link[l].msdu[0].cookie].skb->data + 302, f, n); }
 void rig_lose(unsigned n) { takes(); while (n-- && g_bufs != g_posts) { const u32 c = g_posted[g_bufs++ % BUFS]; free(g_info[c].skb); g_info[c].skb = NULL; } }      /* the hardware forgets so many buffers: their descriptors never come back */
 void rig_links_go(unsigned n) { g_links_go = n; takes(); }
 void rig_memory(unsigned n) { g_memory = n; }
+void rig_seq(unsigned n) { g_seq = n; }
+int rig_give_back(void) { return give_back(); }
 void rig_all_there(void) { all_there(2, 9); }
 #else
+#undef ath12k_wifi7_awdl_reinject_is_dup
+/* the same number twice is the same frame, by REO and by this ring: for 250 ms, and in one association */
+static void twice(void) {
+#define dup(peer, tid, seq, ms) ath12k_wifi7_awdl_reinject_is_dup(peer, tid, seq, (ms) * 1000000ull)
+  CHECK(!dup(1, 0, 16, 1000)); CHECK(dup(1, 0, 16, 1249)); CHECK(!dup(1, 0, 16, 1250)); CHECK(!dup(2, 0, 16, 1250) && !dup(1, 1, 16, 1250) && !dup(1, 0, 32, 1250)); CHECK(dup(1, 0, 16, 1260));
+  g_assoc++; CHECK(!dup(1, 0, 16, 1270)); CHECK(dup(1, 0, 16, 1280)); g_assoc--; CHECK(dup(1, 0, 16, 1290)); }
 static void fates(void) {
   enum { RAW = DP_RX_DECAP_TYPE_RAW, WIFI = DP_RX_DECAP_TYPE_NATIVE_WIFI, ETH = DP_RX_DECAP_TYPE_ETHERNET2_DIX, OURS = 1, BACK = 2, GONE = 0 };
   static const struct { u8 decap; bool bad_fcs, awdl, data, off, dup; unsigned lost, bufs, len; int fate; unsigned hooks, given; } way[] = {
@@ -314,24 +328,28 @@ static void fates(void) {
 #ifdef HAVE_DRAIN
 /* the ring the link descriptors go back to has room for 63, and the hardware takes them when it likes: what has no room to go back to is left where it is, and goes back later, once */
 static void ways_back(void) {
-  static const unsigned waits[] = { 448, 1, 60, 61, 62, 63, 64, 1023 };
+  static const unsigned waits[] = { 448, 1, 44, 45, 46, 47, 63, 64, 1023 }; const unsigned most = 45;        /* one of one MSDU may have three, and sixteen are left to others */
   g_per = 6;
   for (unsigned i = 0; i < lengthof(waits); i++) for (unsigned at = 0; at < 1024; at += 1000) {
-    reset(); wind(at); const unsigned n = waits[i], first = n < 61 ? n : 61; g_links_go = 0; for (unsigned k = 0; k < n; k++) mpdu(1, 5, false, 1);
-    const int got = nw_wifi_mon_drain(); unlocked(); all_there(1, 1); EQ(got, first); EQ(waiting(), n - first); EQ(g_end.left, n > 61 ? 2 : 0); EQ(g_end.taken, first); EQ(g_put, first);
-    if (n > 61) { EQ(nw_wifi_mon_drain(), 0); EQ(g_end.left, 2); EQ(g_end.taken, 0); EQ(waiting(), n - 61); all_there(1, 1); }       /* held up for longer: nothing changes */
-    if (n > 62) { g_links_go = 1; takes(); EQ(nw_wifi_mon_drain(), 1); EQ(g_end.left, 2); EQ(waiting(), n - 62); }                   /* one place free: one more */
-    g_links_go = ~0u; takes(); EQ(nw_wifi_mon_drain(), n - (n > 61 ? 61 : n) - (n > 62)); CHECK(empty()); EQ(g_end.left, 0); EQ(g_lost, 0); EQ(g_delivered, n); EQ(g_freed, 0); all_there(0, 0); EQ(idle(), LINKS); }
+    reset(); wind(at); const unsigned n = waits[i], first = n < most ? n : most; g_links_go = 0; for (unsigned k = 0; k < n; k++) mpdu(1, 5, false, 1);
+    const int got = nw_wifi_mon_drain(); unlocked(); all_there(1, 1); EQ(got, first); EQ(waiting(), n - first); EQ(g_end.left, n > most ? 2 : 0); EQ(g_end.taken, first); EQ(g_put, first);
+    if (n > most) { EQ(nw_wifi_mon_drain(), 0); EQ(g_end.left, 2); EQ(g_end.taken, 0); EQ(waiting(), n - most); all_there(1, 1); }       /* held up for longer: nothing changes */
+    if (n > most + 1) { g_links_go = 1; takes(); EQ(nw_wifi_mon_drain(), 1); EQ(g_end.left, 2); EQ(waiting(), n - most - 1); }                   /* one place free: one more */
+    g_links_go = ~0u; takes(); EQ(nw_wifi_mon_drain(), n - first - (n > most + 1)); EQ(g_linked, n); CHECK(empty()); EQ(g_end.left, 0); EQ(g_lost, 0); EQ(g_delivered, n); EQ(g_freed, 0); all_there(0, 0); EQ(idle(), LINKS); }
+  /* others return some as well, after this ring has taken what it may: there is room for eighteen. One more is lost, and that is told, whoever it was */
+  for (unsigned more = 3; more <= 19; more += 8) {
+    reset(); g_links_go = 0; for (unsigned k = 0; k < 448; k++) mpdu(1, 5, false, 1); EQ(nw_wifi_mon_drain(), most); for (unsigned k = 0; k < more; k++) EQ(give_back(), k < 18 ? 0 : -ENOBUFS); EQ(g_lost, more > 18); EQ(g_linked, most + (more > 18 ? 18 : more)); EQ(nw_wifi_mon_drain(), 0);
+    g_links_go = ~0u; takes(); EQ(nw_wifi_mon_drain(), 448 - most); CHECK(empty()); EQ(g_delivered, 448); EQ(idle(), LINKS - (more > 18)); EQ(g_lost, more > 18); }
   /* chains of any length, with a hardware that takes a few now and then, by both ways into the ring */
   reset(); u32 seed = 5; unsigned in = 0;
   for (int i = 0; i < 9000 || !empty(); i++) {
     seed = seed * 1103515245u + 12345u; const unsigned r = seed >> 16, n = r % 5 ? 1 + r % 9 : 1 + r % 255;
     if (i < 9000 && waiting() < 200 && idle() > 50 && free_bufs() > 260) { mpdu(n, 5, false, 1); in++; }
-    g_links_go = i < 9000 ? r % 7 : ~0u; takes(); if (r % 3) { if (r & 8) process(1 + r % 11); else nw_wifi_mon_drain(); unlocked(); if (g_end.left == 0 && !empty()) FAIL("some are left and nothing is said"); } }
+    g_links_go = i < 9000 ? r % 7 : ~0u; takes(); if (r % 3) { if (r & 8) process(1 + r % 11); else nw_wifi_mon_drain(); for (unsigned k = r % 5; i < 9000 && k-- && idle();) EQ(give_back(), 0); unlocked(); if (g_end.left == 0 && !empty()) FAIL("some are left and nothing is said"); } }
   EQ(g_lost, 0); EQ(g_delivered, in); EQ(g_freed, 0); CHECK(in > 1000); all_there(0, 0); EQ(idle(), LINKS);
-  /* the longest there is: 255 MSDUs, the first in more buffers than one. It waits until 46 places are free, and none of it is lost */
-  reset(); g_links_go = 0; for (int i = 0; i < 18; i++) mpdu(1, 5, false, 1); EQ(nw_wifi_mon_drain(), 18); { const unsigned l = mpdu(255 + 5, 5, false, 1); g_ring[entry(1)].msdus = 255; for (int i = 0; i < 5; i++) g_link[l].msdu[i].flags = RX_MSDU_DESC_INFO0_MSDU_CONTINUATION; g_link[l].msdu[5].len = 11000; }
-  EQ(nw_wifi_mon_drain(), 0); EQ(g_end.left, 2); g_links_go = 1; takes(); EQ(nw_wifi_mon_drain(), 1); EQ(g_msdus, 18 + 255 + 5); EQ(g_lost, 0); g_links_go = ~0u; all_there(0, 0);
+  /* the longest there is: 255 MSDUs, the first in more buffers than one. It waits until 46 places are free and those for others, and none of it is lost */
+  reset(); g_links_go = 0; for (int i = 0; i < 2; i++) mpdu(1, 5, false, 1); EQ(nw_wifi_mon_drain(), 2); { const unsigned l = mpdu(255 + 5, 5, false, 1); g_ring[entry(1)].msdus = 255; for (int i = 0; i < 5; i++) g_link[l].msdu[i].flags = RX_MSDU_DESC_INFO0_MSDU_CONTINUATION; g_link[l].msdu[5].len = 11000; }
+  EQ(nw_wifi_mon_drain(), 0); EQ(g_end.left, 2); g_links_go = 1; takes(); EQ(nw_wifi_mon_drain(), 1); EQ(g_msdus, 2 + 255 + 5); EQ(g_lost, 0); g_links_go = ~0u; all_there(0, 0);
   g_per = 3;
 }
 /* new receive buffers: for those that were taken, and by the component's own way for a hardware that has none left */
@@ -418,7 +436,7 @@ int main(int argc, char **argv) {
   /* a monitor interface: an entry waits for its PPDU's status, and is passed after sixteen others */
   reset(); g_ar.monitor_started = true; g_ar.dp.mon_data.mon_last_buf_cookie = ~0u; g_ar.dp.mon_data.mon_ppdu_info.ppdu_id = 1; mpdu(1, 1, false, 1); mpdu(1, 2, false, 1); EQ(process(0), 1); CHECK(!empty());
   for (int i = 0; i < 40 && !empty(); i++) { g_ar.dp.mon_data.mon_ppdu_info.ppdu_id = 700 + (u32)i; process(0); } CHECK(empty()); EQ(g_delivered, 2);
-  reset(); fates(); g_active = 0; fates(); g_active = 1;       /* AWDL is off by the time they are taken: what is en0's is still given back */
+  twice(); reset(); fates(); g_active = 0; fates(); g_active = 1;       /* AWDL is off by the time they are taken: what is en0's is still given back */
   /* a long upload with nobody else on the air, and AWDL goes off in the middle of it */
   { unsigned most; EQ(flood(30000, 60000, &most), 0); CHECK(most <= 8 && empty()); EQ(free_bufs(), 4095); EQ(g_fate_bufs, g_put); EQ(g_lost, 0); all_there(0, 0); }
   /* the hardware has no buffer left, all of them wait in the ring, and AWDL is off: one look is enough, and it goes on from there */
