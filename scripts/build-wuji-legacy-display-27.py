@@ -1008,6 +1008,10 @@ if MACOS:
     xhci_raw = (XHCI_OUT / 'WujiXhciHost.o').read_bytes()
     xhci_found = object_symbols(xhci_raw)
     xhci_slots = [(int(t, 16), int(d, 16)) for t, d in xhci_abi['slots']]
+    # The three numbers in patches/xnu-12377/macos-0102-wuji-usb-host-pm.patch.
+    for slot, name in ((263, '_ZN9IOService22powerStateWillChangeToEmmPS_'), (264, '_ZN9IOService21powerStateDidChangeToEmmPS_'),
+                       (271, '_ZN9IOService15powerChangeDoneEm')):
+        require(slot < BASE and xhci_slots[slot][1] == discriminator(name), f'{name}: slot {slot} of the original IOService')
     xhci_pure = int(xhci_abi['pure_target'], 16)
     xhci_bindings = {n: int(v, 16) + slide for n, v in xhci_abi['bindings'].items()}
     xhci_used = {n for n, _, k in xhci_found if k == 1 and '12AppleUSBXHCI' in n}

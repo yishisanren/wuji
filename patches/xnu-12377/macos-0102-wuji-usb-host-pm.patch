@@ -7,7 +7,7 @@ diff --git a/iokit/Kernel/IOServicePM.cpp b/iokit/Kernel/IOServicePM.cpp
 index cd18d0d..491966c 100644
 --- a/iokit/Kernel/IOServicePM.cpp
 +++ b/iokit/Kernel/IOServicePM.cpp
-@@ -62,6 +62,95 @@
+@@ -62,6 +62,85 @@
  #include "IOServicePMPrivate.h"
  #include "IOKitKernelInternal.h"
  
@@ -19,7 +19,9 @@ index cd18d0d..491966c 100644
 + * wuji: while the USB controller is host (package/WujiXhciHost.cpp), and only then, and only for the USB host kexts' own services. From the
 + * OPPO Pad Mini port's patch 0032 (opd2515, BSD-2-Clause-Patent). "Does the subclass override this?" is asked here by comparing two
 + * OSMemberFunctionCast results, which on arm64e says a wrong "no" for the original kexts (found on the OPPO): the driver is then never told of
-+ * its power changes. So the vtables' entries are compared here, without their signatures. And an AppleUSBHostPort keeps its highest power state: with no child it goes down and never sees the next plug.
++ * its power changes. So the vtables' entries are compared here, without their signatures. Each function's slot in IOService's own table is a
++ * number, which the build script holds against the original kernel's table, and nothing is said to be overridden if another function is there.
++ * And an AppleUSBHostPort keeps its highest power state: with no child it goes down and never sees the next plug.
 + */
 +#define USBPM_TEXT(name, text) static const char name[] __attribute__((section("__DATA_CONST,__const"))) = text
 +USBPM_TEXT(usbpm_kexts, "com.apple.driver.usb.");
@@ -31,8 +33,9 @@ index cd18d0d..491966c 100644
 +extern "C" void usbpm_did(void) __asm__("__ZN9IOService21powerStateDidChangeToEmmPS_");
 +extern "C" void usbpm_will(void) __asm__("__ZN9IOService22powerStateWillChangeToEmmPS_");
 +
++enum { USBPM_WILL = 263, USBPM_DID = 264, USBPM_PCD = 271 };	/* of IOService's 272 */
++
 +static volatile uint32_t usbpm_active = 0;
-+static int usbpm_slot[3] = { -1, -1, -1 };
 +
 +extern "C" void wuji_pm_usb_host(int active);
 +
@@ -71,24 +74,11 @@ index cd18d0d..491966c 100644
 +}
 +
 +static bool
-+usbpm_overrides(const IOService *service, int which)
++usbpm_overrides(const IOService *service, unsigned slot, void (*function)(void))
 +{
-+	static void (*const kTarget[3])(void) = { usbpm_pcd, usbpm_did, usbpm_will };
-+	if (which < 0 || which >= 3 || !usbpm_service(service)) {
-+		return false;
-+	}
-+	const uintptr_t target = usbpm_strip_fn((const void *)kTarget[which]);
-+	if (usbpm_slot[which] == -1) {
-+		int found = -2, hits = 0;
-+		for (int i = 2; i < 2 + 400; i++) {
-+			if (usbpm_strip_fn((const void *)usbpm_iosvt[i]) == target) {
-+				found = i;
-+				hits++;
-+			}
-+		}
-+		usbpm_slot[which] = (hits == 1) ? found : -2;
-+	}
-+	if (usbpm_slot[which] < 0) {
++	const uintptr_t target = usbpm_strip_fn((const void *)function);
++	/* The table begins with the offset to the top and the type information. */
++	if (!usbpm_service(service) || usbpm_strip_fn((const void *)usbpm_iosvt[2 + slot]) != target) {
 +		return false;
 +	}
 +	const void *vt_raw = *(void * const *)service;
@@ -97,32 +87,32 @@ index cd18d0d..491966c 100644
 +#else
 +	const uintptr_t *vt = (const uintptr_t *)vt_raw;
 +#endif
-+	return usbpm_strip_fn((const void *)vt[usbpm_slot[which] - 2]) != target;
++	return usbpm_strip_fn((const void *)vt[slot]) != target;
 +}
 +
  #if USE_SETTLE_TIMER
  static void settle_timer_expired(thread_call_param_t, thread_call_param_t);
  #endif
-@@ -512,6 +601,8 @@ IOService::PMinit( void )
+@@ -512,6 +591,8 @@ IOService::PMinit( void )
  		    OSMemberFunctionCast(void (*)(void),
  		    this, &IOService::powerChangeDone)) {
  			fPCDFunctionOverride = true;
-+		} else if (usbpm_overrides(this, 0)) {
++		} else if (usbpm_overrides(this, USBPM_PCD, usbpm_pcd)) {
 +			fPCDFunctionOverride = true;
  		}
  
  #if PM_VARS_SUPPORT
-@@ -1346,7 +1437,8 @@ IOService::handleRegisterPowerDriver( IOPMRequest * request )
+@@ -1346,7 +1427,8 @@ IOService::handleRegisterPowerDriver( IOPMRequest * request )
  		    ((OSMemberFunctionCast(void (*)(void),
  		    root, &IOService::powerStateWillChangeTo)) !=
  		    ((OSMemberFunctionCast(void (*)(void),
 -		    this, &IOService::powerStateWillChangeTo))))) {
 +		    this, &IOService::powerStateWillChangeTo)))) ||
-+		    usbpm_overrides(this, 1) || usbpm_overrides(this, 2)) {
++		    usbpm_overrides(this, USBPM_DID, usbpm_did) || usbpm_overrides(this, USBPM_WILL, usbpm_will)) {
  			if (fInterestedDrivers->findItem(powerDriver) == NULL) {
  				PM_LOCK();
  				fInterestedDrivers->appendNewInformee(powerDriver);
-@@ -2914,6 +3006,10 @@ IOService::computeDesiredState( unsigned long localClamp, bool computeOnly )
+@@ -2914,6 +2996,10 @@ IOService::computeDesiredState( unsigned long localClamp, bool computeOnly )
  	newPowerState = StateMax(newPowerState, localClamp);
  	newPowerState = StateMax(newPowerState, fTempClampPowerState);
  
