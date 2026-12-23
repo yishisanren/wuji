@@ -109,7 +109,7 @@ void wuji_audio_resume(void);
 void wuji_gpu_hold(bool on);
 bool wuji_gpu_quiet(void), wuji_gpu_woke(void);
 void wuji_gpu_slept(void);
-bool wuji_video_busy(void), wuji_cam_busy(void), wuji_mpss_busy(void);
+bool wuji_video_busy(void), wuji_cam_busy(void), wuji_mpss_busy(void), wuji_torch_busy(void);
 int wuji_battery_sleep(uint32_t limit);
 void wuji_battery_wake(void), wuji_soccp_look(void);
 bool wuji_usb_idle(void);
@@ -529,7 +529,8 @@ bool needTypec() {return !wuji_pmic_idle();}
 struct Need {char name[8]; bool (*on)();};
 constexpr Need kNeeds[] SL_CONST = {{"modem", wuji_mpss_busy}, {"camera", wuji_cam_busy}, {"video", wuji_video_busy}, {"audio", needAudio},
                                     {"usbhost", needUsbHost}, {"screen2", wuji_ext_busy}, {"dpout", wuji_dpout_busy}, {"wifi", needWifi},
-                                    {"awdl", wuji_awdl_there}, {"typec", needTypec}, {"sensors", needSensors}, {"scanout", wuji_dpu_scanout_on}};
+                                    {"awdl", wuji_awdl_there}, {"typec", needTypec}, {"sensors", needSensors}, {"scanout", wuji_dpu_scanout_on},
+                                    {"torch", wuji_torch_busy}};
 const char *needed() {
     for (const Need &n : kNeeds) if (n.on()) return n.name;
     return nullptr;

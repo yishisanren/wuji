@@ -264,3 +264,26 @@ extern "C" int wuji_spmi_write8(uint32_t ppid, uint8_t reg, uint8_t value) {
     page.map->release();
     return rc;
 }
+
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+// A peripheral's read and write channel for a driver that must be able to switch it off in a panic (WujiTorch.c), when nothing can be mapped
+// or searched for any more: mapped once, for good. owner: the EE that may write it, 0 is this one; claims: how many channels name it. The
+// write channel only for one that is ours alone. -1 before the arbiter is mapped, -2 no APID, -4 no mapping; nothing is filled in then.
+extern "C" int wuji_spmi_open(uint32_t ppid, volatile uint32_t **read, volatile uint32_t **write, uint32_t *owner, uint32_t *claims) {
+    if (native_buttons_stats[0] < 2 || !gObs.va || !gMap.va || !gOwner.va) return -1;
+    const uint32_t count = (uint32_t)native_buttons_stats[7];
+    const int apid = findApid(ppid, count);
+    if (apid < 0) return -2;
+    const uint32_t ee = gOwner.va[apid] & 7u;
+    uint32_t n = 0;
+    for (uint32_t i = 0; i < count; ++i) n += (gMap.va[i] & 0x1fffu) == ppid;
+    Window page{};
+    const uint64_t pa = 0x0c900000ull + 0x200ull * (uint64_t)apid;
+    if (ee == gArb.ee && n == 1 && !mapWindow(page, pa & ~0xfffull, 0x1000)) return -4;
+    *read = gObs.va + BR_OBS_APID_STRIDE * (uint32_t)apid / 4;
+    *write = page.va ? page.va + (pa & 0xfffu) / 4 : nullptr;
+    *owner = ee;
+    *claims = n;
+    return 0;
+}
+#endif

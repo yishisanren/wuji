@@ -589,6 +589,16 @@ extern "C" void sheng_display_standby_probe(void) {
 }
 
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+// WujiTorch.c: the panel is known to be lit and nobody has asked for it to go dark; from the request on, not from when it is off. No after
+// a wake that failed, and where nobody keeps the state.
+extern "C" bool wuji_display_lit(void) {
+    StandbyState *st = __atomic_load_n(&gState, __ATOMIC_ACQUIRE);
+    if (!st || !st->lock) return false;
+    IOLockLock(st->lock);
+    const bool lit = st->state == SHENG_DISP_STATE_AWAKE && !st->wantOff && !st->inSystemSleep && !st->held && !__atomic_load_n(&st->unlit, __ATOMIC_ACQUIRE);
+    IOLockUnlock(st->lock);
+    return lit;
+}
 // WujiPmicGlink.h, for reads that need the display's clocks. Without a standby nobody keeps the state: not known to be on.
 extern "C" bool wuji_display_on(void) {
     StandbyState *st = __atomic_load_n(&gState, __ATOMIC_ACQUIRE);
