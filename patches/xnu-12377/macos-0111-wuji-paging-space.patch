@@ -17,13 +17,15 @@ seconds (launchd starts them again at once), and tablet 137, without that kill, 
   way out or stopped for a debugger. The same process object is chosen, checked again and ended.
 - Nobody with 1 % of the memory: the largest of the small ones, still one a second. There is no kill in priority order for these causes.
 - Ten minutes of memory pressure are no reason: that kill went through all bands, WindowServer included.
+- The pages left are counted as on macOS (AVAILABLE_NON_COMPRESSED_MEMORY, as the pressure levels are already): what programs use can be compressed.
+  By the count for jetsam, free pages and file cache, tablet 139 ended 94 small processes, one a second, with the pool almost empty.
 - Neither a soft limit nor less than 8 % of the pages wakes the thread. A full swap space alone is no reason while the pool has room.
 - The file cache keeps its share until the pool takes nothing more, as on macOS, not only until it is nearly full.
 
 scripts/check-paging-space-host.py runs the policy, the sizing, the choice of the process and the action as they are in the patched tree.
 
 diff --git a/bsd/kern/kern_memorystatus.c b/bsd/kern/kern_memorystatus.c
-index 036855a..669d575 100644
+index 036855a..befc0d4 100644
 --- a/bsd/kern/kern_memorystatus.c
 +++ b/bsd/kern/kern_memorystatus.c
 @@ -1163,6 +1163,42 @@ TUNABLE(bool, jetsam_kill_on_low_swap, "jetsam_kill_on_low_swap", false);
@@ -235,7 +237,7 @@ index 036855a..669d575 100644
 + * First what costs nobody anything: purge caches and have loginwindow ask the user what to quit. If that was not enough, end
 + * one process, the largest, and look again a second later.
 + *   - The pool is full: at once.
-+ *   - Few pages, room in the pool: once that has lasted a second. The compressor is only catching up most of the time.
++ *   - Few pages (all but 4 % wired or in the compressor), room in the pool: once that has lasted a second.
 + *   - The pool is nearly full: a second after the first look. An application (it has a pcontrol setting) is left to the user.
 + *   - The pageout thread starved: if it does so again.
 + */
@@ -535,6 +537,41 @@ index 93dadd3..a921550 100644
  
  	if (should_swap == false) {
  		/*
+diff --git a/osfmk/vm/vm_page.h b/osfmk/vm/vm_page.h
+index 08f5e0c..91f7a80 100644
+--- a/osfmk/vm/vm_page.h
++++ b/osfmk/vm/vm_page.h
+@@ -1705,7 +1705,11 @@ extern void vm_pressure_response(void);
+ #define AVAILABLE_NON_COMPRESSED_MEMORY         (vm_page_active_count + vm_page_inactive_count + vm_page_free_count + vm_page_speculative_count)
+ #define AVAILABLE_MEMORY                        (AVAILABLE_NON_COMPRESSED_MEMORY + VM_PAGE_COMPRESSOR_COUNT)
+ 
+-#if CONFIG_JETSAM
++/*
++ * A macOS userspace counts as below, on the jetsam configuration too: pages in use can be compressed. By the count for jetsam, 13 GB in use and
++ * an empty compressor were a critical shortage, and the kernel ended a process a second.
++ */
++#if CONFIG_JETSAM && !XNU_TARGET_OS_OSX
+ 
+ #define VM_CHECK_MEMORYSTATUS \
+ 	memorystatus_update_available_page_count( \
+@@ -1715,7 +1719,7 @@ extern void vm_pressure_response(void);
+ 	        (VM_DYNAMIC_PAGING_ENABLED() ? 0 : (uint32_t)counter_load(&vm_page_purgeable_count)) \
+ 	        )
+ 
+-#else /* CONFIG_JETSAM */
++#else /* CONFIG_JETSAM && !XNU_TARGET_OS_OSX */
+ 
+ #if !XNU_TARGET_OS_OSX
+ 
+@@ -1727,7 +1731,7 @@ extern void vm_pressure_response(void);
+ 
+ #endif /* !XNU_TARGET_OS_OSX */
+ 
+-#endif /* CONFIG_JETSAM */
++#endif /* CONFIG_JETSAM && !XNU_TARGET_OS_OSX */
+ 
+ #define vm_page_queue_lock (vm_page_locks.vm_page_queue_lock2)
+ #define vm_page_queue_free_lock (vm_page_locks.vm_page_queue_free_lock2)
 diff --git a/osfmk/vm/vm_pageout.c b/osfmk/vm/vm_pageout.c
 index a4ad3a5..23b25b9 100644
 --- a/osfmk/vm/vm_pageout.c

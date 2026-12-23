@@ -31,6 +31,7 @@ source = {
     "wake": cut("bsd/kern/kern_memorystatus.c", "void\nmemorystatus_respond_to_compressor_exhaustion(", "\n}\n"),
     "pause": cut(memstat, "/* When this shortage was first seen (MAS)", "\nbool\nmemstat_shortage_is_paused(").rsplit("bool\n", 1)[0]
     + cut(memstat, "bool\nmemstat_shortage_is_paused(", "\n}\n"),
+    "pages": "#if CONFIG_JETSAM && " + cut("osfmk/vm/vm_page.h", "!XNU_TARGET_OS_OSX\n\n#define VM_CHECK_MEMORYSTATUS \\\n", "#endif /* CONFIG_JETSAM && !XNU_TARGET_OS_OSX */\n"),
     "queue": cut(memstat, "proc_t\nmemorystatus_get_first_proc_locked(", "\n}\n") + cut(memstat, "proc_t\nmemorystatus_get_next_proc_locked(", "\n}\n"),
     "may": cut(memstat, "static bool\nmemstat_shortage_may_end_locked(", "\n}\n"),
     "largest": cut(memstat, "static proc_t\nmemstat_largest_process(", "\n}\n"),
@@ -135,6 +136,13 @@ static uint32_t memorystatus_get_reaper_page_shortage_threshold(void) { return 6
 static void _memstat_reaper_check_oldest_reapable_proc_info_timeout(void) { }
 static void _memstat_reaper_start_sweep(void) { }
 
+/* the pages by queue */
+static uint32_t vm_page_active_count, vm_page_inactive_count, vm_page_speculative_count, vm_page_pageable_external_count, vm_page_purgeable_count;
+#define AVAILABLE_NON_COMPRESSED_MEMORY (vm_page_active_count + vm_page_inactive_count + vm_page_free_count + vm_page_speculative_count)
+#define VM_PAGE_SECLUDED_COUNT_OVER_TARGET() 0
+#define VM_DYNAMIC_PAGING_ENABLED() true
+#define counter_load(c) (*(c))
+#define memorystatus_update_available_page_count(n) (memorystatus_available_pages = (n))
 /* the pool */
 static uint32_t c_seg_bufsize = 65536, c_seg_allocsize = 65536 + 4096;
 static uint64_t compressor_pool_size, compressor_pool_max_size = 0xffffffffull * 65536, max_mem, vm_compression_limit;
@@ -301,6 +309,10 @@ int main(void) {
 		is("pages left: wake the thread", memstat_evaluate_page_shortage(NULL, NULL, NULL, NULL), i == 3);
 		is("pages left: action", pick(), i == 3 ? MEMORYSTATUS_NO_PAGING_SPACE : MEMORYSTATUS_KILL_NONE);
 	}
+	/* tablet 139: the memory in use, the compressor empty. That is no shortage; wired memory and the compressor are. */
+	world(); vm_page_active_count = 1900000; vm_page_inactive_count = 500000; vm_page_pageable_external_count = 60000; vm_page_free_count = 16000; VM_CHECK_MEMORYSTATUS; is("all in use, nothing compressed: nothing", pick(), MEMORYSTATUS_KILL_NONE);
+	vm_page_active_count = 60000; vm_page_inactive_count = 50000; VM_CHECK_MEMORYSTATUS; is("4 % left beside wired and compressed: act", pick(), MEMORYSTATUS_NO_PAGING_SPACE);
+	world(); memorystatus_available_pages = 132999;
 	/* a pause for a nearly full pool holds nothing up that is urgent */
 	memstat_shortage_pause(5000, false); is("no pages, a pause for the pool: wake", memstat_evaluate_page_shortage(NULL, NULL, NULL, NULL), 1); is("and act", pick(), MEMORYSTATUS_NO_PAGING_SPACE);
 	memstat_shortage_pause(1000, true); is("no pages, in their pause: no wake", memstat_evaluate_page_shortage(NULL, NULL, NULL, NULL), 0);
@@ -393,7 +405,7 @@ int main(void) {
 
 def build(parts):
     # The compressor sizing is a piece of a function; the rest are whole functions.
-    body = "".join(parts[k] for k in ("enum", "notify", "pause", "acct", "count", "limits", "health", "cause", "short", "evaluate", "wake", "queue", "may", "largest", "end", "action"))
+    body = "".join(parts[k] for k in ("enum", "notify", "pages", "pause", "acct", "count", "limits", "health", "cause", "short", "evaluate", "wake", "queue", "may", "largest", "end", "action"))
     tail = TAIL.replace("POOL", parts["size"]).replace("PICK", parts["pick"]).replace("LOOP", parts["loop"])
     return HEAD.replace("BITS", parts["bits"]).replace("HEALTH", parts["status"]) + body + tail
 
@@ -505,6 +517,7 @@ broken = [
     ("action", ", killed || urgent);", ", killed);"),
     ("loop", "#if !XNU_TARGET_OS_OSX", "#if 1"),
     ("notify", "#if CONFIG_JETSAM && XNU_TARGET_OS_OSX", "#if 0"),
+    ("pages", "#if CONFIG_JETSAM && !XNU_TARGET_OS_OSX", "#if CONFIG_JETSAM"),
     ("acct", "acct = FALSE", "acct = TRUE"),
     ("limits", "#if XNU_TARGET_OS_OSX", "#if 0"),
     ("size", "+ vm_swap_get_max_configured_space()", ""),
