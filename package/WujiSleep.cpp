@@ -300,11 +300,11 @@ int stopPart(unsigned part, uint32_t limit) {
     }
 }
 // What a part answers: 0 stopped; ENOTSUP this image does not have it; ENXIO it never came up and EAGAIN it is still on its way up, nothing was
-// touched; the rest: something was, and it has to show that it works again. -1: given up before its turn came. A disk
-// that did stop has been looked at by the wake (diskBack).
+// touched; the rest: something was, and it has to show that it works again. -1: given up before its turn came. The disk is asked in every round: its
+// commands may have been lost while the files were written, or since the wake looked at it (diskBack), which says enough where it found it bad.
 bool asked(unsigned part) {
     const int32_t rc = gS->stopped[part];
-    return rc != -1 && rc != ENOTSUP && rc != ENXIO && rc != EAGAIN && (rc || part != Disk);
+    return part == Disk ? gS->back[Disk] <= 0 : rc != -1 && rc != ENOTSUP && rc != ENXIO && rc != EAGAIN;
 }
 // Started all at once, in the order the machine needs them; none of these waits.
 void startParts() {
@@ -330,7 +330,7 @@ bool batteryBack() {
     return in > 0;
 }
 bool usbBack() {return wuji_usb_stats[6] != gS->usbPasses && !usbState();}
-bool diskFree() {return wuji_ufs_sleep_free();}                  // its last command, given up on, is no longer the controller's
+bool diskFree() {return wuji_ufs_sleep_free();}                  // no command was ever lost, and none from before a failed stop is still out
 bool filesBack() {return !__atomic_load_n(&gSyncBusy, __ATOMIC_ACQUIRE);}
 int partBack(unsigned part, uint32_t limit) {
     switch (part) {
@@ -385,13 +385,14 @@ void acknowledge() {
 void startAgain() {
     State *s = gS;
     startParts();
-    static const uint8_t order[] SL_CONST = {Cores, Usb, Disk, Display, Touch, Gpu, Battery, Sensors, Audio, Files};
+    // The disk last, when the files' own writes are over: nothing comes between its answer and the guard.
+    static const uint8_t order[] SL_CONST = {Cores, Usb, Display, Touch, Gpu, Battery, Sensors, Audio, Files, Disk};
     bool good = true;
     for (const uint8_t part : order) {
         if (!asked(part)) continue;
         const uint64_t from = nowMs();
         const int err = partBack(part, kBackMs[part]);
-        record(s->back, s->backMs, part, err, from);
+        if (err || s->back[part] < 0) record(s->back, s->backMs, part, err, from);
         good = good && !err;
         if (!err) continue;
         because(kParts[part]);
@@ -606,6 +607,8 @@ int admission(uint32_t seconds, const char **why) {
     if ((*why = needed())) return EBUSY;
     *why = kParts[Usb];
     if (const int err = usbState()) return err;
+    *why = kParts[Disk];
+    if (!diskFree()) return EIO;                               // a round could only end in the reset
     *why = kParts[Battery];
     if (batteryBad(seconds >= 60)) return EBUSY;
     *why = nullptr;
@@ -659,6 +662,10 @@ int confirm(uint32_t round, uint32_t number) {
     State *s = gS;
     IOLockLock(s->lock);
     int err = wsl_confirm(&s->w, round, number == s->number, faults(), boot_reset_guard_left(BR_GUARD_SLEEP));
+    if (!err && !diskFree()) {                                 // lost since startAgain: the reset stays
+        err = EIO;
+        if (!s->why) s->why = kParts[Disk];
+    }
     if (!err) {
         err = boot_reset_guard(BR_GUARD_SLEEP, 0);
         wsl_confirmed(&s->w, err, nowMs());
