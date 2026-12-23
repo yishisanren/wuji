@@ -27,9 +27,8 @@ for level in 1 2 2 2 3; do
   said=$(sysctl kern.wuji_dpout=$level 2>&1 > /dev/null)
   if [ -n "$said" ]; then echo "BAD   $level: $said"; bad=1; fi
   after "${level/2/2a}"
-  ((bad)) && [ "$level" != 1 ] && over   # 2 and 3 do not need the redriver
+  ((bad)) && [ "$level" != 1 ] && over   # 2 and 3 do not need the AUX switch
   ((bad |= before))
 done
 is '2a: all four rates locked' '^pll two=f '
-grep -q '^redriver (NOT known)' <<< "$text" && echo 'LOOK  the redriver is not as Android tunes it: see the document, then kern.wuji_dpout=10'
 over

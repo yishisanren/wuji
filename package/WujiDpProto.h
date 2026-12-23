@@ -3,7 +3,7 @@
 // the host test (work/t126/host/dp.cpp) runs the same code as WujiDp.cpp.
 //
 // Ported from OPPO-Pad-Mini-macOS-Release board/opd2515/package/Opd2515DpProto.h (BSD-2-Clause-Patent). Changed here:
-//   - the WAS4783 side switch and its fast charging are gone: this tablet's AUX goes through the NB7VPQ904M (WujiRedriver.c);
+//   - the WAS4783 side switch and its fast charging are gone: this tablet's AUX is switched by a pin (WujiDp.cpp);
 //   - audio is gone;
 //   - the low-rate swing table is this tablet's (device tree qcom,hbr-rbr-voltage-swing and -pre-emphasis): entry 8 is 0x36/0x20, not 0x38/0x22.
 #ifndef WUJI_DP_PROTO_H

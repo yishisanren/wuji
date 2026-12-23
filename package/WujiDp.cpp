@@ -1,14 +1,13 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// macOS: the external display's output. WujiDpHw.h has the registers, WujiExtDisplay.cpp the display macOS sees, WujiPmicGlink.cpp the plug,
-// WujiRedriver.c the lanes' amplifier; here is who does what when.
+// macOS: the external display's output. WujiDpHw.h has the registers, WujiExtDisplay.cpp the display macOS sees, WujiPmicGlink.cpp the plug;
+// here is who does what when.
 //
 // Boot-arg wuji-dp=2 makes kern.wuji_dpout (root) and nothing else: no thread, no mapping, no register before the first write.
-//   1   read the redriver's registers                         2   two lanes: PHY up, the PLL locks at four rates, everything back
+//   1   look at the AUX switch's pin                          2   two lanes: PHY up, the PLL locks at four rates, everything back
 //   3   the two pictures' memory: whose it is, a few pages written and read back
 //   4   reserve: once the computer's cable is out and a monitor is in, up to the controller's own test pattern for 5 s
 //   5   reserve: the same, then colour bars from both pages, then macOS' desktop; again at every plug
 //   24  reserve: once the cable is out, 2 with four lanes (it resets what USB 3 has in the PHY)
-//   10  the redriver's last reading (1) may be written over: somebody has looked at it
 //   0   end what is under way, the normal way back
 // 1 to 3 answer when they are through. 4 needs 1 and 2, 5 needs 3 too. A reading tells the state, the levels passed and the first error.
 //
@@ -16,7 +15,7 @@
 // out meanwhile and nobody could help. If nobody comes, it ends before the hardware was touched, and the reset is taken back. If something did
 // not stop (sealed), the reset is left to come: a minute after the computer is back, or at the end of a level's own minute.
 //
-// USB may use the same port at the same time, as host of what else is on a dock. Only while the PHY and the redriver are switched over is the port
+// USB may use the same port at the same time, as host of what else is on a dock. Only while the PHY and the AUX switch are turned over is the port
 // ours alone (wuji_port0_take).
 //
 // One thread owns the hardware (gOut.out). `flip` is for the few registers of the running scanout the display's workloop uses: they are only there
@@ -33,11 +32,11 @@
 #include <sys/sysctl.h>
 #include "WujiLog.h"
 #include "BootResetCore.h"
+#include "WujiAudio.h"
 #include "WujiDp.h"
 #include "WujiDpHw.h"
 #include "WujiExtDisplayCore.h"
 #include "WujiPmicGlink.h"
-#include "WujiRedriver.h"
 #include "WujiUsb.h"
 
 SYSCTL_DECL(_kern);
@@ -73,11 +72,15 @@ enum : uint32_t {L1 = 1, L2a = 2, L2b = 4, L3 = 8, L4 = 16, L5 = 32};
 
 const struct {uint32_t at, bytes;} kWindow[Wins] = {{0x00139000, 0x1000}, {0x00150000, 0x1000}, {0x00127000, 0x1000}, {0x01fd5000, 0x1000}, {0x09ba2000, 0x10000},
                                                     {0x088e8000, 0x4000}, {0x09ad2000, 0x4000}, {0x09800000, 0x190000}};
+// The switch that takes AUX to the side the plug is on hangs on this TLMM pin: low for a plug the normal way round, high for a reversed one, as Android's
+// display driver has it in its code (dp_display_usbpd_configure_cb); the device tree does not say. What the tree does have, a redriver at 0x1c on
+// i2c@a94000, is not on this board: it has never answered, under Android neither, with a picture on the monitor and its neighbour 0x4f answering.
+enum : uint32_t {kAuxPin = 66, kAuxIdle = 1, kAuxDriven = 0x201};   // its control word's low ten bits: pulled down, 2 mA, an input or an output
+
 struct Told {                                    // for the reader
     const char *state, *error;
     uint32_t detail[3], passed;
-    uint8_t redriver[REDRIVER_REGS];
-    bool sampled;
+    uint32_t aux;                                // the pin's control word, as last looked at
     uint8_t pins, lanes, reversed;
     char maker[4], name[16];
     uint16_t product;
@@ -94,12 +97,11 @@ struct Flag {                                    // changed under the lock, read
 struct Dpout {
     IOLock *lock, *flip;
     // Under lock.
-    bool threaded, answered, accepted;
+    bool threaded, answered;
     bool parked;                                 // a reservation is through but for the computer's return
     Flag working, cancel, quiet, busy, sealed;
     uint32_t ask, modeAsked;                     // modeAsked: the index and 1
     int result;
-    uint8_t sample[REDRIVER_REGS];
     Told told;
     // Under flip.
     bool scanning, flying;
@@ -113,8 +115,7 @@ struct Dpout {
     bool reserved;                               // this run is one: it has a time to end
     const char *doing;                           // for the log
     struct wuji_dp_link link;                    // the connection begun with
-    bool linked, amplified;
-    uint8_t was[REDRIVER_REGS];
+    bool linked, turned;                         // turned: the AUX switch's pin is ours
     uint32_t pageBytes, underruns;
     DpTimingMode mode[2];
     struct ext_mode shown[2];
@@ -309,21 +310,18 @@ void scan(bool on) {
 bool down() {
     Out &o = gOut->out;
     o.quietOff();
-    if ((o.stages || gOut->amplified) && !o.stuck) {
+    if ((o.stages || gOut->turned) && !o.stuck) {
         for (bool said = false; wuji_port0_take(kPortMs); said = true) if (!said) WUJI_LOG("wuji dp: out: the PHY goes back once USB is through with the port\n");
         o.phyOff();
-        if (gOut->amplified && !o.stuck) {
-            const int error = wuji_redriver_back(gOut->was);
-            if (error) WUJI_LOG("wuji dp: out: the redriver is NOT as it was: error %d\n", error);
-            gOut->amplified = error;             // lead() tries again
-        }
+        if (gOut->turned) wuji_audio_gpio(kAuxPin, 0, 1, 2, -1);
+        gOut->turned = false;
         wuji_port0_give();
     }
     if (o.stuck) WUJI_LOG("wuji dp: out: NOT ALL STOPPED, nothing is touched any more in this boot: %s (%x %x %x)\n", o.why, o.detail[0], o.detail[1], o.detail[2]);
     if (o.wrong) WUJI_LOG("wuji dp: out: %u registers are not as they were, the first: window %u + %#x is %08x, was %08x\n", o.wrong, o.wrongAt >> 24, o.wrongAt & 0xffffff, o.wrongIs, o.wrongWas);
     told([&](Told &t) { t.wrong += o.wrong; });
     letGo();
-    return !o.stuck && !o.wrong && !gOut->amplified;
+    return !o.stuck && !o.wrong;
 }
 void failed(const char *level) {
     const Out &o = gOut->out;
@@ -373,24 +371,15 @@ int lanes(bool four, bool reversed) {
     else WUJI_LOG("wuji dp: out: level %s: good, all registers as they were\n", level);
     return good ? 0 : EIO;
 }
-int sample() {
-    uint8_t r[REDRIVER_REGS] = {};
-    WUJI_LOG("wuji dp: out: next: i2c@a94000, the redriver 0x1c\n");
+int side() {
+    WUJI_LOG("wuji dp: out: next: pin %u, the AUX switch\n", kAuxPin);
     if (!landed()) return EIO;
-    const int error = wuji_redriver_read(r);
-    if (error) { WUJI_LOG("wuji dp: out: level 1: FAILED: redriver: error %d (%s)\n", error, error == EBUSY ? "bus in use" : error == ENXIO ? "lines low, no power?" :
-                          error == ENOENT ? "no answer at 0x1c" : error == ETIMEDOUT ? "a chip holds the clock" : "bus"); told([](Told &t) { t.passed &= ~L1; }); return error; }
-    const int known = wuji_redriver_known(r, nullptr);
-    WUJI_LOG("wuji dp: out: level 1: good: redriver 00: %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x 17: %02x 18: %02x %02x %02x %02x %02x %02x %02x %02x: %s\n", r[0], r[1], r[2], r[3], r[4],
-             r[5], r[6], r[7], r[8], r[9], r[0x17], r[0x18], r[0x19], r[0x1a], r[0x1b], r[0x1c], r[0x1d], r[0x1e], r[0x1f], known ? "tuned as by Android" : "NOT known, kern.wuji_dpout=10 lets it be written over");
-    IOLockLock(gOut->lock);
-    memcpy(gOut->sample, r, sizeof r);
-    gOut->accepted = false;
-    memcpy(gOut->told.redriver, r, sizeof r);
-    gOut->told.sampled = true;
-    gOut->told.passed |= L1;
-    IOLockUnlock(gOut->lock);
-    return 0;
+    uint32_t level = 0;
+    const uint32_t is = wuji_audio_gpio_read(kAuxPin, &level);
+    const bool good = (is & 0x3ff) == kAuxIdle && !(level & 1);
+    WUJI_LOG("wuji dp: out: level 1: %s: pin %u is %x, level %x\n", good ? "good" : "FAILED, not as Android leaves it", kAuxPin, is, level);
+    told([=](Told &t) { t.aux = is; t.passed = good ? t.passed | L1 : t.passed & ~L1; });
+    return good ? 0 : EIO;
 }
 int picture() {
     fresh();
@@ -442,22 +431,15 @@ void readMonitor() {
         t.modes = gOut->modes;
     });
 }
-// The PHY and the redriver turned to the monitor, with the port.
+// The PHY and the AUX switch turned to the monitor, with the port.
 bool lead() {
-    Out &o = gOut->out;
     const struct wuji_dp_link &l = gOut->link;
-    const bool four = l.lanes == 4;
-    if (gOut->amplified && wuji_redriver_back(gOut->was)) return o.fail("the redriver does not go back");
-    gOut->amplified = false;
-    uint8_t known[REDRIVER_REGS];
-    IOLockLock(gOut->lock);
-    const bool accepted = gOut->accepted;
-    memcpy(known, gOut->sample, sizeof known);
-    IOLockUnlock(gOut->lock);
-    if (!phy(four, l.orientation)) return false;
-    if (const int error = wuji_redriver_display(four, l.orientation, accepted ? known : nullptr, gOut->was))
-        return o.fail(error == EPERM ? "the redriver has registers nobody has looked at" : "redriver", static_cast<uint32_t>(error));
-    return gOut->amplified = true;
+    if (!phy(l.lanes == 4, l.orientation)) return false;
+    gOut->turned = true;
+    wuji_audio_gpio(kAuxPin, 0, 1, 2, l.orientation);
+    uint32_t level = 0;
+    const uint32_t is = wuji_audio_gpio_read(kAuxPin, &level);
+    return ((is & 0x3ff) == kAuxDriven && (level & 1) == l.orientation) || gOut->out.fail("the AUX switch's pin does not turn", is, level);
 }
 // From nothing to the test pattern (4) and on to the display controller's picture (5). `first`: with the levels' pictures and their verdicts.
 // Gives the port back.
@@ -742,7 +724,7 @@ int run(uint32_t what) {
     int error = boot_reset_guard(BR_GUARD_DPOUT, 60);
     if (error) return error;
     state(what == 1 ? "level 1" : what == 2 ? "level 2a" : "level 3");
-    error = what == 1 ? sample() : what == 2 ? lanes(false, false) : picture();
+    error = what == 1 ? side() : what == 2 ? lanes(false, false) : picture();
     if (gOut->sealed) return error;              // the reset is left to come
     const int over = boot_reset_guard(BR_GUARD_DPOUT, 0);
     return over ? over : error;
@@ -791,14 +773,12 @@ void outThread(void *, wait_result_t) {
 
 int command(uint32_t what) {
     const uint32_t need = what == 4 ? L1 | L2a : what == 5 ? L1 | L2a | L3 : what == 24 ? L2a : 0;
-    if (what > 5 && what != 10 && what != 24) return EINVAL;
+    if (what > 5 && what != 24) return EINVAL;
     uint64_t deadline;
     clock_interval_to_deadline(what ? 60000 : 15000, NSEC_PER_MSEC, &deadline);
     IOLockLock(gOut->lock);
     int error = 0;
-    if (what == 10) {
-        if (gOut->told.sampled) gOut->accepted = true; else error = EPERM;
-    } else if (!what) {
+    if (!what) {
         if (gOut->working) gOut->cancel = true;
         IOLockWakeup(gOut->lock, &gOut->ask, false);
         while (!error && gOut->working && !gOut->parked)
@@ -834,7 +814,6 @@ int command(uint32_t what) {
 size_t text(char *to, size_t room) {
     IOLockLock(gOut->lock);
     const Told t = gOut->told;
-    const bool accepted = gOut->accepted;
     IOLockUnlock(gOut->lock);
     size_t at = 0;
     const uint32_t p = t.passed;
@@ -842,11 +821,7 @@ size_t text(char *to, size_t room) {
     add("state=%s passed=%s%s%s%s%s%s guard=%u\n", t.state ? t.state : "off", p & L1 ? "1 " : "", p & L2a ? "2a " : "", p & L2b ? "2b " : "", p & L3 ? "3 " : "", p & L4 ? "4 " : "", p & L5 ? "5 " : "",
         boot_reset_guard_left(BR_GUARD_DPOUT));
     if (t.error) add("error=%s (%x %x %x)\n", t.error, t.detail[0], t.detail[1], t.detail[2]);
-    if (t.sampled) {
-        add("redriver (%s)=", wuji_redriver_known(t.redriver, nullptr) != REDRIVER_UNKNOWN ? "tuned" : accepted ? "accepted" : "NOT known");
-        for (unsigned i = 0; i < REDRIVER_REGS; ++i) add("%02x%s", t.redriver[i], i == REDRIVER_REGS - 1 ? "\n" : "");
-    }
-    add("pll two=%x four=%x not_restored=%u\n", t.pll & 15, t.pll >> 4, t.wrong);
+    add("pll two=%x four=%x aux=%x not_restored=%u\n", t.pll & 15, t.pll >> 4, t.aux, t.wrong);
     if (t.plugs) add("plug=%u pins=%c lanes=%u %s\nmonitor=%s %04x '%s' modes=%u\n", t.plugs, t.pins + 'A' - 1, t.lanes, t.reversed ? "reversed" : "normal", t.maker, t.product, t.name, t.modes);
     if (t.khz) add("stream=%ux%u@%u.%03u lanes=%u mbps=%u tps=%u swing=%u pre=%u bytes=%u underruns=%u relights=%u copy_us=%u\n", t.width, t.height, t.mhz / 1000, t.mhz % 1000, t.streamLanes, t.khz / 100, t.tps, t.swing,
                    t.pre, t.bytes, t.underruns, t.relights, __atomic_load_n(&gOut->copyUs, __ATOMIC_RELAXED));
