@@ -7,8 +7,10 @@
 #include <IOKit/IOService.h>
 #define XHCI_DESIRED_POWER opaque292_101362
 #define XHCI_CREATE_PORTS opaque360_127335
+#define XHCI_HARDWARE_STATE opaque283_118192
+#define XHCI_READ32 opaque418_115797
 #define XHCI_READ64 opaque419_184055
-#define XHCI_WRITE32 opaque420_269576
+#define XHCI_WRITE32 opaque420_100041
 #define XHCI_WRITE64 opaque421_250860
 #define XHCI_OR32 opaque422_143582
 #define XHCI_AND32 opaque424_105561
@@ -51,7 +53,7 @@ public:
  virtual void opaque280_105003();
  virtual void opaque281_112915();
  virtual void opaque282_140465();
- virtual void opaque283_118192();
+ virtual uint32_t opaque283_118192();
  virtual void opaque284_112774();
  virtual void opaque285_158586();
  virtual void opaque286_452618();
@@ -186,9 +188,9 @@ public:
  virtual void opaque415_276786();
  virtual void opaque416_169238();
  virtual void opaque417_107859();
- virtual void opaque418_122748();
+ virtual uint32_t opaque418_115797(void *,uint32_t);
  virtual uint64_t opaque419_184055(void *,uint32_t);
- virtual void opaque420_269576();
+ virtual void opaque420_100041(void *,uint32_t,uint32_t);
  virtual void opaque421_250860(void *,uint32_t,uint64_t);
  virtual void opaque422_143582();
  virtual void opaque423_110158();
