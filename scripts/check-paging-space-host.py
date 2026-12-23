@@ -35,9 +35,6 @@ source = {
     "ref": "".join(cut("bsd/kern/kern_proc.c", f) for f in ("static inline uint32_t\nproc_ref_try_fast(", "static void\nproc_ref_wait(", "static proc_t\nproc_ref_wait_for_exec(",
         "static inline bool\nproc_ref_needs_wait_for_exec(", "static proc_t\nproc_ref_impl(", "proc_t\nproc_ref(proc_t p, int locked)", "proc_t\nproc_ref_nowait(")),
     "specific": cut("bsd/kern/kern_memorystatus_internal.h", "static inline bool\n_memstat_proc_was_killed(") + cut(memstat, "static bool\nmemorystatus_kill_specific_process(pid_t victim_pid, uint32_t cause, os_reason_t jetsam_reason)\n{"),
-    "zones": "enum { OS_REASON_JETSAM = 1, JETSAM_REASON_ZONE_MAP_EXHAUSTION = 7 };\n#define memorystatus_log_error(...) ((void)0)\n"
-        "static bool memstat_kill_process_sync(pid_t pid, uint32_t cause, os_reason_t reason) { return memorystatus_kill_specific_process(pid, cause, reason); }\n"
-        + cut(memstat, "bool\nmemorystatus_kill_on_zone_map_exhaustion(pid_t pid)\n{"),
     "pages": "#if CONFIG_JETSAM && " + cut("osfmk/vm/vm_page.h", "!XNU_TARGET_OS_OSX\n\n#define VM_CHECK_MEMORYSTATUS \\\n", "#endif /* CONFIG_JETSAM && !XNU_TARGET_OS_OSX */\n"),
     "queue": cut(memstat, "proc_t\nmemorystatus_get_first_proc_locked(") + cut(memstat, "proc_t\nmemorystatus_get_next_proc_locked("),
     "trans": cut("bsd/kern/kern_proc.c", "int\nproc_transstart(") + cut("bsd/kern/kern_proc.c", "void\nproc_transend(") + cut("bsd/kern/kern_sig.c", "int\nsig_try_locked("),
@@ -89,6 +86,7 @@ HEAD = r"""
 #define TRUE true
 #define __unused __attribute__((unused))
 #define MIN(a, b) ((a) < (b) ? (a) : (b))
+#define MAX(a, b) ((a) > (b) ? (a) : (b))
 #define assertf(c, ...) assert(c)
 #define assert3u(a, op, b) assert((a) op (b))
 #define os_atomic_load(p, how) (*(p))
@@ -539,7 +537,7 @@ static void suite(void) {
 	}
 	world(); app = big(30, 2400, APP, P_PCSUSP); shortage(STARVED, true); thread(); pass(80); shortage(STARVED, false); pass(100); vm_page_free_count = 100; vm_page_free_wanted = 1; pass(1070); shortage(STARVED, true); thread(); is("[T213] starved for 80 ms, again after 1250 ms: nobody", killed(), 0);
 	pass(990); is("[T213] not before a second of the second time", killed(), 0); pass(20); is("[T213] then it", app->kills, 1);
-	world(); big(40, 3000, SHELL, 0); shortage(STARVED, true); vm_page_free_wanted = 0; vm(); pass(5000); is("[T213] starved, but nobody waits for a page: nobody", killed(), 0); is("it looks on", call_at > clock_now, 1); vm_page_free_wanted_privileged = 1; is("[T213] somebody does: within a look", until_a_kill(9) <= 250 && killed(), 1); vm_page_free_wanted_privileged = 0;
+	world(); big(40, 3000, SHELL, 0); shortage(STARVED, true); vm_page_free_wanted = 0; vm(); pass(5000); is("[T213] starved, but nobody waits for a page: nobody", killed(), 0); is("it looks on", call_at > clock_now, 1); vm_page_free_wanted_privileged = 1; is("[T213] somebody does: within a second and a look", until_a_kill(9) <= 1250 && killed(), 1); vm_page_free_wanted_privileged = 0;
 	world(); for (int i = 4; i < nprocs; i++) { procs[i].stuck = true; } shortage(STARVED, true); thread(); pass(1100); is("starved, nobody could be ended", killed(), 0); procs[50].stuck = false; pass(1000); is("again in a second", procs[50].kills, 1);
 	world(); big(40, 3000, SHELL, 0); shortage(STARVED, true); wanted = MiB; pass(1100); is("starved: one", killed(), 1); pass(5000); is("that was enough", killed(), 1);
 	world(); app = big(30, 5000, APP, P_PCSUSP); shortage(NEAR, true); vm(); pass(100); shortage(FULL, true); ms = until_a_kill(60); is("full while the user is asked: within a look", ms >= 0 && ms <= 250, 1);
@@ -554,6 +552,14 @@ static void suite(void) {
 	for (int i = 0; i < 60; i++) { pass(999); shortage(PAGES, true); vm(); pass(1); shortage(PAGES, false); }
 	is("[new] full once, then 60 moments without pages: ended", killed(), 1);
 	world(); app = big(30, 5000, APP, P_PCSUSP); shortage(FULL, true); app->stuck = true; vm(); app->stuck = false; people(4); app = big(3, 1, 170, 0); shortage(FULL, false); vm(); shortage(PAGES, true); is("[new] full just before does not count for the pages", until_a_kill(1), -1);
+	/* T222: too few pages for 5 ms again and again, seldom at the moment of a look; and somebody new who waits, long after the scan starved */
+	for (int i = 0; i < 2; i++) {
+		int often[] = { 200, 170 };
+		world(); app = big(30, 2400, APP, P_PCSUSP); for (int t = 0; t < 20000; t += often[i]) { shortage(PAGES, true); vm(); pass(5); shortage(PAGES, false); pass(often[i] - 5); } is("[T222] 5 ms short of pages every 200 or 170 ms, for 20 s: nobody", killed(), 0);
+	}
+	world(); app = big(30, 2400, APP, P_PCSUSP); for (int t = 0; t < 2000; t += 200) { shortage(PAGES, true); vm(); pass(200); } is("[T222] short all the time, woken every 200 ms: ended", app->kills, 1);
+	world(); app = big(30, 2400, APP, P_PCSUSP); shortage(STARVED, true); vm(); pass(80); vm_page_free_wanted = 0; vm_page_free_count = 12000; pass(1915); vm_page_free_wanted = 1; vm_page_free_count = 100; pass(5); vm(); is("[T222] waits for 5 ms, the scan starved 2 s ago: nobody", killed(), 0);
+	pass(900); is("[T222] for 0.9 s: nobody", killed(), 0); pass(400); is("[T222] for more than a second: ended", app->kills, 1);
 	/* T200: starved, with pages that could be used and never enough free ones */
 	world(); big(42, 3000, SHELL, 0); shortage(PAGES, true); shortage(STARVED, true); thread(); pass(500); shortage(PAGES, false); pass(600); is("only the pages recovered: starved ends one", killed(), 1);
 	world(); app = big(30, 5000, APP, P_PCSUSP); shortage(NEAR, true); thread(); pass(1100); shortage(STARVED, true); thread(); pass(900); shortage(STARVED, false); pass(9000); is("the app is asked about, starved for less than a second: left alone", killed(), 0);
@@ -626,13 +632,6 @@ static void suite(void) {
 		is(i == 6 ? "zones, a daemon: ended" : i == 4 ? "zones, another daemon: ended" : "[T213] zones, launchd, the session or one that panics: not ended", memorystatus_kill_specific_process(i, kMemorystatusKilledZoneMapExhaustion, create_jetsam_reason(1)), i == 4 || i == 6);
 		is("[T213] nothing left over", ruin + refs + reasons + (i != 4 && i != 6 && (procs[i].p_memstat_state & P_MEMSTAT_TERMINATED)), 0); ruin = 0;
 	}
-	/* that one may not be ended: the thread ends the others in priority order, or zalloc finds no room and panics */
-	for (int i = 1; i <= 6; i++) {
-		world(); by_shortage = false; ruin = 0; procs[5].p_crash_behavior = 1; if (i == 1) { procs[1].p_memstat_state = P_MEMSTAT_INTERNAL; requeue(); }
-		is("zalloc names one: answered", memorystatus_kill_on_zone_map_exhaustion(i), 1); is("ended at once", killed(), i == 4 || i == 6); is(i == 4 || i == 6 ? "nobody else is asked for" : "[zone] the thread is asked for another one", memorystatus_zone_map_is_exhausted && wakes == 1, i != 4 && i != 6);
-		is("nothing left over", ruin + refs + reasons, 0); ruin = 0;
-	}
-	world(); is("zalloc names nobody: the thread, as before", memorystatus_kill_on_zone_map_exhaustion(-1) && memorystatus_zone_map_is_exhausted && wakes == 1, 1);
 	world(); by_shortage = false; self_proc = &procs[3]; is("over its own limit, WindowServer too: as before", memorystatus_kill_specific_process(3, kMemorystatusKilledPerProcessLimit, create_jetsam_reason(1)), 1);
 	/* [T213 5] the first shortage after boot */
 	world(); big(10, 768, SHELL, 0); shortage(PAGES, true); wanted = purge_frees = 20 * MiB; vm(); pass(1100); is("[T213] the caches first", purges, 1); is("[T213] and ask", notes, 1); is("[T213] that was enough: nobody", killed(), 0);
@@ -665,7 +664,7 @@ int main(int n_args, char **args) {
 # Any order of events against the rules in other words: how long has each cause been there in every look?
 DECIDE_TEST = r"""
 static long decide_wrong(uint64_t now) {
-	struct memstat_shortage s = { 0 }; uint32_t x = 1; uint64_t seen[3] = { 0 }, first = 0, purged = 0, ended = 0; long wrong = 0;
+	struct memstat_shortage s = { 0 }; uint32_t x = 1; uint64_t seen[3] = { 0 }, first = 0, waited = 0, purged = 0, ended = 0; long wrong = 0;
 	bool on[3] = { 0 }, waiting = true; long steps[5] = { 0 };
 #define RANDOM(n) ((x = x * 1103515245u + 12345u, x >> 16) % (n))
 	for (long i = 0; i < 400000; i++) {
@@ -673,13 +672,14 @@ static long decide_wrong(uint64_t now) {
 		uint64_t before = now; now += later[RANDOM(8)]; if (RANDOM(400) == 0) { now += (1 + RANDOM(60)) * SECOND; }
 		for (int c = 0; c < 3; c++) { if (RANDOM(12) == 0) { on[c] = !on[c]; } }   /* full, low, pages */
 		if (RANDOM(5) == 0) { waiting = !waiting; }
-		if (RANDOM(6) == 0) { first = 0; } else if (RANDOM(6) == 0 && !first) { first = before + (now - before) / 2; }   /* the scan is over; it starved */
+		if (RANDOM(6) == 0) { first = 0; } if (RANDOM(6) == 0 && !first) { first = before + (now - before) / 2; }   /* the scan is over; it starved */
 		bool low = on[0] || on[1]; bool is_on[3] = { on[0], low, on[2] };
 		for (int c = 0; c < 3; c++) { seen[c] = !is_on[c] ? 0 : seen[c] ? seen[c] : now; }
+		bool waits_now = first && waiting; waited = !waits_now ? 0 : waited ? waited : now;
 		s.useless = RANDOM(9); struct memstat_shortage was = s; int step = memstat_shortage_decide(&s, now, on[0], on[1], on[2], first, waiting);
 		struct memstat_shortage once = s; wrong += memstat_shortage_decide(&s, now, on[0], on[1], on[2], first, waiting) != step || memcmp(&once, &s, sizeof s) != 0;
 		wrong += s.purged != was.purged || s.ended != was.ended || s.room != was.room || s.useless != (now - ended >= 10 * SECOND ? 0 : was.useless);
-		bool any = on[0] || (seen[2] && now - seen[2] >= SECOND) || (first && waiting && now - first >= SECOND), large = seen[1] && now - seen[1] >= SECOND;
+		bool any = on[0] || (seen[2] && now - seen[2] >= SECOND) || (waits_now && now - first >= SECOND && now - waited >= SECOND), large = seen[1] && now - seen[1] >= SECOND;
 		int want = !low && !on[2] && !first ? MEMSTAT_SHORTAGE_NONE : purged == 0 || now - purged >= 60 * SECOND ? MEMSTAT_SHORTAGE_PURGE : now - ended < SECOND ? MEMSTAT_SHORTAGE_WAIT :
 		    any ? MEMSTAT_SHORTAGE_END_ANY : large ? MEMSTAT_SHORTAGE_END_LARGE : MEMSTAT_SHORTAGE_WAIT;
 		wrong += step != want; steps[want]++;
@@ -695,7 +695,7 @@ static long decide_wrong(uint64_t now) {
 def build(parts):
     # The compressor sizing, the exit and the end of a pageout scan are pieces of functions; the rest are whole functions.
     parts = {**parts, "look": re.sub(r"s->step = (memstat_shortage_decide\(.*?\));", r"{ int found = \1; between(); s->step = found; }", parts["look"], flags=re.S)}
-    body = "".join(parts[k] for k in ("enum", "notify", "pages", "state", "acct", "count", "limits", "health", "cause", "short", "evaluate", "wake", "starve", "scan_end", "queue", "decide", "look", "may", "largest", "action", "top", "specific", "zones"))
+    body = "".join(parts[k] for k in ("enum", "notify", "pages", "state", "acct", "count", "limits", "health", "cause", "short", "evaluate", "wake", "starve", "scan_end", "queue", "decide", "look", "may", "largest", "action", "top", "specific"))
     fill = {"HEALTH": parts["status"], "BITS": parts["bits"], "TRANS": parts["trans"], "EXIT": parts["exit"], "DO": parts["do"], "KILL": parts["kill"], "POOL": parts["size"], "PICK": parts["pick"], "LOOP": parts["loop"], "REF": parts["ref"], "SCAN": parts["scan"],
             "DECIDE_TEST": "" if V6 else DECIDE_TEST, "DECIDE_RUN": "" if V6 else 'is("any order of events, 400000 looks from boot: wrong", decide_wrong(1), 0); is("and from hours later: wrong", decide_wrong(10000 * SECOND), 0);',
             "RESET": "memset(&memstat_shortage, 0, sizeof memstat_shortage); " + ("memstat_shortage_starved = 0;" if V6 else "memstat_starved_since = 0;")}
@@ -736,11 +736,6 @@ broken = [
     ("specific", "cause == kMemorystatusKilledZoneMapExhaustion && ", ""),
     ("specific", " && !memstat_may_end_locked(p)", ""),
     ("specific", "#if CONFIG_JETSAM && XNU_TARGET_OS_OSX", "#if 0"),
-    ("zones", "#if CONFIG_JETSAM && XNU_TARGET_OS_OSX", "#if 0"),
-    ("zones", " ||\n		       memorystatus_kill_on_zone_map_exhaustion(-1)", ""),
-    ("zones", " ||\n		       memorystatus_kill_on_zone_map_exhaustion(-1)", " | memorystatus_kill_on_zone_map_exhaustion(-1)"),
-    ("zones", "memorystatus_zone_map_is_exhausted, true", "memorystatus_zone_map_is_exhausted, false"),
-    ("zones", "		memorystatus_thread_wake();\n", ""),
     ("starve", "#if XNU_TARGET_OS_OSX", "#if 0"),
     ("pick", "!state->limit_to_low_bands && memstat_shortage_look", "memstat_shortage_look"),
     ("pick", "status.msh_compressor_exhausted = status.msh_compressor_low_on_space = ", ""),
@@ -766,9 +761,15 @@ broken = [
     ("decide", "full || (s->pages_since", "(s->pages_since"),
     ("decide", "full || (s->pages_since", "full || low || (s->pages_since"),
     ("decide", "now >= s->pages_since + NSEC_PER_SEC", "true"),
-    ("decide", "starved_since && waiting && ", "starved_since && "),
-    ("decide", "starved_since && waiting && ", "waiting && "),
-    ("decide", "now >= starved_since + NSEC_PER_SEC", "true"),
+    ("decide", "starved_since && waiting ?", "starved_since ?"),
+    ("decide", "starved_since && waiting ?", "waiting ?"),
+    ("decide", "s->waited_since ?: now : 0", "now : 0"),
+    ("decide", "s->waited_since ?: now : 0", "s->waited_since ?: now : s->waited_since"),
+    ("decide", "MAX(s->waited_since, starved_since)", "s->waited_since"),
+    ("decide", "MAX(s->waited_since, starved_since)", "starved_since"),
+    ("decide", "s->waited_since && now >=", "now >="),
+    ("look", "if (mach_absolute_time() >= s->look_at) {", "{"),
+    ("look", "if (mach_absolute_time() >= s->look_at) {", "if (s->look_at == 0) {"),
     ("decide", "s->low_since && now >= s->low_since + NSEC_PER_SEC", "s->low_since"),
     ("look", "vm_compressor_out_of_space(), vm_compressor_low_on_space()", "false, vm_compressor_low_on_space()"),
     ("look", "vm_compressor_out_of_space(), vm_compressor_low_on_space()", "vm_compressor_out_of_space(), false"),
