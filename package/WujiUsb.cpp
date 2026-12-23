@@ -670,7 +670,7 @@ void ended(const char *name, int result) {
 // taken: its 5 V boost, its charger and its repeater writes: wuji's PMIC feeds the port by itself, and the boot loader leaves the repeater
 // ready. One thread, one way in, and one way back from whatever step was reached. BR_GUARD_USB is armed from before the first step until the
 // serial port runs again, renewed while the role is held; no answer of the host is asked for, only that a computer that had configured the
-// port does so again. What is not known to be right is held, as above.
+// port does so again, after a time by hand. What is not known to be right is held, as above.
 constexpr unsigned kGuardEnter = kLoadMost + 60, kGuardHost = 60;      // s; the latter also for the way back: 25 s for the driver, 29 for the rest
 constexpr uint64_t kGuardEvery = 10000, kLookEvery = 50, kPowerEvery = 250;     // ms
 constexpr uint64_t kEmptyMost = 15000;  // by itself: that long with nothing on the bus, a display say, and the serial port is worth more
@@ -1087,7 +1087,7 @@ bool hostSession(Serve &s, int port, uint32_t seconds) {
         back = back && boot_reset_guard(BR_GUARD_USB, kGuardHost) == BR_GUARD_DONE && leaveHost(reached, fault);
         const uint32_t configs = wuji_usb_cdc_configs(nullptr);
         back = back && startPort(s, runAt);
-        if (back && computer) {
+        if (back && computer && seconds) {          // not with "auto": it may sleep or be gone by now, no reason for a reset
             back = boot_reset_guard(BR_GUARD_USB, kGuardHost) == BR_GUARD_DONE && configuredAgain(s, configs, runAt);
             if (!back) at = kStageHost;
         }
