@@ -31,14 +31,16 @@ inline unsigned cciPorts(uint32_t cci) {return cci & kCciReset ? 3 : cciChange(c
 // What the round needs (a command's end, an error) and what a port's published state needs (connected, partner, power direction: no
 // capability bit covers them). There is no PPM_RESET here, and no step that leads to one.
 constexpr uint64_t kAckCommand = 0x04 | 1ull << 17, kAckChange = 1ull << 16, kNotices = 0x05, kNoticesFirst = kNotices | 0xd801ull << 16,
-                   kNoticesAll = kNotices | 0xdbe7ull << 16, kGetCapability = 0x06, kGetPdos = 0x10, kGetStatus = 0x12;
+                   kNoticesAll = kNotices | 0xd9e3ull << 16, kGetCapability = 0x06, kGetPdos = 0x10, kGetStatus = 0x12;
 constexpr uint32_t kHasAltModes = 1u << 2, kHasPdos = 1u << 4, kHasExternalSupply = 1u << 6, kHasPdReset = 1u << 7;   // of the capabilities
 constexpr unsigned kPorts = 2;
 // The versions whose layout is known, and the bytes of the buffer that goes with each.
 inline uint32_t ucsiBytes(uint16_t version) {
     return version == 0x0100 || version == 0x0110 || version == 0x0120 ? 48 : version == 0x0200 || version == 0x0210 ? 528 : 0;
 }
-// Linux ucsi_get_supported_notifications.
+// Linux ucsi_get_supported_notifications, without two it asks of every PPM: how the port is fed (bit 2) and how the battery charges (bit 9). This
+// tablet's tells of those two for port 1 as soon as they are asked for, each time (0204), and a change makes a port unknown: on boot 88 no round
+// after the first had that port. Nobody here wants to know them from a notice.
 inline uint64_t ucsiNotices(uint32_t has) {
     return kNoticesAll & ~((has & kHasAltModes ? 0 : 1ull << 24) | (has & kHasPdos ? 0 : 1ull << 21 | 1ull << 22) |
                            (has & kHasExternalSupply ? 0 : 1ull << 17) | (has & kHasPdReset ? 0 : 1ull << 23));
