@@ -140,11 +140,18 @@ static const struct vid_op vid_hw_on[] VID_CONST = {
 #define VID_SFR       0x2fe000u          /* 4 KiB for the reason of a failure, in the firmware's words */
 #define VID_MMAP      0x2ff000u
 #define VID_DMA_PAGES (VID_UC_BYTES / 4096u)
-/* The root clocks of mvs0 and mvs0b at 480 MHz, the PLLs' own, and back at 240, while the core runs: a root clock changes its divider
- * without a glitch, the PLLs are not touched. Below the 533 MHz that the vendor runs at the nominal voltage; ours is voted to the top. */
-#if WUJI_VIDEO
-static const struct vid_op vid_fast[] VID_CONST = {V_RCG(0, 0x8030, 1), V_RCG(0, 0x8018, 1)};
-static const struct vid_op vid_slow[] VID_CONST = {V_RCG(0, 0x8030, 3), V_RCG(0, 0x8018, 3)};
+/* The root clocks of mvs0 and mvs0b at 480 MHz, the PLLs' own, and back at 240, while the core runs. The same chip's clocks in Linux
+ * (videocc-kaanapali.c) are shared ones, which the hardware may have gated, and are changed as here (clk-rcg2.c
+ * clk_rcg2_shared_force_enable_clear): forced on, seen on, the new divider, the update seen done, no longer forced. An update from before
+ * has to be over first, and the divider is read back.
+ * Not from there: 480 MHz. Linux halves its PLLs and runs these two at 533 with the controller at 800; ours stays at 360. */
+#if WUJI_VIDEO && WUJI_VIDEO_FAST
+#define V_RCG_LIVE(r, div) \
+	{VidWait, 0, 500, VID_CC + (r), 1, 0}, V_SET(0, VID_CC + (r), 2), {VidWait, 0, 500, VID_CC + (r), V_BIT31, 0}, \
+	V_WRITE(0, VID_CC + (r) + 4, 1u << 20 | 1u << 8 | (div)), V_SET(0, VID_CC + (r), 1), {VidWait, 0, 500, VID_CC + (r), 1, 0}, \
+	{VidWait, 0, 0, VID_CC + (r) + 4, 31, div}, V_CLR(0, VID_CC + (r), 2)
+static const struct vid_op vid_fast[] VID_CONST = {V_RCG_LIVE(0x8030, 1), V_RCG_LIVE(0x8018, 1)};
+static const struct vid_op vid_slow[] VID_CONST = {V_RCG_LIVE(0x8030, 3), V_RCG_LIVE(0x8018, 3)};
 #endif
 static const struct vid_op vid_boot[] VID_CONST = {
 	V_NEXT(0, VidNameBoot),

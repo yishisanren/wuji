@@ -17,7 +17,7 @@
  *   4  the transport's queue lock, a session's event lock   leaves: nothing is called with one held
  *   5  the core lock (here)                                 registers, queues, sessions, the core's memory; taken with none of the above
  *   6  the system SMMU's lock (sm8850_apps_smmu_lock)       only on the way up and down, never by a session
- *      the arbiter's (wuji_rpmh_vote)                       on the way up, and when wuji_video_load() changes something
+ *      the arbiter's (wuji_rpmh_vote)                       on the way up; with WUJI_VIDEO_FAST also in wuji_video_load()
  * The thread that listens to the firmware takes 5, lets go of it, and then at most the event lock. Nobody waits with 5 held, for the
  * firmware, a thread or memory: it is dropped for each millisecond of it, or one session would hold up the others. */
 #ifndef WUJI_VIDEO_H
@@ -27,6 +27,13 @@
 #include "WujiLog.h"
 #ifdef __cplusplus
 extern "C" {
+#endif
+
+/* 1: with more to do than fits 240 MHz the decoder's clock goes to 480 MHz while it works, and SH0 and MC0 are voted for (wuji_video_load).
+ * 0, the default: none of that is compiled, nobody writes to the clock controller between the way up and the way down, and who does not
+ * fit at 240 MHz is refused. WUJI_VIDEO_FAST=1 on the build command line, for a trial of its own. */
+#ifndef WUJI_VIDEO_FAST
+#define WUJI_VIDEO_FAST 0
 #endif
 
 #define VI_LINES        3000u           /* log lines a boot, 600 of them for "next:" */
@@ -65,11 +72,19 @@ void wuji_video_unclaim(unsigned slot);
 /* Room for that much is kept for it, instead of what was. 0, or ENOMEM and nothing changes: it does not fit beside the others (addresses,
  * buffers, or 2 GB for the rest of the system). */
 int wuji_video_promise(unsigned slot, struct wuji_video_need);
+/* The decoder's time for pictures of so many macroblocks, WUJI_VIDEO_RATE a second, kept from then on. 0, or ENOSPC and nothing changes:
+ * beside the others it cannot do that much. A session alone always may. */
+#define WUJI_VIDEO_RATE 60u     /* nobody says how many it will be: a film's 24 count as 60, so what is let in is not late */
+int wuji_video_admit(unsigned slot, uint32_t macroblocks);
 /* A line for the log: what there is, what may come, what is free. */
 void wuji_video_account(const char *when);
-/* The clock and the way to memory for so many decoding sessions and at most so many bytes a second. due: would it change anything? */
-bool wuji_video_load_due(unsigned sessions, uint64_t traffic);
-void wuji_video_load(unsigned sessions, uint64_t traffic);
+#if WUJI_VIDEO_FAST
+/* The clock and the way to memory for so many macroblocks and at most so many bytes a second; 0 of both for one session or none.
+ * due: is anything not as it should be for that? load: one step towards it, a vote or the clock, so that the lock is free in between; what
+ * is not confirmed counts as not done. 0; EIO: no more of it is to be had; EAGAIN: it did not come down, and may the next time. */
+bool wuji_video_load_due(uint64_t macroblocks, uint64_t traffic);
+int wuji_video_load(uint64_t macroblocks, uint64_t traffic);
+#endif
 /* On, and not lost: a claim may work. No lock, no register. */
 bool wuji_video_ready(void);
 void wuji_video_lock(void);
@@ -85,8 +100,8 @@ struct wuji_video_buffer {
 	uint32_t iova, bytes;
 	uint32_t kind;                  /* the caller's: what the log calls it */
 };
-/* 0, ENOMEM (memory or addresses), EIO. slot: the claim's; WUJI_VIDEO_SESSIONS is the self test. Lets go of the lock while the system
- * looks for the memory: nothing that a message of the firmware may change can be relied on afterwards. */
+/* 0, ENOMEM (memory or addresses), EIO (the core was lost meanwhile). slot: the claim's; WUJI_VIDEO_SESSIONS is the self test. Lets go of
+ * the lock while the system looks for the memory: whatever a message of the firmware may change has to be looked at again afterwards. */
 int wuji_video_allocate(unsigned slot, uint32_t bytes, uint32_t kind, struct wuji_video_buffer **);
 /* Out of the core's reach first, then back to the system. After wuji_video_lost() it does neither: the core may still write there. */
 void wuji_video_release(struct wuji_video_buffer *);
