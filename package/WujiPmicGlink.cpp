@@ -26,6 +26,7 @@
 #include "WujiLog.h"
 #include "BootResetCore.h"
 #include "WujiPmicGlink.h"
+#include "WujiSleep.h"
 #include "WujiPmicGlinkCore.h"
 
 extern "C" {
@@ -189,7 +190,7 @@ void tick(thread_call_param_t, thread_call_param_t) {
 // ---- the commands ----
 bool begin(bool channel, int &error) {
     IOLockLock(g.lock);
-    error = channel && (!g.up || !g.channel) ? ENXIO : g.busy ? EBUSY : 0;
+    error = channel && (!g.up || !g.channel) ? ENXIO : g.busy || wuji_sleep_holds() ? EBUSY : 0;
     if (!error) g.busy = true;
     IOLockUnlock(g.lock);
     return !error;
@@ -200,14 +201,35 @@ int end(int error) {
     IOLockUnlock(g.lock);
     return error;
 }
-// A battery reading of a cycle that began after this call, on this connection. The work loop does it; this thread waits.
-constexpr uint32_t kPowerNeeds = 0xf;   // voltage, current, online, status
-bool freshPower(uint32_t connection, struct wuji_power *out) {
-    const uint64_t until = inMs(kPowerMs);
+}  // namespace
+extern "C" uint32_t wuji_pmic_ask(void) {
+    if (!ready()) return 0;
     IOLockLock(g.lock);
     const uint32_t number = ++g.asks;
     IOLockUnlock(g.lock);
     wuji_battery_cycle(number);
+    return number;
+}
+constexpr uint32_t kPowerNeeds = 0xf;   // voltage, current, online, status
+extern "C" int wuji_pmic_answered(uint32_t number) {
+    if (!number || !ready()) return 0;
+    IOLockLock(g.lock);
+    const bool in = g.up && g.power.connection == g.connection && g.power.asked >= number, whole = (g.power.valid & kPowerNeeds) == kPowerNeeds && g.power.cell;
+    IOLockUnlock(g.lock);
+    return !in ? 0 : whole ? 1 : -1;
+}
+extern "C" bool wuji_pmic_idle(void) {
+    if (!ready()) return true;
+    IOLockLock(g.lock);
+    const bool idle = !g.busy && !g.asked && !g.due && !g.waiting && !g.ackCount && !g.enabling && !g.acks.queued;
+    IOLockUnlock(g.lock);
+    return idle;
+}
+namespace {
+// A battery reading of a cycle that began after this call, on this connection. The work loop does it; this thread waits.
+bool freshPower(uint32_t connection, struct wuji_power *out) {
+    const uint64_t until = inMs(kPowerMs);
+    const uint32_t number = wuji_pmic_ask();
     IOLockLock(g.lock);
     while (g.power.asked < number && g.up && g.connection == connection && mach_absolute_time() < until)
         IOLockSleepDeadline(g.lock, &g.power, until, THREAD_UNINT);
@@ -246,6 +268,7 @@ Ucsi runRound(bool full, uint32_t connection) {
     g.rounds++;
     g.roundUntil = inMs(kRoundMs);
     const uint32_t length = ucsiStart(g.round, full, full && g.told.why == WhyGood && g.toldOn == connection ? &g.told : nullptr, out);
+    if (full) g.told.why = WhyRunning;   // whoever finds out meanwhile that the PPM has forgotten what it was told says so here
     if (g.connection != connection) ucsiEnd(g.round, WhyDown); else request(out, length);
     while (ucsiRunning(g.round) || g.asked) {
         const uint64_t now = mach_absolute_time();
@@ -261,8 +284,9 @@ Ucsi runRound(bool full, uint32_t connection) {
     if (u.why == WhyGood) g.good++;
     uint32_t news[6], newsCount = 0;
     if (full) {
+        const bool forgotten = g.told.why != WhyRunning;
         g.told = u; g.toldOn = connection;
-        if (!u.brief && u.more != WhyGood) g.told.why = WhyRunning;
+        if (forgotten || (!u.brief && u.more != WhyGood)) g.told.why = WhyRunning;
         memcpy(news, g.news, sizeof news); newsCount = g.newsCount;
         memset(g.news, 0, sizeof g.news); g.newsCount = 0;
     }
@@ -633,6 +657,13 @@ extern "C" bool wuji_pmic_receive(const uint8_t *m, uint32_t length) {
                        p.port, p.orientation, p.mux, p.state & 0x3f, p.state >> 6 & 1, p.state >> 7, unsaid);
     if (answer != ~0u) WUJI_LOG("wuji dp: PAN_EN answered after %u ms (%u bytes)\n", answer, length);
     return true;
+}
+extern "C" uint32_t wuji_pmic_connection(void) {
+    if (!ready()) return 0;
+    IOLockLock(g.lock);
+    const uint32_t connection = g.connection;
+    IOLockUnlock(g.lock);
+    return connection;
 }
 extern "C" void wuji_pmic_power(const struct wuji_power *power) {
     if (!ready()) return;

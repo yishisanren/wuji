@@ -35,6 +35,7 @@
 #include "BootResetCore.h"
 #include "WujiDpu.h"
 #include "WujiLog.h"
+#include "WujiSleep.h"
 #include "WujiUsb.h"
 #include "WujiUsbBank.h"
 #include "WujiUsbCdc.h"
@@ -272,7 +273,7 @@ bool arena(wuji_usb_cdc_platform &p) {
 
 void linkReport(uint32_t &last) {
     wuji_usb_cdc_link l;
-    wuji_usb_cdc_get_link(&l);
+    if (!wuji_usb_cdc_get_link(&l)) return;        // somebody has the core this instant: nothing was read
     const uint32_t now = (l.configured ? 1u : 0u) | (l.dtr ? 2u : 0u) | (l.opens << 2);
     wuji_usb_stats[5] = now;
     if (now == last) return;
@@ -1032,7 +1033,7 @@ bool hostSession(Serve &s, int port, uint32_t seconds) {
     IOLockUnlock(gHostLock);
     bool back = result != kHeld;
     if (reached != kStepNone) {
-        uint64_t runAt;
+        uint64_t runAt = 0;
         stage(kStageLeaving);
         back = back && boot_reset_guard(BR_GUARD_USB, kGuardHost) == BR_GUARD_DONE && leaveHost(reached, fault);
         const uint32_t configs = wuji_usb_cdc_configs(nullptr);
@@ -1071,7 +1072,7 @@ bool autoTurn(Serve &s) {
     // Not yet, and no failure: the display is on its way, or nobody pings the watchdog.
     if (port < 0 || displayComing() || !&boot_reset_watchdog_alive || !boot_reset_watchdog_alive(15)) return true;
     IOLockLock(gHostLock);
-    const bool mine = !gHost.busy && !gHeld && (__atomic_load_n(&gPosted, __ATOMIC_RELAXED) & kPostedAuto);      // "off" may have come meanwhile
+    const bool mine = !gHost.busy && !gHeld && !wuji_sleep_holds() && (__atomic_load_n(&gPosted, __ATOMIC_RELAXED) & kPostedAuto);      // "off" may have come meanwhile
     if (mine) {
         gHost = {kHost, kStagePosted, 0, gHost.round + 1, 0, 0, now, 0, true, false, false};
         gRound = gHost.round;
@@ -1143,6 +1144,34 @@ bool readersGone() {
     }
     return false;
 }
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+// The whole machine's sleep (WujiSleep.cpp) asks for this when the controller did not come through it: off the bus and on again, once, with
+// the steps of "stop N". Its own reset is armed all the while.
+enum : uint32_t {RestartNone, RestartAsked, RestartGood, RestartBad};
+uint32_t gRestart;                  // atomic
+constexpr unsigned kRestartWait = 30;   // s: how long a failed port waits to be asked
+// failed: the core is gone; waits for the question while a round of the sleep is on. True: the port runs again.
+bool restartTurn(Serve &s, bool failed) {
+    for (unsigned ms = 0; __atomic_load_n(&gRestart, __ATOMIC_ACQUIRE) != RestartAsked; ms += 20) {
+        if (!failed || !wuji_sleep_holds() || ms >= kRestartWait * 1000) return !failed;
+        IOSleep(20);
+    }
+    IOLockLock(gHostLock);
+    const char *const was = gHost.stage;
+    IOLockUnlock(gHostLock);
+    uint64_t at = 0;
+    const bool up = stopPort() && startPort(s, at);
+    IOLockLock(gHostLock);
+    gHost.stage = was;                  // the last round's, not this one's
+    IOLockUnlock(gHostLock);
+    if (up) wuji_usb_stats[0] = 3;
+    WUJI_LOG("wuji usb: started again after the sleep: %d\n", up);
+    __atomic_store_n(&gRestart, up ? RestartGood : RestartBad, __ATOMIC_RELEASE);
+    return up;
+}
+#else
+bool restartTurn(Serve &, bool failed) {return !failed;}
+#endif
 
 // Never returns while the core runs.
 void serve() {
@@ -1159,8 +1188,12 @@ void serve() {
         if (s.pass() < 0) {
             // The host may have been told that the last round was good: a tablet that then has no port comes back by itself. Before anything
             // that can hang.
-            const int armed = gRound && &boot_reset_guard ? boot_reset_guard(BR_GUARD_USB, kGuardRest) : 0;
+            const bool sleeps = wuji_sleep_holds() && &boot_reset_guard && boot_reset_guard_left(BR_GUARD_SLEEP);
+            int armed = gRound && !sleeps && &boot_reset_guard ? boot_reset_guard(BR_GUARD_USB, kGuardRest) : 0;
             fail(10);
+            // A round of the machine's sleep whose own reset is armed may start the port again; without it that reset comes in any case.
+            if (sleeps && restartTurn(s, true)) continue;
+            if (sleeps && gRound) armed = boot_reset_guard(BR_GUARD_USB, kGuardRest);
             if (gRound) HOST_LOG("the port failed afterwards: reset in %u s, %d\n", kGuardRest, armed);
             status(kFailed);
             if (!readersGone()) {
@@ -1177,6 +1210,7 @@ void serve() {
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
         if ((__atomic_load_n(&gPosted, __ATOMIC_ACQUIRE) & kPostedAuto) && !autoTurn(s)) break;      // as it is behind the round
 #endif
+        if (!restartTurn(s, false)) break;
     }
     if (!gHostLock) return;
     IOLockLock(gHostLock);
@@ -1266,7 +1300,7 @@ extern "C" int wuji_usbhost_command(const char *text) {
     int result = 0;
     IOLockLock(gHostLock);
     if (!what) gHost.cancel = gHost.busy;
-    else if (gHost.busy || gHeld) result = EBUSY;
+    else if (gHost.busy || gHeld || wuji_sleep_holds()) result = EBUSY;
     else if (!gServing) result = ENXIO;
     else if (named && gHost.named && gHost.id == id) result = EEXIST;    // asked twice: the first one was done
     else {
@@ -1281,10 +1315,27 @@ extern "C" int wuji_usbhost_command(const char *text) {
 extern "C" bool wuji_usb_hold(bool hold) {
     if (!gHostLock) return false;
     IOLockLock(gHostLock);
-    gHeld = hold && gServing && !gHost.busy;
+    gHeld = hold && gServing && !gHost.busy && !wuji_sleep_holds();
     const bool held = gHeld;
     IOLockUnlock(gHostLock);
     return held;
+}
+// WujiSleep.cpp: the serial port runs, and nobody else has the controller.
+extern "C" bool wuji_usb_idle(void) {
+    if (!gHostLock) return false;
+    IOLockLock(gHostLock);
+    const bool idle = gServing && !gHost.busy && !gHeld;
+    IOLockUnlock(gHostLock);
+    return idle;
+}
+extern "C" int wuji_usb_restart(uint32_t limit) {
+    if (!wuji_usb_idle()) return EBUSY;     // and stays so: the sleep holds
+    __atomic_store_n(&gRestart, (uint32_t)RestartAsked, __ATOMIC_RELEASE);
+    for (uint32_t ms = 0; __atomic_load_n(&gRestart, __ATOMIC_ACQUIRE) == RestartAsked; ms += 20) {
+        if (ms >= limit) return ETIMEDOUT;
+        IOSleep(20);
+    }
+    return __atomic_load_n(&gRestart, __ATOMIC_ACQUIRE) == RestartGood ? 0 : EIO;
 }
 // The lock keeps the port served, the caller's port the role as it is, for some 200 us. In the host role the clock is the UTMI side's already.
 // Asked of the hardware and not of gHost.busy: a round is busy as a device too, for up to 40 s. survey()'s conditions, against a port that has

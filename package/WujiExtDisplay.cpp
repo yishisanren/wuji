@@ -47,6 +47,7 @@
 #include <sys/sysctl.h>
 #include <vm/vm_kern_xnu.h>
 #include "WujiLog.h"
+#include "WujiSleep.h"
 #include "WujiExtDisplayCore.h"
 #include "WujiDp.h"
 
@@ -852,7 +853,7 @@ int extAsk(uint32_t to, const struct wuji_ext_monitor *monitor = nullptr) {
     clock_interval_to_deadline(kWaitMs, NSEC_PER_MSEC, &deadline);
     uint32_t ticket = 0;
     IOLockLock(gLock);
-    int error = !gExt ? ENXIO : to == EXT_REAL && gCtl.now == EXT_REAL ? EBUSY : ext_ask(&gCtl, to, &ticket);
+    int error = to && wuji_sleep_holds() ? EBUSY : !gExt ? ENXIO : to == EXT_REAL && gCtl.now == EXT_REAL ? EBUSY : ext_ask(&gCtl, to, &ticket);
     if (!error) {
         if (monitor) {
             gMonitor.modes = monitor->modes;
@@ -989,4 +990,13 @@ void wuji_extdisp_start(void) {
     }
     OSSafeReleaseNULL(tree);
     OSSafeReleaseNULL(type);
+}
+
+// The machine's sleep (WujiSleep.cpp): a second display is plugged in, on its way in or out, or its last frames are not finished yet.
+extern "C" bool wuji_ext_busy(void) {
+    if (!gLock) return false;
+    IOLockLock(gLock);
+    const bool busy = gExt && (gCtl.now || gCtl.want || gCtl.plugging || gCtl.left || gCtl.writer != EXT_FREE);
+    IOLockUnlock(gLock);
+    return busy;
 }

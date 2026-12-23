@@ -86,7 +86,9 @@ static void clear_wait(thread_t t, int r) {(void)t; (void)r;}
 static void thread_wakeup(event_t e) {(void)e; gWoken = true;}
 static void tickMs(void);
 static void thread_block(void *c) {(void)c; while (gWait-- && !gWoken) tickMs();}
-static void IOSleep(unsigned ms) {while (ms--) tickMs();}
+static void IOSleep(unsigned ms) {(void)ms; assert(!"wuji_sns_sleep waits in a thread that is not played here: see sleepHook");}
+extern volatile uint32_t wuji_sleep_hold;
+volatile uint32_t wuji_sleep_hold;
 static kern_return_t kmem_alloc_contig(void *map, vm_offset_t *va, vm_size_t bytes, vm_offset_t mask, ppnum_t a, ppnum_t b, int f, int tag)
 {
     (void)map; (void)mask; (void)a; (void)b; (void)f; (void)tag;
@@ -177,8 +179,9 @@ static struct {
     uint32_t wantAttach;                                         /* attach's result */
     uint32_t handle[2];                                          /* what opening the old listener and listener1 gives, 0x55 when 0 */
     bool zeroHandle, unsentNext;
+    int stopSays;                                                /* the answer to a stream's stop: the error, -1 none */
     /* what happened */
-    uint32_t attaches, early, answersLeft, requests, lookups, streams, listener1, bytes;
+    uint32_t attaches, early, answersLeft, requests, lookups, streams, stops, listener1, bytes;
     bool registered, initialized, waiting;
     uint32_t nextOut, nextIn;                                    /* IOVAs of next2's outputs */
     uint64_t nextContext;
@@ -372,7 +375,19 @@ static void routerMessage(const uint8_t *m, uint32_t length)
     if (type != 1) return;
     assert(rd32(m + 24) == 5 && rd32(m + 28) == 77 && rd32(m + 12) == SensorPort && length > 60);
     const uint8_t *q = m + 32;
-    bool find = false, light = false;
+    bool find = false, stop = false, light = false;
+    for (uint32_t i = 0; i + 5 <= length - 32; ++i) stop |= q[i] == 0x15 && rd32(q + i + 1) == WSN_MSGID_CLIENT_DISABLE;
+    if (stop) {
+        gDsp.stops++;
+        if (gDsp.stopSays >= 0) {
+            uint32_t p[12] = {1, 1, 5, 77, 0, 14, 1, SensorPort};
+            const uint8_t r[14] = {2, q[1], q[2], 0x20, 0, 7, 0, 2, 4, 0, (uint8_t)(gDsp.stopSays != 0), 0, (uint8_t)gDsp.stopSays, 0};
+            memcpy(p + 8, r, 14);
+            deliver(0, p, sizeof p, 30);
+        }
+        if (!gDsp.stopSays) gSampleAt = 0;
+        return;
+    }
     for (uint32_t i = 0; i + 5 <= length - 32; ++i) {find |= !memcmp(q + i, "accel", 5); light |= !memcmp(q + i, "ambient_light", 5);}
     if (light) return;                                                          /* no such sensor here */
     if (!find) {gDsp.streams++; gSampleAt = gNow + 100; return;}
@@ -659,6 +674,31 @@ static void samplesStop(void)
     pack(); gHook = silenceHook; play(20000);
     assert(step() == 12 && wuji_sensors_degrees() == 270 && said("sns: no samples for 5000 ms") >= 1 && gDsp.streams >= 2 && gDsp.attaches == 1);
 }
+/* The machine's sleep. The first lines of wuji_sns_sleep, whose caller waits; then wuji_sns_wake. */
+static bool gStill;
+static void sleepHook(void)
+{
+    if (gNow == 45000 + 7000) {
+        gL->told = 0; gL->failed_before = gL->send_failed;
+        __atomic_store_n(&gL->asleep, (uint32_t)Stop, __ATOMIC_RELEASE);
+        wakeThread();
+    }
+    if (gNow == 45000 + 7999) gL->still_at = (uint32_t)wuji_sensors_accel[3];
+    if (gNow == 45000 + 8000) {gStill = wuji_sns_still(); assert(gDsp.stops == 1);}
+    if (gNow == 45000 + 9000) {assert(gStill == wuji_sns_still() && gDsp.stops == 1 && gDsp.streams == 1); wuji_sns_wake(); assert(!wuji_sns_woke());}
+    if (gNow == 45000 + 11000) assert(wuji_sns_woke() == 1);    /* by the wake itself, not by the 5 s without samples */
+}
+static void sleeps(void)
+{
+    pack(); gHook = sleepHook; play(20000);
+    assert(gStill && step() == 12 && gDsp.streams == 2 && wuji_sensors_degrees() == 270 && wuji_sns_woke() == 1 && gDsp.attaches == 1);
+}
+static void sleepRefused(void)
+{
+    gDsp.stopSays = 3; pack(); gHook = sleepHook; play(20000);
+    assert(!gStill && step() == 12 && wuji_sensors_degrees() == 270 && wuji_sns_woke() == 1);
+}
+static void sleepUnanswered(void) {gDsp.stopSays = -1; pack(); gHook = sleepHook; play(20000); assert(!gStill && wuji_sns_woke() == 1);}
 static void neverFound(void)
 {
     pack(); gDsp.never = true;
@@ -699,6 +739,8 @@ int main(void)
         {"next2 pending, channel down and up: off for this boot", channelBounces}, {"next2 not sent: off for this boot", nextUnsent},
         {"a static handle for the listener: refused", staticHandle}, {"handle 0 twice: step -8", zeroHandle},
         {"the sound does not start: the thread ends", soundFails},
+        {"the machine sleeps: the stream off with the DSP's yes, and on again", sleeps},
+        {"the DSP refuses to stop the stream: not still", sleepRefused}, {"no answer to the stop: not still", sleepUnanswered},
     };
     int bad = 0;
     for (unsigned i = 0; i < sizeof all / sizeof all[0]; ++i) {

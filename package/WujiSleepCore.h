@@ -4,15 +4,17 @@
  *
  * A round:  Queued -> Quieting -> Quiet -> Entering -> Asleep -> Waking -> Restoring -> Awake -> (ok) Done
  * Given up: Queued, Quieting or Quiet -> Restoring -> Cancelled;  Entering -> Waking -> Restoring -> Cancelled
+ * Failed:   from Restoring when anything is not back, or the cores had stopped and the round did not end as asked. The armed reset stays,
+ *           no other round begins and no "ok" is taken: the tablet starts again.
  * Only WujiSleep's worker leaves Queued, Quieting, Quiet for Restoring; everyone else raises abort, so stopping and starting the drivers
- * can never overlap. */
+ * can never overlap. What the power manager says counts only for the round it names. */
 #ifndef WUJI_SLEEP_CORE_H
 #define WUJI_SLEEP_CORE_H
 #include <stdint.h>
 #include <sys/errno.h>
 
 enum wsl_stage {WslIdle, WslQueued, WslQuieting, WslQuiet, WslEntering, WslAsleep, WslWaking, WslRestoring, WslAwake, WslDone, WslCancelled,
-                WslStages};
+                WslFailed, WslStages};
 enum wsl_turn {WslNothing, WslStop, WslGiveUp, WslStart};
 
 #define WSL_MIN_S 5u
@@ -35,19 +37,30 @@ struct wsl {
 
 static inline void wsl_go(struct wsl *w, uint32_t stage, uint64_t now) {w->stage = stage; w->started = 0; w->since = now;}
 
-/* ---- kern.wuji_sleep's words: "N" sleeps, "ok N" confirms. Returns 1 or 2, 0 for anything else. ---- */
-static inline int wsl_parse(const char *t, uint32_t *value)
+/* ---- kern.wuji_sleep's words: "N" sleeps, "ok ROUND NUMBER" confirms, NUMBER as printed (8 digits, 0-9 A-F), "hang" is a sleep of 10 s that
+ * nothing ends. Returns 1, 2 or 3, 0 for anything else. ---- */
+static inline int wsl_parse(const char *t, uint32_t *value, uint32_t *number)
 {
     int what = 1;
-    uint32_t v = 0, digits = 0;
+    uint32_t v = 0, digits = 0, hex = 0;
+    if (t[0] == 'h' && t[1] == 'a' && t[2] == 'n' && t[3] == 'g' && (!t[4] || (t[4] == '\n' && !t[5]))) {*value = 10; return 3;}
     if (t[0] == 'o' && t[1] == 'k' && t[2] == ' ') {what = 2; t += 3;}
     for (; *t >= '0' && *t <= '9'; ++t) {
         if (++digits > 5) return 0;
         v = v * 10 + (uint32_t)(*t - '0');
     }
+    if (what == 2) {
+        if (*t++ != ' ') return 0;
+        for (uint32_t i = 0; i < 8; ++i, ++t) {
+            const uint32_t d = *t >= '0' && *t <= '9' ? (uint32_t)(*t - '0') : *t >= 'A' && *t <= 'F' ? (uint32_t)(*t - 'A') + 10 : 16;
+            if (d == 16) return 0;
+            hex = hex << 4 | d;
+        }
+    }
     if (*t == '\n') ++t;
     if (*t || !digits || (what == 1 ? v < WSL_MIN_S || v > WSL_MAX_S : !v || v > WSL_ROUNDS)) return 0;
     *value = v;
+    *number = hex;
     return what;
 }
 
@@ -62,13 +75,17 @@ static inline int wsl_begin(struct wsl *w, uint32_t seconds, uint64_t now)
     wsl_go(w, WslQueued, now);
     return 0;
 }
-/* The power manager did not take the request. */
-static inline void wsl_refused(struct wsl *w, int error, uint64_t now) {w->result = error; wsl_go(w, WslCancelled, now);}
-
-/* The system is about to sleep. 1: the drivers have to stop, the answer waits for wsl_stopped. */
-static inline int wsl_will_sleep(struct wsl *w, uint64_t now)
+/* The power manager did not take the request. armed: the reset could not be taken back. */
+static inline void wsl_refused(struct wsl *w, int error, int armed, uint64_t now)
 {
-    if (w->stage != WslQueued || w->abort) return 0;
+    w->result = error;
+    wsl_go(w, armed ? WslFailed : WslCancelled, now);
+}
+
+/* The system is about to sleep, for that round. 1: the drivers have to stop, the answer waits for wsl_stopped. */
+static inline int wsl_will_sleep(struct wsl *w, uint32_t round, uint64_t now)
+{
+    if (round != w->round || w->stage != WslQueued || w->abort) return 0;
     wsl_go(w, WslQuieting, now);
     return 1;
 }
@@ -85,15 +102,23 @@ static inline void wsl_give_up(struct wsl *w, uint32_t round, int error)
 {
     if (round == w->round && w->stage >= WslQueued && w->stage <= WslQuiet && !w->abort) w->abort = error;
 }
-/* The last step before the cores stop, with the round the permit held (0: it was taken back). */
+/* The last step before the cores stop, with the round the permit held. */
 static inline int wsl_enter(struct wsl *w, uint32_t round, uint64_t now)
 {
-    if (!round || round != w->round || w->stage != WslQuiet || w->abort) {wsl_give_up(w, w->round, ECANCELED); return ECANCELED;}
+    if (round != w->round) return ESRCH;
+    if (w->stage != WslQuiet || w->abort) {wsl_give_up(w, round, ECANCELED); return ECANCELED;}
     wsl_go(w, WslEntering, now);
     return 0;
 }
 static inline void wsl_entered(struct wsl *w, int error, uint64_t now) {if (error) w->result = error; else wsl_go(w, WslAsleep, now);}
-static inline void wsl_woke(struct wsl *w, uint64_t now) {if (w->stage == WslEntering || w->stage == WslAsleep) wsl_go(w, WslWaking, now);}
+/* The machine is up again. as_asked: the timer ended the wait. 0: not this round's. */
+static inline int wsl_woke(struct wsl *w, uint32_t round, int as_asked, uint64_t now)
+{
+    if (round != w->round || (w->stage != WslEntering && w->stage != WslAsleep)) return 0;
+    if (w->stage == WslAsleep && !as_asked) w->result = EIO;
+    wsl_go(w, WslWaking, now);
+    return 1;
+}
 
 /* What the worker does now. */
 static inline enum wsl_turn wsl_turn(struct wsl *w, uint64_t now)
@@ -112,18 +137,29 @@ static inline enum wsl_turn wsl_turn(struct wsl *w, uint64_t now)
     w->started = 1;
     return WslStart;
 }
-static inline void wsl_restored(struct wsl *w, uint64_t now) {wsl_go(w, w->result ? WslCancelled : WslAwake, now);}
+/* slept: the cores had stopped. good: every driver works again, no thread of the round is left, and without a sleep the reset is off. */
+static inline void wsl_restored(struct wsl *w, int slept, int good, uint64_t now)
+{
+    if (!good && !w->result) w->result = EIO;
+    wsl_go(w, !good || (slept && w->result) ? WslFailed : slept ? WslAwake : WslCancelled, now);
+}
 
-/* "ok N" from the computer. guard: seconds left of the reset; faults: the cores or the disk did not come back as they were. */
-static inline int wsl_confirm(struct wsl *w, uint32_t round, uint32_t guard, uint32_t faults, uint64_t now)
+/* "ok ROUND NUMBER" from the computer. same: the number is the one this round printed; faults: the cores, the disk or the USB cannot be trusted;
+ * guard: seconds left of the reset. 0: the caller takes the reset away and says wsl_confirmed, all under one lock. */
+static inline int wsl_confirm(const struct wsl *w, uint32_t round, int same, uint32_t faults, uint32_t guard)
 {
     if (round != w->round) return ESRCH;
     if (w->stage == WslDone) return EALREADY;
-    if (w->stage != WslAwake && w->stage != WslCancelled) return EAGAIN;
-    if (faults) return EIO;
-    if (!guard && w->stage == WslAwake) return ETIMEDOUT;
-    if (w->stage == WslAwake) wsl_go(w, WslDone, now);
-    return 0;
+    if (w->stage == WslCancelled) return ECANCELED;
+    if (w->stage == WslFailed || (w->stage == WslAwake && faults)) return EIO;
+    if (w->stage != WslAwake) return EBUSY;     /* never EAGAIN: this kernel's sysctl asks again and again for that */
+    if (!same) return EACCES;
+    return guard ? 0 : ETIMEDOUT;
+}
+static inline void wsl_confirmed(struct wsl *w, int error, uint64_t now)
+{
+    if (error) w->result = error;
+    wsl_go(w, error ? WslFailed : WslDone, now);
 }
 
 /* ---- the watchdog while nothing else runs ----

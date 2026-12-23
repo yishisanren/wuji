@@ -1166,8 +1166,7 @@ if MACOS:
     sleep_config = OUT / 'WujiSleepConfig.c'
     sleep_config.write_text('#if !CONFIG_SLEEP || HIBERNATION\n#error "the timed sleep needs CONFIG_SLEEP=1 and HIBERNATION=0"\n#endif\n')
     compile_c(sleep_config, OUT / 'WujiSleepConfig.o')
-    usb_restart = 'int wuji_usb_cdc_restart(void)' in (ROOT / 'kits/wuji/WujiUsbCdc.h').read_text()
-    compile_cpp(ROOT / 'kits/wuji/WujiSleep.cpp', OUT / 'WujiSleep.o', ['-fno-jump-tables', *(['-DWUJI_USB_RESTART=1'] if usb_restart else [])])
+    compile_cpp(ROOT / 'kits/wuji/WujiSleep.cpp', OUT / 'WujiSleep.o', ['-fno-jump-tables'])
     data_const_strings(OUT / 'WujiSleep.o')
     input_objects.append(OUT / 'WujiSleep.o')
 archive = OUT / 'libNativeLegacyDisplay.late.a'

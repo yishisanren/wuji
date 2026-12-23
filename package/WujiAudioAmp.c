@@ -518,6 +518,19 @@ wuji_audio_amp_power(int phase)
 	return done;
 }
 
+/* The machine's sleep: those not known to be off, read back from each; one that does not answer counts. */
+unsigned
+wuji_audio_amps_up(void)
+{
+	unsigned up = 0;
+	for (unsigned i = 0; i < WUJI_AUDIO_AMPS; i++) {
+		uint16_t ctrl = 0;
+		if ((wa_present & (1u << i)) && wa_script[i] && wa_script[i]->state >= WUJI_AMP_LOAD &&
+		    (aw_read(i, AW_SYSCTRL, &ctrl) || !(ctrl & AW_PWDN))) up |= 1u << i;
+	}
+	return up;
+}
+
 unsigned
 wuji_audio_amp_check(void)
 {

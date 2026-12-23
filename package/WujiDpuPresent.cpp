@@ -288,11 +288,5 @@ extern "C" bool wuji_dpu_offer(IOService *presenter, void *display, IOMemoryDesc
     return taken;
 }
 
-// A frame is taken and not on the screen yet (the whole machine's sleep waits for it).
-extern "C" bool wuji_dpu_busy(void) {
-    if (!__atomic_load_n(&g.on, __ATOMIC_ACQUIRE)) return false;
-    IOLockLock(g.lock);
-    const bool busy = g.pending || g.presenting;
-    IOLockUnlock(g.lock);
-    return busy;
-}
+// The pipes read the programs' surfaces themselves: the whole machine's sleep does not stop that, and refuses.
+extern "C" bool wuji_dpu_scanout_on(void) {return __atomic_load_n(&g.on, __ATOMIC_ACQUIRE);}

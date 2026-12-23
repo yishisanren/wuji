@@ -44,6 +44,7 @@
 #include <pexpert/pexpert.h>
 #include <vm/pmap.h>
 #include "WujiLog.h"
+#include "WujiSleep.h"
 #include "WujiAudio.h"
 #include "Sm8850Platform/Sm8850Rpmh.h"
 #include "QcomQmp.h"
@@ -2916,7 +2917,7 @@ run_enter(int value, struct mp_run **run)
 	struct mp_run *m = *run = (struct mp_run *)IOMallocZero(sizeof(*m));
 
 	lck_mtx_lock(&mp_lock);
-	const int err = !m ? ENOMEM : mp_restart ? ESHUTDOWN : mpss_gate_enter(&mp_gate, value);
+	const int err = !m ? ENOMEM : mp_restart ? ESHUTDOWN : wuji_sleep_holds() ? EBUSY : mpss_gate_enter(&mp_gate, value);
 	if (!err) {
 		memcpy(m->cell.apn, mp_apn, sizeof(mp_apn));
 		m->value = value;
@@ -3122,7 +3123,7 @@ int
 wuji_mpss_keep_off(void)
 {
 	lck_mtx_lock(&mp_lock);
-	const int err = mpss_gate_keep_off(&mp_gate);
+	const int err = wuji_sleep_holds() ? EBUSY : mpss_gate_keep_off(&mp_gate);
 	lck_mtx_unlock(&mp_lock);
 	return err;
 }

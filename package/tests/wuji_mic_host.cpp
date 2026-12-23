@@ -340,8 +340,11 @@ unsigned wuji_audio_amp_power(int phase) {
     for (unsigned ms = phase == WUJI_AMP_ON ? 12 : phase == WUJI_AMP_UNMUTE ? 44 : phase == WUJI_AMP_DOWN ? 20 : 0; ms; --ms) tickMs();
     return 3;
 }
-static unsigned gAmpFault;
+static unsigned gAmpFault, gAmpsUp;
 unsigned wuji_audio_amp_check(void) {return gAmpFault;}
+unsigned wuji_audio_amps_up(void) {return gAmpsUp;}
+extern volatile uint32_t wuji_sleep_hold;                         // the machine's sleep (WujiSleep.h)
+volatile uint32_t wuji_sleep_hold;
 int wuji_sns_channels(QcomGlink *) {return -1;}
 void wuji_sns_service(QcomGlink *, int) {}
 uint32_t wuji_sns_idle_ms(void) {return 250;}
@@ -377,7 +380,7 @@ static void boot(uint32_t flags, uint32_t mic) {
     memset(gBuffer, 0, sizeof gBuffer);
     for (unsigned w = 0; w < 3; ++w) for (unsigned i = 0; i < sizeof gRegs[0] / 4; ++i) ((uint32_t *)gRegs[w])[i] = 0x5a000000 | (w == 2 ? 0x201 : 0);
     gStores.clear(); gPlan.clear(); gRails.clear(); gLog.clear();
-    gTouches = gMicTurns = 0; gMostPerTurn = 0; gRailError = 0; gAmpFault = 0; gStuck = ~0u; gLeaveAt = 0; gInMic = false; gInAsker = 0;
+    gTouches = gMicTurns = 0; gMostPerTurn = 0; gRailError = 0; gAmpFault = gAmpsUp = 0; wuji_sleep_hold = 0; gStuck = ~0u; gLeaveAt = 0; gInMic = false; gInAsker = 0;
     gFlags = flags; gMicArg = mic; gOid = nullptr;
     native_audio_service[0] = 0;
     for (volatile int32_t &v : native_audio_stats) v = 0;
@@ -385,6 +388,9 @@ static void boot(uint32_t flags, uint32_t mic) {
     for (volatile int32_t &v : native_audio_serve) v = 0;
     gPending = 0;
     g = nullptr;
+#ifndef OLD_AUDIO
+    gAsleep = AsOn;
+#endif
     makeState(flags);
     *(uint32_t *)(gSmmu + 0x20) = 4;                             // a stream already matched, and the two of the DSP
     const uint32_t smr[3] = {0x800000b6, 0x80801001, 0x80201041};
@@ -840,6 +846,70 @@ static void scenarios() {
     for (unsigned i = 1; i < 600; ++i) at(i, [] {wuji_audio_wake();});
     serveFor(700);
     CHECK(recording() && (*(uint32_t *)(gRegs[1] + 0x404) & 0xff) == 0x20 && !(*(uint32_t *)(gRegs[1] + 0x418) & 2));
+
+    begin("the machine's sleep in the sound's tail: all stopped at once, nothing starts in it, the sound comes back");
+    ask(ShengAudioStartOutput);
+    serveFor(1500);
+    CHECK(wuji_audio_busy());
+    ask(ShengAudioStopOutput);
+    serveFor(500);
+    CHECK(g->running && !wuji_audio_busy() && !wuji_audio_still());
+    CHECK(!wuji_audio_sleep(3000) && wuji_audio_still() && !g->running && !dsp.graph[0].started && !dsp.graph[2].started);
+    ask(ShengAudioStartOutput);
+    ask(ShengAudioStartInput);
+    serveFor(3000);
+    CHECK(wuji_audio_still() && !g->running && !recording());
+    wuji_audio_resume();
+    serveFor(1500);
+    CHECK(wuji_audio_woke() == 1 && g->running && recording() && !dsp.starved);
+    ask(ShengAudioStopOutput);
+    CHECK(wuji_audio_busy());                                    // it still records
+    ask(ShengAudioStopInput);
+    serveFor(300);
+    CHECK(!wuji_audio_busy() && !wuji_audio_sleep(3000));
+
+    static const uint32_t stops[][2] = {{0x4001, 1}, {0x4005, 1}, {0, 2}};   // the stream, the device, both: refused, or never answered
+    for (const auto &s : stops) for (int lost = 0; lost < 2; ++lost) {
+        begin("a graph of the speaker does not say that it stopped: no sleep until a later stop is answered");
+        ask(ShengAudioStartOutput);
+        serveFor(1500);
+        ask(ShengAudioStopOutput);
+        serveFor(100);
+        (lost ? dsp.lose : dsp.refuse) = 0x01001003; (lost ? dsp.loseOn : dsp.refuseOn) = s[0]; (lost ? dsp.loseTimes : dsp.refuseTimes) = s[1];
+        CHECK(wuji_audio_sleep(8000) == ETIMEDOUT && !wuji_audio_still() && !g->running);
+        CHECK(!(lost ? dsp.loseTimes : dsp.refuseTimes));
+        wuji_audio_resume();
+        serveFor(500);
+        CHECK(wuji_audio_woke() == 1);
+        ask(ShengAudioStartOutput);
+        serveFor(1500);
+        ask(ShengAudioStopOutput);
+        serveFor(100);
+        CHECK(g->running);
+        CHECK(!wuji_audio_sleep(3000) && wuji_audio_still());
+    }
+
+    begin("an amplifier that is still up: no sleep");
+    gAmpsUp = 1;
+    g->quiesced = false;
+    CHECK(wuji_audio_sleep(3000) == ETIMEDOUT && !wuji_audio_still());
+
+    for (int lost = 0; lost < 2; ++lost) {
+        begin("a microphone that the DSP did not let go of: busy, and no sleep");
+        ask(ShengAudioStartInput);
+        serveFor(500);
+        (lost ? dsp.lose : dsp.refuse) = 0x01001004; (lost ? dsp.loseOn : dsp.refuseOn) = 0x4003; (lost ? dsp.loseTimes : dsp.refuseTimes) = 1;
+        ask(ShengAudioStopInput);
+        serveFor(3000);
+        CHECK(count("LOCKED") == 1 && !recording() && !wuji_mic_idle() && wuji_audio_busy());
+        CHECK(wuji_audio_sleep(3000) == ETIMEDOUT && !wuji_audio_still());
+    }
+
+    begin("no test of the microphone while a sleep is on");
+    wuji_sleep_hold = 1;
+    CHECK(control(1) == EBUSY && control(16) == EBUSY && commands().empty() && !wuji_audio_busy());
+    wuji_sleep_hold = 0;
+    CHECK(control(1) == 0);
 
     begin("the DSP dies: no register, no command after it");
     ask(ShengAudioStartInput);

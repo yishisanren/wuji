@@ -9,22 +9,22 @@
 #include <IOKit/IOLib.h>
 struct wuji_park {volatile uint32_t alive, want, parked; uint32_t count;};
 
-/* In the loop. 1: it was stopped here and goes on. */
-static inline int wuji_park_point(struct wuji_park *p)
+/* In the loop. before: what has to be done first, once each time. 1: it was stopped here and goes on. */
+static inline int wuji_park_point(struct wuji_park *p, void (*before)(void))
 {
     uint32_t want, was = 0;
     if (!__atomic_load_n(&p->alive, __ATOMIC_RELAXED)) __atomic_store_n(&p->alive, 1u, __ATOMIC_RELEASE);
     while ((want = __atomic_load_n(&p->want, __ATOMIC_ACQUIRE))) {
-        __atomic_store_n(&p->parked, want, __ATOMIC_RELEASE);
+        if (p->parked != want) {before(); __atomic_store_n(&p->parked, want, __ATOMIC_RELEASE);}   /* for this want, not for one read before it */
         was = 1;
         IOSleep(10);
     }
     return (int)was;
 }
-/* One asker at a time. 0: stopped, or no loop runs; ETIMEDOUT (it may still stop later: wuji_park_go either way). */
+/* One asker at a time. 0: stopped; ENXIO: no loop runs; ETIMEDOUT (it may still stop later: wuji_park_go either way). */
 static inline int wuji_park_ask(struct wuji_park *p, uint32_t limit_ms)
 {
-    if (!__atomic_load_n(&p->alive, __ATOMIC_ACQUIRE)) return 0;
+    if (!__atomic_load_n(&p->alive, __ATOMIC_ACQUIRE)) return ENXIO;
     if (!++p->count) p->count = 1;
     __atomic_store_n(&p->want, p->count, __ATOMIC_RELEASE);
     for (uint32_t ms = 0; __atomic_load_n(&p->parked, __ATOMIC_ACQUIRE) != p->count; ms += 5) {
