@@ -424,8 +424,9 @@ struct mp_run {
 		uint32_t missing;               /* not registered since */
 		/* The last dial, by the service and the number it went out with. out: neither refused nor a session with a handle to hang up by. Until
 		 * it is one of them, or the service goes, there may be a session that nobody can end, and there is no other dial. number: 0 once it is
-		 * one of them; not when the service goes: the next one at that port may have got the dial. */
-		struct {uint32_t node, port; uint16_t number; bool out;} dial;
+		 * one of them; not when the service goes: the next one at that port may have got the dial. handle: of an answer while no service is
+		 * there; the next one's if it is at that port, and nobody's at another. */
+		struct {uint32_t node, port, handle; uint16_t number; bool out;} dial;
 		bool said;                      /* the step's "next:" is on the disk */
 		uint32_t unsent;                /* ms from the start: since then GLINK has not taken the request; 0: there is none like that */
 		bool pinged;                    /* the pings are over */
@@ -1820,6 +1821,7 @@ ipa_turn(struct mp_run *m)
  *   online_at             DMS gone, the router                                                                       CellMode, behind the check
  *   handle, dial.out      WDS gone; hung up or ended by the network (handle); refused, or a session with a handle (dial.out)     the check
  *   dial.number           refused, or a session with a handle; the next dial                                         -
+ *   dial.handle           WDS there again: the handle at the same port, nothing at another                           CellStop
  *   net                   the next dial                                                                              CellSettings
  *   with_apn, apn_worked, no_apn     a word of the card's service, or it is gone: it may be another card; and refused, or one written: the check
  *   missing, why          registered again; the next check                                                           -
@@ -1829,7 +1831,7 @@ ipa_turn(struct mp_run *m)
  *   there, logical, told, card_told, slots_told     the next answer: for the lines and kern.wuji_cell only             -
  *   settled, up_at, look, look_net, open, pinged     the session's: it begins or ends                                -
  *   look_gen              the next look: it tells whether something has happened since that one began                -
- *   unsent                the step, sent; after MP_SEND_MS the modem is stopped                                      - */
+ *   unsent                sent, or nothing to send; after MP_SEND_MS, whatever the steps, the modem is stopped       - */
 
 /* What kern.wuji_cell says from here on. */
 static void
@@ -1850,7 +1852,6 @@ cell_step(struct mp_run *m, unsigned step, uint32_t pause_ms)
 	m->cell.step = step;
 	m->cell.step_gen = m->cell.gen;
 	m->cell.waiting = m->cell.said = false;
-	m->cell.unsent = 0;
 	m->cell.since = now;
 	m->cell.due = now + pause_ms;
 }
@@ -2042,7 +2043,8 @@ cell_service_moved(struct mp_run *m, uint32_t type, const uint32_t w[4])
 			cell_back(m, cell_services[s].first);
 		}
 		if (s == CellWds) {
-			m->cell.handle = 0;                     /* they went with the service */
+			m->cell.handle = w[2] == m->cell.dial.node && w[3] == m->cell.dial.port ? m->cell.dial.handle : 0;    /* else they went with it */
+			m->cell.dial.handle = 0;
 			m->cell.dial.out = false;
 		}
 		m->cell.at[s].node = w[2];
@@ -2109,7 +2111,7 @@ cell_ask(struct mp_run *m, unsigned ask)
 		m->cell.card_at = 2;
 	}
 	m->cell.touched |= ask == CellOnline;
-	m->cell.lowered |= ask == CellLow;
+	m->cell.lowered |= ask == CellLow && !m->cell.leaving;
 	m->cell.again |= ask == CellRegister;
 	m->cell.checked = ask == CellServing ? m->cell.checked : 0;
 	m->cell.number = number;
@@ -2153,6 +2155,9 @@ cell_card_told(struct mp_run *m, const QcomQmiMessage *msg)
 		TELL("cell: slot 1: card %u, application %u; slot 2: card %u, application %u (255: none); the primary one: slot %u, number %u "
 		    "(from 0, 255: none), ours %d", c->slot[0].card, c->slot[0].app, c->slot[1].card, c->slot[1].app, c->primary_slot, c->primary,
 		    cell_card_primary(c));
+	}
+	if (cell_only_looks(m) && (!v[8] || (c->slot[0].card == 1 && (!c->slot[0].app || c->slot[0].app == CELL_NO_APP)))) {
+		return EIO;                             /* 0x47 has just said that it is there, and this does not say how it is */
 	}
 	if (!m->cell.slots_told && m->cell.switched && c->slot[1].card == 1) {
 		m->cell.mapped = 0;                     /* =7 took it for granted, and there are two after all: which one is it? */
@@ -2457,7 +2462,11 @@ cell_done(struct mp_run *m, const QcomQmiMessage *msg)
 		cell_step(m, CellOnline, MP_CELL_LOW_MS);
 		return 0;
 	case CellRegister:
-		cell_step(m, CellServing, MP_CELL_LOOK_MS);
+		if (m->cell.stays) {
+			cell_again(m, MP_CELL_LOOK_MS);
+		} else {
+			cell_step(m, CellServing, MP_CELL_LOOK_MS);
+		}
 		return 0;
 	case CellFormat: {
 		const uint8_t other = cell_format_other(msg);
@@ -2534,8 +2543,11 @@ cell_answered(struct mp_run *m, uint32_t node, uint32_t port, const uint8_t *dat
 	}
 	if (msg.type != QCOM_QMI_RESPONSE || !m->cell.waiting || msg.transaction != m->cell.number || msg.message != cell_asks[ask].message ||
 	    node != m->cell.at[s].node || port != m->cell.at[s].port) {
-		/* Late, twice, or not ours. But a dial given up that has worked after all is hung up before the next one. */
-		if (handle && m->cell.stays && !m->cell.leaving) {
+		/* Late, twice, or not ours. But a dial given up that has worked after all is hung up before the next one: where it was dialled, and
+		 * by nobody once that service is at another port. */
+		if (handle && m->cell.stays && !m->cell.leaving && !m->cell.at[CellWds].port) {
+			m->cell.dial.handle = handle;
+		} else if (handle && m->cell.stays && !m->cell.leaving && node == m->cell.at[CellWds].node && port == m->cell.at[CellWds].port) {
 			m->cell.handle = handle;
 			if (!m->cell.lost) {            /* else that hangs it up */
 				cell_step(m, CellStop, 0);
@@ -3083,6 +3095,7 @@ watch(struct mp_run *m)
 			}
 		}
 		if (m->value >= 3) {
+			m->cell.unsent = m->cell.said ? m->cell.unsent : 0;     /* else no request waits, but for a pause or a service */
 			if (m->q_lost || (m->q_count && ms_since(m->queued_at) > MP_SEND_MS) ||
 			    (m->cell.unsent && ms_since(m->started) - m->cell.unsent > MP_SEND_MS)) {
 				WUJI_LOG("mpss: CANNOT SEND: %u packets wait, %u lost\n", m->q_count + (m->cell.unsent != 0), m->q_lost);
