@@ -4,7 +4,7 @@
 // VideoToolbox's channel to the video core (WUJI_VIDEO=1 only): the decoders behind it. A program's VideoToolbox sends what it would
 // send the host of a virtual machine (WujiVtWire.h), WujiVtParavirt.cpp hands it on, and the answers come from here. The messages and
 // their answers follow kernel/VtHost.cpp of the OPPO Pad Mini port v0.5.1 (UniXNU/QcomIris, BSD-2-Clause-Patent) and what 26C5035r's own
-// framework does; the machine below is written anew: one decoding session at a time (WujiVideoMedia.c), none taken from anybody.
+// framework does; the machine below is written anew: a few decoding sessions at a time (WujiVideoMedia.c), none taken from anybody.
 //
 // What a decoder of VideoToolbox is told, in order: +dec (is there one), dset, dsta (the format; this is where a program can still fall
 // back to software, so everything that can fail is done here), dfrm for each frame, dfin (all of them out), dinv, -dec. What the program is
@@ -106,6 +106,7 @@ struct Session {
     bool replied, hasSurface;
     VtSurface surface;
     uint8_t pixels[16];
+    VtSurfaces *seen;                           // the transport's, under its lock
 };
 
 struct Client {
@@ -131,7 +132,10 @@ void release(Session *s) {
     if (s->pieces.bytes) IOFreeDataShareable(s->pieces.bytes, s->pieces.capacity);
     if (s->sets) IOFreeData(s->sets, MaxSets);
     if (s->lock) IOLockFree(s->lock);
-    if (s->client) release(s->client);
+    if (s->client) {
+        vt_transport_forget(s->client->transport, s->seen);     // here: until now an answer to Dbuf could still look one up
+        release(s->client);
+    }
     IOFree(s, sizeof *s);
 }
 
@@ -404,7 +408,7 @@ bool deliver(Session *s, Frame &f, const struct wuji_media_picture &p) {
         return broke(s, "a pixel buffer that does not fit", 0);
     }
     const uint64_t from = now();
-    if (!vt_transport_copy(s->client->transport, surface, picture)) {
+    if (!vt_transport_copy(s->client->transport, s->seen, surface, picture)) {
         show(s, f, Malfunction, 0, nullptr);
         return broke(s, "a pixel buffer that cannot be written to", 0);
     }
@@ -593,7 +597,6 @@ void worker(void *parameter, wait_result_t) {
     if (finish) answer(s->client, cc("dfin"), s->uuid, finishRequest, 0);
     if (end) answer(s->client, cc("dinv"), s->uuid, endRequest, 0);
     if (m) {
-        vt_transport_forget(s->client->transport);
         wuji_media_close(m);
         VTLOG("END: %llu frames, %llu shown, %llu dropped, %llu failed, %llu ms; a copy %llu us, at most %llu", in, out, dropped, failed,
               (now() - s->began) / 1000000, s->copied ? s->copyNs / s->copied / 1000 : 0, s->copyMax / 1000);
@@ -620,7 +623,8 @@ int32_t start(Client *c, const Header &h, const uint8_t *m, uint32_t n) {
         return error;
     }
 
-    // A format that replaces another: that one's session has to let go of the core first.
+    // A format that replaces another: that one's session has to be on its way out first, so that this one waits for its place if there is
+    // no other.
     IOLockLock(c->lock);
     Client::Decoder *d = find(c, h.uuid);
     Session *old = d ? d->session : nullptr;
@@ -777,7 +781,7 @@ void answered(Client *c, const Header &h, const uint8_t *m, uint32_t n, const ui
         IOLockUnlock(s->lock);
         paramS32(m, n, cc(",err"), error);
         const bool has = asked && !error && count && param(m, n, cc(",uui"), uuid) && uuid.size >= 16 &&
-                         vt_transport_surface(c->transport, surfaces[0], surface);
+                         vt_transport_surface(c->transport, s->seen, surfaces[0], surface);
         IOLockLock(s->lock);
         if (asked && s->asked == h.request && !s->replied) {
             s->replied = true;
