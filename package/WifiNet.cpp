@@ -57,6 +57,7 @@ extern "C" ifnet_t sheng_ethernet_ifnet(void);
 #define SHENG_WIFI_ETHERNET 0
 #endif
 extern "C" void sheng_wifi_awdl_radio_power(int on) __attribute__((weak_import));
+extern "C" volatile uint32_t wuji_wifi_trim;   // WujiWifiProbe.cpp: the WiFi thread gives the cached packet buffers back
 extern "C" void native_wifi_logf(int level, const char *fmt, ...);
 extern "C" int sheng_wifi_file(const char *name, const uint8_t **data, size_t *size);
 extern "C" void sheng_wifi_wake(void);   // WifiProbe.cpp: the WiFi thread sends the queued frame now
@@ -847,7 +848,7 @@ int apple80211(bool set, apple80211req &rq) {
       }
       if (mode > 2u) return EINVAL;
       const uint32_t prev = __atomic_exchange_n(&gPowerSaveMode, mode, __ATOMIC_ACQ_REL);
-      if (mode != 0u && prev == 0u) nw_wifi_buffer_pool_trim();
+      if (mode != 0u && prev == 0u) { __atomic_store_n(&wuji_wifi_trim, 1u, __ATOMIC_RELEASE); sheng_wifi_wake(); }
       log(6, "wifi-net: powersave set %u", mode);
       return 0;
     }

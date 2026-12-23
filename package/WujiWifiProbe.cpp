@@ -648,6 +648,8 @@ void msiWait(unsigned ms) {
     __atomic_store_n(&gMsiWake, 0u, __ATOMIC_RELEASE);
 }
 }  // namespace
+// WifiNet.cpp's kPowerSave asks from the caller's thread. The block table above has no lock: only the worker allocates and frees.
+extern "C" {volatile uint32_t wuji_wifi_trim;}
 // The network side calls this after it queued a frame: the WiFi thread sends it now instead of at its next wake.
 extern "C" volatile uint32_t wuji_wifi_save;   // WujiDisplayStandby.cpp: the display is off
 extern "C" int nw_ath12k_power_save(bool on);   // patches/Ath12kWifi/0009
@@ -835,6 +837,7 @@ void wifiStack(const wuji_wifi_ep &ep, const wuji_wifi_arena &arena) {
         activeNs += stepNs; rounds++;
         if (stepNs > longestStep) longestStep = stepNs;
         if (!netDone && nw_wifi_stats.stage >= 4) {netDone = true; netStart();}
+        if (__atomic_exchange_n(&wuji_wifi_trim, 0u, __ATOMIC_ACQ_REL)) nw_wifi_buffer_pool_trim();
         // A join makes the station anew, without power save: it is asked for again once the link is up.
         nw_wifi_status joined{}; nw_wifi_status_get(&joined);
         const bool up = joined.state == NW_STA_UP;
