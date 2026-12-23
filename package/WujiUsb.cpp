@@ -42,6 +42,7 @@
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
 #include "WujiXhciHost.h"
 #include "WujiPmicGlink.h"
+#include "WujiPmicGlinkCore.h"
 #include "WujiUsbRole.h"
 #endif
 
@@ -679,7 +680,8 @@ constexpr unsigned kAgainMost = 20;     // s the computer has to configure the p
 constexpr uint64_t kAskAfter = 3000;    // of these: most have by then, and no reading (34 s at most) is needed
 constexpr uint32_t kGctl = 0xc110, kGuctl1 = 0xc11c, kUsb2Phy = 0xc200, kUsb3Pipe = 0xc2c0;
 constexpr uint32_t kGeneral = 0xf8808, kHsPhy = 0xf8810, kSsPhy = 0xf8830;      // QSCRATCH
-constexpr uint32_t kSaved[] = {kGctl, kGuctl1, kUsb2Phy, kUsb3Pipe, kHsPhy, kSsPhy, kGeneral};
+constexpr uint32_t kSaved[] = {kGctl, kGuctl1, kUsb2Phy, kUsb3Pipe, kHsPhy, kSsPhy};
+constexpr uint32_t kPipeUtmi = 1u << 0 | 1u << 3, kPipeOff = 1u << 8;                     // of kGeneral
 constexpr uint32_t kSavedCount = sizeof kSaved / sizeof kSaved[0];
 enum HostStep : unsigned {kStepNone, kStepStopped, kStepBank, kStepPin, kStepRole, kStepDriver};
 
@@ -695,7 +697,6 @@ struct RoleState {                      // for the text, under gHostLock
 UsbRole gPlugs;                         // these three the USB thread's own
 uint32_t gPlugsAsked, gHostRegisters[kSavedCount];
 uint32_t gHostPin;
-bool gPipeGone;                         // wuji_usb_pipe_utmi: the QMP PHY has no PIPE clock any more
 
 // 1 a device, 0 none, -1 not known now.
 int deviceAt(unsigned port) {
@@ -848,6 +849,45 @@ void pipeClock(uint32_t clear, uint32_t set) {
     IODelay(100);
     change(kGeneral, 1u << 8, 0);
 }
+bool pipeIs(uint32_t bits) {return (rd(gDwc, kGeneral) & (kPipeUtmi | kPipeOff)) == bits;}
+// The QMP PHY's USB 3 half off, until the next boot: with the controller a host it shows receiver terminations, and as long as a hub sees some it
+// keeps its USB 3 devices waiting for a USB 3 link instead of letting them come up on USB 2 (USB 3.1, 10.3.1.10), and from here none ever comes.
+// So before the controller is a host, with Port0 held and the PIPE clock from the UTMI side: this half gives none any more. The writes are Linux'
+// qmp_combo_usb_power_off, which does so beside a display that is on, too; the places those of the device tree's qcom,qmp-phy-reg-offset. When
+// the PHY may be touched: WujiDpHw.h phyOn, but its power domain is not turned on for this, and the clocks are left as they were.
+void usb3Off() {
+    static Window phy, ref, qmp;
+    static constexpr struct {uint32_t off, clear, set;} step[] = {{0x1e00, 0, 1}, {0x1e44, 3, 0}, {0x1e40, 1, 0}};      // SW_RESET, START_CONTROL, POWER_DOWN_CONTROL: 0 is down
+    if ((!phy.va && !mapWindow(phy, 0x00150000, 0x1000)) || (!ref.va && !mapWindow(ref, 0x01fd5000, 0x1000)) || (!qmp.va && !mapWindow(qmp, 0x088e8000, 0x4000))) {
+        HOST_LOG("USB 3 half: not known, no window\n");
+        return;
+    }
+    const uint32_t gdscr = rd(phy, 0x18), cfg = rd(phy, 0x1c), resets = rd(phy, 0) | rd(phy, 4) | rd(phy, 8);
+    if (pmic::domain(gdscr, cfg) || (gdscr & 3u) || (resets & 1u)) {
+        HOST_LOG("USB 3 half: not known, the PHY is off: %#x %#x, resets %#x\n", gdscr, cfg, resets);
+        return;
+    }
+    const struct {const Window &w; uint32_t off, stopped;} clock[] = {{ref, 0x04c, 0}, {gGcc, 0x068, kClkOff}, {gGcc, 0x06c, kClkOff}};       // the reference, AUX, common AUX
+    bool was[3], runs = true;
+    unsigned n = 0;
+    for (; runs && n < 3; n++) {
+        const auto &c = clock[n];
+        const uint32_t v = rd(c.w, c.off);
+        was[n] = v & 1u;
+        if (!was[n]) wr(c.w, c.off, v | 1u);
+        const auto on = [&c] {const uint32_t is = rd(c.w, c.off); return is != ~0u && (is & 1u) && !(is & c.stopped);};
+        for (unsigned us = 0; !(runs = on()) && us < 4000; us += 20) IODelay(20);
+    }
+    uint32_t is[3] = {~0u, ~0u, ~0u};
+    if (runs) {
+        const uint32_t down = rd(qmp, step[2].off);         // down already: so the display's reset for four lanes leaves it
+        if (down != ~0u && (down & 1u)) for (const auto &s : step) wr(qmp, s.off, (rd(qmp, s.off) & ~s.clear) | s.set);
+        for (unsigned i = 0; i < 3; i++) is[i] = rd(qmp, step[i].off);
+    }
+    while (n--) if (!was[n]) wr(clock[n].w, clock[n].off, rd(clock[n].w, clock[n].off) & ~1u);
+    if (!runs) HOST_LOG("USB 3 half: not known, a clock of the PHY does not run\n");
+    else HOST_LOG("USB 3 half: %s, %#x %#x %#x\n", is[2] & 1u ? kOn : kOff, is[0], is[1], is[2]);
+}
 // The middle port against the display (WujiPmicGlink.h), only while the role and the PIPE clock change over: 50 to 150 ms. Never under gHostLock.
 struct Port0 {
     bool mine;
@@ -879,20 +919,26 @@ int enterHost(unsigned port, HostStep &reached) {
     if (!mine.mine) return EAGAIN;
     if (!wuji_usb_cdc_powered()) return kHeld;              // asked after each sleep, up to the role
     for (unsigned i = 0; i < kSavedCount; i++) gHostRegisters[i] = rd(gDwc, kSaved[i]);
-    if (gHostRegisters[kSavedCount - 1] & 1u << 8) return ENODEV;      // the PIPE clock is off already: somebody else changes it
+    const uint32_t pipe = rd(gDwc, kGeneral) & (kPipeUtmi | kPipeOff);
+    if (pipe & kPipeOff) return ENODEV;                     // the PIPE clock is off already: somebody else changes it
     if (!wuji_usb_cdc_repark()) return kHeld;
     IOSleep(50);
     if (!wuji_usb_cdc_powered()) return kHeld;
+    pipeClock(0, kPipeUtmi);
+    if (!pipeIs(kPipeUtmi)) {                               // still a device that has stopped, if the old one is back
+        HOST_LOG("not taken: GENERAL_CFG %#x\n", rd(gDwc, kGeneral));
+        pipeClock(kPipeUtmi, pipe);
+        return pipeIs(pipe) ? EIO : kHeld;
+    }
+    usb3Off();
     reached = kStepRole;
-    pipeClock(0, 1u << 0 | 1u << 3);
     change(kGctl, 3u << 12, 1u << 12 | 1u);                 // host, no clock gating
     change(kUsb2Phy, 1u << 6 | 1u << 8, 0);                 // no suspend
     change(kUsb3Pipe, 1u << 17 | 1u << 27, 0);
     change(kGuctl1, 0, 1u << 10);                           // resume of a high-speed device
     change(kHsPhy, 1u << 20 | 1u << 28, 0);                 // the device role's VBUS
     change(kSsPhy, 1u << 24, 0);
-    const uint32_t clock = rd(gDwc, kGeneral) & (1u << 8 | 1u << 3 | 1u << 0), role = rd(gDwc, kGctl) >> 12 & 3u;
-    if (clock != (1u << 3 | 1u << 0) || role != 1) {HOST_LOG("not taken: GENERAL_CFG bits %#x role %u\n", clock, role); return role != 1 ? kHeld : EIO;}
+    if (const uint32_t role = rd(gDwc, kGctl) >> 12 & 3u; role != 1) {HOST_LOG("not taken: role %u\n", role); return kHeld;}
     const uint32_t op = operational();
     if (!op || !waitClear(op + 4, 1u << 11, 100)) return EIO;
     uint32_t portsc[2];
@@ -919,11 +965,10 @@ bool leaveHost(HostStep reached, uint32_t &fault) {
         fault = b.fsr & USB_BANK_FAULT;
     }
     if (reached >= kStepRole) {
-        const uint32_t utmi = 1u << 0 | 1u << 3;
         const Port0 mine(20000);        // the display needs 1.2 s at most; without it the round's guard ends this
         if (!mine.mine) {HOST_LOG("the display does not let go of the port\n"); return false;}
-        pipeClock(utmi, __atomic_load_n(&gPipeGone, __ATOMIC_ACQUIRE) ? utmi : gHostRegisters[kSavedCount - 1] & utmi);
-        for (unsigned i = kSavedCount - 1; i-- > 0;) wr(gDwc, kSaved[i], gHostRegisters[i]);       // GCTL, the role, last
+        // Not the PIPE clock: usb3Off. The device role is high speed only and needs nothing of the PHY's USB 3 half.
+        for (unsigned i = kSavedCount; i-- > 0;) wr(gDwc, kSaved[i], gHostRegisters[i]);       // GCTL, the role, last
         if (!wuji_usb_cdc_repark()) {HOST_LOG("the controller does not come back to the device role\n"); return false;}
     }
     if (reached >= kStepPin && !switchTo(0, gHostPin) && !switchTo(0, gHostPin)) return false;
@@ -1353,9 +1398,8 @@ extern "C" void wuji_usb_pipe_utmi(void) {
     if (!__atomic_load_n(&gHostLock, __ATOMIC_ACQUIRE)) return;
     IOLockLock(gHostLock);
     const bool now = gServing && !((rd(gGcc, 0x018) | rd(gGcc, 0x090)) & kClkOff) && rd(gGcc, 0x004) >> 31 && (rd(gGcc, 0x008) & 1u << 16) &&
-                     !(rd(gGcc, 0x000) & 1u) && (rd(gDwc, kGeneral) & 9u) != 9u;
-    if (now) pipeClock(0, 1u << 0 | 1u << 3);
-    __atomic_store_n(&gPipeGone, true, __ATOMIC_RELEASE);
+                     !(rd(gGcc, 0x000) & 1u) && (rd(gDwc, kGeneral) & kPipeUtmi) != kPipeUtmi;
+    if (now) pipeClock(0, kPipeUtmi);
     IOLockUnlock(gHostLock);
     if (now) WUJI_LOG("wuji usb: the PIPE clock comes from the UTMI side from now on: the display takes the QMP PHY\n");
 }
