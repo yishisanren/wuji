@@ -20,10 +20,10 @@ struct UsbRole {UsbRolePort port[2];};
 // is a device like a stick. 1 is a computer or a charger.
 constexpr bool usbRoleDevice(bool connected, uint8_t partner) {return connected && (partner == 2 || partner == 4);}
 
-// seen: 1 a device, 0 none, -1 not known at the moment: what was settled stays.
+// seen: 1 a device, 0 none, -1 not known at the moment: what was settled stays, and that time settles nothing else.
 inline void usbRoleSee(UsbRole &r, unsigned port, int seen, uint64_t now) {
     UsbRolePort &p = r.port[port];
-    if (seen < 0) return;
+    if (seen < 0) {p.since = now; return;}
     if (p.seen != (seen != 0)) {p.seen = seen != 0; p.since = now;}
     if (p.device == p.seen || now - p.since < kUsbRoleSettle) return;
     p.device = p.seen;
