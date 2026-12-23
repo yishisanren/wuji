@@ -28,19 +28,20 @@ inline unsigned cciLength(uint32_t cci) {return cci >> 8 & 0xff;}
 // Ports as bits: 1, 2. A connector that is neither could be either; and a PPM that has reset itself knows nothing of both.
 inline unsigned ucsiPorts(unsigned connector) {return connector == 1 || connector == 2 ? connector : 3;}
 inline unsigned cciPorts(uint32_t cci) {return cci & kCciReset ? 3 : cciChange(cci) ? ucsiPorts(cciChange(cci)) : 0;}
-// What the round needs (a command's end, an error) and what a port's published state needs (connected, partner, power direction: no
-// capability bit covers them). There is no PPM_RESET here, and no step that leads to one.
-constexpr uint64_t kAckCommand = 0x04 | 1ull << 17, kAckChange = 1ull << 16, kNotices = 0x05, kNoticesFirst = kNotices | 0xd801ull << 16,
-                   kNoticesAll = kNotices | 0xd9e3ull << 16, kGetCapability = 0x06, kGetPdos = 0x10, kGetStatus = 0x12;
+// As Android asks this tablet's for (its driver's own log): a command's end and an error first, everything once the ports have been read, with bit 16
+// too. There is no PPM_RESET here, and no step that leads to one.
+constexpr uint64_t kAckCommand = 0x04 | 1ull << 17, kAckChange = 1ull << 16, kNotices = 0x05, kNoticesFirst = kNotices | 0x8001ull << 16,
+                   kNoticesAll = kNotices | 0x1dbe7ull << 16, kGetCapability = 0x06, kGetPdos = 0x10, kGetStatus = 0x12;
 constexpr uint32_t kHasAltModes = 1u << 2, kHasPdos = 1u << 4, kHasExternalSupply = 1u << 6, kHasPdReset = 1u << 7;   // of the capabilities
 constexpr unsigned kPorts = 2;
 // The versions whose layout is known, and the bytes of the buffer that goes with each.
 inline uint32_t ucsiBytes(uint16_t version) {
     return version == 0x0100 || version == 0x0110 || version == 0x0120 ? 48 : version == 0x0200 || version == 0x0210 ? 528 : 0;
 }
-// Linux ucsi_get_supported_notifications, without two it asks of every PPM: how the port is fed (bit 2) and how the battery charges (bit 9). This
-// tablet's tells of those two for port 1 as soon as they are asked for, each time (0204), and a change makes a port unknown: on boot 88 no round
-// after the first had that port. Nobody here wants to know them from a notice.
+// Linux ucsi_get_supported_notifications. How the port is fed (bit 2) and how the battery charges (bit 9) are news to nobody here, but without them, and so
+// with the same asked for twice, this tablet's PPM said of a port with the computer in it that it was empty, from the next status on (boots 89 to 94;
+// not on boot 82, nor under Android). Asked for everything it soon tells of port 1, whose changes since power-on nobody has acknowledged: the round
+// after that does, and then it is quiet. It would tell of those two anew each time, so this is asked for once (ucsiStart).
 inline uint64_t ucsiNotices(uint32_t has) {
     return kNoticesAll & ~((has & kHasAltModes ? 0 : 1ull << 24) | (has & kHasPdos ? 0 : 1ull << 21 | 1ull << 22) |
                            (has & kHasExternalSupply ? 0 : 1ull << 17) | (has & kHasPdReset ? 0 : 1ull << 23));
@@ -65,8 +66,7 @@ struct Ucsi {
 };
 
 // known: of a full round that was good on this connection. Then the PPM has been told what to tell, and what it can do is known: only the ports are
-// asked for, as Linux does. On boot 89 the round that asked for everything anew found port 1 changed, and the one after it found it empty, with the
-// computer in it.
+// asked for, as Linux does.
 inline uint32_t ucsiStart(Ucsi &u, bool full, const Ucsi *known, uint8_t *out) {
     const Ucsi was = known ? *known : Ucsi{};
     memset(&u, 0, sizeof u);
@@ -157,8 +157,7 @@ inline uint32_t ucsiAdvance(Ucsi &u, uint8_t *out) {
     case StepStatus:
         *at = UcsiPort{u.message[0], u.message[1], {}, 0, true};
         // Only a change the CCI tells of is acknowledged, as Linux does, and only as its own port's: with another port there it is not said whose
-        // it would be, and that waits for the next round. One that only the status shows is not: acknowledged all the same, this tablet's PPM says
-        // of the port from then on that it is empty (boots 88 to 92), with the computer in it. On boot 82 it had said the truth every time.
+        // it would be, and that waits for the next round.
         return ucsiIssue(u, StepStatusAck, kAckCommand | (cciChange(cci) == u.port ? kAckChange : 0), out);
     case StepStatusAck:
         if (u.port < kPorts && u.port < u.ports) return ucsiStatus(u, u.port + 1u, out);
