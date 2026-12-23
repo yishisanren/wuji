@@ -1,15 +1,18 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // The other two owners on the SOCCP's PMIC GLINK channel (WujiSoccp.cpp; WujiBattery.cpp opened it for owner 0x800a): UCSI (0x800b), what is
-// plugged into the two USB-C ports, and altmode (0x800c), the display's plug. macOS builds only. Nothing is sent before a sysctl asks:
+// plugged into the two USB-C ports, and altmode (0x800c), the display's plug. macOS builds only. Until a sysctl asks nothing is sent, not
+// even an ACK, and nothing is made known: what comes by itself is counted.
 //   kern.wuji_typec=1  one read of the UCSI buffer as the firmware left it. Its old MESSAGE_IN belongs to no known port: no port state.
-//   kern.wuji_typec=2  a full round: PPM_RESET, notifications on, GET_CAPABILITY, and per connector GET_CONNECTOR_STATUS and GET_PDOS. It
-//                      resets the firmware's policy manager, so a battery reading of a new cycle is taken before and after, and once
-//                      the power has changed over it the command is refused until the next boot.
-//   kern.wuji_dp=1     PAN_EN once per connection of the channel; every notice is acknowledged with its own port from then on.
-//   kern.wuji_dp=2     the census (WujiPmicGlinkCore.h): clock controller state only, reads only.
-// Notices never make this file send anything but their ACK. A port whose connector has changed is unknown until the next full round.
+//   kern.wuji_typec=2  the shortest way to the two ports: the necessary notifications, GET_CAPABILITY, GET_CONNECTOR_STATUS of each, and the
+//                      ACKs; then, reported apart, what the capabilities allow besides (more notifications, the partners' PDOs). It ends
+//                      where something fails. There is no PPM_RESET in this file.
+//   kern.wuji_dp=1     PAN_EN; from the moment it is in the FIFO every notice is acknowledged with its own port, on this connection and,
+//                      once this command has succeeded, on later ones.
+//   kern.wuji_dp=2, 3, 4  the census (WujiPmicGlinkCore.h), reads only: what is always there; the display's clocks; the USB controller's version.
+// typec=2 and dp=1 have a battery reading of a new cycle before and after. If the power is not as it was, or cannot be read, or the channel
+// went away meanwhile, that was the last such command of this boot, and nothing is known of ports and display.
 //
-// Threads: the SOCCP's (state, receive, sent), the timer's, the battery's work loop (wuji_pmic_power) and the sysctl callers. One mutex,
+// Threads: the SOCCP's (state, receive, sent, lost), the timer's, the battery's work loop (wuji_pmic_power) and the sysctl callers. One mutex,
 // never held over a wait or a register read; WujiSoccp.cpp takes its own inside it and calls back without it. The battery does not see
 // these messages and has its own send queue (ShengAdsp.h), so nothing here can hold it up.
 #include <IOKit/IOLib.h>
@@ -36,34 +39,43 @@ int boot_log_landed(uint32_t) __attribute__((weak_import));
 
 namespace {
 using namespace pmic;
-// A UCSI round and the wait for an answer to PAN_EN, both from the moment they were asked for.
-constexpr uint32_t kRoundMs = 10000, kPollMs = 20, kAckMs = 2000, kPowerMs = 12000;
-// An answer that is still due when its round is over would be taken for one of the next: that one waits for it, but not for ever.
-constexpr uint32_t kDueMs = 30000;
+// A UCSI round, from the moment it was asked for; an answer to PAN_EN, from the moment it was in the FIFO.
+constexpr uint32_t kRoundMs = 10000, kPollMs = 20, kPowerMs = 12000;
+constexpr uint32_t kSendMs = 2000;   // for PAN_EN and an ACK to reach the FIFO
 constexpr unsigned kAcks = 16;
 enum Kind : uint32_t {KindUcsi = 1, KindEnable = 2, KindAck = 3};   // of a ticket, its low two bits
 struct Ack {uint64_t until; uint8_t port;};
-struct Counts {uint32_t queued, sent, dropped, answers, notices, odd;};   // odd: not a message of this owner's, late, or not asked for
+struct Counts {uint32_t queued, sent, dropped, answers, notices, odd, last[3];};   // odd: not in this owner's form, or not asked for; type, opcode and length of the last
+struct Acks {uint32_t owed, sent, late, overflow, down, queued;};   // owed is the sum of the others and of Pmic::ackCount
 struct Pmic {
     IOLock *lock;
     thread_call_t timer;
     ShengAdspChannel *channel;
     bool up, busy;                // busy: a command of a sysctl
+    bool fault;                   // the power has changed over a command: none again in this boot
     uint32_t connection, ticket;
     Counts ucsi, dp;
-    // UCSI
+    // UCSI, whose answers do not say what they answer: one request at a time. In the send queue, then in the FIFO; what has reached the FIFO
+    // is due until its answer or the next connection comes, however long that takes.
+    uint32_t asked, opcode, due;  // the ticket in the queue, its opcode; the opcode that is due
     Ucsi round;
-    uint32_t roundTicket, rounds, good;
-    uint64_t roundUntil, pollAt, dueUntil;
-    bool stopped;                 // the power has changed over a full round
+    bool trial;                   // kern.wuji_typec=2 is at work: what happens to a port counts against its result
+    uint32_t rounds, good;
+    uint64_t roundUntil, pollAt;
     struct wuji_typec port[kPorts];
     bool known[kPorts];
     Ucsi look;                    // the last buffer read
     // DisplayPort
-    bool listening, waiting, answered;
-    uint32_t enables, acked, ackLate, ackRetried;
-    uint64_t enableAt, enableUntil;
-    Ack acks[kAcks];              // refused by the full send queue
+    uint32_t enabling;            // PAN_EN's ticket in the send queue
+    bool wanted;                  // again on the next connection
+    bool listening;               // this connection's PAN_EN is in the FIFO
+    bool waiting, answered, acknowledged;   // for its answer; the answers to ACKs look the same, so only one before the first ACK is its own
+    bool suspect;                 // an ACK or a message was lost on this connection: the firmware may have stopped telling
+    uint32_t enables, unclear, unsaid;
+    uint64_t enableAt, enableUntil, saidAt;
+    unsigned said;
+    Acks acks;
+    Ack ack[kAcks];               // refused by the full send queue
     unsigned ackHead, ackCount;
     Pan last[4];
     bool seen[4], linked;
@@ -72,121 +84,101 @@ struct Pmic {
     struct wuji_power power;
     uint32_t asks;
     Census census;
-    bool censused;
 };
 Pmic g;
 
 uint64_t inMs(uint32_t ms) {uint64_t at; clock_interval_to_deadline(ms, kMillisecondScale, &at); return at;}
 uint32_t msSince(uint64_t t) {uint64_t ns; absolutetime_to_nanoseconds(mach_absolute_time() - t, &ns); return (uint32_t)(ns / 1000000);}
-bool ready() {return g.lock && __atomic_load_n(&g.timer, __ATOMIC_ACQUIRE);}
+bool ready() {return __atomic_load_n(&g.timer, __ATOMIC_ACQUIRE) != nullptr;}   // set last, and the lock before it
 
 // ---- with the lock held ----
 void arm() {
-    uint64_t at = ~0ull;
-    auto by = [&at](uint64_t t) {if (t < at) at = t;};
-    if (ucsiRunning(g.round)) {by(g.roundUntil); if (g.round.poll) by(g.pollAt);}
-    if (g.waiting) by(g.enableUntil);
-    if (g.ackCount) by(inMs(kPollMs));
+    uint64_t at = g.waiting ? g.enableUntil : ~0ull;
+    if (g.ackCount && g.ack[g.ackHead].until < at) at = g.ack[g.ackHead].until;
     if (at != ~0ull) thread_call_enter_delayed(g.timer, at);
 }
-bool send(unsigned lane, Kind kind, const uint8_t *data, uint32_t length, uint64_t until, uint32_t *ticket) {
-    Counts &n = lane == SHENG_ADSP_UCSI ? g.ucsi : g.dp;
+// Its ticket, 0: refused.
+uint32_t send(unsigned lane, Kind kind, const uint8_t *data, uint32_t length, uint64_t until) {
     const uint32_t t = ++g.ticket << 2 | kind;
-    if (!g.up || !g.channel || sheng_adsp_send_on(g.channel, lane, data, length, until, t)) return false;
-    n.queued++;
-    if (ticket) *ticket = t;
-    return true;
+    if (!g.up || !g.channel || sheng_adsp_send_on(g.channel, lane, data, length, until, t)) return 0;
+    (lane == SHENG_ADSP_UCSI ? g.ucsi : g.dp).queued++;
+    return t;
 }
-void forget(unsigned port) {if (g.known[port]) {g.known[port] = false; g.port[port].generation++;}}
-void endRound() {   // the round is over: what it found, and whoever waits for it
-    const Ucsi &u = g.round;
-    if (u.bytes) g.look = u;
-    if (u.why == WhyGood) g.good++;
-    for (unsigned i = 0; i < kPorts; ++i) {
-        if (u.why != WhyGood) {forget(i); continue;}
-        if (!u.full || !u.at[i].read || (u.changed >> i & 1)) continue;
-        const uint32_t s = u.at[i].status;
-        struct wuji_typec &p = g.port[i];
-        p.generation++;
-        p.status = s; p.rdo = u.at[i].rdo;
-        p.connected = s >> 19 & 1;
-        p.mode = p.connected ? s >> 16 & 7 : 0;
-        p.pd = p.mode == 3;
-        p.power_source = p.connected && (s >> 20 & 1);
-        p.partner = p.connected ? s >> 29 : 0;
-        p.host = p.partner == 2 || p.partner == 4;
-        p.role_known = p.host || p.partner == 1;
-        g.known[i] = true;
+void odd(Counts &n, const uint8_t *m, uint32_t length) {n.odd++; n.last[0] = get32(m + 4); n.last[1] = get32(m + 8); n.last[2] = length;}
+// connector: 1, 2, or one that cannot be told: both
+void forget(unsigned connector) {
+    for (unsigned i = 0; i < kPorts; ++i)
+        if (g.known[i] && (connector == i + 1 || connector < 1 || connector > kPorts)) {g.known[i] = false; g.port[i].generation++;}
+}
+void unlink() {
+    if (!g.linked) return;
+    g.linked = false;
+    g.link = {g.link.generation + 1, g.link.interrupts, 0, 0, 0, 0, false};
+}
+void distrust() {g.suspect = true; unlink();}
+void failPower() {g.fault = true; g.wanted = false; forget(0); unlink();}
+
+void request(const uint8_t *out, uint32_t length) {   // what the round wants next
+    if (length) {
+        g.opcode = get32(out + 8);
+        if (!(g.asked = send(SHENG_ADSP_UCSI, KindUcsi, out, length, g.roundUntil))) ucsiEnd(g.round, g.up ? WhyUnsent : WhyDown);
     }
+    if (g.round.poll) g.pollAt = inMs(kPollMs);
     IOLockWakeup(g.lock, &g.round, false);
 }
-void sendRound(const uint8_t *out, uint32_t length) {
-    if (length && !send(SHENG_ADSP_UCSI, KindUcsi, out, length, g.roundUntil, &g.roundTicket)) ucsiEnd(g.round, g.up ? WhyUnsent : WhyDown);
-    if (g.round.poll) g.pollAt = inMs(kPollMs);
-    if (!ucsiRunning(g.round)) endRound();
-}
-void stopRound(Why why) {if (ucsiRunning(g.round)) {ucsiEnd(g.round, why); endRound();}}
-bool enable() {
-    uint8_t out[kPanBytes];
-    g.enableAt = mach_absolute_time();
-    g.enableUntil = inMs(kRoundMs);
-    g.answered = false;
-    g.waiting = send(SHENG_ADSP_DP, KindEnable, out, panCommand(out, kPanEnable, 0), g.enableUntil, nullptr);
-    if (g.waiting) g.enables++;
-    return g.waiting;
+void stopRound(Why why) {
+    ucsiEnd(g.round, why);
+    // Not in the FIFO: it never will be. In it at this very moment: `sent` is about to say so.
+    if (g.asked && sheng_adsp_cancel(g.channel, SHENG_ADSP_UCSI, g.asked)) {g.asked = 0; g.ucsi.dropped++;}
+    IOLockWakeup(g.lock, &g.round, false);
 }
 bool acknowledge(uint8_t port, uint64_t until) {
     uint8_t out[kPanBytes];
-    return send(SHENG_ADSP_DP, KindAck, out, panCommand(out, kPanAck, port), until, nullptr);
+    if (!send(SHENG_ADSP_DP, KindAck, out, panCommand(out, kPanAck, port), until)) return false;
+    g.acks.queued++;
+    return true;
 }
 void retryAcks() {
     while (g.ackCount) {
-        const Ack &a = g.acks[g.ackHead];
-        if (mach_absolute_time() >= a.until) g.ackLate++;
+        const Ack &a = g.ack[g.ackHead];
+        if (mach_absolute_time() >= a.until) {g.acks.late++; distrust();}
         else if (!acknowledge(a.port, a.until)) return;
         g.ackHead = (g.ackHead + 1) % kAcks;
         g.ackCount--;
     }
 }
+void enable(uint64_t until) {
+    uint8_t out[kPanBytes];
+    g.enabling = send(SHENG_ADSP_DP, KindEnable, out, panCommand(out, kPanEnable, 0), until);
+}
 void display(const Pan &p) {
-    if (!panIsDp(p)) {
-        // Port 0 has gone to USB or to nothing without a DisplayPort notice of its own: what was said of a display no longer holds.
-        if (p.port == 0 && p.svid != kSvidDp && g.linked) {g.linked = false; g.link.generation++;}
-        return;
-    }
+    if (p.port != 0) return;
+    if (!panDisplay(p) || g.suspect || g.fault) {unlink(); return;}
     const uint8_t pins = p.state & 0x3f;
-    struct wuji_dp_link l = {g.link.generation, g.link.interrupts, (uint8_t)(pins ? p.orientation : 0), pins,
-                             (uint8_t)(!pins ? 0 : pins == 3 || pins == 5 ? 4 : 2), p.mux, (p.state & 0x40) != 0};
+    struct wuji_dp_link l = {g.link.generation, g.link.interrupts, p.orientation, pins, panLanes(pins), p.mux, (p.state & 0x40) != 0};
     if (p.state & 0x80) l.interrupts++;
-    if (!g.linked || l.interrupts != g.link.interrupts || l.orientation != g.link.orientation || l.pins != g.link.pins || l.mux != g.link.mux ||
-        l.hpd != g.link.hpd) l.generation++;
+    if (!g.linked || l.interrupts != g.link.interrupts || l.orientation != g.link.orientation || l.pins != g.link.pins || l.hpd != g.link.hpd)
+        l.generation++;
     g.link = l;
     g.linked = true;
 }
 
 void tick(thread_call_param_t, thread_call_param_t) {
-    bool silent = false;
-    uint32_t notices = 0;
     IOLockLock(g.lock);
-    const uint64_t now = mach_absolute_time();
-    if (ucsiRunning(g.round)) {
-        if (now >= g.roundUntil) stopRound(WhyTimeout);
-        else if (g.round.poll && now >= g.pollAt) {
-            uint8_t out[kHeader];
-            sendRound(out, ucsiTick(g.round, out));
-        }
-    }
-    if (g.waiting && now >= g.enableUntil) {g.waiting = false; silent = true; notices = g.dp.notices;}
+    const bool silent = g.waiting && mach_absolute_time() >= g.enableUntil;
+    if (silent) g.waiting = false;
+    const uint32_t notices = g.dp.notices, unclear = g.unclear;
     retryAcks();
     arm();
     IOLockUnlock(g.lock);
-    if (silent) WUJI_LOG("wuji dp: no answer to PAN_EN observed in %u ms (%u notices); not sent again, still listening\n", kRoundMs, notices);
+    if (silent) WUJI_LOG("wuji dp: no answer to PAN_EN confirmed in %u ms (%u notices, %u answers that may be an ACK's); not sent again, still "
+                         "listening\n", kRoundMs, notices, unclear);
 }
 
 // ---- the commands ----
-bool begin(int &error) {
+bool begin(bool channel, int &error) {
     IOLockLock(g.lock);
-    error = !g.up || !g.channel ? ENXIO : g.busy ? EBUSY : 0;
+    error = channel && (!g.up || !g.channel) ? ENXIO : g.busy ? EBUSY : 0;
     if (!error) g.busy = true;
     IOLockUnlock(g.lock);
     return !error;
@@ -197,20 +189,31 @@ int end(int error) {
     IOLockUnlock(g.lock);
     return error;
 }
-// A battery reading of a cycle that began after this call. The work loop does it; this thread waits. false: not with what samePower needs.
-constexpr uint32_t kPowerNeeds = 1u << 2 | 1u << 3;   // online, status
-bool freshPower(struct wuji_power *out) {
+// A battery reading of a cycle that began after this call, on this connection. The work loop does it; this thread waits.
+constexpr uint32_t kPowerNeeds = 0xf;   // voltage, current, online, status
+bool freshPower(uint32_t connection, struct wuji_power *out) {
     const uint64_t until = inMs(kPowerMs);
     IOLockLock(g.lock);
     const uint32_t number = ++g.asks;
     IOLockUnlock(g.lock);
-    wuji_battery_ask(number);
+    wuji_battery_cycle(number);
     IOLockLock(g.lock);
-    while (g.power.asked < number && mach_absolute_time() < until) IOLockSleepDeadline(g.lock, &g.power, until, THREAD_UNINT);
+    while (g.power.asked < number && g.up && g.connection == connection && mach_absolute_time() < until)
+        IOLockSleepDeadline(g.lock, &g.power, until, THREAD_UNINT);
     *out = g.power;
-    if (g.power.asked < number) out->valid = 0;
+    if (g.power.asked < number || !g.up || g.connection != connection) out->valid = 0;
     IOLockUnlock(g.lock);
     return (out->valid & kPowerNeeds) == kPowerNeeds;
+}
+void logPower(const char *what, const char *when, const struct wuji_power &p) {
+    WUJI_LOG("wuji %s: %s: cycle %u valid %02x: %d mV %d mA online %d status %d usb type %d %d mV %d mA\n", what, when, p.cycle, p.valid,
+             p.mv, p.ma, p.online, p.status, p.usb_type, p.usb_mv, p.usb_ma);
+}
+// What a command must leave as it was: the power is still there, of the same kind, still goes into the cell, and can still be read.
+bool samePower(const struct wuji_power &a, const struct wuji_power &b) {
+    if (a.valid & ~b.valid) return false;
+    if (a.online != b.online || (a.status == 1 && b.status != 1 && b.status != 4)) return false;   // POWER_SUPPLY_STATUS: charging, full
+    return !(a.valid & 1u << 4) || a.usb_type == b.usb_type;
 }
 const char *partnerName(unsigned p) {
     return p == 1 ? "DFP" : p == 2 ? "UFP" : p == 3 ? "cable" : p == 4 ? "cable+UFP" : p == 5 ? "debug" : p == 6 ? "audio" : "none";
@@ -219,102 +222,242 @@ int portText(char *text, size_t room, unsigned i) {
     struct wuji_typec p = {};
     if (wuji_typec_state(i, &p)) return scnprintf(text, room, "port%u valid 0", i);
     if (!p.connected) return scnprintf(text, room, "port%u valid 1 gen %u empty", i, p.generation);
-    return scnprintf(text, room, "port%u valid 1 gen %u partner %s data %s power %s pd %u mode %u status %08x rdo %08x", i, p.generation,
-                     partnerName(p.partner), !p.role_known ? "unknown" : p.host ? "host" : "device", p.power_source ? "source" : "sink",
+    return scnprintf(text, room, "port%u valid 1 gen %u partner %s role %s usb %u power %s pd %u mode %u status %08x rdo %08x", i, p.generation,
+                     partnerName(p.partner), !p.role_known ? "unknown" : p.host ? "host" : "device", p.usb, p.power_source ? "source" : "sink",
                      p.pd, p.mode, p.status, p.rdo);
 }
-void logPower(const char *what, const char *when, const struct wuji_power &p) {
-    char ports[2][140];
-    for (unsigned i = 0; i < 2; ++i) portText(ports[i], sizeof ports[i], i);
-    WUJI_LOG("wuji %s: %s: cycle %u valid %02x: %d mV %d mA online %d status %d usb type %d %d mV %d mA | %s | %s\n", what, when, p.cycle,
-             p.valid, p.mv, p.ma, p.online, p.status, p.usb_type, p.usb_mv, p.usb_ma, ports[0], ports[1]);
-}
-// What a command must leave as it was: the power is still there, of the same kind, and still goes into the cell.
-bool samePower(const struct wuji_power &a, const struct wuji_power &b) {
-    if ((b.valid & kPowerNeeds) != kPowerNeeds) return false;
-    if (a.online != b.online || (a.status == 1 && b.status != 1 && b.status != 4)) return false;   // POWER_SUPPLY_STATUS: charging, full
-    return !(a.valid & b.valid & 1u << 4) || a.usb_type == b.usb_type;
-}
-
 const char *whyText(Why why) {
-    static const char *const words[WhyCount] = {"running", "good", "timeout", "channel down", "not sent", "malformed answer",
-        "firmware error", "version not known", "command error", "not supported", "cancelled", "reset by itself", "wrong data length", "no connectors"};
+    static const char *const words[WhyCount] = {"none", "good", "timeout", "channel down", "not sent", "malformed answer", "firmware error",
+        "version or length not known", "command error", "not supported", "cancelled", "reset by itself", "wrong data length", "no connectors",
+        "an old completion was left", "completion makes no sense", "a message was lost"};
     return words[why];
 }
-// One round from start to end; the caller's thread waits.
-Why runRound(bool full) {
+// One round from start to end; the caller's thread does the waiting, for the answers and between two looks. WhyRunning: not begun, an answer
+// is still due.
+Ucsi runRound(bool full, uint32_t connection) {
     uint8_t out[kHeader];
     IOLockLock(g.lock);
-    if (g.dueUntil && mach_absolute_time() < g.dueUntil) {IOLockUnlock(g.lock); return WhyRunning;}   // an answer of the last round
-    g.dueUntil = 0;
-    if (full) for (unsigned i = 0; i < kPorts; ++i) forget(i);
+    if (g.asked || g.due) {IOLockUnlock(g.lock); return Ucsi{};}
     g.rounds++;
     g.roundUntil = inMs(kRoundMs);
-    sendRound(out, ucsiStart(g.round, full, out));
-    arm();
-    while (ucsiRunning(g.round)) IOLockSleep(g.lock, &g.round, THREAD_UNINT);
+    const uint32_t length = ucsiStart(g.round, full, out);
+    if (g.connection != connection) ucsiEnd(g.round, WhyDown); else request(out, length);
+    while (ucsiRunning(g.round) || g.asked) {
+        const uint64_t now = mach_absolute_time();
+        if (!ucsiRunning(g.round)) IOLockSleep(g.lock, &g.round, THREAD_UNINT);   // stopRound: `sent` is on its way
+        else if (now >= g.roundUntil) stopRound(WhyTimeout);
+        else if (g.round.poll && now >= g.pollAt) {g.round.poll = false; request(out, header(out, kOwnerUcsi, kRead));}
+        else IOLockSleepDeadline(g.lock, &g.round, g.round.poll && g.pollAt < g.roundUntil ? g.pollAt : g.roundUntil, THREAD_UNINT);
+    }
     const Ucsi u = g.round;
+    if (u.looked) g.look = u;
+    if (u.why == WhyGood) g.good++;
+    if (!full && u.why == WhyGood && cciChange(u.cci)) forget(cciChange(u.cci));
     IOLockUnlock(g.lock);
-    WUJI_LOG("wuji typec: %s %s at step %u: version %04x length %u cci %08x returned %u connectors %u message %08x %08x %08x %08x\n",
-             full ? "full round" : "buffer", whyText(u.why), u.step, u.version, u.bytes ? u.bytes + 16 : 0, u.cci, u.returned, u.ports,
+    WUJI_LOG("wuji typec: %s %s at step %u: version %04x length %u cci %08x returned %u connectors %u features %x message %08x %08x %08x %08x\n",
+             full ? "round" : "buffer", whyText(u.why), u.step, u.version, u.bytes ? u.bytes + 16 : 0, u.cci, u.returned, u.ports, u.has,
              u.message[0], u.message[1], u.message[2], u.message[3]);
+    if (full && u.why == WhyGood) WUJI_LOG("wuji typec: besides (more notifications, PDOs; the ports do not depend on it): %s\n", whyText(u.more));
     for (unsigned i = 0; full && i < kPorts; ++i)
         if (u.at[i].pdos) WUJI_LOG("wuji typec: port%u partner's PDOs %08x %08x %08x %08x\n", i, u.at[i].pdo[0], u.at[i].pdo[1],
                                    u.at[i].pdo[2], u.at[i].pdo[3]);
-    return u.why;
+    return u;
+}
+// The round's ports become known, those that have not changed since they were read. How many are.
+unsigned publish() {
+    const Ucsi &u = g.round;
+    unsigned n = 0;
+    for (unsigned i = 0; u.why == WhyGood && i < kPorts; ++i) {
+        if (!u.at[i].read || (u.changed >> i & 1)) continue;
+        const uint32_t s = u.at[i].status;
+        struct wuji_typec &p = g.port[i];
+        p = {p.generation + 1, s, u.at[i].rdo, (s >> 19 & 1) != 0, 0, 0, false, false, false, false, false};
+        if (p.connected) {
+            p.partner = (uint8_t)(s >> 29);
+            p.mode = s >> 16 & 7;
+            p.pd = p.mode == 3;
+            p.power_source = s >> 20 & 1;
+            p.host = p.partner == 2 || p.partner == 4;
+            p.role_known = p.host || p.partner == 1;
+            p.usb = s >> 21 & 1;
+        }
+        g.known[i] = true;
+        ++n;
+    }
+    return n;
+}
+int typecRound() {
+    IOLockLock(g.lock);
+    const uint32_t connection = g.connection;
+    const bool fault = g.fault;
+    if (!fault) forget(0);
+    g.trial = !fault;
+    IOLockUnlock(g.lock);
+    if (fault) return EPERM;
+    struct wuji_power before, after;
+    if (!freshPower(connection, &before)) {WUJI_LOG("wuji typec: no new battery reading: nothing sent\n"); return ETIMEDOUT;}
+    logPower("typec", "before (the ports: unknown)", before);
+    const Ucsi u = runRound(true, connection);
+    if (u.why == WhyRunning) return EBUSY;
+    const bool read = freshPower(connection, &after);
+    logPower("typec", "after", after);
+    IOLockLock(g.lock);
+    const bool same = read && g.up && g.connection == connection && samePower(before, after);
+    const unsigned known = same ? publish() : 0;
+    if (!same) failPower();
+    const unsigned changed = g.round.changed;
+    IOLockUnlock(g.lock);
+    if (!same) {
+        WUJI_LOG("wuji typec: THE POWER HAS CHANGED over the round, or cannot be read: no command of this kind again in this boot\n");
+        return EIO;
+    }
+    for (unsigned i = 0; i < kPorts; ++i) {
+        char text[160];
+        portText(text, sizeof text, i);
+        WUJI_LOG("wuji typec: %s%s\n", text, changed >> i & 1 ? " (changed meanwhile)" : "");
+    }
+    return u.why == WhyTimeout ? ETIMEDOUT : u.why != WhyGood ? EIO : known == kPorts ? 0 : EAGAIN;
+}
+int listen() {
+    IOLockLock(g.lock);
+    const uint32_t connection = g.connection;
+    const int error = g.fault ? EPERM : g.listening || g.wanted ? EALREADY : 0;
+    IOLockUnlock(g.lock);
+    if (error) return error;
+    struct wuji_power before, after;
+    if (!freshPower(connection, &before)) {WUJI_LOG("wuji dp: no new battery reading: nothing sent\n"); return ETIMEDOUT;}
+    logPower("dp", "before", before);
+    IOLockLock(g.lock);
+    const uint64_t until = inMs(kSendMs);
+    if (g.connection == connection) enable(until);
+    while (g.enabling) {
+        if (mach_absolute_time() < until) IOLockSleepDeadline(g.lock, &g.enabling, until, THREAD_UNINT);
+        else if (sheng_adsp_cancel(g.channel, SHENG_ADSP_DP, g.enabling)) {g.enabling = 0; g.dp.dropped++; retryAcks();}
+        else IOLockSleep(g.lock, &g.enabling, THREAD_UNINT);   // in the FIFO at this very moment
+    }
+    const bool sent = g.listening && g.connection == connection;
+    IOLockUnlock(g.lock);
+    if (!sent) {WUJI_LOG("wuji dp: PAN_EN did not get out: given up, not listening\n"); return EAGAIN;}
+    WUJI_LOG("wuji dp: PAN_EN sent, listening\n");
+    IOSleep(3000);   // for the firmware to do whatever it does with it
+    const bool read = freshPower(connection, &after);
+    logPower("dp", "after", after);
+    IOLockLock(g.lock);
+    const bool same = read && g.up && g.connection == connection && samePower(before, after);
+    if (same) g.wanted = true; else failPower();
+    IOLockUnlock(g.lock);
+    if (same) return 0;
+    WUJI_LOG("wuji dp: THE POWER HAS CHANGED since PAN_EN, or cannot be read: no command of this kind again in this boot\n");
+    return EIO;
 }
 
 // ---- the census ----
-bool censusSteady(void *) {return wuji_display_hold(true);}
-void censusNext(void *, unsigned first, unsigned last) {
-    static const char *const stage[] = {"gpio 30, 60", "GCC USB3 PHY and AUX", "TCSR reference clock", "GCC display AHB", "DISPCC MDSS domain",
-                                        "DISPCC branches", "GCC USB30", "DWC3 id", "DWC3 version"};
-    const unsigned n = first == Gpio30 ? 0 : first == PhyGdsc ? 1 : first == UsbRef ? 2 : first == DispAhb ? 3 : first == MdssGdsc ? 4 :
-                       first == MdpClk ? 5 : first == UsbCore ? 6 : first == Dwc3Id ? 7 : 8;
-    WUJI_LOG("wuji dp: census %u: next %s at %#x (%u registers)\n", n, stage[n], kRegAt[first], last - first + 1);
-    // The line has to be on the disk before a register can stop the tablet.
-    const uint32_t ask = &boot_log_ask ? boot_log_ask() : 0;
-    for (unsigned ms = 0; ms < 1200 && !(ask && &boot_log_landed && boot_log_landed(ask)); ms += 20) IOSleep(20);
+uint32_t gTaken, gReading;   // atomics. A reader says that it reads, then looks whether anybody stops; the other way round there.
+const char *partText(unsigned part) {return part == PartUp ? "upstream" : part == PartDisplay ? "display" : "usb";}
+const char *regionText(unsigned region) {
+    static const char *const words[Regions] = {"gpio 30", "gpio 60", "TCSR reference clock", "GCC USB3 PHY domain", "GCC USB30", "GCC display AHB",
+        "DISPCC MDSS domain", "DISPCC branches", "DWC3 id and version"};
+    return words[region];
 }
-bool censusRead(void *, uint32_t at, uint32_t *value) {
-    const vm_offset_t page = ml_io_map_unmappable(at & ~0xfffu, 0x1000, 7 /* VM_WIMG_IO */);
-    if (!page) return false;
-    *value = *reinterpret_cast<volatile uint32_t *>(page + (at & 0xfff));
-    __asm__ volatile("dsb sy" ::: "memory");
-    ml_io_unmap(page, 0x1000);
-    return true;
+const char *clockText(unsigned r) {
+    return r == DispAhb ? "disp_ahb" : r == UsbCore ? "core" : r == UsbIface ? "iface" : r == UsbAggr ? "aggr" : r == UsbUtmi ? "utmi" : "sleep";
 }
 const char *blockText(Block b) {
-    static const char *const words[Blocks] = {"complete", "stopped: display not steady", "stopped: not mapped", "skipped: display AHB stopped",
-        "skipped: domain off", "skipped: the domain's two words disagree", "skipped: a clock is stopped", "skipped: held in reset", "skipped: not DWC_usb31"};
+    static const char *const words[Blocks] = {"not asked for", "complete", "stopped: the log line did not reach the disk", "stopped: not mapped",
+        "stopped: not known to stay powered", "skipped: domain off", "skipped: the domain's two words disagree", "skipped: clock not running",
+        "skipped: held in reset", "skipped: not DWC_usb31"};
     return words[b];
 }
-int runCensus() {
+int partLine(char *text, size_t room, const Census &c, unsigned part) {
+    const Block b = c.part[part];
+    if (b <= BlockDone) return scnprintf(text, room, "census %s: %s", partText(part), blockText(b));
+    return scnprintf(text, room, "census %s: %s%s%s, before %s", partText(part), blockText(b), b == BlockClock ? " " : "",
+                     b == BlockClock ? clockText(c.clock[part]) : "", regionText(c.region[part]));
+}
+struct Pages {uint32_t at[3]; vm_offset_t va[3]; unsigned count; bool usb;};
+bool censusSay(void *, unsigned region) {
+    WUJI_LOG("wuji dp: census: next %s at %#x\n", regionText(region), kRegAt[kRegion[region][1]]);
+    if (!&boot_log_ask || !&boot_log_landed) return false;
+    const uint32_t ask = boot_log_ask();
+    for (unsigned ms = 0; ms < 1200 && !boot_log_landed(ask); ms += 20) IOSleep(20);
+    return boot_log_landed(ask);
+}
+bool censusMap(void *context, uint32_t page) {
+    Pages &p = *static_cast<Pages *>(context);
+    if (p.usb) return true;   // WujiUsb.cpp's windows, or no permit
+    for (unsigned i = 0; i < p.count; ++i) if (p.at[i] == page) return true;
+    if (p.count == 3) ml_io_unmap(p.va[--p.count], 0x1000);   // PartUp: a page for each region
+    const vm_offset_t va = ml_io_map_unmappable(page, 0x1000, 7 /* VM_WIMG_IO */);
+    if (!va) return false;
+    p.at[p.count] = page;
+    p.va[p.count++] = va;
+    return true;
+}
+bool censusEnter(void *, Part part) {
+    __atomic_store_n(&gReading, 1u, __ATOMIC_SEQ_CST);
+    if (!__atomic_load_n(&gTaken, __ATOMIC_SEQ_CST) && (part != PartDisplay || wuji_display_on()) && (part != PartUsb || wuji_usb_hold(true))) return true;
+    __atomic_store_n(&gReading, 0u, __ATOMIC_SEQ_CST);
+    return false;
+}
+uint32_t censusLoad(void *context, uint32_t at) {
+    const Pages &p = *static_cast<Pages *>(context);
+    if (p.usb) return wuji_usb_read(at);
+    unsigned i = 0;
+    while (p.at[i] != (at & ~0xfffu)) ++i;   // mapped before
+    const uint32_t value = *reinterpret_cast<volatile uint32_t *>(p.va[i] + (at & 0xfff));
+    __asm__ volatile("dsb sy" ::: "memory");
+    return value;
+}
+void censusLeave(void *, Part part) {
+    if (part == PartUsb) (void)wuji_usb_hold(false);
+    __atomic_store_n(&gReading, 0u, __ATOMIC_SEQ_CST);
+}
+int runCensus(Part part) {
     if (boot_reset_guard_left(BR_GUARD_DISPLAY)) return EBUSY;   // someone else's
     if (const int error = boot_reset_guard(BR_GUARD_DISPLAY, 60)) return error;
-    Census c;
-    const CensusAccess access = {censusSteady, censusNext, censusRead, nullptr};
-    census(c, access);
-    (void)wuji_display_hold(false);
+    IOLockLock(g.lock);
+    Census c = g.census;
+    IOLockUnlock(g.lock);
+    Pages pages = {{}, {}, 0, part == PartUsb};
+    const CensusAccess access = {censusSay, censusMap, censusEnter, censusLoad, censusLeave, &pages};
+    const Block b = census(c, part, access);
+    while (pages.count) ml_io_unmap(pages.va[--pages.count], 0x1000);
     (void)boot_reset_guard(BR_GUARD_DISPLAY, 0);
-    const uint32_t *v = c.value;
-    WUJI_LOG("wuji dp: census got %08x: %s; display %s; usb %s\n", c.got, blockText(c.all), blockText(c.display), blockText(c.usb));
-    WUJI_LOG("wuji dp: gpio30 %08x io %x gpio60 %08x io %x; PHY domain %08x %08x aux %08x %08x pipe %08x rcg %08x ref %08x; disp ahb %08x\n",
-             v[Gpio30], v[Gpio30Io], v[Gpio60], v[Gpio60Io], v[PhyGdsc], v[PhyCfg], v[UsbAux], v[UsbAuxCom], v[UsbPipe], v[UsbAuxRcg],
-             v[UsbRef], v[DispAhb]);
-    if (c.got >> MdssCfg & 1)
-        WUJI_LOG("wuji dp: dispcc: MDSS domain %08x %08x mdp %08x rcg %08x %08x link %08x %08x pixel0 %08x aux %08x ahb %08x\n", v[MdssGdsc],
-                 v[MdssCfg], v[MdpClk], v[MdpRcg], v[MdpSource], v[LinkClk], v[LinkIntf], v[PixelClk], v[DpAux], v[DispccAhb]);
-    if (c.got >> UsbCfg & 1)
-        WUJI_LOG("wuji dp: usb30: core %08x iface %08x aggr %08x utmi %08x sleep %08x bcr %08x domain %08x %08x id %08x version %08x\n", v[UsbCore],
-                 v[UsbIface], v[UsbAggr], v[UsbUtmi], v[UsbSleep], v[UsbBcr], v[UsbGdsc], v[UsbCfg], v[Dwc3Id], v[Dwc3Version]);
     IOLockLock(g.lock);
     g.census = c;
-    g.censused = true;
     IOLockUnlock(g.lock);
-    return c.all == BlockDisplay ? EAGAIN : c.all ? EIO : 0;
+    const uint32_t *v = c.value;
+    char line[160];
+    partLine(line, sizeof line, c, part);
+    WUJI_LOG("wuji dp: %s (read %08x)\n", line, c.got);
+    if (part == PartUp) {
+        const Block phy = c.got >> PhyCfg & 1 ? domain(v[PhyGdsc], v[PhyCfg]) : BlockMap;
+        WUJI_LOG("wuji dp: gpio30 %08x io %x gpio60 %08x io %x; ref %08x; PHY domain %08x %08x (%s); disp ahb %08x\n", v[Gpio30], v[Gpio30Io],
+                 v[Gpio60], v[Gpio60Io], v[UsbRef], v[PhyGdsc], v[PhyCfg], phy == BlockNone ? "on" : phy == BlockDomain ? "OFF" :
+                 phy == BlockConflict ? "ITS TWO WORDS DISAGREE" : "not read", v[DispAhb]);
+    }
+    if (part == PartUp || part == PartUsb)
+        WUJI_LOG("wuji dp: usb30: core %08x iface %08x aggr %08x utmi %08x sleep %08x bcr %08x domain %08x %08x aux %08x %08x pipe %08x rcg %08x; "
+                 "id %08x version %08x\n", v[UsbCore], v[UsbIface], v[UsbAggr], v[UsbUtmi], v[UsbSleep], v[UsbBcr], v[UsbGdsc], v[UsbCfg],
+                 v[UsbAux], v[UsbAuxCom], v[UsbPipe], v[UsbAuxRcg], v[Dwc3Id], v[Dwc3Version]);
+    if (part == PartDisplay)
+        WUJI_LOG("wuji dp: dispcc: gcc ahb %08x; MDSS domain %08x %08x mdp %08x rcg %08x %08x link %08x %08x pixel0 %08x aux %08x ahb %08x\n",
+                 v[DispAhb], v[MdssGdsc], v[MdssCfg], v[MdpClk], v[MdpRcg], v[MdpSource], v[LinkClk], v[LinkIntf], v[PixelClk], v[DpAux], v[DispccAhb]);
+    return b == BlockLog ? EIO : b == BlockMap ? ENOMEM : b == BlockPermit ? EAGAIN : 0;
 }
 }  // namespace
+
+// ---- for whoever stops clocks ----
+extern "C" int wuji_clocks_take(uint32_t ms) {
+    const uint64_t until = inMs(ms);
+    __atomic_add_fetch(&gTaken, 1u, __ATOMIC_SEQ_CST);
+    while (__atomic_load_n(&gReading, __ATOMIC_SEQ_CST)) {
+        if (mach_absolute_time() >= until) {wuji_clocks_give(); return ETIMEDOUT;}
+        IOSleep(1);
+    }
+    return 0;
+}
+extern "C" void wuji_clocks_give(void) {__atomic_sub_fetch(&gTaken, 1u, __ATOMIC_SEQ_CST);}
 
 // ---- from WujiBattery.cpp ----
 extern "C" void wuji_pmic_start(void) {
@@ -332,76 +475,123 @@ extern "C" void wuji_pmic_state(int up) {
     IOLockLock(g.lock);
     g.up = up != 0;
     if (!up) {
-        // Everything of this connection: the send queues are emptied by WujiSoccp.cpp right after this, and refuse until it is up again.
+        // Everything of this connection. What is in the send queues comes back through `sent` right after this.
         stopRound(WhyDown);
-        for (unsigned i = 0; i < kPorts; ++i) forget(i);
-        g.dueUntil = 0;
-        g.waiting = false;
+        g.due = 0;
+        forget(0);
+        g.listening = g.waiting = g.answered = g.acknowledged = false;
+        g.acks.down += g.ackCount;
         g.ackCount = 0;
-        if (g.linked) {g.linked = false; g.link.generation++;}
+        unlink();
         bzero(g.seen, sizeof g.seen);
     } else {
         g.connection++;
-        if (g.listening) (void)enable();   // the SOCCP has forgotten us
+        g.suspect = false;
+        if (g.wanted) enable(inMs(kSendMs));   // the SOCCP has forgotten us
     }
-    arm();
+    IOLockWakeup(g.lock, &g.power, false);
+    IOLockUnlock(g.lock);
+}
+extern "C" void wuji_pmic_lost(void *) {
+    if (!ready()) return;
+    IOLockLock(g.lock);
+    // It may have been the answer, or the news of a port, or of the display. What is due stays due: nobody can tell whether it was that.
+    stopRound(WhyLost);
+    if (g.trial) ucsiChanged(g.round, 0);
+    forget(0);
+    distrust();
     IOLockUnlock(g.lock);
 }
 extern "C" void wuji_pmic_sent(void *, uint32_t ticket, int result) {
     if (!ready()) return;
+    bool gone = false;
     IOLockLock(g.lock);
-    Counts &n = (ticket & 3) == KindUcsi ? g.ucsi : g.dp;
+    const uint32_t kind = ticket & 3;
+    Counts &n = kind == KindUcsi ? g.ucsi : g.dp;
     if (result) n.dropped++; else n.sent++;
-    if ((ticket & 3) == KindUcsi) {
-        if (!result) g.dueUntil = inMs(kDueMs);
-        else if (ticket == g.roundTicket) stopRound(result == SHENG_ADSP_LATE ? WhyTimeout : WhyUnsent);
-    } else if ((ticket & 3) == KindAck && !result) g.acked++;
+    if (kind == KindUcsi && ticket == g.asked) {
+        g.asked = 0;
+        if (!result) {g.due = g.opcode; IOLockWakeup(g.lock, &g.round, false);}
+        else stopRound(result == SHENG_ADSP_LATE ? WhyTimeout : WhyDown);
+    } else if (kind == KindEnable && ticket == g.enabling) {
+        g.enabling = 0;
+        if (!result) {
+            g.listening = g.waiting = true;
+            g.enables++;
+            g.enableAt = mach_absolute_time();
+            g.enableUntil = inMs(kRoundMs);
+        } else if (result == SHENG_ADSP_LATE) {gone = g.wanted; g.wanted = false;}
+        IOLockWakeup(g.lock, &g.enabling, false);
+    } else if (kind == KindAck) {
+        g.acks.queued--;
+        if (!result) {g.acks.sent++; g.acknowledged = true;}
+        else if (result == SHENG_ADSP_LATE) {g.acks.late++; distrust();}
+        else g.acks.down++;
+    }
+    retryAcks();   // there is room in the queue now
+    arm();
     IOLockUnlock(g.lock);
+    if (gone) WUJI_LOG("wuji dp: PAN_EN did not get out on this connection: given up, no longer listening\n");
 }
 extern "C" bool wuji_pmic_receive(const uint8_t *m, uint32_t length) {
     if (!ready() || length < kHeader) return false;
-    const uint32_t owner = get32(m), opcode = get32(m + 8);
+    const uint32_t owner = get32(m), type = get32(m + 4), opcode = get32(m + 8);
     if (owner != kOwnerUcsi && owner != kOwnerDp) return false;
     Pan p = {};
     bool news = false;
-    uint32_t answer = ~0u;
+    uint32_t answer = ~0u, unsaid = 0;
     IOLockLock(g.lock);
     if (owner == kOwnerUcsi && opcode == kNotify) {
         g.ucsi.notices++;
-        if (length != 24 || get32(m + 4) != kNotice) g.ucsi.odd++;
-        else {
-            const uint32_t cci = get32(m + kHeader);
-            const unsigned c = cciChange(cci);
-            if (ucsiRunning(g.round)) ucsiChanged(g.round, cci);
-            else if (c >= 1 && c <= kPorts) forget(c - 1);
-        }
+        const bool good = length == 24 && type == kNotice;
+        if (!good) odd(g.ucsi, m, length);
+        const uint32_t cci = good ? get32(m + kHeader) : 0;
+        // The policy manager also tells that a command of ours is done; without that, and without a port that is ours, it may be either.
+        if (!g.trial) forget(cciChange(cci));
+        else if (cciChange(cci) || !(cci & kCciFlags)) ucsiChanged(g.round, cciChange(cci));
     } else if (owner == kOwnerUcsi) {
         uint8_t out[kLargest];
-        bool took = false;
-        g.ucsi.answers++;
-        g.dueUntil = 0;   // one request at a time: this is its answer, in time or not
-        const uint32_t n = ucsiAnswer(g.round, m, length, out, took);
-        if (took) sendRound(out, n); else g.ucsi.odd++;
-    } else if (panParse(m, length, p)) {
-        g.dp.notices++;
-        const uint64_t until = inMs(kAckMs);
-        // In order: behind those that wait already.
-        if (g.ackCount || !acknowledge(p.port, until)) {
-            if (g.ackCount < kAcks) {g.acks[(g.ackHead + g.ackCount++) % kAcks] = {until, p.port}; g.ackRetried++;}
-            else g.ackLate++;
+        if (!g.due || opcode != g.due) odd(g.ucsi, m, length);   // not of what is out
+        else if (type != kRequest) {odd(g.ucsi, m, length); stopRound(WhyShape);}   // still due: this may not be it
+        else {
+            g.ucsi.answers++;
+            g.due = 0;
+            if (ucsiRunning(g.round) && mach_absolute_time() >= g.roundUntil) stopRound(WhyTimeout);
+            else request(out, ucsiAnswer(g.round, m, length, out));
         }
-        news = !g.seen[p.port] || memcmp(&g.last[p.port], &p, sizeof p);
-        g.seen[p.port] = true;
-        g.last[p.port] = p;
-        display(p);
-    } else if ((opcode & 0xff) == kDpCommand) {
+    } else if ((opcode & 0xff) == kDpNotice) {
+        g.dp.notices++;
+        const bool good = panParse(m, length, p);
+        if (!good) odd(g.dp, m, length);
+        if (g.listening && !good) unlink();   // it may have been about the display
+        else if (g.listening) {
+            const uint64_t until = inMs(kSendMs);
+            g.acks.owed++;
+            // In order: behind those that wait already.
+            if (g.ackCount || !acknowledge(p.port, until)) {
+                if (g.ackCount < kAcks) g.ack[(g.ackHead + g.ackCount++) % kAcks] = {until, p.port};
+                else {g.acks.overflow++; distrust();}
+            }
+            // Eight changes in ten seconds: this thread also gives the receive buffers back.
+            if (!g.seen[p.port] || memcmp(&g.last[p.port], &p, sizeof p)) {
+                if (!g.said || msSince(g.saidAt) >= 10000) {g.saidAt = mach_absolute_time(); g.said = 0;}
+                news = g.said < 8;
+                if (news) {g.said++; unsaid = g.unsaid; g.unsaid = 0;} else g.unsaid++;
+            }
+            g.seen[p.port] = true;
+            g.last[p.port] = p;
+            display(p);
+        }
+    } else if (opcode != kDpCommand || type != kRequest || !g.listening) odd(g.dp, m, length);
+    else {
         g.dp.answers++;
-        if (g.waiting) {g.waiting = false; g.answered = true; answer = msSince(g.enableAt);}
-    } else g.dp.odd++;
+        if (g.waiting && !g.acknowledged) {g.waiting = false; g.answered = true; answer = msSince(g.enableAt);}
+        else if (!g.answered) g.unclear++;
+    }
     arm();
     IOLockUnlock(g.lock);
-    if (news) WUJI_LOG("wuji dp: notice svid %04x port %u orientation %u mux %u pins %u hpd %u irq %u\n", p.svid, p.port, p.orientation, p.mux,
-                       p.state & 0x3f, p.state >> 6 & 1, p.state >> 7);
+    if (news) WUJI_LOG("wuji dp: notice svid %04x port %u orientation %u mux %u pins %u hpd %u irq %u (%u before it not shown)\n", p.svid, p.port,
+                       p.orientation, p.mux, p.state & 0x3f, p.state >> 6 & 1, p.state >> 7, unsaid);
     if (answer != ~0u) WUJI_LOG("wuji dp: PAN_EN answered after %u ms (%u bytes)\n", answer, length);
     return true;
 }
@@ -437,97 +627,68 @@ extern "C" int wuji_dp_link(struct wuji_dp_link *out) {
 extern "C" int wuji_typec_command(int value) {
     if (value != 1 && value != 2) return EINVAL;
     int error = ENXIO;
-    if (!ready() || !begin(error)) return error;
-    if (value == 1) {
-        const Why why = runRound(false);
-        return end(why == WhyGood ? 0 : why == WhyRunning ? EBUSY : why == WhyTimeout ? ETIMEDOUT : EIO);
+    if (!ready() || !begin(true, error)) return error;
+    if (value == 2) {
+        error = typecRound();
+        IOLockLock(g.lock);
+        g.trial = false;
+        IOLockUnlock(g.lock);
+        return end(error);
     }
-    if (g.stopped) return end(EPERM);   // written below, while busy
-    struct wuji_power before, after;
-    if (!freshPower(&before)) {WUJI_LOG("wuji typec: no new battery reading: nothing sent\n"); return end(ETIMEDOUT);}
-    logPower("typec", "before", before);
-    const Why why = runRound(true);
-    if (why == WhyRunning) return end(EBUSY);
-    (void)freshPower(&after);
-    logPower("typec", "after", after);
-    if (!samePower(before, after)) {
-        g.stopped = true;
-        WUJI_LOG("wuji typec: THE POWER HAS CHANGED over the round, or cannot be read: no other one in this boot\n");
-        return end(EIO);
-    }
-    return end(why == WhyGood ? 0 : why == WhyTimeout ? ETIMEDOUT : EIO);
+    IOLockLock(g.lock);
+    const uint32_t connection = g.connection;
+    IOLockUnlock(g.lock);
+    const Why why = runRound(false, connection).why;
+    return end(why == WhyGood ? 0 : why == WhyRunning ? EBUSY : why == WhyTimeout ? ETIMEDOUT : EIO);
 }
 extern "C" int wuji_dp_command(int value) {
-    if (value != 1 && value != 2) return EINVAL;
+    if (value < 1 || value > 4) return EINVAL;
     int error = ENXIO;
-    if (!ready()) return error;
-    if (value == 2) {   // needs no channel
-        IOLockLock(g.lock);
-        const bool busy = g.busy;
-        g.busy = true;
-        IOLockUnlock(g.lock);
-        return busy ? EBUSY : end(runCensus());
-    }
-    if (!begin(error)) return error;
-    IOLockLock(g.lock);
-    const bool on = g.listening;
-    IOLockUnlock(g.lock);
-    if (on) return end(EALREADY);
-    struct wuji_power before, after;
-    if (!freshPower(&before)) {WUJI_LOG("wuji dp: no new battery reading: nothing sent\n"); return end(ETIMEDOUT);}
-    logPower("dp", "before", before);
-    IOLockLock(g.lock);
-    const bool sent = g.listening = enable();
-    arm();
-    IOLockUnlock(g.lock);
-    if (!sent) return end(EAGAIN);
-    WUJI_LOG("wuji dp: PAN_EN queued, listening\n");
-    IOSleep(3000);   // for the firmware to do whatever it does with it
-    (void)freshPower(&after);
-    logPower("dp", "after", after);
-    if (samePower(before, after)) return end(0);
-    WUJI_LOG("wuji dp: THE POWER HAS CHANGED since PAN_EN, or cannot be read\n");
-    return end(EIO);
+    if (!ready() || !begin(value == 1, error)) return error;   // the census needs no channel
+    return end(value == 1 ? listen() : runCensus(value == 2 ? PartUp : value == 3 ? PartDisplay : PartUsb));
 }
 extern "C" size_t wuji_typec_text(char *text, size_t room) {
+    if (!ready()) return (size_t)scnprintf(text, room, "off\n") + 1;
     size_t at = 0;
-    if (ready()) {
-        for (unsigned i = 0; i < kPorts; ++i) {
-            at += (size_t)portText(text + at, room - at, i);
-            at += (size_t)scnprintf(text + at, room - at, "\n");
-        }
-        IOLockLock(g.lock);
-        const Ucsi u = g.look, r = g.round;
-        const Counts n = g.ucsi;
-        const uint32_t rounds = g.rounds, good = g.good, connection = g.connection;
-        const bool up = g.up;
-        IOLockUnlock(g.lock);
-        at += (size_t)scnprintf(text + at, room - at, "buffer version %04x length %u cci %08x message %08x %08x %08x %08x\n", u.version,
-                                u.bytes ? u.bytes + 16 : 0, u.cci, u.message[0], u.message[1], u.message[2], u.message[3]);
-        at += (size_t)scnprintf(text + at, room - at, "channel %u connection %u rounds %u good %u last %s\nqueued %u sent %u dropped %u "
-                                "answers %u notices %u odd %u\n", up, connection, rounds, good, r.step ? whyText(r.why) : "none", n.queued,
-                                n.sent, n.dropped, n.answers, n.notices, n.odd);
-    } else at = (size_t)scnprintf(text, room, "off\n");
+    for (unsigned i = 0; i < kPorts; ++i) {
+        at += (size_t)portText(text + at, room - at, i);
+        at += (size_t)scnprintf(text + at, room - at, "\n");
+    }
+    IOLockLock(g.lock);
+    const Ucsi u = g.look, r = g.round;
+    const Counts n = g.ucsi;
+    const uint32_t rounds = g.rounds, good = g.good, connection = g.connection, due = g.due;
+    const bool up = g.up, fault = g.fault;
+    IOLockUnlock(g.lock);
+    at += (size_t)scnprintf(text + at, room - at, "buffer version %04x length %u cci %08x message %08x %08x %08x %08x\n", u.version,
+                            u.bytes ? u.bytes + 16 : 0, u.cci, u.message[0], u.message[1], u.message[2], u.message[3]);
+    at += (size_t)scnprintf(text + at, room - at, "channel %u connection %u fault %u rounds %u good %u last %s besides %s due %x\nqueued %u sent %u "
+                            "dropped %u answers %u notices %u odd %u (%x %x %u)\n", up, connection, fault, rounds, good,
+                            ucsiRunning(r) ? "running" : whyText(r.why), whyText(r.more), due, n.queued, n.sent, n.dropped, n.answers, n.notices, n.odd,
+                            n.last[0], n.last[1], n.last[2]);
     return at + 1;
 }
 extern "C" size_t wuji_dp_text(char *text, size_t room) {
+    if (!ready()) return (size_t)scnprintf(text, room, "off\n") + 1;
     size_t at = 0;
-    if (ready()) {
-        struct wuji_dp_link l = {};
-        if (wuji_dp_link(&l)) at = (size_t)scnprintf(text, room, "link valid 0\n");
-        else at = (size_t)scnprintf(text, room, "link valid 1 gen %u pins %c lanes %u orientation %u mux %u hpd %u irqs %u\n", l.generation,
-                                    l.pins ? 'A' + l.pins - 1 : '-', l.lanes, l.orientation, l.mux, l.hpd, l.interrupts);
-        IOLockLock(g.lock);
-        const Counts n = g.dp;
-        const bool listening = g.listening, answered = g.answered, censused = g.censused;
-        const uint32_t enables = g.enables, acked = g.acked, late = g.ackLate, retried = g.ackRetried;
-        const Census c = g.census;
-        IOLockUnlock(g.lock);
-        at += (size_t)scnprintf(text + at, room - at, "listening %u answered %u enables %u\nqueued %u sent %u dropped %u answers %u notices %u "
-                                "odd %u acks sent %u retried %u lost %u\n", listening, answered, enables, n.queued, n.sent, n.dropped, n.answers,
-                                n.notices, n.odd, acked, retried, late);
-        if (censused) at += (size_t)scnprintf(text + at, room - at, "census %08x: %s; display %s; usb %s\n", c.got, blockText(c.all),
-                                              blockText(c.display), blockText(c.usb));
-    } else at = (size_t)scnprintf(text, room, "off\n");
+    struct wuji_dp_link l = {};
+    if (wuji_dp_link(&l)) at = (size_t)scnprintf(text, room, "link valid 0\n");
+    else at = (size_t)scnprintf(text, room, "link valid 1 gen %u pins %c lanes %u orientation %u mux %u hpd %u irqs %u\n", l.generation,
+                                'A' + l.pins - 1, l.lanes, l.orientation, l.mux, l.hpd, l.interrupts);
+    IOLockLock(g.lock);
+    const Counts n = g.dp;
+    const Acks a = g.acks;
+    const bool listening = g.listening, answered = g.answered, suspect = g.suspect, fault = g.fault;
+    const uint32_t enables = g.enables, unclear = g.unclear, waiting = a.queued + g.ackCount;
+    const Census c = g.census;
+    IOLockUnlock(g.lock);
+    at += (size_t)scnprintf(text + at, room - at, "listening %u answered %u unclear %u enables %u suspect %u fault %u\nqueued %u sent %u dropped %u "
+                            "answers %u notices %u odd %u (%x %x %u)\nacks owed %u sent %u late %u overflow %u down %u waiting %u\n", listening, answered,
+                            unclear, enables, suspect, fault, n.queued, n.sent, n.dropped, n.answers, n.notices, n.odd, n.last[0], n.last[1], n.last[2],
+                            a.owed, a.sent, a.late, a.overflow, a.down, waiting);
+    for (unsigned i = 0; i < Parts; ++i) {
+        at += (size_t)partLine(text + at, room - at, c, i);
+        at += (size_t)scnprintf(text + at, room - at, "\n");
+    }
     return at + 1;
 }

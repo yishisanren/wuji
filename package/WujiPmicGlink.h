@@ -18,9 +18,11 @@ struct wuji_typec {
     uint8_t partner;        /* UCSI: 1 DFP (a computer, a charger), 2 UFP (a device), 3 powered cable, 4 that with a UFP, 5 debug, 6 audio */
     uint8_t mode;           /* UCSI: 1 default current, 2 BC 1.2, 3 PD, 4 1.5 A, 5 3 A */
     bool pd, power_source;  /* we feed the port */
-    bool role_known, host;  /* the partner is a UFP: we are the host */
+    bool role_known, host;  /* our data role: the partner is a UFP. A role, not a connection: a plain charger has one too */
+    bool usb;               /* the partner says that it talks USB. Whether the controller is routed to this port, and has a link, is not known here */
 };
-/* 0, EINVAL no such port, ENODATA: not read (kern.wuji_typec=2), failed, or changed since. Any thread, not an interrupt. */
+/* 0, EINVAL no such port, ENODATA: not read (kern.wuji_typec=2), failed, or anything has happened since: a notice, the channel gone, a
+ * message lost, the power changed over a command. Any thread, not an interrupt. */
 int wuji_typec_state(unsigned port, struct wuji_typec *out);
 
 struct wuji_dp_link {
@@ -32,27 +34,38 @@ struct wuji_dp_link {
     uint8_t mux;
     bool hpd;
 };
-/* 0, ENODATA: no notice about a display since listening began (kern.wuji_dp=1), or the port has gone to something else since. */
+/* 0, ENODATA: no display that is known of: none since listening began (kern.wuji_dp=1), unplugged, a notice that makes no sense, or an ACK
+ * or a message was lost on this connection (then until the next one). */
 int wuji_dp_link(struct wuji_dp_link *out);
 
 /* WujiBattery.cpp, which owns the channel. Values as the battery manager has them; valid: bit n for the nth value. */
 struct wuji_power {uint32_t asked, cycle, valid; int32_t mv, ma, online, status, usb_type, usb_mv, usb_ma;};
-void wuji_battery_ask(uint32_t number);             /* a whole new cycle; the reading after it has asked >= number */
+void wuji_battery_cycle(uint32_t number);           /* a whole new cycle; the reading after it has asked >= number */
 void wuji_pmic_power(const struct wuji_power *);
 void wuji_pmic_start(void);                         /* before the channel is asked for */
 void wuji_pmic_channel(ShengAdspChannel *);
 void wuji_pmic_state(int up);                       /* these three on the SOCCP's thread */
 bool wuji_pmic_receive(const uint8_t *data, uint32_t length);   /* true: not the battery's */
 void wuji_pmic_sent(void *context, uint32_t ticket, int result);
+void wuji_pmic_lost(void *context);
 
-/* BootDiagExport.c: kern.wuji_typec, kern.wuji_dp. The commands wait for what they started; errno. */
+/* BootDiagExport.c: kern.wuji_typec, kern.wuji_dp. The commands wait for what they started; errno. EBUSY of kern.wuji_typec: another
+ * command, or an answer is still due from one that ran out, which only the next connection settles if it never comes. */
 int wuji_typec_command(int value);
 int wuji_dp_command(int value);
 size_t wuji_typec_text(char *text, size_t room);    /* bytes with the final 0 */
 size_t wuji_dp_text(char *text, size_t room);
 
-/* WujiDisplayStandby.cpp: true: the panel is on and is not turned off for the next second. false as argument: it may be again. */
-bool wuji_display_hold(bool hold);
+/* Register reads that need somebody's clocks (the census) against whoever stops clocks or domains: the panel's standby, the machine's sleep.
+ * The one who stops takes the permit, stops, and gives it back when the clocks run again or what he has stopped is known elsewhere
+ * (wuji_display_on). Takers count; threads only, no lock held that wuji_display_on or wuji_usb_hold takes. A read is over in microseconds.
+ * take: 0, or ETIMEDOUT: a read is still on, nothing is held, and nothing may be stopped. */
+int wuji_clocks_take(uint32_t ms);
+void wuji_clocks_give(void);
+bool wuji_display_on(void);                         /* WujiDisplayStandby.cpp: known to be on, and nobody wants it off */
+/* WujiUsb.cpp. hold: the port is served, and no round of kern.wuji_usbhost starts until it is let go. read: through its own windows. */
+bool wuji_usb_hold(bool hold);
+uint32_t wuji_usb_read(uint32_t at);
 #ifdef __cplusplus
 }
 #endif

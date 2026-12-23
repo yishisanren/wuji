@@ -40,6 +40,9 @@
 #include <pexpert/pexpert.h>
 #include <libkern/libkern.h>
 #include "WujiLog.h"
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+#include "WujiPmicGlink.h"
+#endif
 
 extern "C" {
 // WujiBacklight.cpp (same archive, direct calls): the DSI0 command FIFO, its panel gate, the wake level and DSI0 reads.
@@ -172,7 +175,6 @@ struct StandbyState {
     bool active;
     bool workerStarted;
     uint64_t offRequestedAt;
-    uint64_t heldUntil;             // wuji_display_hold
     uint32_t workEvent;
     uint32_t awakeEvent;
     volatile uint32_t waitNeeded;   // sheng's gStandbyWaitNeeded: the present path must wait for the panel
@@ -337,6 +339,9 @@ void standbyWorkerThread(void *arg, wait_result_t) {
     uint64_t debounceAbs = 0;
     nanoseconds_to_absolutetime((uint64_t)SHENG_DISP_STANDBY_DEBOUNCE_MS * NSEC_PER_MSEC, &debounceAbs);
 
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+    bool permit = false;            // wuji_clocks_take
+#endif
     for (;;) {
         IOLockLock(st->lock);
         uint32_t action = SHENG_DISP_ACTION_NONE;
@@ -349,15 +354,6 @@ void standbyWorkerThread(void *arg, wait_result_t) {
             if (d.action == SHENG_DISP_ACTION_ENTER_SOFT || d.action == SHENG_DISP_ACTION_ENTER_CLKGATE) {
                 // Honor 500 ms debounce on screen-off (skip debounce on urgent system WillSleep).
                 const uint64_t now = mach_absolute_time();
-#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
-                if (now < st->heldUntil) {
-                    assert_wait_deadline(reinterpret_cast<event_t>(&st->workEvent), THREAD_UNINT, st->heldUntil);
-                    IOLockUnlock(st->lock);
-                    thread_block(THREAD_CONTINUE_NULL);
-                    IOLockLock(st->lock);
-                    continue;
-                }
-#endif
                 if (!st->inSystemSleep && targetSleep && st->offRequestedAt != 0 &&
                     now < st->offRequestedAt + debounceAbs) {
                     assert_wait_deadline(reinterpret_cast<event_t>(&st->workEvent), THREAD_UNINT, st->offRequestedAt + debounceAbs);
@@ -366,11 +362,23 @@ void standbyWorkerThread(void *arg, wait_result_t) {
                     IOLockLock(st->lock);
                     continue;
                 }
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+                // The panel stays on while a register read that needs it is on; the wish is looked at again after the wait.
+                if (!permit) {
+                    IOLockUnlock(st->lock);
+                    permit = !wuji_clocks_take(kQuiesceMs);
+                    IOLockLock(st->lock);
+                    continue;
+                }
+#endif
                 st->state = d.next_state;
                 __atomic_store_n(&st->waitNeeded, 1u, __ATOMIC_RELEASE);
                 action = d.action;
                 break;
             }
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+            if (permit) {wuji_clocks_give(); permit = false;}   // the wish has ended, or the panel is off and the state tells the readers
+#endif
             if (d.action == SHENG_DISP_ACTION_EXIT_SOFT || d.action == SHENG_DISP_ACTION_EXIT_CLKGATE ||
                 d.action == SHENG_DISP_ACTION_ABORT_TO_AWAKE) {
                 st->state = d.next_state;
@@ -528,17 +536,14 @@ extern "C" void sheng_display_standby_probe(void) {
 }
 
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
-// WujiPmicGlink.h, for reads that need the display's clocks: true when the panel is on and nobody wants it off; then it is not turned off
-// for a second, whoever asks. The caller asks again before each step, and gives it back (false).
-extern "C" bool wuji_display_hold(bool hold) {
+// WujiPmicGlink.h, for reads that need the display's clocks. Without a standby nobody keeps the state: not known to be on.
+extern "C" bool wuji_display_on(void) {
     StandbyState *st = __atomic_load_n(&gState, __ATOMIC_ACQUIRE);
-    if (!st || !st->lock) return hold && dsiReady();   // nothing turns the panel off
+    if (!st || !st->lock) return false;
     IOLockLock(st->lock);
-    const bool steady = hold && dsiReady() && st->state == SHENG_DISP_STATE_AWAKE && !st->wantOff && !st->inSystemSleep;
-    st->heldUntil = steady ? deadlineIn(1000) : 0;
-    if (!steady) thread_wakeup(reinterpret_cast<event_t>(&st->workEvent));
+    const bool on = dsiReady() && st->state == SHENG_DISP_STATE_AWAKE && !st->wantOff && !st->inSystemSleep;
     IOLockUnlock(st->lock);
-    return steady;
+    return on;
 }
 #endif
 

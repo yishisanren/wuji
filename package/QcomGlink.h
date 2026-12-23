@@ -57,7 +57,7 @@ struct QcomGlinkChannel {
     /* Our receive intents: count buffers of size bytes in storage (count * size). */
     uint8_t *storage;
     uint32_t intent_size, intent_count;
-    struct {uint32_t fill; uint8_t advertised, busy;} local[QCOM_GLINK_MAX_LOCAL_INTENTS];
+    struct {uint32_t fill; uint8_t advertised, busy, owed;} local[QCOM_GLINK_MAX_LOCAL_INTENTS];
     /* The remote's intents we may send into. */
     struct {uint32_t id, size; uint8_t valid, busy;} remote[QCOM_GLINK_MAX_REMOTE_INTENTS];
 };
@@ -89,6 +89,8 @@ QcomGlinkChannel *qcom_glink_channel(QcomGlink *g, const char *name, uint32_t in
 int qcom_glink_poll(QcomGlink *g);
 /* Queues one message on an open channel (single chunk, up to the remote intent size). */
 int qcom_glink_send(QcomGlink *g, QcomGlinkChannel *channel, const void *data, uint32_t length);
+/* The remote has not been told yet that it may use some intents again (no FIFO room): the owner polls again before long. */
+int qcom_glink_owes(const QcomGlink *g);
 
 /* FIFO primitives, exposed for the tests. */
 uint32_t qcom_glink_rx_avail(const QcomGlinkFifo *f);

@@ -100,7 +100,7 @@ bool gGuardFast, gGuardDryShown;
 uint32_t gGuardPercentHits, gGuardMvHits;
 uint64_t gGuardLastNs, gGuardRowNs;
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
-// WujiPmicGlink.cpp's wish for a reading (wuji_battery_ask): the last one, the one taken up, and the cycle that began after it.
+// WujiPmicGlink.cpp's wish for a reading (wuji_battery_cycle): the last one, the one taken up, and the cycle that began after it.
 volatile uint32_t gAsk;
 uint32_t gAskTaken, gAskCycle, gAskDone;
 IOInterruptEventSource *gInbox;
@@ -563,9 +563,9 @@ public:
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
         wuji_pmic_start();
         __atomic_store_n(&gInbox, inbox, __ATOMIC_RELEASE);
-        const ShengAdspClient client = {&WujiBattery::dspState, &WujiBattery::dspReceive, &wuji_pmic_sent};
+        const ShengAdspClient client = {&WujiBattery::dspState, &WujiBattery::dspReceive, &wuji_pmic_sent, &wuji_pmic_lost};
 #else
-        const ShengAdspClient client = {&WujiBattery::dspState, &WujiBattery::dspReceive, nullptr};
+        const ShengAdspClient client = {&WujiBattery::dspState, &WujiBattery::dspReceive, nullptr, nullptr};
 #endif
         // wuji: the SOCCP's channel (sheng: "PMIC_RTR_ADSP_APPS" on its DSP); sheng's four 1 KiB receive intents, not the initiator.
         ShengAdspChannel *opened = sheng_adsp_channel("PMIC_RTR_SOCCP_APPS", 1024, 4, 0, &client, this);
@@ -583,7 +583,7 @@ public:
 };
 OSDefineMetaClassAndStructors(WujiBattery, IOPMPowerSource)
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
-extern "C" void wuji_battery_ask(uint32_t number) {
+extern "C" void wuji_battery_cycle(uint32_t number) {
     __atomic_store_n(&gAsk, number, __ATOMIC_RELEASE);
     if (IOInterruptEventSource *inbox = __atomic_load_n(&gInbox, __ATOMIC_ACQUIRE)) inbox->interruptOccurred(nullptr, nullptr, 0);
 }
