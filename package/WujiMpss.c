@@ -6,11 +6,11 @@
  * written to the storage or the card.
  *
  * Boot-arg wuji-mpss (macOS: unless =0; iPadOS: only =1) registers the write-only, root-only sysctl kern.wuji_mpss; without it nothing here runs. From the computer:
- *   =1  the checks: firmware files, PAS support, SMEM, DSM segment 2 to the modem and back, the rmtfs buffer shared and back; macOS: also the
- *       modem's four partitions read twice, straight from the UFS (LUN 5, never written), compared, and forgotten
+ *   =1  the checks: firmware files, PAS support, SMEM, DSM segment 2 to the modem and back, the rmtfs buffer shared and back, and
+ *       where the modem's four partitions are (UFS LUN 5, never written)
  *   =2  the modem started, its storage server (rmtfs) says "no", and stopped; once a boot, only after =1 has passed
- *   =3  the same with its four files served from copies in memory and its configuration over TFTP (QcomTftp.c), two read-only questions
- *       to its services, and its memory left to it until the restart
+ *   =3  the same with its four files served from copies in memory, read twice from those partitions before anything of it is powered, and its
+ *       configuration over TFTP (QcomTftp.c), two read-only questions to its services, and its memory left to it until the restart
  *   =4  =3, and while the modem runs the IPA is set up (WujiIpa.c); that its clock is on is never said; stopped 12 s after the start
  *   =5  =4, the modem told that the clock is on, the two IPA drivers' handshake over QMI, and then watched until 30 s after the start
  *   =6  =5, until 150 s
@@ -19,6 +19,7 @@
  *       kern.wuji_cell_apn (root, write-only)
  *   =8  =7, and the session stays, for the interface of WujiCell.cpp; a session that ends is dialled again. Returns once there is a session
  *   =0  ends =8 the way =7 ends, and returns when it is over
+ * iPadOS has neither the partitions nor =3 to =8 (ENOTSUP).
  * =2 to =8 together once a boot, =4 to =8 not after kern.wuji_ipa. What =4 to =8 do to the IPA stays until the restart.
  * All but =8 run in the caller's thread and return its errno; =8 runs whole, from the files to the modem's stop, in a thread of its own.
  * Steps, parameters and the way back: docs/2026-12-22-cellular-exp1.md, 2026-12-23-cellular-exp2.md, -exp3.md, -exp5.md, -dial.md and
@@ -77,9 +78,11 @@ extern void wuji_cell_receive(const uint8_t *packet, size_t length) __attribute_
 extern void wuji_cell_receive_flush(void) __attribute__((weak_import));
 extern void wuji_cell_room(void) __attribute__((weak_import));
 #define NET(call, ...) do { if (&call) call(__VA_ARGS__); } while (0)
+#define MP_HAS_FS 1
 extern int wuji_ufs_modem_read(uint8_t *const dst[4], const size_t size[4]);       /* bsd/dev/wuji_ufs.c, patch 0108 */
 #else
 #define NET(call, ...) do { } while (0)
+#define MP_HAS_FS 0
 #endif
 
 /* Constants outside __TEXT, as WujiAudioPas.c's WA_STR. */
@@ -117,7 +120,6 @@ MP_STR(kEmpty, "");
 MP_STR(kToModem, "to the modem");
 MP_STR(kBack, "back to us");
 MP_STR(kShared, "shared with the modem");
-MP_STR(kFsDir, "qcom/modem_fs");
 MP_STR(kNone, "told there is none");
 MP_STR(kThere, "there");
 MP_STR(kMissing, "MISSING");
@@ -147,7 +149,7 @@ static const char *const kTftpResults[] __attribute__((section("__DATA_CONST,__c
 	[QcomTftpNotFound] = kTftpNotFound, [QcomTftpRefused] = kTftpRefused, [QcomTftpNoRoom] = kTftpNoRoom, [QcomTftpEnded] = kTftpEnded,
 	[QcomTftpCut] = kTftpCut, [QcomTftpNoAnswer] = kTftpNoAnswer, [QcomTftpFailed] = kTftpFailed};
 _Static_assert(sizeof(kTftpResults) / sizeof(kTftpResults[0]) == QcomTftpResults, "a word for each result");
-/* The names of rmtfs worth printing; the first MP_FILES are served by =3 from kFsDir/<what follows "/boot/modem_">. */
+/* The names of rmtfs worth printing; the first MP_FILES are served by =3 (fs_read), and printed without "/boot/modem_". */
 #define MP_FILES         4u
 #define MP_FS_PREFIX     12u
 static const char *const kPaths[] __attribute__((section("__DATA_CONST,__const"))) = {kFs1, kFs2, kFsg, kFsc, kTunning};
@@ -244,7 +246,6 @@ _Static_assert(4 * MP_MAX_VMS <= MP_ARG_MEM && MP_ARG_MEM + 16 <= MP_ARG_TO && M
 #define MP_RESET_MS      10000u          /* a restart waits so long for the modem's stop: 2 s to leave the network, up to 5 s and 2 s */
 _Static_assert(MP_CELL_MS + 2 * MP_CELL_DOWN_MS + MP_CELL_OFF_MS + 7000 + MP_CHANNELS_MS <= 150000, "=7 is over in 150 s");
 /* =3 */
-#define MP_FILE_MAX      0x1000000u
 #define MP_HANDLES       10u             /* as the rmtfs daemon */
 #define MP_SECTOR        512u
 #define MP_QUIET_MS      1500u           /* not a word from the modem for so long, and both questions answered: that was all */
@@ -278,7 +279,11 @@ static const uint8_t kChecks[] = {StFiles, StMemory, StPas, StSmem,
 	StFs,
 #endif
 	StDsm2, StRmtfs};
-static const uint8_t kStart[] = {StFiles, StMemory, StPas, StSmem, StBus, StRails, StLoadState, StDsm1, StDsm2, StRmtfs, StSmp2p,
+static const uint8_t kStart[] = {StFiles, StMemory, StPas, StSmem,
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+	StFs,
+#endif
+	StBus, StRails, StLoadState, StDsm1, StDsm2, StRmtfs, StSmp2p,
 	StDtb, StLoad, StStart, StWatch};
 
 /* One packet waiting for the modem's intent or FIFO room; big holds one that data does not. */
@@ -794,67 +799,20 @@ carve_store(volatile uint32_t *dst, const uint8_t *src, uint32_t bytes, uint32_t
 	}
 }
 
-/* =3: the modem's file systems, whole, into memory of ours. Any of them missing or odd: the modem is not started. */
-static int
-fs_load(struct mp_run *m)
-{
-	for (unsigned i = 0; i < MP_FILES; i++) {
-		const char *name = kPaths[i] + MP_FS_PREFIX;
-		int err = wuji_audio_file(kFsDir, name, &m->file[i].data, &m->file[i].size);
-		const size_t size = m->file[i].size;
-		if (!err && (!size || size % 4096 || size > MP_FILE_MAX)) {
-			err = EINVAL;
-		}
-		WUJI_LOG("mpss: %s/%s: %lu bytes, %d\n", kFsDir, name, (unsigned long)size, err);
-		if (err) {
-			return err;
-		}
-	}
-	return 0;
-}
-
 #define MP_CHUNK (1u << 20)              /* modem.b08 is 43 MB: read in pieces */
 
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
 /* modemst1, modemst2, fsg, fsc: this tablet's (Android's /dev/block/by-name, 2026-12-22) */
 static const size_t kFsSize[MP_FILES] __attribute__((section("__DATA_CONST,__const"))) = {0x400000, 0x400000, 0x400000, 0x20000};
+MP_STR(kTwice, "read twice, the same");
 
-MP_STR(kFsCopy, "../modem_fs/%s");
-/* For the first trials only, gone with fs_load(): the same as what the computer has staged? Twice the same wrong bytes would show here. */
-static void
-fs_compare(struct mp_run *m)
-{
-	int same[MP_FILES];
-	uint8_t *chunk = (uint8_t *)IOMallocData(MP_CHUNK);
-	for (unsigned i = 0; i < MP_FILES; i++) {
-		char name[32];
-		vnode_t vp = NULL;
-		uint64_t size = 0;
-		same[i] = -1;
-		snprintf(name, sizeof(name), kFsCopy, kPaths[i] + MP_FS_PREFIX);
-		if (!chunk || file_open(name, &vp, &size)) {
-			continue;
-		}
-		same[i] = size == kFsSize[i];
-		for (uint32_t at = 0; at < kFsSize[i] && same[i] == 1; at += MP_CHUNK) {
-			const uint32_t n = (uint32_t)MIN(MP_CHUNK, kFsSize[i] - at);
-			same[i] = file_read(vp, at, chunk, n) ? -2 : !memcmp(chunk, m->file[i].data + at, n);
-		}
-		vnode_close(vp, FREAD, vfs_context_kernel());
-	}
-	if (chunk) {
-		memset(chunk, 0, MP_CHUNK);
-		IOFreeData(chunk, MP_CHUNK);
-	}
-	WUJI_LOG("mpss: fs: as the staged copy: %d %d %d %d (0 not, -1 there is none, -2 not read)\n", same[0], same[1], same[2], same[3]);
-}
-
-/* The partitions into memory of ours, which run_through() clears and frees however this ends. */
+/* =1: only where they are. =3 and up: whole, into memory of ours, which run_through() clears and frees however this ends. */
 static int
 fs_read(struct mp_run *m)
 {
 	uint8_t *to[MP_FILES];
-	for (unsigned i = 0; i < MP_FILES; i++) {
+	const bool whole = m->value >= 3;
+	for (unsigned i = 0; i < MP_FILES && whole; i++) {
 		to[i] = m->file[i].data = (uint8_t *)IOMallocData(kFsSize[i]);
 		if (!to[i]) {
 			return ENOMEM;
@@ -862,15 +820,14 @@ fs_read(struct mp_run *m)
 		m->file[i].size = kFsSize[i];
 	}
 	const uint64_t from = mach_absolute_time();
-	const int err = wuji_ufs_modem_read(to, kFsSize);
+	const int err = wuji_ufs_modem_read(whole ? to : NULL, kFsSize);
 	m->fs_lost = err == ETIMEDOUT;
 	if (err) {
 		WUJI_LOG("mpss: fs: NOT READ: %d after %u ms\n", err, ms_since(from));
 		return err;
 	}
-	WUJI_LOG("mpss: fs: %lu, %lu, %lu, %lu bytes, read twice, the same, %u ms\n", (unsigned long)kFsSize[0], (unsigned long)kFsSize[1],
-	    (unsigned long)kFsSize[2], (unsigned long)kFsSize[3], ms_since(from));
-	fs_compare(m);
+	WUJI_LOG("mpss: fs: %lu, %lu, %lu, %lu bytes, %s, %u ms\n", (unsigned long)kFsSize[0], (unsigned long)kFsSize[1],
+	    (unsigned long)kFsSize[2], (unsigned long)kFsSize[3], whole ? kTwice : kThere, ms_since(from));
 	return 0;
 }
 #endif
@@ -2817,7 +2774,7 @@ step_up(void *ctx, unsigned step)
 	case StFiles:
 		err = image_open(kDtb, MP_DTB_PA, MP_DTB_SIZE, &m->dtb, &m->dtb_mdt, &m->dtb_bytes);
 		err = err ? err : image_open(kMain, MP_MAIN_PA, MP_MAIN_SIZE, &m->main, &m->main_mdt, &m->main_bytes);
-		return err || m->value < 3 ? err : fs_load(m);
+		return err;
 	case StMemory:
 		if (!unused_by_xnu(MP_DSM1_PA, MP_DSM1_SIZE) || !unused_by_xnu(MP_DSM2_PA, MP_DSM2_SIZE) ||
 		    !unused_by_xnu(MP_MAIN_PA, MP_MAIN_SIZE) || !unused_by_xnu(MP_DTB_PA, MP_DTB_SIZE) ||
@@ -2838,6 +2795,9 @@ step_up(void *ctx, unsigned step)
 		return err;
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
 	case StFs:                      /* with little bandwidth voted the flash has been read wrong on a tablet like this one (OPPO, 0.5.1) */
+		if (m->value == 2) {
+			return 0;               /* its storage server says "no" */
+		}
 		NEXT("RPMh votes SH0, MC0 for reading");
 		m->held |= 1u << step;          /* taken back in step_down(), whatever comes of it */
 		err = bus_vote(m, true);
@@ -3002,7 +2962,7 @@ run_enter(int value, struct mp_run **run)
 	struct mp_run *m = *run = (struct mp_run *)IOMallocZero(sizeof(*m));
 
 	lck_mtx_lock(&mp_lock);
-	const int err = !m ? ENOMEM : mp_restart ? ESHUTDOWN : wuji_sleep_holds() ? EBUSY : mpss_gate_enter(&mp_gate, value);
+	const int err = !m ? ENOMEM : value >= 3 && !MP_HAS_FS ? ENOTSUP : mp_restart ? ESHUTDOWN : wuji_sleep_holds() ? EBUSY : mpss_gate_enter(&mp_gate, value);
 	if (!err) {
 		memcpy(m->cell.apn, mp_apn, sizeof(mp_apn));
 		m->value = value;
