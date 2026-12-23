@@ -25,9 +25,9 @@
 #include "WujiIpaQmi.h"
 
 enum { CellUim, CellDms, CellNas, CellDpm, CellWda, CellWds, CellServices };
-/* In this order; CellPing is no request but the session itself, CellStop belongs to the way back. */
+/* In this order; CellPing is no request but the session itself, CellStop belongs to the way back, CellHome to a refused CellStart. */
 enum { CellCard, CellSlot, CellSlots, CellProvision, CellMode, CellOnline, CellLow, CellServing, CellRegister, CellPort, CellFormat, CellBind,
-	CellSubscription, CellFamily, CellStart, CellSettings, CellPing, CellStop, CellAsks };
+	CellSubscription, CellFamily, CellStart, CellSettings, CellPing, CellStop, CellHome, CellAsks };
 /* Per service: its number, and where to begin again once it has gone. */
 static const struct {uint8_t number, first;} cell_services[CellServices] IPA_CONST = {
 	{0x0b, CellCard}, {0x02, CellMode}, {0x03, CellServing}, {0x2f, CellPort}, {0x1a, CellFormat}, {0x01, CellBind},
@@ -57,9 +57,11 @@ static const struct {
 	[CellSettings] = {CellWds, 0x2d, 0, 10, 7, {0x10, 4, 0, 0x10, 0xa3, 0, 0}, "the session's settings"},
 	[CellPing] = {CellWds, 0, 0, 0, 0, {0}, "the pings"},
 	[CellStop] = {CellWds, 0x21, 1, 3, 0, {0}, "the data session stopped"},
+	[CellHome] = {CellNas, 0x25, 0, 10, 0, {0}, "the home network"},
 };
 #define CELL_DISCONNECT 0x22u           /* the indication of WDS */
-#define CELL_NO_EFFECT  26u             /* QMI errors: it is so already */
+#define CELL_BAD_HANDLE 9u              /* QMI errors: there is no such session */
+#define CELL_NO_EFFECT  26u             /* it is so already */
 #define CELL_NOT_READY  52u             /* of 0x2e: by way of low power, then */
 #define CELL_NOT_YET    70u             /* of 0x20: the packet domain is not attached yet */
 
@@ -262,6 +264,34 @@ cell_serving_read(const QcomQmiMessage *m, struct cell_serving *s)
 	}
 	*s = (struct cell_serving){v[0], v[2], roaming && more == 1 ? roaming[0] : CELL_NOT_TOLD, v[4] ? v[5] : 0};
 	return true;
+}
+
+/* Whose card it is, and the APN with it: LineageOS' apns-conf.xml, the last one AOSP's apns-full-conf.xml. */
+enum { CellHomeOther, CellHomeMobile, CellHomeUnicom, CellHomeTelecom, CellHomeBroadnet };
+static const struct {char name[9], apn[6];} cell_homes[] IPA_CONST = {{"another", ""}, {"Mobile", "cmnet"}, {"Unicom", "3gnet"}, {"Telecom", "ctnet"},
+	{"Broadnet", "cbnet"}};
+/* 0x25, TLV 1: {u16 country, u16 network, its name with its length}. */
+static inline unsigned
+cell_home_read(const QcomQmiMessage *m)
+{
+	uint32_t size = 0;
+	const uint8_t *v = qcom_qmi_tlv(m, 1, &size);
+	if (!v || size < 5 || size < 5u + v[4] || ((uint32_t)v[0] | (uint32_t)v[1] << 8) != 460) {
+		return CellHomeOther;
+	}
+	switch ((uint32_t)v[2] | (uint32_t)v[3] << 8) {
+	case 0: case 2: case 4: case 7: case 8: return CellHomeMobile;
+	case 1: case 6: case 9: return CellHomeUnicom;
+	case 3: case 11: case 12: return CellHomeTelecom;
+	case 15: return CellHomeBroadnet;
+	default: return CellHomeOther;
+	}
+}
+/* The network refused a dial for its APN: a reason of 3GPP's (type 6), 27 unknown or missing APN, 33 not subscribed. */
+static inline bool
+cell_apn_refused(uint32_t type, uint32_t reason)
+{
+	return type == 6 && (reason == 27 || reason == 33);
 }
 
 /* The first TLV of the data format that the modem has not taken as asked, 0: none. The two limits may be left out. */
