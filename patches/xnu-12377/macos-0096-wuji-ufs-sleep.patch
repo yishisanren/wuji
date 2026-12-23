@@ -7,7 +7,7 @@ lost after 5 s) or in slot 0: wuji_ufs_sleep_free says when the last of those is
 slot command, or a doorbell that nobody owns, it never does.
 
 diff --git a/bsd/dev/wuji_ufs.c b/bsd/dev/wuji_ufs.c
-index cb91dc5..02f63d4 100644
+index cb91dc5..c2e9aa7 100644
 --- a/bsd/dev/wuji_ufs.c
 +++ b/bsd/dev/wuji_ufs.c
 @@ -169,6 +169,12 @@ static uint8_t *wuji_slot_region;
@@ -134,7 +134,7 @@ index cb91dc5..02f63d4 100644
  	if (ufs_read(UFS_UTRLDBR) & (1U << s)) {
  		os_atomic_inc(&wuji_slot_lost, relaxed);   /* 0082: the controller still owns it: out of the pool, its data untouched */
  		return EBUSY;
-@@ -3227,6 +3264,135 @@ wuji_ufs_vsync(void)
+@@ -3227,6 +3264,136 @@ wuji_ufs_vsync(void)
  	return ufs_command(0, cdb, sizeof(cdb), 0, FALSE, &ocs);
  }
  
@@ -201,7 +201,8 @@ index cb91dc5..02f63d4 100644
 +		delay(512);
 +	}
 +	if (busy != 0 || lost != 0) {
-+		/* A lost slot's buffer may still be the controller's. */
++		/* A lost slot's buffer may still be the controller's. Slot 0 may be out as well: nobody has looked yet. */
++		wuji_cmd_old = TRUE;
 +		wuji_slots_thaw();
 +		return busy != 0 && lost == 0 ? ETIMEDOUT : EIO;
 +	}
