@@ -29,7 +29,7 @@ extern volatile uint32_t wuji_usb_stats[8];
 //             the tail port.
 //   "auto"    host whenever a device is in either port, serial otherwise; a device before a computer in the other port. The port that is host
 //             keeps the role until its device is unplugged; then, and at the start, the middle port first.
-//             Off at the start (kAutoAtStart). A device that did not work is tried again once it was unplugged, or with another "auto".
+//             On from the start (kAutoAtStart). A device that did not work is tried again once it was unplugged, or with another "auto".
 //   "off"     no more of that, and back to serial if it is host now. "0" ends only what is running, as a failure of that plug-in.
 // The serial port is gone meanwhile. BR_GUARD_USB is armed from before the first step until the port runs again and then taken away, without
 // an answer from the computer; what goes wrong on the way back is left to it. No machine sleep meanwhile (wuji_usb_stats[0] is 4).

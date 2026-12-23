@@ -63,7 +63,7 @@ extern "C" uint32_t wuji_dpu_flags(void) __attribute__((weak_import));   // Wuji
 extern "C" bool wuji_dpu_ready(void) __attribute__((weak_import));
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
 extern "C" void wuji_cpu_idle_hold(int hold);       // patch macos-0103, wuji_cpu_idle.c: WFI only while held
-constexpr bool kAutoAtStart = false;            // true: as if "auto" had been written to kern.wuji_usbhost at the start
+constexpr bool kAutoAtStart = true;             // true: as if "auto" had been written to kern.wuji_usbhost at the start
 #endif
 
 namespace {
