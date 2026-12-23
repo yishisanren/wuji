@@ -4,5 +4,5 @@ targets: [ arm64-macos ]
 install-name: '/usr/lib/libSystem.B.dylib'
 exports:
   - targets: [ arm64-macos ]
-    symbols: [ _dispatch_queue_create, _dispatch_queue_create_with_target$V2, _dispatch_sync_f, _dispatch_async_f, __dispatch_queue_attr_concurrent, _pthread_create, _pthread_join, _pthread_set_qos_class_self_np, _printf, _fflush, _usleep, _atoi, _exit, _alarm, dyld_stub_binder ]
+    symbols: [ _dispatch_queue_create, _dispatch_queue_create_with_target$V2, _dispatch_sync_f, _dispatch_async_f, __dispatch_queue_attr_concurrent, _pthread_create, _pthread_join, _pthread_set_qos_class_self_np, _printf, _fflush, _usleep, _atoi, __exit, dyld_stub_binder ]
 ...
