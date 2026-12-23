@@ -10,7 +10,12 @@
 // way in (wuji_extdisp_windowserver_exit, patches/xnu-12377/macos-0092) it is taken out and stays out for the rest of the boot, so that a
 // display WindowServer cannot take does not send it into a loop.
 //
-// gLock: gExt and gCtl. Taken inside the workloop's gate, so nobody waits for the gate with it held.
+// gLock: gExt, gCtl and gStat. Taken inside the workloop's gate, so nobody waits for the gate with it held.
+//
+// How a frame gets here (26C5035r, work/t114d/host/family-order.py): swap_begin gives a request its ID in the gate; swap_submit then asks
+// validateSwap() on the submitter's thread, outside the gate, and in a gated action of its own, which can fail for reasons of the family's,
+// links the request into its queue and calls kickSwapQueue(). So a request that was passed may never come, and what is in the queue may
+// be taken out without a word: track() goes by the queue, and by a request's address and ID together.
 //
 // What macOS wants of an external display on this path (colorimetry 0, no ICC, external, the sRGB default, a piece smaller than the screen)
 // is OPPO-Pad-Mini-macOS-Release's finding (board/opd2515, BSD-2-Clause-Patent).
@@ -42,6 +47,7 @@
 #include "WujiLog.h"
 #include "WujiExtDisplayCore.h"
 
+static_assert(kRequestSwapID != 0 && kLegacyLastSwapID != 0, "not in legacy-display-26C5035r.json");
 SYSCTL_DECL(_kern);
 extern kmod_info_t g_kernel_kmod_info;
 extern "C" {
@@ -68,7 +74,7 @@ OSObject *native_legacy_ioav_color(uint32_t standardType, uint32_t depth, uint32
 // WujiGpu.c. The compositor submits a frame when its commands are scheduled, so a frame's own work is in what was issued by then. Not
 // native_adreno_fences: this board's is a stub that says no (the built-in display hands its frames to the GPU and needs none).
 #ifndef WUJI_NO_GPU                                      // the build has no GPU firmware and links no WujiGpu.c
-uint32_t pandora_gpu_issued(void);                       // the last fence, 0 while the GPU is not up
+bool pandora_gpu_last(uint32_t *fence);                  // the last fence issued, any number; false: none yet, or the GPU is not up
 int pandora_gpu_wait(uint64_t fence, uint64_t timeout_ns);   // 0: finished; ETIMEDOUT: not yet; else no such fence. Timeout 0 only looks
 #endif
 }
@@ -82,18 +88,17 @@ enum : uint32_t {
     kGpuPollUs = 1000, kGpuWaitUs = 250000,
     kColorID = 100, kTimingID = 2000,            // the built-in display's timing is 1000
     kLogged = 4,                // of each kind of bad frame, a plug
-    kRetireTries = 60,          // refreshes; then only a new frame tries again, or the family's 5 s limit clears its queue
+    kRetireTries = 60,          // refreshes; then only a new frame tries again, or the family's 5 s limit clears its queue. After an unplug: a new plug
 };
 const char kUuid[] = "57554A49-4558-5444-8053-500000000001";   // IOMFBUUID; without one QuartzCore makes one up at every plug
 
 IOLock *gLock;
 WujiExtDisplay *gExt;
 ext_ctl gCtl;
-struct { uint32_t received, copied, same, dropped, refused, buffers, gateUs, gateOver; uint64_t digest; } gStat;   // written on the workloop only
-
-template <typename T> void put(T &field, T value) { __atomic_store_n(&field, value, __ATOMIC_RELAXED); }
-template <typename T> T get(const T &field) { return __atomic_load_n(&field, __ATOMIC_RELAXED); }
-void count(uint32_t &field) { put(field, field + 1); }
+// Of one connection, the one that is or the last one. cut: frames that came or were still waiting when it was unplugged, the only ones that may be lost.
+struct Stat { uint32_t connection, received, copied, same, dropped, cut, refused, buffers, gateUs, gateOver; uint64_t digest; } gStat;
+template <typename F> void stat(F change) { IOLockLock(gLock); change(gStat); IOLockUnlock(gLock); }
+void count(uint32_t Stat::*field) { stat([field](Stat &s) { ++(s.*field); }); }
 
 bool putNumber(OSDictionary *d, const char *key, uint64_t value) {
     OSNumber *n = OSNumber::withNumber(value, 32);
@@ -128,8 +133,10 @@ class WujiExtDisplay : public IOMobileFramebufferLegacy {
     IOInterruptEventSource *doorbell;            // rung under gLock: gCtl has something to do
     IOService *monitor;                          // an IODisplay with the EDID, where CoreDisplay looks for one; there once gCtl.ready, if at all
     bool powered, ending;
+    uint32_t refusals;                           // atomic, as `mode` where validateSwap() reads it: outside the gate
     // The workloop's, from here on.
-    uint32_t mode;                               // EXT_*; 0: unplugged, no timer runs and no memory is held
+    uint32_t mode;                               // EXT_*; 0: unplugged, no memory is held, and the timer runs only for what is left (drain)
+    uint32_t connection, before;                 // counts the plugs; the last swap ID given out before this one
     uint64_t period, next;                       // of the refresh; next: the coming one, while the timer is set
     bool armed;
     vm_offset_t buffers[2];                      // the picture on show, and the one being made
@@ -139,24 +146,56 @@ class WujiExtDisplay : public IOMobileFramebufferLegacy {
     uint8_t *half;
     struct Taken {                               // a request in the family's queue
         Request r;
-        uint32_t fence, mode;                    // what the GPU had been given when it came; the display it was made for
+        uint32_t id, connection;                 // the plug it was begun after; 0: an earlier one, never read
+        uint32_t fence;                          // what the GPU had been given when it came, if anything: `drawn`
+        bool drawn, seen;                        // seen: copied or dropped, its owner hears of it at the next refresh
         uint64_t since;
-        bool seen;                               // copied or dropped, only to be finished
-    } accepted[8];
-    Request done;                                // in the picture on show; its owner hears of it at the next refresh
+    } accepted[8];                               // the first eight, in the queue's order
     bool waiting;                                // the next frame, for the GPU
     bool ticking;                                // the frame on show is being finished; the next one is looked at after that
     uint32_t published;                          // the mode the properties describe, plugged in or not
-    uint32_t refusals, late, failures, colorRemap;   // failures: of retire(), in a row
+    uint32_t late, failures, drains, colorRemap; // failures: of retire(), in a row; drains: tries since the unplug
     uint64_t retiredAt, retiredAtContinuous;
     struct SwapInfo { uint32_t swapID, pad; uint64_t words[5]; } swapInfo[6];
     unsigned swapInfoRead, swapInfoWrite;
 
+    static uint32_t swapID(Request r) { uint32_t id; memcpy(&id, reinterpret_cast<const uint8_t *>(r) + kRequestSwapID, sizeof id); return id; }
     Taken *taken(Request r) {
-        for (Taken &a : accepted) if (r && a.r == r) return &a;
+        for (Taken &a : accepted) if (r && a.r == r && a.id == swapID(r)) return &a;
         return nullptr;
     }
-    void forget(Request r) { if (Taken *a = taken(r)) *a = {}; }
+    // Every request in the queue gets its record here, and what is no longer in it loses its own. A new one is seen first in the kickSwapQueue()
+    // of its own submission, before swap_submit returns: its owner has not been able to give the GPU anything later, so the fence is not
+    // too late a one. Those after the eighth get theirs when they move up; then the fence may be of other work as well, which only takes longer.
+    void track() {
+        Taken old[8];
+        memcpy(old, accepted, sizeof old);
+        unsigned n = 0;
+        for (Request r = pendingSwapRequest(); r && n < 8; r = queuedAfter(r)) {
+            const Taken *t = nullptr;
+            for (const Taken &a : old) if (a.r == r && a.id == swapID(r)) t = &a;
+            Taken &a = accepted[n++];
+            if (t) { a = *t; continue; }
+            a = { r, swapID(r), ours(r) ? connection : 0, 0, false, false, mach_absolute_time() };
+#ifndef WUJI_NO_GPU
+            a.drawn = pandora_gpu_last(&a.fence);
+#endif
+            if (a.connection) count(&Stat::received);
+        }
+        while (n < 8) accepted[n++] = {};
+    }
+    // Begun since this display was plugged in, and of its size (what compose() relies on): it may have been checked when another one was.
+    bool ours(Request r) const {
+        uint32_t dims[2];
+        memcpy(dims, reinterpret_cast<const uint8_t *>(r) + kRequestDims, sizeof dims);
+        return static_cast<int32_t>(swapID(r) - before) > 0 && dims[0] == ext_mode(mode)->w && dims[1] == ext_mode(mode)->h;
+    }
+    bool showing() { const Taken *t = taken(pendingSwapRequest()); return t && t->seen && failures <= kRetireTries; }
+    bool left() const {                          // of the display before: in the family's queue, or being finished by it
+        const void *current;
+        memcpy(&current, reinterpret_cast<const uint8_t *>(this) + kLegacyCurrentSwap, sizeof current);
+        return current || pendingSwapRequest();
+    }
     static uint64_t ticks(uint64_t ns) { uint64_t t = 0; nanoseconds_to_absolutetime(ns, &t); return t; }
     bool vsyncWanted() const {
         const void *client;
@@ -165,7 +204,7 @@ class WujiExtDisplay : public IOMobileFramebufferLegacy {
     }
     void arm() {
         if (!mode || !timer) return;
-        if (!done && !waiting && !vsyncWanted()) { armed = false; return; }
+        if (!showing() && !waiting && !vsyncWanted()) { armed = false; return; }
         const uint64_t now = mach_absolute_time();
         if (!armed && next <= now) next = now + period;
         const uint64_t poll = now + ticks(kGpuPollUs * 1000ull);
@@ -174,15 +213,14 @@ class WujiExtDisplay : public IOMobileFramebufferLegacy {
     }
     void refresh() {
         armed = false;
-        if (!mode) return;
+        if (!mode) { drain(); return; }
         const uint64_t now = mach_absolute_time(), continuous = mach_continuous_time();
         if (now >= next) {
             next += period;
             if (next <= now) next = now + period;
-            if (Request r = done) {
-                done = nullptr;
+            if (showing()) {
                 ticking = true;
-                retire(r);
+                retire(pendingSwapRequest());
                 ticking = false;
             }
             if (vsyncWanted()) native_legacy_vsync_notify(this, now, continuous, period);
@@ -197,58 +235,68 @@ class WujiExtDisplay : public IOMobileFramebufferLegacy {
         const uint64_t t = mach_absolute_time() - from;
         uint64_t ns = 0;
         absolutetime_to_nanoseconds(t, &ns);
-        if (ns / 1000 > gStat.gateUs) put(gStat.gateUs, static_cast<uint32_t>(ns / 1000));
-        if (t > period) count(gStat.gateOver);
+        stat([&](Stat &s) {
+            if (ns / 1000 > s.gateUs) s.gateUs = static_cast<uint32_t>(ns / 1000);
+            s.gateOver += t > period;
+        });
     }
     // The head of the family's queue is finished: the family releases it and tells whoever waits. This may come back to kickSwapQueue.
-    // False: the family is at another frame or has another one at the head. The request is kept as long as the queue has it.
+    // False: the family is at another frame. The request and its record stay as they are.
     bool retire(Request r) {
         if (!activateOnlyPendingSwap(r)) {
-            Request q = pendingSwapRequest();
-            if (!failures++) WUJI_LOG("wuji dp: a frame cannot be finished yet: %s\n", q == r ? "the family is at another" : "it is not the first");
-            while (q && q != r) q = queuedAfter(q);
-            if (!q) forget(r);
+            if (!failures++) WUJI_LOG("wuji dp: a frame cannot be finished yet, the family is at another\n");
             return false;
         }
-        forget(r);
         failures = 0;
         retiredAt = mach_absolute_time();
         retiredAtContinuous = mach_continuous_time();
         IOMobileFramebufferLegacy::completeCurrentSwap();
         return true;
     }
-    // Unplugged: what was accepted ends at once, unseen, and no notice of this display's frames is left for the next one's.
+    // Unplugged: what is still in the queue ends at once, unseen, and no notice of this display's frames is left for the next one's. What the
+    // family does not let go of yet is tried again at every refresh for a second, then at every plug; until then plug() says no.
     void drain() {
         if (ending) return;
         ending = true;
-        done = nullptr;
-        for (Request r; Taken *t = taken(r = pendingSwapRequest()); ) {
-            const bool seen = t->seen;
+        while (Request r = pendingSwapRequest()) {
+            const Taken *t = taken(r);
+            const bool seen = t && t->seen;
             if (!retire(r)) break;
-            if (!seen) count(gStat.dropped);
+            if (!seen) count(&Stat::cut);
         }
         tellSwapInfo();
         ending = false;
+        const bool some = left();
+        if (some != gCtl.left) {                 // written here only; before the display is there (no gLock) there is nothing left
+            IOLockLock(gLock);
+            gCtl.left = some;
+            IOLockUnlock(gLock);
+        }
+        if (!some) return;
+        if (++drains <= kRetireTries) timer->wakeAtTime(mach_absolute_time() + period);
+        else if (drains == kRetireTries + 1) WUJI_LOG("wuji dp: NOT all frames of the last display could be finished, no other one can be plugged in\n");
     }
     void present() {
+        track();
         waiting = false;
-        if (done || failures > kRetireTries) return;
-        Request r = pendingSwapRequest();
-        Taken *t = taken(r);
-        if (!t) return;
-        if (!t->seen) {
-            bool good = t->mode == mode;
-#ifndef WUJI_NO_GPU
-            if (const int error = good && t->fence ? pandora_gpu_wait(t->fence, 0) : 0) {
-                if (error == ETIMEDOUT && mach_absolute_time() - t->since < ticks(kGpuWaitUs * 1000ull)) { waiting = true; return; }
-                good = false;                    // never what the GPU may still be writing
-                if (late++ < kLogged) WUJI_LOG("wuji dp: frame dropped, the GPU %s %u\n", error == ETIMEDOUT ? "has not finished" : "does not know", t->fence);
-            }
-#endif
+        if (failures > kRetireTries) return;
+        Taken *t = taken(pendingSwapRequest());
+        if (!t || t->seen) return;
+        if (t->connection != connection) {       // of the display before this one
             t->seen = true;
-            if (!good || !compose(r)) count(gStat.dropped);
+            count(&Stat::cut);
+            return;
         }
-        done = r;                                // shown or not: it must not hold up those after it
+        bool good = true;
+#ifndef WUJI_NO_GPU
+        if (const int error = t->drawn ? pandora_gpu_wait(t->fence, 0) : 0) {
+            if (error == ETIMEDOUT && mach_absolute_time() - t->since < ticks(kGpuWaitUs * 1000ull)) { waiting = true; return; }
+            good = false;                        // never what the GPU may still be writing
+            if (late++ < kLogged) WUJI_LOG("wuji dp: frame dropped, the GPU %s %u\n", error == ETIMEDOUT ? "has not finished" : "does not know", t->fence);
+        }
+#endif
+        t->seen = true;                          // shown or not: it must not hold up those after it
+        if (!good || !compose(t->r)) count(&Stat::dropped);
     }
     // The frame's way to where it is shown. A real output takes this function's place (and memoryUp's).
     // shortcut: the surface is mapped for every frame and read by the CPU, good for 1440p at 60 Hz; a larger or faster display needs the
@@ -283,10 +331,9 @@ class WujiExtDisplay : public IOMobileFramebufferLegacy {
         if (ext_compose(&f, reinterpret_cast<uint32_t *>(buffers[!front]), shown ? reinterpret_cast<uint32_t *>(buffers[front]) : nullptr, &digest)) {
             front = !front;
             shown = true;
-            put(gStat.digest, digest);
-            count(gStat.copied);
+            stat([&](Stat &s) { s.digest = digest; ++s.copied; });
         } else {
-            count(gStat.same);
+            count(&Stat::same);
         }
         OSSafeReleaseNULL(map);
         return true;
@@ -311,7 +358,7 @@ class WujiExtDisplay : public IOMobileFramebufferLegacy {
                 b = 0;
                 return false;
             }
-            put(gStat.buffers, gStat.buffers + 1);
+            count(&Stat::buffers);
         }
         return true;
     }
@@ -320,7 +367,7 @@ class WujiExtDisplay : public IOMobileFramebufferLegacy {
             if (!b) continue;
             kmem_free(kernel_map, b, bufferBytes);
             b = 0;
-            put(gStat.buffers, gStat.buffers - 1);
+            stat([](Stat &s) { --s.buffers; });
         }
         if (half) IOFreeData(half, 32768);
         half = nullptr;
@@ -330,6 +377,8 @@ class WujiExtDisplay : public IOMobileFramebufferLegacy {
 
     int plug(uint32_t to) {
         const struct ext_mode *m = ext_mode(to);
+        drain();
+        if (left()) return EBUSY;
         if (!memoryUp(m)) { memoryDown(); return ENOMEM; }
         installBootDimensions(m->w, m->h);
         if (!publishMode(to)) {                  // as it was before
@@ -343,11 +392,12 @@ class WujiExtDisplay : public IOMobileFramebufferLegacy {
         period = ticks(ext_period_ns(m));
         next = 0;
         armed = false;
-        refusals = late = 0;
-        put(gStat.gateUs, 0u); put(gStat.gateOver, 0u);
-        put(gStat.received, 0u); put(gStat.copied, 0u); put(gStat.same, 0u); put(gStat.dropped, 0u); put(gStat.refused, 0u);
-        put(gStat.digest, uint64_t(0));
-        mode = to;
+        late = failures = 0;
+        __atomic_store_n(&refusals, 0, __ATOMIC_RELAXED);
+        memcpy(&before, reinterpret_cast<const uint8_t *>(this) + kLegacyLastSwapID, sizeof before);
+        if (!++connection) ++connection;
+        stat([this](Stat &s) { s = {}; s.connection = connection; s.buffers = 2; });   // here only: the queue is empty, and nothing is taken before `mode`
+        __atomic_store_n(&mode, to, __ATOMIC_RELAXED);
         native_legacy_set_refresh_properties(this);
         native_legacy_hotplug_notify(this, 1);
         arm();
@@ -355,15 +405,18 @@ class WujiExtDisplay : public IOMobileFramebufferLegacy {
         return 0;
     }
     void unplug() {
-        if (!mode) return;
-        mode = EXT_OFF;
+        drains = 0;
+        if (!mode) { drain(); return; }
+        __atomic_store_n(&mode, EXT_OFF, __ATOMIC_RELAXED);   // nothing is taken any more
         timer->cancelTimeout();
         armed = false;
         drain();
         native_legacy_hotplug_notify(this, 0);
         memoryDown();
-        WUJI_LOG("wuji dp: unplugged after %u frames: %u copied, %u the same, %u dropped, %u refused; at most %u us at a time, %u times over a refresh\n",
-                 gStat.received, gStat.copied, gStat.same, gStat.dropped, gStat.refused, gStat.gateUs, gStat.gateOver);
+        Stat s;
+        stat([&s](Stat &now) { s = now; });
+        WUJI_LOG("wuji dp: unplugged after %u frames: %u copied, %u the same, %u dropped, %u cut off, %u refused; at most %u us at a time, %u times over a refresh\n",
+                 s.received, s.copied, s.same, s.dropped, s.cut, s.refused, s.gateUs, s.gateOver);
     }
     void serve() {
         uint32_t to;
@@ -522,6 +575,13 @@ public:
         }
         if (IOWorkLoop *loop = getWorkLoop()) {
             loop->runAction([](OSObject *me, void *, void *, void *, void *) -> IOReturn { static_cast<WujiExtDisplay *>(me)->unplug(); return kIOReturnSuccess; }, this);
+            bool some = gLock;                   // what is left has its second, as after any unplug
+            for (unsigned ms = 0; some && ms < 1200; ms += 20) {
+                IOLockLock(gLock);
+                some = gCtl.left;
+                IOLockUnlock(gLock);
+                if (some) IOSleep(20);
+            }
             if (timer) loop->removeEventSource(timer);
             if (doorbell) loop->removeEventSource(doorbell);
         }
@@ -562,7 +622,7 @@ public:
     }
 
     void kickSwapQueue() override {
-        if (!mode) { drain(); return; }
+        if (!mode) { drain(); return; }          // it was checked before the unplug
         if (ticking) return;
         const uint64_t from = mach_absolute_time();
         if (failures > kRetireTries) failures = kRetireTries;   // one more try
@@ -570,10 +630,14 @@ public:
         arm();
         gateHeld(from);
     }
+    // On the submitter's thread, outside the gate, and no promise that the request gets any further: nothing is kept of it.
     bool validateSwap(Request r) override {
+        const uint32_t now = __atomic_load_n(&mode, __ATOMIC_RELAXED);
+        if (!now) { count(&Stat::cut); return false; }   // WindowServer has not heard of the unplug yet
+        const uint32_t width = ext_mode(now)->w, height = ext_mode(now)->h;
         const uint8_t *q = reinterpret_cast<const uint8_t *>(r);
         auto word = [q](unsigned at) { uint32_t v; memcpy(&v, q + at, sizeof v); return v; };
-        uint32_t from[4] = {}, to[4] = {}, width = 0, height = 0;
+        uint32_t from[4] = {}, to[4] = {};
         OSObject *surfaces[4] = {}, *surface = nullptr;
         bool ok = false;
         if (r) {
@@ -581,8 +645,7 @@ public:
             surface = surfaces[0];
             memcpy(from, q + kRequestRect0, sizeof from);
             memcpy(to, q + kRequestRect1, sizeof to);
-            getDisplayDimensions(&width, &height);
-            ok = !surfaces[1] && !surfaces[2] && !surfaces[3] && width && height && word(kRequestDims) == width && word(kRequestDims + 4) == height &&
+            ok = !surfaces[1] && !surfaces[2] && !surfaces[3] && word(kRequestDims) == width && word(kRequestDims + 4) == height &&
                  !word(kRequestOptions) && !word(kRequestOptions + 4) && !word(kRequestOptions + 8);
         }
         const uint32_t masks[3] = { r ? word(kRequestMasks) : 0, r ? word(kRequestMasks + 4) : 0, r ? word(kRequestMasks + 8) : 0 };
@@ -600,33 +663,16 @@ public:
                  native_legacy_surface_bounds(static_cast<uint32_t>(right), static_cast<uint32_t>(bottom), stride, native_legacy_surface_allocation(surface), memory->getLength()) &&
                  memory->getLength() <= UINT32_MAX;
         }
-        forget(r);
-        if (ok) {
-            ok = false;
-            for (Taken &a : accepted) if (!a.r) {
-                a = { r, 0, mode, mach_absolute_time(), false };
-#ifndef WUJI_NO_GPU
-                a.fence = pandora_gpu_issued();
-#endif
-                ok = true;
-                break;
-            }
-        }
-        if (ok) { count(gStat.received); return true; }
-        count(gStat.refused);
-        if (refusals++ < kLogged)
+        if (ok) return true;
+        count(&Stat::refused);
+        if (__atomic_fetch_add(&refusals, 1, __ATOMIC_RELAXED) < kLogged)
             WUJI_LOG("wuji dp: swap refused: %u,%u %u x %u to %u,%u %u x %u of %u x %u, masks %x %x %x, format %x\n", from[0], from[1], from[2], from[3], to[0], to[1],
                      to[2], to[3], width, height, masks[0], masks[1], masks[2], surface && surface->metaCast("IOSurface") ? native_legacy_surface_format(surface) : 0);
         return false;
     }
-    // The family gave up on a swap after 5 s and empties its queue next. The answer: no timing generator to reprogram.
-    bool cancelSwapsAfterTimeout() override {
-        done = nullptr;
-        failures = 0;
-        for (Taken &a : accepted) a = {};
-        tellSwapInfo();
-        return false;
-    }
+    // macOS only asks here whether a timing generator runs, and it asks at more than one place (the log of its 5 s limit, a display without
+    // clients). Nothing is cancelled by it: the family empties its queue elsewhere, if at all, and track() sees that. No timing generator.
+    bool cancelSwapsAfterTimeout() override { return false; }
 
     // The notices held back so far go to those who asked for them; none is left (read == write).
     void tellSwapInfo() {
@@ -743,7 +789,7 @@ int extAsk(uint32_t to) {
 }
 
 int extSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
-    static const char kFormat[] = "state=%s received=%u copied=%u same=%u dropped=%u refused=%u digest=%016llx buffers=%u gate_us=%u gate_over=%u lock=%s";
+    static const char kFormat[] = "state=%s connection=%u received=%u copied=%u same=%u dropped=%u cut=%u refused=%u digest=%016llx buffers=%u gate_us=%u gate_over=%u lock=%s";
     if (!kauth_cred_issuser(kauth_cred_get())) return EPERM;   // the kernel itself keeps others from writing only
     char text[288];
     if (req->newptr) {
@@ -754,10 +800,10 @@ int extSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
     IOLockLock(gLock);
     const char *state = ext_state(&gCtl);
     const uint32_t why = gCtl.why;
+    const Stat s = gStat;
     IOLockUnlock(gLock);
-    snprintf(text, sizeof text, kFormat, state, get(gStat.received), get(gStat.copied), get(gStat.same), get(gStat.dropped),
-             get(gStat.refused), static_cast<unsigned long long>(get(gStat.digest)), get(gStat.buffers), get(gStat.gateUs), get(gStat.gateOver),
-             why ? "WindowServer exited" : "none");
+    snprintf(text, sizeof text, kFormat, state, s.connection, s.received, s.copied, s.same, s.dropped, s.cut, s.refused,
+             static_cast<unsigned long long>(s.digest), s.buffers, s.gateUs, s.gateOver, why ? "WindowServer exited" : "none");
     return SYSCTL_OUT(req, text, strlen(text) + 1);
 }
 struct sysctl_oid gOid;

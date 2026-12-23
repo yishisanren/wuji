@@ -3248,6 +3248,16 @@ pandora_gpu_issued(void)
 	return gpu_ready ? __atomic_load_n(&gpu_submitted_seqno, __ATOMIC_ACQUIRE) : 0u;
 }
 
+/* The same for the second display (WujiExtDisplay.cpp): false when nothing was issued yet, so that 0, which the counter comes to
+ * after 2^32 submissions, is a fence like any other. By then slot 0 of the history has long had its time. */
+bool pandora_gpu_last(uint32_t *fence);
+bool
+pandora_gpu_last(uint32_t *fence)
+{
+	*fence = pandora_gpu_issued();
+	return *fence || (gpu_ready && __atomic_load_n(&gpu_sub_abs[0], __ATOMIC_RELAXED));
+}
+
 /*
  * Patch 0216: the GPU's interrupt. Every submission ends with a ring timestamp event that has its IRQ bit
  * set (gpu_submit), and hw_init leaves CP_CACHE_FLUSH_TS in RBBM_INT_0_MASK (A8XX_INT_MASK), so the GPU

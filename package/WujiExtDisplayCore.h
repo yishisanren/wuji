@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // The second display (WujiExtDisplay.cpp) without the kernel: its two modes and their EDID, who may plug it and when, and a frame's way
-// into its own memory. work/t114b/host tests this file as it is.
+// into its own memory. work/t114d/host tests this file as it is.
 #ifndef WUJI_EXT_DISPLAY_CORE_H
 #define WUJI_EXT_DISPLAY_CORE_H
 #include <stdint.h>
@@ -69,6 +69,7 @@ struct ext_ctl {
 	uint32_t offs, offs_done;
 	uint32_t why;                                // EXT_WINDOWSERVER: no display any more
 	int ready, gone;                             // ready: everything slow is done, a display can be plugged in
+	bool left;                                   // unplugged, but the family still has frames of that display: no other one before they are finished
 };
 
 static inline int ext_ask(struct ext_ctl *c, uint32_t to, uint32_t *ticket)
@@ -140,7 +141,7 @@ static inline void ext_gone(struct ext_ctl *c)
 static inline const char *ext_state(const struct ext_ctl *c)
 {
 	if (c->plugging || (c->want && c->want != c->now)) return "plugging";
-	return c->want != c->now ? "unplugging" : c->now ? ext_mode(c->now)->name + 10 : "off";
+	return c->want != c->now ? "unplugging" : c->now ? ext_mode(c->now)->name + 10 : c->left ? "draining" : "off";
 }
 
 // One frame: a w x h piece of the source at (sx, sy) shown at (dx, dy), black around it; w 0 is a black screen. half: the source is
