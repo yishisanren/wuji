@@ -971,7 +971,7 @@ void autoSleep() {
         d.rate = busiest();
         d.serial = own && readAlong(spell, trying);
         const char *const said = claimed(&d);
-        if (admission(seconds, true, own, &d.why) || (d.why = said) || (d.why = d.serial && mode == 2 ? SC("serial") : nullptr)) {
+        if (admission(seconds, true, own, &d.why) || (d.why = d.serial && mode == 2 ? SC("serial") : nullptr) || (d.why = said)) {   // last: it is the one that does not begin the minute anew
             if (wuji_key_news(false) > 0) (void)wuji_key_news(true);
             if (said && d.why == said) {
                 if (d.after < now + kClaimMs) d.after = now + kClaimMs;
