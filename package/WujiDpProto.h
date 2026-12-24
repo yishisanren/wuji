@@ -453,7 +453,7 @@ static inline DpcdCaps parseDpcdCaps(const uint8_t raw[16]) {
     return c;
 }
 
-constexpr uint32_t kMaxParsedModes = 32u;
+constexpr uint32_t kMaxParsedModes = 64u;   // half of it without EdidSummary::all
 
 struct DpTimingMode {
     uint32_t pclkKhz;
@@ -476,6 +476,7 @@ struct EdidSummary {
     bool     basicAudio;   // CTA-861 byte 3 bit 6
     uint16_t rangeVmin, rangeVmax, rangeHminKhz, rangeHmaxKhz;
     uint32_t rangePclkKhz;
+    bool     all;          // every timing is kept, also those of one size and rate: which of them will do is seen once the link is known (Out::chosen)
     uint32_t modeCount;
     DpTimingMode modes[kMaxParsedModes];
 };
@@ -610,8 +611,23 @@ static inline bool parseEdidDtd(const uint8_t d[18], bool preferred, DpTimingMod
     return true;
 }
 
+static inline bool sameSizeAndRate(const DpTimingMode &a, const DpTimingMode &b) {
+    return a.hdisplay == b.hdisplay && a.vdisplay == b.vdisplay && a.vrefreshMhz < b.vrefreshMhz + 500u && b.vrefreshMhz < a.vrefreshMhz + 500u;
+}
+
 static inline void appendEdidModeUnique(EdidSummary *s, const DpTimingMode &m) {
-    if (!s || m.interlaced || s->modeCount >= kMaxParsedModes) return;
+    if (!s || m.interlaced) return;
+    for (uint32_t i = 0; s->all && i < s->modeCount; ++i) {
+        DpTimingMode &e = s->modes[i];
+        if (__builtin_memcmp(&e, &m, offsetof(DpTimingMode, preferred))) continue;
+        e.preferred |= m.preferred;
+        return;
+    }
+    if (s->all) {
+        if (s->modeCount < kMaxParsedModes) s->modes[s->modeCount++] = m;
+        return;
+    }
+    if (s->modeCount >= kMaxParsedModes / 2u) return;
     for (uint32_t i = 0; i < s->modeCount; ++i) {
         const DpTimingMode &e = s->modes[i];
         const uint32_t dr = (e.vrefreshMhz > m.vrefreshMhz)
@@ -624,9 +640,10 @@ static inline void appendEdidModeUnique(EdidSummary *s, const DpTimingMode &m) {
     s->modes[s->modeCount++] = m;
 }
 
-static inline void parseEdidInto(const uint8_t *buf, uint32_t len, EdidSummary *out) {
+static inline void parseEdidInto(const uint8_t *buf, uint32_t len, EdidSummary *out, bool all = false) {
     if (!out) return;
     *out = {};
+    out->all = all;
     if (!buf || len < 128u) return;
     static constexpr uint8_t kHdr[8] = { 0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00 };
     for (int i = 0; i < 8; ++i) {
@@ -718,6 +735,51 @@ static inline void parseEdidInto(const uint8_t *buf, uint32_t len, EdidSummary *
     }
     out->placeholder = (buf[8] == 0x63u && buf[9] == 0x18u) ||
                        ((buf[10] | buf[11]) == 0u && (buf[21] | buf[22]) == 0u);
+}
+
+// A detailed timing of DisplayID, type I or VII: every number less one, the clock in units of `khz`.
+static inline bool parseDisplayIdTiming(const uint8_t d[20], uint32_t khz, DpTimingMode *out) {
+    const auto at = [d](uint32_t i, uint32_t mask) { return ((d[i] | static_cast<uint32_t>(d[i + 1u]) << 8) & mask) + 1u; };
+    const uint32_t ha = at(4u, 0xffffu), hbl = at(6u, 0xffffu), hfp = at(8u, 0x7fffu), hsw = at(10u, 0xffffu);
+    const uint32_t va = at(12u, 0xffffu), vbl = at(14u, 0xffffu), vfp = at(16u, 0x7fffu), vsw = at(18u, 0xffffu);
+    if (ha < 320u || va < 240u || ((ha | hbl | va | vbl) >> 15) || hbl <= hfp + hsw || vbl <= vfp + vsw) return false;
+    const uint64_t denom = static_cast<uint64_t>(ha + hbl) * (va + vbl);
+    *out = {};
+    out->pclkKhz     = ((d[0] | static_cast<uint32_t>(d[1]) << 8 | static_cast<uint32_t>(d[2]) << 16) + 1u) * khz;
+    out->vrefreshMhz = static_cast<uint32_t>((out->pclkKhz * 1000000ULL + denom / 2ULL) / denom);
+    out->hdisplay    = static_cast<uint16_t>(ha);
+    out->hfp         = static_cast<uint16_t>(hfp);
+    out->hsync       = static_cast<uint16_t>(hsw);
+    out->hbp         = static_cast<uint16_t>(hbl - hfp - hsw);
+    out->vdisplay    = static_cast<uint16_t>(va);
+    out->vfp         = static_cast<uint16_t>(vfp);
+    out->vsync       = static_cast<uint16_t>(vsw);
+    out->vbp         = static_cast<uint16_t>(vbl - vfp - vsw);
+    out->hsyncNeg    = !(d[9] & 0x80u);
+    out->vsyncNeg    = !(d[17] & 0x80u);
+    out->interlaced  = (d[3] >> 4) & 1u;
+    out->preferred   = d[3] >> 7;
+    return true;
+}
+
+// An extension block with a DisplayID section: its detailed timings, type I (tag 0x03, by 10 kHz) and VII (0x22, by 1 kHz), which say what is too large for
+// those of EDID. Nothing else is looked at: some of it is a serial number.
+static inline void parseDisplayIdInto(const uint8_t blk[128], EdidSummary *out) {
+    const uint32_t end = 5u + blk[2];            // where the section's own checksum is
+    if (blk[0] != 0x70u || end > 126u || !edidBlockChecksumOk(blk)) return;
+    uint8_t sum = 0u;
+    for (uint32_t i = 1u; i <= end; ++i) sum = static_cast<uint8_t>(sum + blk[i]);
+    if (sum) return;
+    for (uint32_t at = 5u, next; at + 3u <= end; at = next) {
+        const uint8_t tag = blk[at], bytes = blk[at + 2u];
+        next = at + 3u + bytes;
+        if (next > end || (!tag && !bytes)) return;   // beyond the section, or its padding
+        if ((tag != 0x03u && tag != 0x22u) || bytes % 20u) continue;
+        for (uint32_t i = at + 3u; i < next; i += 20u) {
+            DpTimingMode m = {};
+            if (parseDisplayIdTiming(blk + i, tag == 0x03u ? 10u : 1u, &m)) appendEdidModeUnique(out, m);
+        }
+    }
 }
 
 static inline EdidSummary parseEdid(const uint8_t *buf, uint32_t len) {
@@ -1014,7 +1076,7 @@ static inline bool dpTrainFallback(bool eqStage, const uint8_t s[6],
 
 static inline bool dpModeFitsAll(const DpTimingMode &m, const EdidSummary &edid,
                                  uint8_t bwCode, uint8_t lanes,
-                                 uint32_t maxWidthPx, uint32_t maxTmdsKhz) {
+                                 uint32_t maxWidthPx, uint32_t maxTmdsKhz, uint64_t maxBytes = 32ULL << 20) {
     (void)edid;
     // Per VESA EDID 1.4, Monitor Range Limits (0xFD) constrain inferred GTF/CVT timings,
     // NOT explicit DTD / CTA-861 SVD / Established modes (e.g. DELL D2421H advertises
@@ -1022,7 +1084,7 @@ static inline bool dpModeFitsAll(const DpTimingMode &m, const EdidSummary &edid,
     // against real hardware bounds: link bandwidth, DPU single-LM width, TMDS cap, 32 MiB FB.
     if (m.interlaced || m.hdisplay < 640u || m.vdisplay < 480u || m.pclkKhz == 0u) return false;
     if (maxWidthPx && m.hdisplay > maxWidthPx) return false;
-    if (static_cast<uint64_t>(m.hdisplay) * static_cast<uint64_t>(m.vdisplay) * 4ULL > (32ULL << 20)) return false;
+    if (static_cast<uint64_t>(m.hdisplay) * static_cast<uint64_t>(m.vdisplay) * 4ULL > maxBytes) return false;
     if (!dpModeFitsLink(m.pclkKhz, bwCode, lanes, 24u)) return false;
     if (maxTmdsKhz && m.pclkKhz > maxTmdsKhz) return false;
     return true;

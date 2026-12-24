@@ -81,9 +81,9 @@ mutant $S '        r.step = r.dead ? kRateFault : kRateIdle;' '        r.step = 
 # 4: the survey and the machine's sleep.
 mutant $S '    if (survey && survey != 2u) return EAGAIN;' '    if (survey == 1u) return EAGAIN;'
 mutant $S '    if (survey && survey != 2u) return EAGAIN;' ''
-mutant $S '    if (st->rate.step != kRateIdle || st->rate.id != st->rate.doing) {IOLock' '    if (st->rate.step != kRateIdle) {IOLock'
-mutant $S '    if (st->rate.step != kRateIdle || st->rate.id != st->rate.doing) {IOLock' '    if (st->rate.id != st->rate.doing) {IOLock'
-mutant $S '    if (st->rate.step != kRateIdle || st->rate.id != st->rate.doing) {IOLock' '    if ((st->rate.step != kRateIdle && !st->rate.dead) || st->rate.id != st->rate.doing) {IOLock'
+mutant $S '    if (st->rate.step != kRateIdle || st->rate.id != st->rate.doing || st->moving) {IOLock' '    if (st->rate.step != kRateIdle || st->moving) {IOLock'
+mutant $S '    if (st->rate.step != kRateIdle || st->rate.id != st->rate.doing || st->moving) {IOLock' '    if (st->rate.id != st->rate.doing || st->moving) {IOLock'
+mutant $S '    if (st->rate.step != kRateIdle || st->rate.id != st->rate.doing || st->moving) {IOLock' '    if ((st->rate.step != kRateIdle && !st->rate.dead) || st->rate.id != st->rate.doing || st->moving) {IOLock'
 mutant $D '	if (!SURVEY_WRITES()) {
 		return;
 	}
@@ -151,7 +151,7 @@ mutant $S '        if (r.step == kRateFirst && r.hz != r.keep) {r.step = kRateLo
 mutant $S '        if (r.want != hz || (r.step == kRateIdle && r.id == r.doing)) {' '        if (true) {'
 mutant $S '        if (r.want != hz || (r.step == kRateIdle && r.id == r.doing)) {' '        if (r.want != hz) {'
 mutant $S '            if (soon < wait) wait = soon;' ''
-mutant $S '                if (st->rate.id != id) continue;' ''
+mutant $S 'if (st->rate.id != id || ' 'if ('
 mutant $S '    if (r.id == r.doing) r.want = kBase;' ''
 mutant $S '    if (r.id == r.doing) r.want = kBase;' '    r.want = kBase;'
 mutant $S '            thread_wakeup(reinterpret_cast<event_t>(&st->workEvent));
@@ -238,3 +238,83 @@ mutant $S '    r.want = 0;
     ++r.id;'
 mutant $S 'r.want ? r.want : r.keep, r.set' 'r.want, r.set'
 mutant $S 'st->rate.want = st->rate.keep = st->rate.set = kBase;' 'st->rate.want = st->rate.set = kBase;'
+# The MDP clock (WujiMdpClock.c): only while neither display takes anything, the voltage first and last, and nothing before somebody asks.
+M=WujiMdpClock.c FIRST=mdp
+mutant $S '            if (mdpStep(st)) continue;' ''
+mutant $S '    const bool still = wuji_dpu_still();
+    (void)wuji_mdp_change(still);' '    const bool still = true;
+    (void)wuji_mdp_change(still);'
+mutant $S '    st->shut = st->moving = true;
+    IOLockUnlock(st->lock);
+    (void)wuji_dpu_refresh(false);
+    const bool still' '    st->moving = true;
+    IOLockUnlock(st->lock);
+    (void)wuji_dpu_refresh(false);
+    const bool still'
+mutant $S '    st->shut = st->moving = true;
+    IOLockUnlock(st->lock);
+    (void)wuji_dpu_refresh(false);
+    const bool still' '    st->shut = st->moving = true;
+    IOLockUnlock(st->lock);
+    const bool still'
+mutant $S '    if (!shut) (void)wuji_dpu_refresh(true);
+    st->rate.t0' '    st->rate.t0'
+mutant $S '    if (!shut) (void)wuji_dpu_refresh(true);
+    st->rate.t0 = 0;                            //' '    if (!shut) (void)wuji_dpu_refresh(true);
+    //'
+mutant $S '    st->shut = shut;' '    st->shut = false;'
+mutant $S 'if (!rateReady(st)) {(void)wuji_mdp' 'if (false) {(void)wuji_mdp'
+mutant $S '{(void)wuji_mdp_change(false); return false;}' 'return false;'
+mutant $S '    ++st->looks;
+    thread_wakeup(reinterpret_cast<event_t>(&st->workEvent));' '    ++st->looks;'
+mutant $S ' || st->looks != looks) continue;' ') continue;'
+mutant $S 'dsiReady() && !st->moving && ' 'dsiReady() && '
+mutant $S ' || st->moving) {IOLock' ') {IOLock'
+mutant $M '	if (!m && kHz <= 337000u) {
+		return 0;
+	}' ''
+mutant $M '	if (kHz > 505500u) {
+		return ERANGE;
+	}' ''
+mutant $M '	if ((unsigned)who >= MdpUsers) {
+		return EINVAL;
+	}' ''
+mutant $M 'return more || (less && !wuji_dpout_busy());' 'return more || less;'
+mutant $M 'less = !m->error && mdp' 'less = mdp'
+mutant $M '	if (!still || (busy && !m->ask && need > m->khz)) {' '	if (!still) {'
+mutant $M '	if (!still || (busy && !m->ask && need > m->khz)) {' '	if (busy && !m->ask && need > m->khz) {'
+mutant $M '	} else if (m->ask || !busy) {' '	} else {'
+mutant $M '		if (!err) {
+			m->want[MdpExternal] = m->ask;
+		}' '		m->want[MdpExternal] = m->ask;'
+mutant $M '		if (err) {
+			return err;
+		}
+	}
+	if (field' '	}
+	if (field'
+mutant $M '	if (field < 5u && !m->sure) {' '	if (false) {'
+mutant $M '	if (field < 5u && !m->sure) {' '	if (field < 4u && !m->sure) {'
+mutant $M '|| !err || err == ETIMEDOUT;' '|| !err;'
+mutant $M '		if (is != field) {' '		if (false) {'
+mutant $M '		m->khz = need;' ''
+mutant $M '	m->khz = mdp_khz(was);' ''
+mutant $M 'mdp_rd(m, MDP_CMD) | 1u);' '1u);'
+mutant $M 'us < 500u' 'us < 100u'
+mutant $M '	if (!was) {' '	if (false) {'
+mutant $M '!(mdp_rd(m, MDP_CMD) & MDP_BUSY)' '!(mdp_rd(m, MDP_CMD) & 1u)'
+mutant $M '!(mdp_rd(m, MDP_CMD) & MDP_BUSY)' '!(mdp_rd(m, MDP_CMD) >> 31)'
+mutant $M ' && mode >> 31 && ' ' && '
+mutant $M '? EBUSY : ENXIO' '? ENXIO : ENXIO'
+mutant $M '	if (field == 5u && m->voted) {' '	if (false) {'
+mutant $M '	if (field == 5u && m->voted) {' '	if (m->voted) {'
+mutant $M 'm->voted = wuji_rpmh_vote(RpmhDisplay, "mmcx.lvl", 0) != 0;' '(void)wuji_rpmh_vote(RpmhDisplay, "mmcx.lvl", 0);'
+mutant $M 'khz <= 404400u ? 4u' 'khz <= 404000u ? 4u'
+mutant $M '(kHz > 337000u && (!m->sure || m->error))' 'false'
+mutant $M '			m->want[who] = was;' ''
+mutant $M '		if (over) {
+			m->ask = 0;
+		}' ''
+mutant $M '		err = done ? m->answer : EAGAIN;' '		err = m->answer;'
+mutant $M '		need = m->want[u] > need ? m->want[u] : need;' '		need = m->want[u];'
+mutant $M '		return more ? err : 0;' '		return err;'
