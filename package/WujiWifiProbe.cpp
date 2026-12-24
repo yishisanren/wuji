@@ -852,11 +852,7 @@ void wifiStack(const wuji_wifi_ep &ep, const wuji_wifi_arena &arena) {
             if (changed & 8) native_wifi_logf(6, K("wifi: PCIe L1 %u: %d"), save & 8, wuji_wifi_board_l1((save & 8) != 0));
         }
         msiConfirm();
-        if (const uint32_t seconds = __atomic_load_n(&gParkAsk, __ATOMIC_ACQUIRE); seconds - 1 < 3600) {
-            park(seconds, (saving & 8) != 0);
-            saving = 0;   // both are asked for again once the link is up
-            __atomic_store_n(&gParkAsk, 0u, __ATOMIC_RELEASE);
-        }
+        if (parkIfAsked((saving & 8) != 0)) saving = 0;   // both are asked for again once the link is up
         if (!busy) {
             if (msiTrusted()) {const unsigned wait = nw_wifi_wait_ms(1000); if (wait) msiWait(wait);}
             else if (const unsigned wait = idleBackoff(backoff, netDone)) {

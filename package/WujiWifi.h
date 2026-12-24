@@ -61,6 +61,7 @@ int wuji_wifi_board_msi_lines(uint32_t pending[31], uint32_t *enabled, uint32_t 
 int wuji_wifi_board_health(void);                      /* 0, or the error that stopped the board (SMMU fault, link down) */
 int wuji_wifi_board_recheck(int again);                /* WujiWifiPark.h: the same, but nothing is written back; again: against the last time */
 uint32_t wuji_wifi_board_command(void);                /* the endpoint's command register, ~0 without a link */
+int wuji_wifi_board_decodes(void);                     /* 1: BAR0 may be read. Only looks, unlike the health check */
 int wuji_wifi_board_isolate(void);                     /* the endpoint off the memory until the next boot; 0 when that is certain */
 int wuji_wifi_board_l1(int on);                        /* ASPM L1 on an idle link; ENOTSUP when an end cannot */
 int wuji_wifi_board_fault(uint32_t out[10]);           /* sheng native_ufs_extra_fault layout; 0 before the arena exists */

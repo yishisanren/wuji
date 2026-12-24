@@ -27,8 +27,10 @@ static inline int wuji_park_ask(struct wuji_park *p, uint32_t limit_ms)
     if (!__atomic_load_n(&p->alive, __ATOMIC_ACQUIRE)) return ENXIO;
     if (!++p->count) p->count = 1;
     __atomic_store_n(&p->want, p->count, __ATOMIC_RELEASE);
-    for (uint32_t ms = 0; __atomic_load_n(&p->parked, __ATOMIC_ACQUIRE) != p->count; ms += 5) {
-        if (ms >= limit_ms) return ETIMEDOUT;
+    uint64_t until;
+    clock_interval_to_deadline(limit_ms, kMillisecondScale, &until);
+    while (__atomic_load_n(&p->parked, __ATOMIC_ACQUIRE) != p->count) {
+        if (mach_absolute_time() >= until) return ETIMEDOUT;
         IOSleep(5);
     }
     return 0;

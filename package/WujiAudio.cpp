@@ -1611,8 +1611,8 @@ extern "C" int wuji_audio_sleep(uint32_t limit) {
     if (!g) return ENOTSUP;
     if (__atomic_load_n(&g->dead, __ATOMIC_ACQUIRE) || !__atomic_load_n(&g->serving, __ATOMIC_ACQUIRE)) return ENXIO;
     __atomic_store_n(&gAsleep, AsStop, __ATOMIC_RELEASE);
-    for (uint32_t ms = 0; !wuji_audio_still(); ms += 20) {
-        if (ms >= limit) return ETIMEDOUT;
+    for (const uint64_t until = nowMs() + limit; !wuji_audio_still();) {
+        if (nowMs() >= until) return ETIMEDOUT;
         if (__atomic_load_n(&g->dead, __ATOMIC_ACQUIRE)) return EIO;
         wuji_audio_wake();
         IOSleep(20);

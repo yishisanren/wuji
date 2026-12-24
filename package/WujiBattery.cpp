@@ -197,7 +197,7 @@ class WujiBattery : public IOPMPowerSource {
     struct {uint32_t opcode, property, count;} owed[BmFields] = {};
     uint32_t doubted = 0;
     static constexpr uint32_t kCellFields = 1u << BmCapacity | 1u << BmGauge1Remaining | 1u << BmGauge1Full | 1u << BmGauge2Remaining |
-                                            1u << BmGauge2Full | 1u << BmTemperature | 1u << BmUsbOnline;
+                                            1u << BmGauge2Full | 1u << BmVoltage | 1u << BmTemperature | 1u << BmUsbOnline;
     void questionSent(const uint8_t *out) {
         if (!bm.in_flight) return;              // it was a setting
         auto &o = owed[bm.cursor];
@@ -278,14 +278,14 @@ class WujiBattery : public IOPMPowerSource {
     }
 
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
-    // For the machine's sleep: charge, temperature, outer power and time of one and the same cycle, or nothing. The snapshot's external_known may be
-    // an earlier cycle's. After a drop nothing, as in stamp.
+    // For the machine's sleep: charge, voltage, temperature, outer power and time of one and the same cycle, or nothing. The snapshot's external_known
+    // may be an earlier cycle's. After a drop nothing, as in stamp.
     bool whole(const ShengBatterySnapshot &s) const {
-        return s.charge_known && s.temperature_valid && ((bm.valid >> BmUsbOnline) & 1) && cellSure();
+        return s.charge_known && s.temperature_valid && ((bm.valid >> BmVoltage) & (bm.valid >> BmUsbOnline) & 1) && cellSure();
     }
     void keepCell(const ShengBatterySnapshot &s) {
         IOSimpleLockLock(ringLock);
-        cell = {s.percent, s.temperature, s.external != 0};
+        cell = {s.percent, s.temperature, s.voltage_mv < 3600};
         cellAt = whole(s) && !__atomic_load_n(&channelLost, __ATOMIC_ACQUIRE) ? mach_absolute_time() : 0;
         IOSimpleLockUnlock(ringLock);
     }
@@ -775,6 +775,7 @@ extern "C" int32_t wuji_battery_cell(struct wuji_cell *cell) {
     const uint64_t at = battery ? battery->lastCell(cell) : 0, now = mach_absolute_time();
     uint64_t ns = 0;
     if (!at) return wanted() ? -2 : -1;
+    cell->low = cell->low || __atomic_load_n(&gGuardState, __ATOMIC_ACQUIRE) != GuardIdle;
     if (now > at) absolutetime_to_nanoseconds(now - at, &ns);
     return ns / 1000000000ull > 0x7fffffffull ? 0x7fffffff : (int32_t)(ns / 1000000000ull);
 }
@@ -785,8 +786,9 @@ extern "C" int wuji_battery_sleep(uint32_t limit) {
     if (!battery || native_battery_stats[0] < 4 || !battery->up()) return ENXIO;
     __atomic_store_n(&gQuiet, 1u, __ATOMIC_RELEASE);
     battery->poke();
-    for (uint32_t ms = 0; __atomic_load_n(&gQuiet, __ATOMIC_ACQUIRE) != 2; ms += 5) {
-        if (ms >= limit) return ETIMEDOUT;
+    const uint64_t until = uptimeNs() + limit * 1000000ull;
+    while (__atomic_load_n(&gQuiet, __ATOMIC_ACQUIRE) != 2) {
+        if (uptimeNs() >= until) return ETIMEDOUT;
         IOSleep(5);
     }
     return 0;

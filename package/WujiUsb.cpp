@@ -1386,6 +1386,15 @@ extern "C" bool wuji_usb_idle(void) {
     IOLockUnlock(gHostLock);
     return idle;
 }
+// Both ports are known, so nothing was plugged or pulled since they were read (WujiPmicGlink.h; the sleep holds the next reading up), and so is what is in
+// them: nothing, a charger or a computer. With "auto" or without.
+extern "C" bool wuji_usb_settled(void) {
+    for (unsigned i = 0; i < 2; i++) {
+        struct wuji_typec t;
+        if (wuji_typec_state(i, &t) || (t.connected && (!t.role_known || usbRoleDevice(true, t.partner)))) return false;
+    }
+    return true;
+}
 extern "C" int wuji_usb_restart(uint32_t limit) {
     if (!wuji_usb_idle()) return EBUSY;     // and stays so: the sleep holds
     __atomic_store_n(&gRestart, (uint32_t)RestartAsked, __ATOMIC_RELEASE);

@@ -85,9 +85,26 @@ def memreserve(fdt):
         at += 16
 
 
+def check_arguments(data):
+    """The machine's sleep stops neither the neighbours' Wi-Fi nor the memory below 4 GiB, which nobody has seen asleep."""
+    lines = re.findall(rb'\nargs = "([^"\n]*)"', data)
+    if len(lines) != 1:
+        raise SystemExit(f'REJECT: {len(lines)} lines of arguments')
+    given = lines[0].decode().split()
+    # The kernel takes 02, 0x2 and the bare name for numbers as well, and one of two: each is there once, as it is compared below.
+    for name, value in (('wuji-sleep', '0|[1-9][0-9]*'), ('awdl', '0|[1-9][0-9]*'), ('wuji-outside', '.*')):
+        said = [a for a in given if a.split('=')[0] == name]
+        if len(said) > 1 or said and not re.fullmatch(f'{name}=({value})', said[0]):
+            raise SystemExit(f'REJECT: {" ".join(said)}: once, and a plain number')
+    given = set(given)
+    if given & {'wuji-sleep=1', 'wuji-sleep=2'} and (no := given & {'wuji-outside=adopt', 'awdl=1'}):
+        raise SystemExit(f'REJECT: wuji-sleep with {" and ".join(sorted(no))}')
+
+
 def check_boot(image, serial):
     """Refuse the expanded ADT on an unverified Android layout before clearing logs."""
     with image.open('rb') as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as data:
+        check_arguments(data)
         def attribute(key, value):
             return data.find(key.ljust(32, b'\0') + struct.pack('<IQ', 8, value)) >= 0
         found = [(size, attribute(b'darwinboot-memory-size', size), attribute(b'dram-size', size + MARGIN)) for size in OWNED]
