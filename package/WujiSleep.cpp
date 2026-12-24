@@ -723,8 +723,8 @@ uint32_t busiest() {
 bool readAlong(uint32_t spell, bool trying) {return !(spell & 1) && !trying && !usbState();}
 // Once the round is on its way: 0, or an errno and why it goes no further. Asked before each part stops, by the Wi-Fi's thread before it cuts the network
 // (wuji_sleep_called_off), and before the cores stop. One that began by itself is for its own stretch of dark without an input since, and for a machine nobody
-// uses. What programs say counts no more, as in macOS itself: its own (timed, apsd, searchpartyd) answer the word that it will sleep with "do not sleep", for a
-// moment each, in every round.
+// uses. What programs say or move counts no more, as in macOS itself: its own (timed, apsd, searchpartyd) answer the word that it will sleep with "do not
+// sleep", for a moment each, in every round, and with a few KB now and then. A transfer that had begun before kept the round from starting.
 int calledOff() {
     State *s = gS;
     IOLockLock(s->lock);
@@ -741,7 +741,6 @@ int calledOff() {
         }
         if (late) what = SC("time");
         if (!what && reads && readAlong(spell, trying)) what = SC("serial");
-        if (!what && busiest() >= kBusy) what = SC("traffic");
     }
     if (!what && !(what = needed())) return 0;
     because(what);
@@ -942,7 +941,7 @@ int confirm(uint32_t round, uint32_t number) {
 // as it is lit the system itself is in use.
 void autoSleep() {
     State *s = gS;
-    if (wuji_sleep_holds()) {(void)busiest(); return;}
+    if (wuji_sleep_holds()) return;
     IOLockLock(s->lock);
     uint32_t seconds = s->keyMost ? s->keyMost : kAutoS;
     if (spent(seconds)) s->keyMode = 0;
