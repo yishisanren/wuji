@@ -164,6 +164,7 @@
 #include <vm/pmap.h>
 #include <vm/vm_kern.h>
 #include <vm/vm_kern_xnu.h>     /* wuji: xnu-12377 declares kmem_alloc_contig and KMA_* here */
+#include <vm/vm_iokit.h>        /* vm_page_get_phys_page */
 #include <arm/caches_internal.h>
 #include <kern/kalloc.h>
 #include <kern/locks.h>
@@ -791,17 +792,37 @@ struct smmu_ctx {
 };
 static struct smmu_ctx gmu_smmu, gpu_smmu;
 
-/* Physically contiguous, zeroed, wired for good; returns the kernel address and fills *pa. */
+/*
+ * Physically contiguous, zeroed, wired for good; returns the kernel address and fills *pa.
+ * The address is the physical aperture's, as for the pmap's own tables (pmap_pages_alloc_zeroed). A second mapping, in
+ * the kernel map, took the pool's 1 GiB out of the 1.6 to 2.4 GiB the map has for private data: a boot whose random
+ * share was small had none left after a minute, and every process died.
+ */
+extern kern_return_t cpm_allocate(vm_size_t size, vm_page_t *list, ppnum_t max_pnum, ppnum_t pnum_mask, boolean_t wire,
+    int flags);                                                         /* vm/cpm_internal.h */
+extern vm_map_address_t phystokv_range(uint64_t pa, vm_size_t *max_len);    /* arm/pmap/pmap.h */
+
 static vm_offset_t
 gpu_contig(uint64_t bytes, uint64_t *pa)
 {
 	vm_offset_t va = 0;
-	vm_size_t alloc_bytes = round_page((vm_size_t)bytes);
-	if (kmem_alloc_contig(kernel_map, &va, alloc_bytes, PAGE_MASK, 0, 0,
-	    KMA_DATA | KMA_ZERO | KMA_PERMANENT, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
+	vm_size_t alloc_bytes = round_page((vm_size_t)bytes), run = alloc_bytes;
+	vm_page_t pages = NULL;
+	if (cpm_allocate(alloc_bytes, &pages, 0, 0, TRUE, KMA_ZERO) != KERN_SUCCESS) {
 		return 0;
 	}
-	*pa = ptoa_64(pmap_find_phys(kernel_pmap, (addr64_t)va));
+	*pa = ptoa_64(vm_page_get_phys_page(pages));
+	va = (vm_offset_t)phystokv_range(*pa, &run);
+	/* The aperture is one line but for the memory below the kernel: a run across that border needs a mapping of its own. */
+	if (run < alloc_bytes) {
+		printf("[PUGPU]: %#llx bytes at pa %#llx cross the aperture's border and stay unused\n", (uint64_t)alloc_bytes, *pa);
+		va = 0;
+		if (kmem_alloc_contig(kernel_map, &va, alloc_bytes, PAGE_MASK, 0, 0,
+		    KMA_DATA | KMA_ZERO | KMA_PERMANENT, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
+			return 0;
+		}
+		*pa = ptoa_64(pmap_find_phys(kernel_pmap, (addr64_t)va));
+	}
 	/* The SMMU walks the tables and the GMU reads the buffers non-cacheably. */
 	clean_dcache64((addr64_t)*pa, (unsigned)alloc_bytes, TRUE);
 	return va;
@@ -2663,7 +2684,7 @@ gpu_pool_sync(uint64_t off, uint64_t len, bool inval)
 	}
 }
 
-/* A kernel view of pool bytes [off, off + len): the kernel-memory pool's own mapping, or for the
+/* A kernel view of pool bytes [off, off + len): the kernel-memory pool's address in the aperture, or for the
  * carved pool a write-combined window mapped now; give it back with gpu_pool_unmap. */
 #define GPU_POOL_WINDOW   (4ull << 20)
 static vm_offset_t

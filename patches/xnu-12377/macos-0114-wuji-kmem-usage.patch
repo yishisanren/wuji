@@ -1,0 +1,141 @@
+wuji: who holds the kernel's address ranges
+
+The kernel map gives private data, shared data and pointers a third each of what is left of its 112 GiB, 1.6 to 2.4 GiB by chance and by
+the RAM. When one is full, every large allocation of its kind fails and the system comes apart, and the log had only the ranges' borders.
+kern.wuji_kmem (package/BootDiagExport.c) reads a line for each range: its size, what is taken in how many pieces, the largest hole and the
+four VM_KERN_MEMORY_* tags that take the most. An allocation the kernel map had no room for writes the same lines into the log, from a
+thread call, for its caller may have entries of the map locked.
+
+--- a/osfmk/vm/vm_kern.c
++++ b/osfmk/vm/vm_kern.c
+@@ -67,6 +67,7 @@
+ #include <mach/vm_param.h>
+ #include <kern/assert.h>
+ #include <kern/thread.h>
++#include <kern/thread_call.h>
+ #include <vm/vm_entry_lock_internal.h>
+ #include <vm/vm_kern_internal.h>
+ #include <vm/vm_map_internal.h>
+@@ -766,6 +767,111 @@
+ 	}
+ }
+ 
++#pragma mark wuji: who holds the ranges
++
++struct wuji_kmem_use {
++	uint64_t taken, hole, last;     /* bytes; the largest hole; where the entry before ended */
++	uint32_t pieces;
++	uint32_t tag[VM_KERN_MEMORY_FIRST_DYNAMIC + 1]; /* pages for each VM_KERN_MEMORY_*, those of the kexts in the last */
++};
++
++/* All of the kernel map once, as vm_map_sizes() walks a map: one entry locked at a time, shared. */
++static void
++wuji_kmem_count(struct wuji_kmem_use use[static KMEM_RANGE_COUNT - 1])
++{
++	vm_map_t       map = kernel_map;
++	vm_map_entry_t entry;
++	VM_MAP_LOCK_CTX_DECLARE(ctx);
++
++	for (uint32_t i = 0; i < KMEM_RANGE_COUNT - 1; i++) {
++		use[i] = (struct wuji_kmem_use){ .last = kmem_ranges[i].min_address };
++	}
++	vm_map_ilk_lock(map);
++	if (vm_map_range_sh_lock(ctx, &map, VMRL_WHOLE_MAP_START, VMRL_WHOLE_MAP_END,
++	    VMRL_SH_STREAM | VMRL_SH_WHOLE_MAP | VMRL_SH_ILK_LOCKED | VMRL_SH_NO_DESCEND_TRANSPARENT) == KERN_SUCCESS) {
++		while ((entry = vm_map_range_stream_next(ctx))) {
++			for (uint32_t i = 0; i < KMEM_RANGE_COUNT - 1; i++) {
++				struct wuji_kmem_use *u = &use[i];
++
++				if (entry->vme_start >= kmem_ranges[i].min_address && entry->vme_end <= kmem_ranges[i].max_address) {
++					u->hole = MAX(u->hole, entry->vme_start - u->last);
++					u->last = entry->vme_end;
++					u->taken += entry->vme_end - entry->vme_start;
++					u->pieces++;
++					u->tag[MIN(VME_ALIAS(entry), VM_KERN_MEMORY_FIRST_DYNAMIC)] +=
++					    (uint32_t)atop(entry->vme_end - entry->vme_start);
++				}
++			}
++		}
++		vm_map_range_sh_unlock(ctx, &map);
++	}
++	for (uint32_t i = 0; i < KMEM_RANGE_COUNT - 1; i++) {
++		use[i].hole = MAX(use[i].hole, kmem_ranges[i].max_address - use[i].last);
++	}
++}
++
++/* "range 5: 1648 MiB, taken 1101 in 8123 pieces, largest hole 412032 KiB, tags 12:400 9:210 27:90 3:44": the four that take most, in MiB. */
++static int
++wuji_kmem_line(struct wuji_kmem_use *use, uint32_t i, char *text, size_t size)
++{
++	int n = scnprintf(text, size, "range %u: %llu MiB, taken %llu in %u pieces, largest hole %llu KiB, tags", i + 1,
++	    (unsigned long long)(mach_vm_range_size(&kmem_ranges[i]) >> 20), (unsigned long long)(use[i].taken >> 20),
++	    use[i].pieces, (unsigned long long)(use[i].hole >> 10));
++
++	for (uint32_t k = 0; k < 4; k++) {
++		uint32_t most = 0;
++
++		for (uint32_t tag = 1; tag <= VM_KERN_MEMORY_FIRST_DYNAMIC; tag++) {
++			if (use[i].tag[tag] > use[i].tag[most]) {
++				most = tag;
++			}
++		}
++		n += scnprintf(text + n, size - n, " %u:%llu", most, (unsigned long long)(ptoa_64(use[i].tag[most]) >> 20));
++		use[i].tag[most] = 0;
++	}
++	return n;
++}
++
++/* For kern.wuji_kmem: a line for each range. Returns the length of the text. */
++int wuji_kmem_text(char *text, size_t size);
++int
++wuji_kmem_text(char *text, size_t size)
++{
++	struct wuji_kmem_use use[KMEM_RANGE_COUNT - 1];
++	int                  n = 0;
++
++	wuji_kmem_count(use);
++	for (uint32_t i = 0; i < KMEM_RANGE_COUNT - 1; i++) {
++		n += wuji_kmem_line(use, i, text + n, size - n);
++		n += scnprintf(text + n, size - n, "\n");
++	}
++	return n;
++}
++
++/* After an allocation the kernel map had no room for: the same lines in the log. */
++static thread_call_t wuji_kmem_report_call;
++
++static void
++wuji_kmem_report(__unused thread_call_param_t a, __unused thread_call_param_t b)
++{
++	struct wuji_kmem_use use[KMEM_RANGE_COUNT - 1];
++	char                 text[160];
++
++	wuji_kmem_count(use);
++	for (uint32_t i = 0; i < KMEM_RANGE_COUNT - 1; i++) {
++		(void)wuji_kmem_line(use, i, text, sizeof(text));
++		printf("wuji-kmem: %s\n", text);
++	}
++}
++
++static void
++wuji_kmem_report_init(void)
++{
++	wuji_kmem_report_call = thread_call_allocate_with_options(wuji_kmem_report, NULL,
++	    THREAD_CALL_PRIORITY_KERNEL, THREAD_CALL_OPTIONS_ONCE);
++}
++STARTUP(THREAD_CALL, STARTUP_RANK_MIDDLE, wuji_kmem_report_init);
++
+ #pragma mark allocation
+ 
+ /*!
+@@ -1168,6 +1274,10 @@
+ 				printf("kmem_alloc: range %u: %p - %p\n", id + 1,
+ 				    (void *)kmem_ranges[id].min_address, (void *)kmem_ranges[id].max_address);
+ 			}
++			/* Who holds them is counted outside: the caller may have entries of the map locked. */
++			if (kmr.kmr_return == KERN_NO_SPACE && wuji_kmem_report_call != NULL) {
++				thread_call_enter(wuji_kmem_report_call);
++			}
+ 		}
+ 	}
+ 	if (guard_left) {
