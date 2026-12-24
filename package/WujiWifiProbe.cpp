@@ -191,13 +191,14 @@ void pSleep(unsigned ms) {
 // here, inside the poll, so that the stack makes no further register access (wuji's rule after a fault; a dead link would end in an SError).
 uint64_t gHealthAt;
 [[noreturn]] void parkIsolate(const char *where, int error);
+extern volatile uint32_t gParkAsk;
 void boardHealth() {
     const uint64_t now = pNow();
     if (now < gHealthAt) return;
     gHealthAt = now + 100;
     const int err = wuji_wifi_board_health();
     if (!err) return;
-    if (wuji_wifi_parked) parkIsolate(K("the health check"), err);
+    if (wuji_wifi_parked || __atomic_load_n(&gParkAsk, __ATOMIC_ACQUIRE)) parkIsolate(K("the health check"), err);   // somebody waits for it, as the radio comes back too
     native_wifi_mhi[0] = (uint32_t)-30;
     uint32_t f[10] = {};
     if (wuji_wifi_board_fault(f))

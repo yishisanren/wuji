@@ -1213,7 +1213,8 @@ wuji_wifi_board_recheck(int again)
 	}
 	wifi_bar_checked = 0;
 	wifi_dmas->check_at = 0;
-	return wuji_wifi_board_health();
+	WIFI_TRY(wifi_dma_health());
+	return wifi_bar_gate();
 }
 
 /* The endpoint's command register, past the fault latch; ~0 without a link, as nothing is asked for then. */
