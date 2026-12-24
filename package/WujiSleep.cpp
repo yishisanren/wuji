@@ -208,7 +208,7 @@ struct State {
     const char *keyOff;                                        // why it no longer sleeps by itself, until the next boot
     Dark dark;
     Traffic traffic;
-    uint64_t audioAsks, bytes, began;                          // native_audio_requests, wuji_wifi_bytes() and nowMs() as the round began
+    uint64_t audioAsks;                                        // native_audio_requests as the round began
     uint32_t noise;                                            // interrupts of its line without a press, each within a second of the last
     uint64_t noiseAt;
     uint32_t raised;                                           // all the interrupts of its line, this round
@@ -483,7 +483,7 @@ int partBack(unsigned part, uint64_t until) {
 // ---- the worker ----
 IOReturn sleepWake(void *, void *, natural_t, IOService *, void *, vm_size_t);
 int confirm(uint32_t round, uint32_t number);
-const char *arrived();
+int calledOff();
 void because(const char *why) {                                // the first of a round
     IOLockLock(gS->lock);
     if (!gS->why) gS->why = why;
@@ -592,22 +592,15 @@ void stopAll() {
     static const uint8_t order[] SL_CONST = {Cores, Wifi, Display, Touch, Sensors, Audio, Battery, Files, Gpu, Usb};
     const uint64_t until = s->w.since + kStopAllMs;
     int err = 0;
-    const bool own = wuji_sleep_own();
-    if (!own) {because(SC("shutdown")); err = ECANCELED;}
-    // Somebody was quicker than wsl_begin, or something has lit the display.
-    else if (s->alone && (wuji_inputs != s->dark.inputs || !wuji_dark_spell)) {because(SC("input")); err = ECANCELED;}
+    if (!wuji_sleep_own()) {because(SC("shutdown")); err = ECANCELED;}
     for (const uint8_t part : order) {
-        if (err) break;
-        IOLockLock(s->lock);
-        err = s->w.abort;
-        IOLockUnlock(s->lock);
-        if (err) break;
-        if (const char *what = arrived()) {because(what); err = EBUSY; break;}
+        if (err || (err = calledOff())) break;
         const uint64_t from = nowMs();
         if (from >= until) {because(SC("time")); err = ETIMEDOUT; break;}
         err = stopPart(part, until - from < kStopMs[part] ? (uint32_t)(until - from) : kStopMs[part]);
         record(s->stopped, s->stoppedMs, part, err, from);
         if (err == ENOTSUP) err = 0;                           // not on this image: nothing to stop
+        if (err == EBUSY && calledOff() == ECANCELED) err = ECANCELED;
         if (err) because(kParts[part]);
     }
     IOLockLock(s->lock);
@@ -687,9 +680,11 @@ const char *claimed(Dark *d) {
 // One that has said nothing is seen by what it moves: so many bytes a second over the last 2, 10 or 60 s, for it may have just begun, be held to a few KB/s, or
 // come in bursts. Less than that is the network's and the system's own.
 constexpr uint32_t kBusy = 3000;
-uint32_t busiest(Traffic *t, uint64_t now) {
+uint32_t busiest() {
     static const uint16_t spans[] SL_CONST = {2000, 10000, 60000};
-    const uint64_t bytes = wuji_wifi_bytes();
+    Traffic *const t = &gS->traffic;
+    IOLockLock(gS->lock);
+    const uint64_t bytes = wuji_wifi_bytes(), now = nowMs();
     uint32_t most = 0;
     for (const uint16_t span : spans) {
         uint32_t i = t->n > kLooks ? t->n - kLooks : 0;
@@ -703,18 +698,36 @@ uint32_t busiest(Traffic *t, uint64_t now) {
         t->bytes[t->n % kLooks] = bytes;
         t->n++;
     }
+    IOLockUnlock(gS->lock);
     return most;
 }
-// Once the round is on its way: what has come since. Not the assertion: powerd has one of its own on the way down. The system says its goodbyes over the Wi-Fi.
-const char *arrived() {
+// A computer reads along: "key 2" waits for it to go, unless somebody has pressed the key.
+bool readAlong(uint32_t spell) {return !(spell & 1) && !gS->keyMost && !usbState();}
+// Once the round is on its way: 0, or an errno and why it goes no further. Asked before each part stops, by the Wi-Fi's thread before it cuts the network
+// (wuji_sleep_called_off), and before the cores stop. One that began by itself is for its own stretch of dark without an input since, and for a machine nobody
+// uses. An assertion is somebody's: the root domain does not let it come this far before powerd's own, of 5 s, is over.
+int calledOff() {
     State *s = gS;
-    if (const char *what = needed()) return what;
-    if (!s->alone) return nullptr;
-    Dark now = {};
-    const char *const said = claimed(&now);
-    if (now.minutes <= 0) return said;
-    const uint64_t most = (nowMs() - s->began) * kBusy / 1000;
-    return stopped(Wifi) == -1 && wuji_wifi_bytes() - s->bytes >= (most > 16384 ? most : 16384) ? SC("traffic") : nullptr;
+    IOLockLock(s->lock);
+    const int abort = s->w.abort;
+    const bool reads = s->keyMode == 2;
+    const uint32_t inputs = s->dark.inputs, spell = s->dark.spell;
+    IOLockUnlock(s->lock);
+    if (abort) return abort;
+    const char *what = nullptr;
+    if (s->alone) {
+        Dark now = {};
+        if (__atomic_load_n(&wuji_inputs, __ATOMIC_ACQUIRE) != inputs || __atomic_load_n(&wuji_dark_spell, __ATOMIC_ACQUIRE) != spell) {
+            because(SC("input"));
+            return ECANCELED;
+        }
+        what = claimed(&now);
+        if (!what && reads && readAlong(spell)) what = SC("serial");
+        if (!what && busiest() >= kBusy) what = SC("traffic");
+    }
+    if (!what && !(what = needed())) return 0;
+    because(what);
+    return EBUSY;
 }
 // How many of these seconds the battery may be left to itself, 0: none. On a charger too, which may be pulled. Not while it is low: rounds a few
 // seconds apart would keep the low-battery guard from ever getting to its end. Without a battery a short one.
@@ -735,7 +748,6 @@ int lastLooks() {
     State *s = gS;
     if (!boot_reset_watchdog_alive(15)) {because(SC("watchdog")); return ENXIO;}
     if (boot_reset_guard_left(BR_GUARD_SLEEP) < s->w.seconds + WSL_GUARD_ENTER_S || resetWithin(s->w.seconds + WSL_GUARD_ENTER_S)) {because(SC("time")); return ETIMEDOUT;}
-    if (const char *what = arrived()) {because(what); return EBUSY;}
     if (waitFor(nowMs() + 500, wuji_gpu_quiet)) {because(kParts[Gpu]); return EBUSY;}
     if (const int err = usbNeeded(s->own)) {because(kParts[Usb]); return err;}
     const uint64_t from = nowMs();
@@ -747,6 +759,7 @@ int lastLooks() {
     if (IOPMRootDomainGetWillShutdown()) {because(SC("shutdown")); return ECANCELED;}
     const uint32_t lasts = batteryLasts(s->w.seconds);
     if (!lasts || (!s->alone && lasts < s->w.seconds)) {because(kParts[Battery]); return EBUSY;}
+    if (const int off = calledOff()) return off;
     IOLockLock(s->lock);
     s->w.seconds = lasts;                                      // it may have come down to fewer since
     IOLockUnlock(s->lock);
@@ -847,8 +860,6 @@ int begin(uint32_t seconds, bool hang, bool alone, bool own) {
     s->own = own;
     s->noise = s->raised = 0;
     s->audioAsks = native_audio_requests[16];
-    s->bytes = wuji_wifi_bytes();
-    s->began = nowMs();
     IOLockUnlock(s->lock);
     const char *why = nullptr;
     int err = admission(seconds, alone, own, &why);
@@ -913,6 +924,7 @@ int confirm(uint32_t round, uint32_t number) {
 // lit the system itself is in use.
 void autoSleep() {
     State *s = gS;
+    if (wuji_sleep_holds()) {(void)busiest(); return;}
     IOLockLock(s->lock);
     const uint32_t mode = s->keyOff ? 0 : s->keyMode, most = s->keyMost;
     IOLockUnlock(s->lock);
@@ -922,7 +934,7 @@ void autoSleep() {
     const char *const was = d.why;
     const uint32_t spell = __atomic_load_n(&wuji_dark_spell, __ATOMIC_ACQUIRE), inputs = __atomic_load_n(&wuji_inputs, __ATOMIC_ACQUIRE);
     const uint64_t now = nowMs();
-    const bool on = mode && spell && !wuji_sleep_holds(), own = mode != 1;
+    const bool on = mode && spell, own = mode != 1;
     bool due = false;
     d.why = nullptr;
     if (!on) {
@@ -936,8 +948,8 @@ void autoSleep() {
             d.wait = spell & 1 ? kAskedMs : kDarkMs;
             s->traffic.n = 0;
         }
-        d.rate = busiest(&s->traffic, now);
-        d.serial = !(spell & 1) && !most && own && !usbState();   // a computer reads along: "key 2" waits for it to go, unless somebody has asked
+        d.rate = busiest();
+        d.serial = own && readAlong(spell);
         const char *const said = claimed(&d);
         if (admission(seconds, true, own, &d.why) || (d.why = said) || (d.why = d.serial && mode == 2 ? SC("serial") : nullptr)) {
             if (wuji_key_news(false) > 0) (void)wuji_key_news(true);
@@ -1039,7 +1051,8 @@ extern "C" int wuji_sleep_command(const char *text) {
     return !what ? EINVAL : what == 4 ? 0 : what == 2 ? confirm(value, number) : begin(value, what == 3, false, false);
 }
 
-// ---- for wuji_user_input() ----
+// ---- for the Wi-Fi's thread, and for wuji_user_input() ----
+extern "C" bool wuji_sleep_called_off(void) {return calledOff() != 0;}
 extern "C" bool wuji_sleep_give_up(void) {
     State *s = gS;
     if (!s) return false;

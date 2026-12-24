@@ -20,6 +20,11 @@ extern volatile uint32_t wuji_sleep_hold;           /* BootDiagExport.c */
 extern volatile uint32_t wuji_inputs;
 bool wuji_user_input(void);                         /* one more. What asks for a dark display or a sleep is off by that; true: something did */
 bool wuji_sleep_give_up(void);                      /* WujiSleep.cpp, for the one above; true: a round is on its way, down or up */
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+bool wuji_sleep_called_off(void);                   /* WujiSleep.cpp, for the Wi-Fi's thread before it cuts the network: the round goes no further */
+#else
+static inline bool wuji_sleep_called_off(void) {return false;}   /* no WujiSleep.cpp there */
+#endif
 void wuji_power_ask(uint32_t inputs);               /* the display is to go dark, unless there has been an input since that one */
 extern volatile uint32_t wuji_dark_spell;           /* 0: lit; else each stretch of dark has another number, bit 0: asked for, and no input since */
 /* The power key's interrupt, for WujiSleep.cpp. */
