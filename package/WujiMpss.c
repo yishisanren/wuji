@@ -138,8 +138,9 @@ MP_STR(kReadWrite, "/readwrite/");
 MP_STR(kApnOidName, "wuji_cell_apn");
 MP_STR(kApnOidFmt, "A");
 MP_STR(kWantOidName, "wuji_cell_want");
+MP_STR(kDataOidName, "wuji_cell_data");
 MP_STR(kStateOidName, "wuji_cell");
-MP_STR(kStateFmt, "stage=%s why=%s radio=%u audio=%d slot1=%s slot2=%s use=%u");
+MP_STR(kStateFmt, "stage=%s why=%s radio=%u audio=%d slot1=%s slot2=%s use=%u net=%s");
 MP_STR(kNoCard, "none");
 MP_STR(kCard, "card");
 MP_STR(kEsim, "esim");
@@ -147,6 +148,7 @@ MP_STR(kInit, "the IPA's handshake");
 MP_STR(kGivenApn, "the given");
 MP_STR(kHomeApn, "the home network's");
 MP_STR(kNotAsked, "not asked");
+MP_STR(kNotData, ": NOT DATA");
 MP_STR(kNetworkEnd, "the network has ended it");
 MP_STR(kServiceGone, "a service has gone");
 MP_STR(kOtherCard, "the card is not the wanted one any more, or not ready");
@@ -254,6 +256,9 @@ _Static_assert(4 * MP_MAX_VMS <= MP_ARG_MEM && MP_ARG_MEM + 16 <= MP_ARG_TO && M
 /* =8, once the modem and the IPA are ready */
 /* shortcut: ms_since() counts 49 days in 32 bits, the modem is stopped before that; 64-bit times once a tablet stays up so long */
 #define MP_NO_LIMIT      (UINT32_MAX - 60000u)
+#define MP_CELL_SEEK_MS  10000u          /* between two looks at the network without a session, so often, and with one for */
+#define MP_CELL_SEEKS    90u
+#define MP_CELL_WATCH_MS 900000u         /* so long from online: every look is told of, too */
 #define MP_CELL_LONG_MS  60000u          /* a session that lasted so long: the pauses begin anew; and between two looks with a session, at a lock */
 #define MP_CELL_CALM_MS  5000u           /* between two looks at the card, after MP_CELL_CARD_MS or a session */
 #define MP_CELL_DIAL_S   90u             /* the network is asked up to five times, 16 s each (3GPP 24.501, T3580): the modem gives up first */
@@ -288,6 +293,7 @@ _Static_assert(MP_CELL_MS + 2 * MP_CELL_DOWN_MS + MP_CELL_OFF_MS + 7000 + MP_CHA
 #define MP_IPA_PORT      5u              /* =5 and up: our IPA service, and from where we ask the modem's */
 #define MP_IPA_ASK_PORT  6u
 #define MP_CELL_PORT     7u              /* =7: its six services are asked from here */
+#define MP_EXTRA_PORT    8u              /* =8: and NAS is asked its four other questions from here */
 #define MP_FIRST_ASK_MS  2000u           /* =4 and up: a service is asked so long after it came, and then again and again */
 #define MP_ASK_AGAIN_MS  5000u
 _Static_assert(16 + QCOM_QRTR_HEADER + 4 + QCOM_TFTP_MAX_BLOCK <= MP_GLINK_FIFO / 2, "GLINK takes no message over half its FIFO");
@@ -433,11 +439,21 @@ struct mp_run {
 		const char *lost;               /* why the session, or the way to it, has to begin anew: at the next cell_turn() */
 		unsigned resume;                /* of the steps from CellPort to CellStart the first that is not done; only their own answers go on with it */
 		unsigned tries, redials;
-		int refusal;                    /* the last QMI error, and the call end reason with it */
-		uint32_t reason, pause, up_at, summed;  /* up_at 0: no session, and the interface knows */
+		int refusal;                    /* the last QMI error, */
+		struct cell_end end;            /* and why a dial or a session has ended */
+		uint32_t pause, up_at, summed;  /* up_at 0: no session, and the interface knows */
 		uint32_t look, look_gen;        /* with a session: the next look at the card, and the generation of the last one */
 		bool look_net;                  /* and behind it one at the network */
-		uint8_t radio;
+		uint8_t radio, place;           /* CellNowhere, ... */
+		uint16_t country;               /* the network's at the last look that let us dial, or stay */
+		bool data_first;                /* kern.wuji_cell_data */
+		uint8_t used, used_before;      /* CellUse: UseNot, ...; and who came first before it */
+		/* The four other questions to NAS. They take no part in the steps: nothing waits for them. extra_asked: the number of each that has no
+		 * answer yet, 0: none. look_open: the serving system of this look is told, and the look has had no line yet. */
+		struct cell_extra extra;
+		uint16_t extra_asked[CellExtras], extra_number;
+		bool look_open;
+		uint64_t look_told;             /* what the last line of a look said, but for the signal */
 		uint32_t received;
 		uint64_t received_bytes;
 		uint32_t moved, moved_at, sent_seen;    /* cell_pace() */
@@ -468,18 +484,21 @@ static int mp_result, mp_undo;           /* what it ended with, before mp_over *
 static uint32_t mp_sent, mp_full;
 static uint64_t mp_sent_bytes;
 static bool mp_dozing;                   /* the thread sleeps longer than 1 ms; also what it waits on */
-LCK_MTX_DECLARE(mp_lock, &mp_grp);       /* mp_gate, mp_apn, mp_want, mp_live, mp_told and mp_restart */
+LCK_MTX_DECLARE(mp_lock, &mp_grp);       /* mp_gate, mp_apn, mp_want, mp_data, mp_live, mp_told and mp_restart */
 static char mp_apn[CELL_APN_MAX + 1];
 static uint32_t mp_apn_set;              /* atomic: so often it was written */
 static uint8_t mp_want = CellWantAny;
+static bool mp_data = true;
 LCK_MTX_DECLARE(mp_scm_lock, &mp_grp);
-/* kern.wuji_cell, atomic, all of it at once: the stage, why << 4, radio << 8, the slots with a card << 12, the one that is used << 14. In the
- * order of kStages and kWhys. */
+/* kern.wuji_cell, atomic, all of it at once: the stage, why << 4, radio << 8, the slots with a card << 12, the one that is used << 14,
+ * where it is registered << 16. In the order of kStages, kWhys and kPlaces. */
 enum { StageOff, StageStarting, StageWaiting, StageOnline, StageStopping, StageFailed };
+enum { UseNot, UseAsked, UseOver, UseTold };
 enum { WhyNone, WhyNoCard, WhySlot, WhyLocked, WhyNoSignal, WhyDenied, WhyRoaming, WhyNoDial, WhyApn };
 static const char kStages[][9] __attribute__((section("__DATA_CONST,__const"))) = {"off", "starting", "waiting", "online", "stopping", "failed"};
 static const char kWhys[][9] __attribute__((section("__DATA_CONST,__const"))) = {"none", "nocard", "slot", "locked", "nosignal", "denied", "roaming",
 	"nodial", "apn"};
+static const char kPlaces[][9] __attribute__((section("__DATA_CONST,__const"))) = {"none", "home", "domestic", "abroad", "roaming"};
 static uint32_t mp_state;
 
 static void
@@ -1808,6 +1827,12 @@ ipa_turn(struct mp_run *m)
  * It is made for every look at the network, too, and with a session once a minute, as nobody may tell us of a card that is pulled: then only a no
  * ends the session, not the want of an answer (cell_only_looks()).
  *
+ * Before it goes online the modem is told once to put data before voice (CellUse), for as long as it runs. Whatever becomes of that, it goes online.
+ *
+ * Beside the steps NAS is asked four more questions at every look at the network (cell_beside()), for the log and for one decision: whether a
+ * network that is not our own is one of the card's own country. Its home country is asked right before the look and counts for that look only: the
+ * card may be another one by the next.
+ *
  * A request counts as sent once GLINK has taken it, and what is noted with it is noted then. Until then the step stands, and is looked at again
  * behind everything that has come in: the word to stop, the modem's words, the generation (cell_ask()).
  *
@@ -1829,7 +1854,10 @@ ipa_turn(struct mp_run *m)
  *   tries                 registered again; a session of a minute                                                    -
  *   card_at               never: chosen once a start                                                                 -
  *   switched, provisioned, switch_error, lowered, again     never: each is asked for once a start, from when it is sent -
- *   there, logical, told, card_told, slots_told     the next answer: for the lines and kern.wuji_cell only             -
+ *   there, logical, place, told, card_told, slots_told     the next answer: for the lines and kern.wuji_cell only      -
+ *   used                  never: asked for once a start, from when it is sent                                          -
+ *   extra, extra_asked    the next look at the network; the home country with the answer it is for                     -
+ *   country               the next answer about the network                                                            -
  *   settled, up_at, look, look_net, open, pinged     the session's: it begins or ends                                -
  *   look_gen              the next look: it tells whether something has happened since that one began                -
  *   unsent                sent, or nothing to send; after MP_SEND_MS, whatever the steps, the modem is stopped       - */
@@ -1842,7 +1870,7 @@ stage(const struct mp_run *m, unsigned now)
 		const uint32_t radio = m->cell.radio == 5 || m->cell.radio == 8 || m->cell.radio == 12 ? m->cell.radio : 0;
 		const bool runs = now != StageOff && now != StageFailed;
 		__atomic_store_n(&mp_state, now | (runs ? (uint32_t)(now == StageWaiting ? m->cell.why : WhyNone) << 4 | radio << 8 |
-		    (uint32_t)m->cell.there << 12 | (uint32_t)m->cell.card_at << 14 : 0), __ATOMIC_RELAXED);
+		    (uint32_t)m->cell.there << 12 | (uint32_t)m->cell.card_at << 14 | (uint32_t)m->cell.place << 16 : 0), __ATOMIC_RELAXED);
 	}
 }
 
@@ -1944,6 +1972,7 @@ cell_changed(struct mp_run *m, bool card)
 			m->cell.due = ms_since(m->started) + cell_pause(m);
 		}
 		m->cell.with_apn = m->cell.apn_worked = m->cell.no_apn = false;
+		m->cell.country = 0;            /* it stood in for the last card's */
 	}
 }
 
@@ -1983,15 +2012,17 @@ cell_redial(struct mp_run *m)
 	m->cell.tries = lasted >= MP_CELL_LONG_MS ? 0 : m->cell.tries;
 	m->cell.pause = cell_pause(m);
 	if (up) {
-		WUJI_LOG("mpss: cell: THE SESSION IS OVER after %u s: %s; again in %u s\n", lasted / 1000, m->cell.lost, m->cell.pause / 1000);
+		WUJI_LOG("mpss: cell: THE SESSION IS OVER after %u s: %s (call end reason %u, type %u, reason %u; 4G %d dBm, 5G %d dBm at the last look; "
+		    "0: not told); again in %u s\n", lasted / 1000, m->cell.lost, m->cell.end.reason, m->cell.end.type, m->cell.end.detail,
+		    m->cell.extra.signal[0][0], m->cell.extra.signal[1][0], m->cell.pause / 1000);
 	} else {
 		WUJI_LOG("mpss: cell: NO SESSION: %s (error %d, call end reason %u; 0: none); again in %u s\n", m->cell.lost, m->cell.refusal,
-		    m->cell.reason, m->cell.pause / 1000);
+		    m->cell.end.reason, m->cell.pause / 1000);
 	}
 	m->cell.lost = NULL;
 	m->cell.open = false;
 	m->cell.refusal = 0;
-	m->cell.reason = 0;
+	m->cell.end = (struct cell_end){0, 0, 0};
 	m->cell.redials++;
 	if (m->cell.handle) {                   /* the modem still has it: hung up first; asked again after a pause */
 		cell_step(m, CellStop, m->cell.step == CellStop ? m->cell.pause : 0);
@@ -2058,6 +2089,114 @@ cell_service_moved(struct mp_run *m, uint32_t type, const uint32_t w[4])
 	}
 }
 
+/* With NAS, beside the steps: not kept while GLINK is busy, not waited for, and read when it is answered (cell_beside_told()). */
+static void
+cell_beside(struct mp_run *m, unsigned what)
+{
+	uint8_t ask[QCOM_QMI_HEADER];
+
+	m->cell.extra_asked[what] = 0;
+	if (!m->cell.at[CellNas].port || m->q_count) {
+		return;
+	}
+	m->cell.extra_number = m->cell.extra_number == 0xffff ? 1 : m->cell.extra_number + 1;
+	ipa_put_header(ask, QCOM_QMI_REQUEST, m->cell.extra_number, cell_extras[what], 0);
+	if (qcom_qrtr_send_data(&m->qrtr, MP_EXTRA_PORT, m->cell.at[CellNas].node, m->cell.at[CellNas].port, ask, sizeof(ask))) {
+		return;
+	}
+	queue_send(m);
+	if (m->q_count) {
+		queue_pop(m);
+	} else {
+		m->cell.extra_asked[what] = m->cell.extra_number;
+	}
+}
+
+/* The first MP_CELL_WATCH_MS online. */
+static bool
+cell_watched(const struct mp_run *m)
+{
+	return m->cell.online_at && ms_since(m->started) - m->cell.online_at < MP_CELL_WATCH_MS;
+}
+
+/* What the modem says to CellUse, once. */
+static void
+cell_use_told(struct mp_run *m)
+{
+	if (m->cell.used == UseAsked) {         /* NAS went before it answered: what is known is from before */
+		m->cell.used_before = m->cell.extra.use;
+		m->cell.extra.use = 0;
+	}
+	if (m->cell.used == UseAsked || m->cell.used == UseOver) {
+		m->cell.used = UseTold;
+		TELL("cell: who comes first: %u before, %u now (1 voice, 2 data, 0: not told)%s", m->cell.used_before, m->cell.extra.use,
+		    m->cell.extra.use == 1 ? kNotData : kEmpty);
+	}
+}
+
+/* CellUse is over, whatever became of it: online all the same, and it is not asked again. */
+static int
+cell_used(struct mp_run *m)
+{
+	m->cell.refusal = 0;
+	m->cell.used = UseOver;
+	m->cell.used_before = m->cell.extra.use;
+	m->cell.extra.use = 0;
+	cell_beside(m, CellExtraUse);
+	if (m->cell.step_gen == m->cell.gen) {
+		cell_step(m, CellOnline, 0);
+	} else {
+		cell_again(m, 0);               /* something has happened while it was waited for: the card first */
+	}
+	return 0;
+}
+
+/* The line of a look at the network, when all of it is answered, or with what there is when the next look begins (over). For the first
+ * MP_CELL_WATCH_MS each has one, then only one that says something new but for the signal. */
+static void
+cell_looked(struct mp_run *m, bool over)
+{
+	const struct cell_extra *x = &m->cell.extra;
+	const uint16_t *asked = m->cell.extra_asked;
+	if (!m->cell.look_open || (!over && (asked[CellExtraSystem] || asked[CellExtraSignal] || asked[CellExtraUse]))) {
+		return;
+	}
+	m->cell.look_open = false;
+	const uint64_t told = (uint64_t)x->off << 40 | (uint64_t)x->use << 32 | (uint32_t)x->refused[1] << 24 | (uint32_t)x->refused[0] << 16 |
+	    (uint32_t)m->cell.radio << 8 | m->cell.place;
+	if (told == m->cell.look_told && !cell_watched(m)) {
+		return;
+	}
+	m->cell.look_told = told;
+	TELL("cell: look: %s, radio %u; 4G %d %d %d, 5G %d %d %d (dBm, dB, 0.1 dB); refused by 4G %u, 5G %u (3GPP's cause); switched off %#x; %u first "
+	    "(1 voice, 2 data); answered %#x of 0xf; 0: not told", kPlaces[m->cell.place], m->cell.radio, x->signal[0][0], x->signal[0][1],
+	    x->signal[0][2], x->signal[1][0], x->signal[1][1], x->signal[1][2], x->refused[0], x->refused[1], x->off, x->use, x->told);
+}
+
+/* An answer to one of them. */
+static void
+cell_beside_told(struct mp_run *m, uint32_t node, uint32_t port, const uint8_t *data, uint32_t length)
+{
+	QcomQmiMessage msg;
+	if (qcom_qmi_parse(data, length, &msg) || msg.type != QCOM_QMI_RESPONSE || node != m->cell.at[CellNas].node ||
+	    port != m->cell.at[CellNas].port) {
+		return;
+	}
+	for (unsigned what = 0; what < CellExtras; what++) {
+		if (!m->cell.extra_asked[what] || m->cell.extra_asked[what] != msg.transaction || cell_extras[what] != msg.message) {
+			continue;
+		}
+		m->cell.extra_asked[what] = 0;
+		if (!cell_result(&msg)) {
+			cell_extra_read(&m->cell.extra, what, &msg);
+		}
+		if (what == CellExtraUse && m->cell.used == UseOver) {
+			cell_use_told(m);
+		}
+		cell_looked(m, false);
+	}
+}
+
 /* "next:", on the disk before it is done. true: =8 has waited for that, and looks first at what has come in meanwhile. */
 static bool
 cell_next(struct mp_run *m, const char *what)
@@ -2082,6 +2221,16 @@ cell_ask(struct mp_run *m, unsigned ask)
 
 	if (cell_asks[ask].changes && cell_next(m, cell_asks[ask].name)) {
 		return 0;
+	}
+	/* What is asked besides is asked once, not again with a request that GLINK did not take: that would keep GLINK busy. */
+	if (ask == CellServing && m->cell.stays && !m->cell.said) {
+		cell_use_told(m);
+		cell_looked(m, true);
+		memset(&m->cell.extra, 0, sizeof(m->cell.extra));
+		memset(m->cell.extra_asked, 0, sizeof(m->cell.extra_asked));
+		cell_beside(m, CellExtraHome);
+	} else if (ask == CellUse && !m->cell.unsent) {
+		cell_beside(m, CellExtraUse);
 	}
 	if (ask == CellProvision) {
 		bytes = cell_put_aid(more, &m->cell.card);
@@ -2115,6 +2264,9 @@ cell_ask(struct mp_run *m, unsigned ask)
 		m->cell.switched = true;
 		m->cell.card_at = 2;
 	}
+	if (ask == CellUse) {
+		m->cell.used = UseAsked;
+	}
 	m->cell.touched |= ask == CellOnline;
 	m->cell.lowered |= ask == CellLow && !m->cell.leaving;
 	m->cell.again |= ask == CellRegister;
@@ -2129,6 +2281,12 @@ cell_ask(struct mp_run *m, unsigned ask)
 		m->cell.dial.port = m->cell.at[s].port;
 		m->cell.dial.number = number;
 		m->cell.dial.out = sent;
+		m->cell.end = (struct cell_end){0, 0, 0};       /* that of a dial refused for its APN */
+	}
+	if (ask == CellServing && m->cell.stays) {      /* behind it: it is the one that is waited for */
+		for (unsigned what = CellExtraHome + 1; what < CellExtras; what++) {
+			cell_beside(m, what);
+		}
 	}
 	return m->cell.waiting ? 0 : EIO;
 }
@@ -2271,27 +2429,33 @@ cell_later(struct mp_run *m, uint32_t pause_ms)
 static int
 cell_serving_told(struct mp_run *m, const QcomQmiMessage *msg)
 {
-	struct cell_serving s = {0, 0, 0, 0};
+	struct cell_serving s = {0, 0, 0, 0, 0};
 	if (!cell_serving_read(msg, &s)) {
 		STEP("cell: the serving system: an answer we cannot read");
 		return m->cell.up_at ? 0 : EIO;
 	}
 	const uint32_t told = (uint32_t)s.registration << 24 | (uint32_t)s.attached << 16 | (uint32_t)s.roaming << 8 | s.radio;
-	const bool news = ((told ^ m->cell.told) & (mp_quiet ? 0xff00ff00u : ~0u)) != 0, ends = m->value == 7;
+	const bool news = ((told ^ m->cell.told) & (mp_quiet ? 0xff00ffffu : ~0u)) != 0, ends = m->value == 7;
 	m->cell.radio = s.radio;
+	/* While a session is up, the country it was made in stands in for a home country that is not told. */
+	m->cell.place = (uint8_t)cell_place(&s, m->cell.extra.country || !m->cell.up_at ? m->cell.extra.country : m->cell.country);
+	const bool ours = m->cell.place == CellAtHome || m->cell.place == CellDomestic;
+	m->cell.country = ours ? s.country : 0;
 	if (news) {
 		m->cell.told = told;
 		TELL("cell: registration %u (1 yes, 3 denied), packet domain %u (1 attached), roaming %u (0 roaming, 1 at home, 255 not told), "
 		    "radio %u, %u ms after online", s.registration, s.attached, s.roaming, s.radio, ms_since(m->started) - m->cell.online_at);
 	}
-	const bool denied = s.registration == 3, roams = s.registration == 1 && s.roaming != 1 && s.roaming != CELL_NOT_TOLD;
+	m->cell.look_open = m->cell.stays;
+	cell_looked(m, false);
+	const bool denied = s.registration == 3, roams = m->cell.place >= CellAbroad;
 	if (denied && (ends || news)) {
 		TELL("cell: THE NETWORK HAS DENIED US");
 	}
 	if (roams && (ends || news)) {
 		TELL("cell: ROAMING: no session");
 	}
-	if (m->cell.up_at) {                    /* =8, once a minute: a session does not go abroad */
+	if (m->cell.up_at) {                    /* =8, at every look: a session does not go abroad */
 		return roams ? EPERM : 0;
 	}
 	if (ends && (denied || roams)) {
@@ -2299,7 +2463,7 @@ cell_serving_told(struct mp_run *m, const QcomQmiMessage *msg)
 	}
 	const uint32_t now = ms_since(m->started);
 	m->cell.missing = s.registration == 1 || denied ? 0 : m->cell.missing ? m->cell.missing : now;
-	if (s.registration == 1 && s.attached == 1 && s.roaming == 1) {
+	if (s.attached == 1 && ours) {
 		if (m->cell.why >= WhyNoSignal && m->cell.why <= WhyRoaming) {
 			m->cell.why = WhyNone;
 			m->cell.tries = 0;
@@ -2311,7 +2475,7 @@ cell_serving_told(struct mp_run *m, const QcomQmiMessage *msg)
 		cell_later(m, MP_CELL_LOOK_MS);
 	} else {
 		m->cell.why = denied ? WhyDenied : roams ? WhyRoaming : WhyNoSignal;
-		cell_later(m, denied || roams ? MP_CELL_LONG_MS : cell_pause(m));
+		cell_later(m, m->cell.tries++ < MP_CELL_SEEKS ? MP_CELL_SEEK_MS : MP_CELL_LONG_MS);     /* the modem is asked, not the network */
 	}
 	return 0;
 }
@@ -2335,6 +2499,21 @@ cell_with_apn(struct mp_run *m, const char *home)
 	m->cell.with_apn = true;
 	TELL("cell: once more, with %s APN instead of the default profile", given ? kGivenApn : kHomeApn);
 	cell_again(m, 0);
+}
+
+/* Behind CellMode. */
+static unsigned
+cell_to_online(struct mp_run *m)
+{
+	if (!m->cell.stays || m->cell.used != UseNot) {
+		return CellOnline;
+	}
+	if (m->cell.data_first) {
+		return CellUse;
+	}
+	m->cell.used = UseTold;
+	TELL("cell: kern.wuji_cell_data is 0: who comes first stays as it is");
+	return CellOnline;
 }
 
 /* The request was refused with a QMI error, or answered without a result (-1). */
@@ -2362,8 +2541,11 @@ cell_refused(struct mp_run *m, const QcomQmiMessage *msg, int error)
 	m->cell.refusal = error;
 	STEP("cell: %s: REFUSED, error %d, after %u ms", cell_asks[ask].name, error, now - m->cell.asked_at);
 	if (ask == CellMode) {
-		cell_step(m, CellOnline, 0);            /* only told of */
+		cell_step(m, cell_to_online(m), 0);     /* only told of */
 		return 0;
+	}
+	if (ask == CellUse) {
+		return cell_used(m);
 	}
 	if (ask == CellSlot && error < 0 && m->cell.stays) {    /* it may have been done: the slots are looked at, it is not asked for again */
 		cell_again(m, MP_CELL_LOOK_MS);
@@ -2386,11 +2568,8 @@ cell_refused(struct mp_run *m, const QcomQmiMessage *msg, int error)
 		return 0;
 	}
 	if (ask == CellStart) {
-		uint32_t size = 0, more = 0;
-		const uint8_t *why = qcom_qmi_tlv(msg, 0x10, &size), *detail = qcom_qmi_tlv(msg, 0x11, &more);
-		const uint32_t both = detail && more == 4 ? cell_get32(detail) : 0;
-		m->cell.reason = why && size == 2 ? (uint32_t)why[0] | (uint32_t)why[1] << 8 : 0;
-		STEP("cell: call end reason %u, type %u, reason %u (0: not told)", m->cell.reason, both & 0xffff, both >> 16);
+		const struct cell_end end = m->cell.end = cell_end_read(msg);
+		STEP("cell: call end reason %u, type %u, reason %u (0: not told)", end.reason, end.type, end.detail);
 		if (!m->cell.stays) {                   /* =7: whatever the reason was, once more with an APN */
 			if (error == (int)CELL_NOT_YET) {
 				cell_step(m, CellStart, MP_CELL_AGAIN_MS);
@@ -2407,7 +2586,7 @@ cell_refused(struct mp_run *m, const QcomQmiMessage *msg, int error)
 		}
 		/* =8, only when it was the APN, for the first session and for every later one: the default profile, the one that was written or the
 		 * home network's, then the next that is written. One that has worked begins with the default profile again. */
-		if (cell_apn_refused(both & 0xffff, both >> 16)) {
+		if (cell_apn_refused(end.type, end.detail)) {
 			if (m->cell.with_apn && !m->cell.apn_worked) {
 				m->cell.no_apn = true;
 				m->cell.why = WhyApn;
@@ -2449,7 +2628,7 @@ cell_done(struct mp_run *m, const QcomQmiMessage *msg)
 	case CellMode: {
 		const uint8_t *v = qcom_qmi_tlv(msg, 1, &size);
 		TELL("cell: the operating mode was %d", v && size == 1 ? v[0] : -1);
-		cell_step(m, CellOnline, 0);
+		cell_step(m, cell_to_online(m), 0);
 		return 0;
 	}
 	}
@@ -2459,6 +2638,8 @@ cell_done(struct mp_run *m, const QcomQmiMessage *msg)
 	case CellSlot:
 		cell_again(m, MP_CELL_LOOK_MS);
 		return 0;
+	case CellUse:
+		return cell_used(m);
 	case CellOnline:
 		m->cell.online_at = now;
 		cell_step(m, CellServing, 0);
@@ -2524,6 +2705,7 @@ cell_answered(struct mp_run *m, uint32_t node, uint32_t port, const uint8_t *dat
 		}
 		if (msg.message == CELL_DISCONNECT && v && size && v[0] == 1 && m->cell.handle && !m->cell.leaving &&
 		    node == m->cell.at[CellWds].node && port == m->cell.at[CellWds].port) {
+			m->cell.end = cell_end_read(&msg);
 			if (!m->cell.stays) {
 				TELL("cell: THE NETWORK HAS ENDED THE SESSION");
 				m->cell.err = ENETDOWN;
@@ -2583,7 +2765,8 @@ cell_answered(struct mp_run *m, uint32_t node, uint32_t port, const uint8_t *dat
 	} else if (ask == CellProvision) {
 		m->cell.provision_error = error;
 	}
-	if (m->cell.stays && m->cell.step_gen != m->cell.gen) { /* something has happened since it was asked: only what it has begun is kept */
+	/* Something has happened since it was asked: only what it has begun is kept. What becomes of CellUse is told once (cell_used()). */
+	if (m->cell.stays && m->cell.step_gen != m->cell.gen && ask != CellUse) {
 		m->cell.handle = handle ? handle : m->cell.handle;
 		if (dial && !handle) {
 			m->cell.refusal = error;
@@ -2646,7 +2829,7 @@ cell_up(struct mp_run *m)
 {
 	const struct wuji_cell_session s = {m->cell.net.address, m->cell.net.dns1, m->cell.net.dns2, m->cell.net.mtu};
 	m->cell.up_at = ms_since(m->started);
-	m->cell.look = m->cell.up_at + MP_CELL_LONG_MS;
+	m->cell.look = m->cell.up_at + (cell_watched(m) ? MP_CELL_SEEK_MS : MP_CELL_LONG_MS);
 	m->cell.look_net = false;
 	m->cell.settled = true;
 	m->cell.apn_worked = m->cell.with_apn;
@@ -2655,7 +2838,7 @@ cell_up(struct mp_run *m)
 	(void)s;
 }
 
-/* =8 with a session, once a minute: is the card there, and then, whatever that has said, do we roam? No answer is none. */
+/* =8 with a session, once a minute, at first more often: is the card there, and then, whatever that has said, do we roam? No answer is none. */
 static void
 cell_look(struct mp_run *m)
 {
@@ -2666,12 +2849,13 @@ cell_look(struct mp_run *m)
 	if (m->cell.waiting) {
 		return;
 	}
-	if (now >= m->cell.look) {
-		m->cell.look = now + MP_CELL_LONG_MS;
+	const bool net = m->cell.look_net && m->cell.at[CellNas].port;  /* also when the card took all the time there was */
+	if (now >= m->cell.look && !net) {
+		m->cell.look = now + (cell_watched(m) ? MP_CELL_SEEK_MS : MP_CELL_LONG_MS);
 		m->cell.look_gen = m->cell.gen;
 		m->cell.look_net = true;
 		cell_again(m, 0);
-	} else if (m->cell.look_net && m->cell.at[CellNas].port) {
+	} else if (net) {
 		(void)cell_ask(m, CellServing);
 		m->cell.look_net = !m->cell.waiting;
 	}
@@ -2856,7 +3040,7 @@ cell_turn(struct mp_run *m)
 			return 0;
 		}
 		STEP("cell: %s: NO ANSWER in %u s", cell_asks[step].name, limit);
-		return ETIMEDOUT;
+		return step == CellUse ? cell_used(m) : ETIMEDOUT;
 	}
 	if (m->cell.no_apn && __atomic_load_n(&mp_apn_set, __ATOMIC_RELAXED) != m->cell.apn_seen) {
 		m->cell.no_apn = false;
@@ -2874,7 +3058,7 @@ cell_turn(struct mp_run *m)
 			return 0;
 		}
 		STEP("cell: %s: SERVICE %u IS NOT THERE", cell_asks[step].name, cell_services[s].number);
-		return ETIMEDOUT;
+		return step == CellUse ? cell_used(m) : ETIMEDOUT;
 	}
 	const uint32_t missing = m->cell.stays ? m->cell.missing : m->cell.online_at;
 	if (step == CellServing && !m->cell.again && missing && now - missing >= MP_CELL_REGISTER_MS) {
@@ -2895,6 +3079,8 @@ other_port(void *ctx, QcomQrtr *q, uint32_t port, uint32_t node, uint32_t from, 
 		ipa_answered(m, node, from, data, length);
 	} else if (port == MP_CELL_PORT) {
 		cell_answered(m, node, from, data, length);
+	} else if (port == MP_EXTRA_PORT) {
+		cell_beside_told(m, node, from, data, length);
 	} else {
 		qcom_tftp_data(&m->tftp, port, node, from, data, length, ms_since(m->started));
 	}
@@ -3578,6 +3764,7 @@ run_enter(int value, struct mp_run **run)
 	const int err = !m ? ENOMEM : value >= 3 && !MP_HAS_FS ? ENOTSUP : mp_restart ? ESHUTDOWN : wuji_sleep_holds() ? EBUSY : mpss_gate_enter(&mp_gate, value);
 	if (!err) {
 		m->cell.want = mp_want;
+		m->cell.data_first = mp_data;
 		m->cell.card_at = mp_want == CellWantAny ? 0 : mp_want;
 		m->cell.gen = m->cell.step_gen = 1;
 		m->cell.mapped = mp_want == CellWantAny;
@@ -3817,12 +4004,37 @@ want_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int 
 	return 0;
 }
 
+/* kern.wuji_cell_data: 1, and so it is at first: the modem is told to put data before voice before it goes online; 0: it is not, to compare. For the
+ * =8 to come; EBUSY once there has been one. */
+static int
+data_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
+{
+	int on = 0;
+	if (!req->newptr) {
+		return EPERM;
+	}
+	int err = SYSCTL_IN(req, &on, sizeof(on));
+	if (err || on < 0 || on > 1) {
+		return err ? err : EINVAL;
+	}
+	lck_mtx_lock(&mp_lock);
+	if (mp_live) {
+		err = EBUSY;
+	} else {
+		mp_data = on;
+	}
+	lck_mtx_unlock(&mp_lock);
+	return err;
+}
+
 /* kern.wuji_cell: what =8 is at, for everybody; nobody is asked for it. Fixed words and numbers only.
  *   stage  off, starting, waiting, online, stopping, failed; once off again or failed, the tablet has to be restarted for another =8
  *   why    while it waits: none (on its way), nocard, slot (the card is there, the modem does not use its slot), locked (PIN, PUK or worse),
  *          nosignal, denied, roaming, nodial, apn (kern.wuji_cell_apn takes one)
  *   radio  5 UMTS, 8 LTE, 12 NR, 0 none or another; audio  1: the sound is up, has given up or is switched off
- *   slot1  none, card: the tray's; slot2  none, esim; use  the slot whose card is used, 0 not chosen yet */
+ *   slot1  none, card: the tray's; slot2  none, esim; use  the slot whose card is used, 0 not chosen yet
+ *   net    where it was registered at the last look: none, home, domestic (another network of the card's own country), abroad, roaming (the modem
+ *          says so, and a country is not told); the last two are not dialled in */
 static int
 state_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
 {
@@ -3832,7 +4044,7 @@ state_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int
 		return EPERM;
 	}
 	snprintf(text, sizeof(text), kStateFmt, kStages[s & 15], kWhys[s >> 4 & 15], s >> 8 & 15, wuji_audio_settled(), s >> 12 & 1 ? kCard : kNoCard,
-	    s >> 13 & 1 ? kEsim : kNoCard, s >> 14 & 3);
+	    s >> 13 & 1 ? kEsim : kNoCard, s >> 14 & 3, kPlaces[s >> 16 & 7]);
 	return SYSCTL_OUT(req, text, strlen(text) + 1);
 }
 
@@ -3904,6 +4116,17 @@ static struct sysctl_oid want_oid = {
 	.oid_version = SYSCTL_OID_VERSION,
 };
 
+static struct sysctl_oid data_oid = {
+	.oid_parent = &sysctl__kern_children,
+	.oid_number = OID_AUTO,
+	.oid_kind = CTLTYPE_INT | CTLFLAG_WR | CTLFLAG_LOCKED | CTLFLAG_OID2,
+	.oid_name = kDataOidName,
+	.oid_handler = data_sysctl,
+	.oid_fmt = kOidFmt,
+	.oid_descr = kEmpty,
+	.oid_version = SYSCTL_OID_VERSION,
+};
+
 static struct sysctl_oid state_oid = {
 	.oid_parent = &sysctl__kern_children,
 	.oid_number = OID_AUTO,
@@ -3929,6 +4152,7 @@ wuji_mpss_init(void)
 		sysctl_register_oid(&mpss_oid);
 		sysctl_register_oid(&apn_oid);
 		sysctl_register_oid(&want_oid);
+		sysctl_register_oid(&data_oid);
 		sysctl_register_oid(&state_oid);
 		WUJI_LOG("mpss: kern.wuji_mpss is there: 1 checks, 2 starts and stops the modem, 3 serves its files, "
 		    "4 sets the IPA up beside it, 5 and 6 let it have the IPA, 30 s and 150 s, "
