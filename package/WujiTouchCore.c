@@ -98,12 +98,13 @@ static long track_cost(const struct nvt_slot *slot, const struct nvt_contact *fo
     const int steps = predict ? slot->missed + 1 : 0;
     const long px=slot->x+(long)slot->dx*steps,py=slot->y+(long)slot->dy*steps;
     const long dx=found[j].x-px,dy=found[j].y-py,d=dx*dx+dy*dy;
-    const long limit = slot->missed ? (long)REJOIN_RADIUS * REJOIN_RADIUS : r2;
+    const long back = (long)REJOIN_RADIUS * REJOIN_RADIUS, limit = slot->missed ? back : r2;
     // wuji: a frame of noise pulls a finger aside, and it is expected twice as far off in the next: one that is back where it was
-    // last reported (within 100 px, 24 px once it was missed) is the same. Dearer than what another finger is expected at.
-    if (d > limit && burst && slot->age > slot->due) {
+    // last reported is the same, within 100 px, or 24 px once it was missed or just now reported, which is at the place it began.
+    // Dearer than any place another finger is expected at.
+    if (d > limit && burst && slot->age >= slot->due) {
         const long rx=found[j].x-slot->rx,ry=found[j].y-slot->ry,near=rx*rx+ry*ry;
-        if (near <= (slot->missed ? limit : r2/4)) return r2/2+near;
+        if (near <= (slot->missed || slot->age == slot->due ? back : r2/4)) return (slot->missed ? back : r2/2)+near;
     }
     return d <= limit ? d : 4*r2;
 }
