@@ -1097,6 +1097,7 @@ wuji_dpu_transfers(void)
 	return dpu_va ? dpu_rd(DPU_INTF(1) + INTF_FRAME_COUNT) : 0u;
 }
 
+static uint32_t dpu_kept;   /* the autorefresh configuration while wuji_dpu_refresh has it off, else 0 */
 /*
  * The boot loader's autorefresh sends the frame buffer to the panel on every tear effect, also when the panel sleeps or the picture has not
  * changed (it shows its own memory). off: it stops, with dpu_autorefresh_set's steps (the DPU then reads no memory and the DSI link carries
@@ -1106,10 +1107,9 @@ wuji_dpu_transfers(void)
 bool
 wuji_dpu_refresh(bool on)
 {
-	static uint32_t kept;   /* the configuration while it is off, else 0 */
 	const uint32_t i = DPU_INTF(1);
 	if (on) {
-		const uint32_t was = __atomic_load_n(&kept, __ATOMIC_SEQ_CST) ? __atomic_exchange_n(&kept, 0u, __ATOMIC_SEQ_CST) : 0u;
+		const uint32_t was = __atomic_load_n(&dpu_kept, __ATOMIC_SEQ_CST) ? __atomic_exchange_n(&dpu_kept, 0u, __ATOMIC_SEQ_CST) : 0u;
 		if (was) {
 			dpu_wr(i + INTF_AUTOREFRESH, was);
 			__asm__ volatile ("dsb sy" ::: "memory");
@@ -1127,7 +1127,7 @@ wuji_dpu_refresh(bool on)
 	if (!dpu_autorefresh_set(0u, vdisplay, &us)) {
 		WUJI_LOG("wuji dpu: a transfer still runs %u us after autorefresh off\n", us);
 	}
-	__atomic_store_n(&kept, ar, __ATOMIC_SEQ_CST);
+	__atomic_store_n(&dpu_kept, ar, __ATOMIC_SEQ_CST);
 	return true;
 }
 
@@ -1143,3 +1143,67 @@ wuji_dpu_still(void)
 	const uint32_t vdisplay = dpu_rd(i + INTF_TEAR_INIT) & 0xffffu, line = dpu_rd(i + INTF_TEAR_LINE) & 0xffffu;
 	return vdisplay && !(dpu_rd(i + INTF_AUTOREFRESH) & AUTOREFRESH_EN) && (line == 0u || line >= vdisplay);
 }
+
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+/*
+ * The panel's refresh rate (WujiDisplayStandby.cpp, which sends the panel's own commands in between): the tear check's half of it, INTF1's
+ * TEAR_SYNC count. All from the standby's thread. The vendor's driver sets the count the same way: external TE off, then count, counter and
+ * external TE on. The count is 19.2 MHz / (total lines x rate).
+ */
+#define TEAR_COUNTER      (1u << 19)
+#define INTF_TEAR_EVENTS  0x298u   /* bits 31:16: tear effects seen; the vendor's sde_hw_intf_get_vsync_info reads its frame count there */
+#define AUTOREFRESH_EACH  (AUTOREFRESH_EN | 1u)
+
+/* The boot loader's command mode set-up as this file knows it, and nothing else that owns the transfers. */
+bool
+wuji_dpu_rate_ready(void)
+{
+	const uint32_t i = DPU_INTF(1);
+	return dpu_va && !sc.ready && (dpu_rd(i + INTF_TEAR_CHECK) & 1u) && (dpu_rd(i + INTF_TEAR_INIT) & 0xffffu) &&
+	    (dpu_rd(i + INTF_TEAR_SYNC) & (TEAR_COUNTER | TEAR_EXT_TE)) == (TEAR_COUNTER | TEAR_EXT_TE);
+}
+
+/* No transfer runs or will start, and there is a configuration to go on with. */
+bool
+wuji_dpu_rate_stop(void)
+{
+	(void)wuji_dpu_refresh(false);
+	return __atomic_load_n(&dpu_kept, __ATOMIC_SEQ_CST) && wuji_dpu_still();
+}
+
+/* Only after wuji_dpu_rate_stop. The transfers go on with one per tear effect. false: the count reads back as something else. */
+bool
+wuji_dpu_rate_set(uint32_t count)
+{
+	const uint32_t i = DPU_INTF(1), sync = TEAR_EXT_TE | TEAR_COUNTER | count;
+	dpu_wr(i + INTF_TEAR_SYNC, dpu_rd(i + INTF_TEAR_SYNC) & ~TEAR_EXT_TE);
+	__asm__ volatile ("dsb sy" ::: "memory");
+	dpu_wr(i + INTF_TEAR_SYNC, sync);
+	__asm__ volatile ("dsb sy" ::: "memory");
+	__atomic_store_n(&dpu_kept, AUTOREFRESH_EACH, __ATOMIC_SEQ_CST);
+	return dpu_rd(i + INTF_TEAR_SYNC) == sync;
+}
+
+/* The count, and one transfer per tear effect: running, or what they go on with. */
+bool
+wuji_dpu_rate_is(uint32_t count)
+{
+	const uint32_t i = DPU_INTF(1), ar = dpu_rd(i + INTF_AUTOREFRESH);
+	return dpu_rd(i + INTF_TEAR_SYNC) == (TEAR_EXT_TE | TEAR_COUNTER | count) &&
+	    ((ar & AUTOREFRESH_EN) ? ar : __atomic_load_n(&dpu_kept, __ATOMIC_SEQ_CST)) == AUTOREFRESH_EACH;
+}
+
+/* 16 bits, for a difference. */
+uint32_t
+wuji_dpu_tear_effects(void)
+{
+	return dpu_rd(DPU_INTF(1) + INTF_TEAR_EVENTS) >> 16;
+}
+
+/* How long a transfer takes at this rate, for the log: up to 200 ms. */
+void
+wuji_dpu_rate_log(void)
+{
+	(void)dpu_measure_te();
+}
+#endif
