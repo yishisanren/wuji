@@ -420,6 +420,10 @@ pmic_output(unsigned pin, uint8_t source)
 		if (err) {
 			return err;
 		}
+		if (pin == PmLdoEnable && pmic_drives(p->reg, SOURCE_HIGH)) {     /* raised by somebody else since the first look: saved is for our own doing */
+			WUJI_LOG("wuji cam: PMIC pin %#x is high by now, and not by us\n", pmic_ppid[pin]);
+			return EBUSY;
+		}
 		p->saved = true;
 	}
 	const uint8_t drive = pin == PmMclk || pin == PmRearMclk ? p->reg[RegDrive] : (uint8_t)((p->reg[RegDrive] & ~3u) | 2u);
@@ -491,6 +495,23 @@ ldo_write(uint8_t reg, uint8_t value)
 	return 0;
 }
 
+/* A register read twice in a row the same: one misread bit of the enables would make somebody else's output look off, or ours. -1: no such answer. */
+static int
+ldo_steady(unsigned chip, uint8_t reg)
+{
+	uint8_t now[2];
+	for (unsigned t = 0; t < 3; t++) {
+		if (ldo_read(chip, reg, &now[0]) || ldo_read(chip, reg, &now[1])) {
+			return -1;
+		}
+		if (now[0] == now[1]) {
+			return now[0];
+		}
+		WUJI_LOG("wuji cam: regulator %#x reads %#x, then %#x\n", reg, now[0], now[1]);
+	}
+	return -1;
+}
+
 /* What is on; -1: no answer. *err: the chip is not as we left it, with our outputs and nobody else's on, and a voltage of ours for this rail. One that
  * has reset itself has other voltages by now, and its master enable on all the same. The enables are read last: a write comes next. */
 static int
@@ -499,12 +520,13 @@ chip_now(unsigned rail, int *err)
 	const struct cam_chip *c = &cam_chips[cam.chip];
 	const struct cam_rail *r = &cam_lenses[cam.lens].rail[rail];
 	const uint8_t want = cam.enable | cam.ours;
-	uint8_t now = 0, code = 0;
-	if (ldo_read(cam.chip, (uint8_t)(c->volt + r->ldo), &code) || ldo_read(cam.chip, c->enable, &now)) {
+	uint8_t code = 0;
+	const int now = ldo_read(cam.chip, (uint8_t)(c->volt + r->ldo), &code) ? -1 : ldo_steady(cam.chip, c->enable);
+	if (now < 0) {
 		*err = EIO;
 		return -1;
 	}
-	cam.others |= now & CAM_LDO_BITS & (uint8_t)~want;
+	cam.others |= (uint8_t)(now & CAM_LDO_BITS & ~want);
 	if (now != want || code != r->code[cam.chip]) {
 		WUJI_LOG("wuji cam: THE REGULATOR HAS CHANGED: enables %#x, not %#x; ldo_%u %#x, not %#x\n", now, want, r->ldo + 1, code, r->code[cam.chip]);
 		*err = EIO;
@@ -539,34 +561,62 @@ rail_voltage(unsigned rail)
 		WUJI_LOG("wuji cam: %d mV is above the limit of ldo_%u\n", mv, ldo + 1);
 		return ERANGE;
 	}
+	const int now = ldo_steady(cam.chip, cam_chips[cam.chip].enable);
+	if (now != cam.enable) {     /* somebody has come since the first look, maybe for this very output */
+		WUJI_LOG("wuji cam: enables %#x, not %#x: no voltage is set\n", now, cam.enable);
+		return now < 0 ? EIO : EBUSY;
+	}
 	WUJI_LOG("wuji cam: ldo_%u to %d mV\n", ldo + 1, mv);
 	cam.volts |= (uint8_t)(1u << ldo);
 	return ldo_write((uint8_t)(cam_chips[cam.chip].volt + ldo), r->code[cam.chip]);
+}
+
+static unsigned
+chip_find(int got[CamChips])
+{
+	for (unsigned i = CamNone; i < CamChips; i++) {
+		uint8_t id;
+		got[i] = i == CamNone || ldo_read(i, cam_chips[i].id_reg, &id) ? -1 : id;
+	}
+	return cam_identify(got);
+}
+
+/* The chip's enable pin as it was. Where we have raised it (saved), it goes low only with none of the seven outputs on: they would all go along. */
+static int
+chip_release(void)
+{
+	uint8_t reg[PmicRegs];
+	int got[CamChips], err = cam.pmic[PmLdoEnable].saved ? pmic_read(PmLdoEnable, reg) : 0;
+	if (!err && cam.pmic[PmLdoEnable].saved && pmic_drives(reg, SOURCE_HIGH)) {
+		const unsigned chip = chip_find(got);
+		const int now = chip == CamNone ? -1 : ldo_steady(chip, cam_chips[chip].enable);
+		if (now < 0 || now & CAM_LDO_BITS) {
+			WUJI_LOG("wuji cam: the regulator's enable pin stays high: %s (%d)\n", now < 0 ? "the chip does not answer" : "SOMEBODY ELSE USES IT", now);
+			return EBUSY;
+		}
+	}
+	return err ? err : pmic_restore(PmLdoEnable);
 }
 
 /* Which chip, and what it does right now. A rail that is on above its limit is an error. */
 static int
 ldo_look(unsigned *chip, uint8_t *enable, uint8_t volt[CAM_LDOS])
 {
-	int got[CamChips] = {-1, -1, -1, -1};
+	int got[CamChips];
 	CAM_NEXT("read the regulator at 0x2f and 0x35: identity, enables, voltages");
-	for (unsigned i = CamNone + 1; i < CamChips; i++) {
-		uint8_t id;
-		if (!ldo_read(i, cam_chips[i].id_reg, &id)) {
-			got[i] = id;
-		}
-	}
-	*chip = cam_identify(got);
+	*chip = chip_find(got);
 	int err = *chip == CamNone ? ENODEV : 0;
 	if (!err) {
-		err = ldo_read(*chip, cam_chips[*chip].enable, enable);
+		const int now = ldo_steady(*chip, cam_chips[*chip].enable);
+		err = now < 0 ? EIO : 0;
+		*enable = (uint8_t)now;
 	}
 	for (unsigned i = 0; !err && i < CAM_LDOS; i++) {
 		err = ldo_read(*chip, (uint8_t)(cam_chips[*chip].volt + i), &volt[i]);
 	}
 	const uint8_t bad = err ? 0 : cam_too_high(cam.lens, *chip, *enable, volt);
-	if (bad && cam.pmic[PmLdoEnable].saved) {
-		(void)pmic_restore(PmLdoEnable);     /* at once; the way back tries again if this fails */
+	for (unsigned t = 0; bad && cam.pmic[PmLdoEnable].saved && t < 3; t++) {
+		(void)pmic_restore(PmLdoEnable);     /* at once, whoever it is: a camera's sensor is on that output */
 	}
 	WUJI_LOG("wuji cam: regulator: 0x2f[0]=%d 0x35[0]=%d 0x35[1]=%d (-1: no answer) -> chip %u, %d\n", got[CamWL2868C], got[CamET5907],
 	    got[CamFAN53870], *chip, err);
@@ -614,9 +664,8 @@ ldo_restore(void)
 				err = EIO;
 			}
 		}
-		(void)chip_now(rail, &err);          /* a reset between the look and the write */
 		if (!err) {
-			IOSleep(1);
+			IOSleep(1);      /* the look after it sees a reset between the look before and the write */
 		}
 	}
 	for (unsigned rail = lens->rails; rail-- > 0;) {
@@ -636,7 +685,9 @@ ldo_restore(void)
 		const uint8_t reg = i < CAM_LDOS ? (uint8_t)(c->volt + i) : c->enable, was = i < CAM_LDOS ? cam.volt[i] : cam.enable;
 		e = EIO;
 		for (unsigned t = 0; e && t < 3; t++) {
-			e = ldo_read(cam.chip, reg, &value);
+			const int now = ldo_steady(cam.chip, reg);
+			e = now < 0 ? EIO : 0;
+			value = (uint8_t)now;
 			err = err ? err : e;
 		}
 		if (e || value != was) {
@@ -699,8 +750,9 @@ way_back(void)
 		}
 		KEEP(ldo_restore());
 	}
-	if (!cam.ldo_saved) {     /* else =0 needs the bus, and the sensor may still have power: its reset stays low */
-		KEEP(pmic_restore(PmLdoEnable));
+	const int held = cam.ldo_saved ? EBUSY : chip_release();
+	KEEP(held);
+	if (!held) {     /* else =0 needs the bus, and the sensor may still have power: its reset stays low */
 		KEEP(pin_restore(LdoSda));
 		KEEP(pin_restore(LdoScl));
 		KEEP(pmic_restore(s->reset));

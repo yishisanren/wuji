@@ -1502,6 +1502,7 @@ wuji_cam_isp_stop(void)
 	}
 	if (isp.armed & ArmSensor && isp.rear) {
 		stop = sensor_stop();                           /* before the PHY, as Android has it for this one */
+		err = err ? err : stop;
 	}
 	if (isp.armed & ArmPhy) {
 		bool on = true;
