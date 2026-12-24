@@ -272,21 +272,21 @@ new file mode 100644
 +	}
 +}
 +
-+/* The clock of the CPU this runs on, in MHz: dependent adds (one cycle each) over 10 ms. */
++/* The clock of the CPU this runs on, in MHz: dependent eor and add (one cycle each; adds of #1 in a row are fused) over 10 ms. */
 +static uint32_t
 +cpu_clock_mhz(void)
 +{
-+	uint64_t span, start, now, x = 1, rounds = 0;
++	uint64_t span, start, now, x = 1, rounds = 0, y = 0x5a5a5a5a5a5a5a5aULL;
 +	nanoseconds_to_absolutetime(10 * NSEC_PER_MSEC, &span);
 +	start = mach_absolute_time();
 +	do {
 +		for (int i = 0; i < 1000; i++) {
 +			__asm__ volatile (
-+                                "add %0, %0, #1\n add %0, %0, #1\n add %0, %0, #1\n add %0, %0, #1\n"
-+                                "add %0, %0, #1\n add %0, %0, #1\n add %0, %0, #1\n add %0, %0, #1\n"
-+                                "add %0, %0, #1\n add %0, %0, #1\n add %0, %0, #1\n add %0, %0, #1\n"
-+                                "add %0, %0, #1\n add %0, %0, #1\n add %0, %0, #1\n add %0, %0, #1\n"
-+                                : "+r"(x));
++                                "eor %0, %0, %1\n add %0, %0, %1\n eor %0, %0, %1\n add %0, %0, %1\n"
++                                "eor %0, %0, %1\n add %0, %0, %1\n eor %0, %0, %1\n add %0, %0, %1\n"
++                                "eor %0, %0, %1\n add %0, %0, %1\n eor %0, %0, %1\n add %0, %0, %1\n"
++                                "eor %0, %0, %1\n add %0, %0, %1\n eor %0, %0, %1\n add %0, %0, %1\n"
++                                : "+&r"(x) : "r"(y));
 +		}
 +		rounds += 1000;
 +		now = mach_absolute_time();

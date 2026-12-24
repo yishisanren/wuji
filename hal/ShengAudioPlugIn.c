@@ -57,10 +57,11 @@ static void setHostClock(void);
 static void connectDisplay(void);
 
 // ---- Kernel service ------------------------------------------------------------------------------------------------------------
-static int mapType(uint32_t type, void **out) {
+static int mapType(uint32_t type, size_t bytes, void **out) {
     mach_vm_address_t address = 0;
     mach_vm_size_t size = 0;
     if (IOConnectMapMemory64(gConnect, type, mach_task_self(), &address, &size, kIOMapAnywhere) != kIOReturnSuccess) return -1;
+    if (size < bytes) {IOConnectUnmapMemory64(gConnect, type, mach_task_self(), address); return -1;}
     *out = (void *)(uintptr_t)address;
     return 0;
 }
@@ -72,7 +73,9 @@ static int connectService(void) {
     IOObjectRelease(service);
     if (kr != KERN_SUCCESS) return -1;
     void *control = NULL, *out = NULL, *in = NULL;
-    if (mapType(ShengAudioMemoryControl, &control) || mapType(ShengAudioMemoryOutput, &out) || mapType(ShengAudioMemoryInput, &in)) {
+    if (mapType(ShengAudioMemoryControl, SHENG_AUDIO_TRACE_OFFSET + sizeof(ShengAudioTrace), &control) ||
+        mapType(ShengAudioMemoryOutput, SHENG_AUDIO_RING_FRAMES * SHENG_AUDIO_OUT_CHANNELS * sizeof *gOut, &out) ||
+        mapType(ShengAudioMemoryInput, SHENG_AUDIO_RING_FRAMES * SHENG_AUDIO_IN_CHANNELS * sizeof *gIn, &in)) {   // what is mapped goes with the connection
         IOServiceClose(gConnect); gConnect = 0; return -1;
     }
     ShengAudioControl *c = control;
@@ -148,7 +151,7 @@ static _Atomic UInt32 gDisplayPlug;                  // the device there is, by 
 static CFStringRef gDisplayName, gDisplayUID;
 static UInt32 gDisplayUsers;
 static uint64_t gDisplayOrigin, gDisplaySeed;        // as gZeroOrigin and gZeroSeed
-static Float32 gDisplayVolume = 0.5f;                // kept from one monitor to the next
+static _Atomic Float32 gDisplayVolume = 0.5f;        // kept from one monitor to the next; the IO thread reads it without gLock
 
 static Boolean ofDisplay(AudioObjectID o) {return o >= kDisplayFirst;}
 static AudioObjectID displayDevice(void) {
@@ -200,11 +203,16 @@ static void checkDisplay(void *context) {
 // Under gLock, once connected. A service from before the display's sound refuses both memories.
 static void connectDisplay(void) {
     void *page = NULL, *ring = NULL;
-    if (gDisplay || mapType(ShengAudioMemoryDisplay, &page) || mapType(ShengAudioMemoryDisplayRing, &ring)) return;
+    if (gDisplay || mapType(ShengAudioMemoryDisplay, sizeof(ShengAudioDisplay), &page)) return;
     const ShengAudioDisplay *p = page;
-    if (p->magic != SHENG_AUDIO_DISPLAY_MAGIC || p->version != SHENG_AUDIO_DISPLAY_VERSION || p->ring_frames != SHENG_AUDIO_RING_FRAMES) return;
-    const dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, NULL);
-    if (!timer) return;
+    const Boolean good = !mapType(ShengAudioMemoryDisplayRing, SHENG_AUDIO_RING_FRAMES * sizeof *gDisplayRing, &ring) && p->magic == SHENG_AUDIO_DISPLAY_MAGIC &&
+        p->version == SHENG_AUDIO_DISPLAY_VERSION && p->ring_frames == SHENG_AUDIO_RING_FRAMES;
+    const dispatch_source_t timer = good ? dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, NULL) : NULL;
+    if (!timer) {                                    // the connection stays, for the built-in device
+        if (ring) IOConnectUnmapMemory64(gConnect, ShengAudioMemoryDisplayRing, mach_task_self(), (uintptr_t)ring);
+        IOConnectUnmapMemory64(gConnect, ShengAudioMemoryDisplay, mach_task_self(), (uintptr_t)page);
+        return;
+    }
     gDisplayRing = ring;
     gDisplay = p;
     dispatch_source_set_event_handler_f(timer, checkDisplay);
@@ -306,7 +314,9 @@ static OSStatus setProperty(AudioObjectID asked, const AudioObjectPropertyAddres
         Float32 v = *(const Float32 *)data;
         if (a->mSelector == kAudioLevelControlPropertyDecibelValue) v = toScalar(v);
         else if (a->mSelector != kAudioLevelControlPropertyScalarValue) return kAudioHardwareUnknownPropertyError;
-        *(ofDisplay(asked) ? &gDisplayVolume : &gVolume) = v < 0 ? 0 : v > 1 ? 1 : v;
+        v = v < 0 ? 0 : v > 1 ? 1 : v;
+        if (ofDisplay(asked)) gDisplayVolume = v;
+        else gVolume = v;
         if (gControl && !ofDisplay(asked)) {
             ShengAudioDiag *diag = (ShengAudioDiag *)((uint8_t *)gControl + SHENG_AUDIO_DIAG_OFFSET);
             diag->volume_milli = (UInt32)(gVolume * 1000.0f);
@@ -835,9 +845,11 @@ static void noteThread(ShengAudioDiag *diag) {
     mach_port_deallocate(mach_task_self(), self);
 }
 static inline int16_t toS16(Float32 v) {v *= 32767.0f; return (int16_t)(v > 32767.0f ? 32767 : v < -32768.0f ? -32768 : v);}
-// As the built-in output below: every mix is added to what is there, and the service clears what it takes.
+// As the built-in output below: every mix is added to what is there, and the service clears what it takes. While it takes nothing, nothing is
+// written: it would pile up, and be heard first.
 static void writeDisplay(UInt32 frames, const AudioServerPlugInIOCycleInfo *info, const Float32 *src) {
     ShengAudioDisplay *page = (ShengAudioDisplay *)gDisplay;
+    if (atomic_load_explicit((const volatile _Atomic uint32_t *)&page->ring, memory_order_acquire) == ShengAudioRingShut) return;
     uint64_t t = (uint64_t)info->mOutputTime.mSampleTime;
     const Float32 g = gain(gDisplayVolume);
     for (UInt32 i = 0; i < frames; ++i, ++t) {

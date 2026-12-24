@@ -6,11 +6,11 @@
  *              be told from the timer's by eye
  *   on MA      triggered again every half second, for 10 s at most
  *   off
- * MA: both channels together, 10 to 100, rounded down to steps of 10. Once off, it stays off for as long as it was on. A lamp found on at boot is
+ * MA: both channels together, 10 to 60, rounded down to steps of 10. Once off, it stays off for as long as it was on. A lamp found on at boot is
  * switched off, its registers in the log before. Without the boot-arg: no thread, no write, and the machine's sleep and a restart ask nothing.
  *
  * Light begins in fire() alone, which reads the status, the resolution, both currents and the timers back before every trigger. Should both
- * resolution bits be lost after that, 100 mA become 250. From before the first register is written until both switches were written and read as
+ * resolution bits be lost after that, 60 mA become 150. From before the first register is written until both switches were written and read as
  * off, the machine does not sleep. A panic does nothing about it: the hardware's timer ends the light.
  *
  * Sources: wuji's Android devicetree (led-controller@ee00); the register facts as in Linux drivers/leds/flash/leds-qcom-flash.c (no code of it);
@@ -45,7 +45,7 @@ enum { A = 0, B = 3 };                       /* the two channels in parallel */
 #define TIMED_OUT 0x41u                      /* STATUS3, theirs */
 
 #define MIN_MA    10u
-#define MAX_MA    100u                       /* a code of 9 at most, 250 mA with both resolution bits lost */
+#define MAX_MA    60u                        /* codes of 5 at 5 mA: Android's torch at its brightest; 150 mA with both resolution bits lost */
 #define MS        1000000ull
 #define PULSE_NS  (3000 * MS)
 #define STEADY_NS (10000 * MS)               /* shortcut: 10 s, longer once the temperature at the LED has been measured */
