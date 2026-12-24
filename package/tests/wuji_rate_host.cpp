@@ -414,6 +414,24 @@ static void trial() {                         // a rate is there, and leaves by 
     CHECK(rate().why == kWhyNone && hw.awayMs >= 19000 && hw.awayMs <= 20200);
     CHECK(hw.rates == std::to_string(hz) + " 120 ");
 }
+static void again() {                         // asked for once more on its way back to 120: that is a new one
+    booted();
+    const uint32_t hz = pick();
+    held(hz);
+    WAIT(rate().step == kRateBack, 24000);
+    if (rnd(2)) {                             // the screen is to go off, and stays lit after all: nothing is measured between the two
+        WAIT(rate().t0, 200);
+        gAnimate = false;
+        spend(20000000);
+        sheng_display_standby_notify(true);
+        spend(100000000);
+        CHECK(hw.lit && rate().step == kRateBack && !rate().t0);
+        lights();
+    }
+    CHECK(!wuji_panel_rate(hz) && rate().id == 2);
+    WAIT(rate().step == kRateHeld && rate().good == hz, 9000);
+    settle();
+}
 static void survey() {                        // the boot's change holds although the picture is still; what is asked for early waits for its end
     gAnimate = rnd(2);
     boot();
@@ -1314,12 +1332,13 @@ static void chosen() {                        // one after the other: there with
     done();
     CHECK(!gState->audit.sleeps && !rate().lost);
 }
-static void chosenEarly() {                   // macOS sets its mode as somebody logs in: under the survey, or with the panel dark. A second one replaces the first
+static void chosenEarly() {                   // macOS sets its mode as it comes up: before the survey begins (1.2 s, on the tablet), under it, or with the panel dark. A second one replaces the first
     gRates = 47;
     gText = sysctlRead;
     gAnimate = rnd(2);
     native_legacy_panel_run(144);             // nobody there yet
-    boot();
+    const bool before = rnd(2);
+    boot(!before);
     spend(rnd(7000) * 1000000ull);
     const bool dark = rnd(2);
     if (dark) {gAnimate = false; spend(20000000); sheng_display_standby_notify(true); WAIT(!hw.on, 2500);}
@@ -1327,10 +1346,91 @@ static void chosenEarly() {                   // macOS sets its mode as somebody
     const uint32_t hz = kTimings[rnd(4)].hz;
     choose(hz);
     choose(hz);
+    if (before) {
+        spend((200 + rnd(5000)) * 1000000ull);
+        CHECK(idle() && home() && !gCommands && rate().keep == hz && !rate().why);   // it waits, and is in nobody's way
+        wuji_dpu_start();
+    }
     if (dark) {WAIT(wuji_dpu_survey == 2, 20000); spend(rnd(3000) * 1000000ull); CHECK(home() && !gCommands); lights();}
     WAIT(wuji_dpu_survey == 2, 20000);
     if (hz == 120) spend(2000000000); else stays(hz, 2500);
     CHECK(hw.rates == (hz == 120 ? "" : std::to_string(hz) + " "));
+    done();
+}
+static void chosenUnsurveyed() {              // no survey, or one that takes too long: then it is over, and that is said
+    gRates = 47;
+    gText = sysctlRead;
+    gAnimate = gLevels = false;
+    const bool none = rnd(2);
+    if (!none) gSurveyHangs = 180000000000;
+    boot(!none);
+    spend(rnd(3000) * 1000000ull);
+    const uint32_t hz = pick();
+    choose(hz);
+    if (none) {
+        spend(290000000000);
+        CHECK(idle() && rate().keep == hz && !rate().why && sleepOnce() == ETIMEDOUT);   // as ever: INTF1 is not known
+        WAIT(hw.lit && wuji_display_shown(), 2500);
+    }
+    WAIT(rate().why == kWhySurvey, 32000);
+    CHECK(idle() && rate().keep == 120 && rate().want == 120 && home() && !gCommands && gNow > (none ? 300000000000 : 29000000000));
+    WAIT(!wuji_dpu_survey, 160000);
+    choose(hz);
+    if (gNow > 300000000000) WAIT(idle() && rate().keep == 120 && rate().why == kWhySurvey, 200);
+    else spend(200000000);
+    CHECK(sleepOnce() == (none ? ETIMEDOUT : 0) && !gCommands);
+}
+static void chosenBriefly() {                 // and 120 again soon after: the machine may sleep a moment later, whether the other one was there by then or not
+    offered();
+    const uint32_t hz = pick();
+    choose(hz);
+    CHECK(sysctlRead().find("want=" + std::to_string(hz) + " ") == 0);
+    if (rnd(3)) spend(rnd(1400) * 1000000ull); else WAIT(rate().step == kRateFirst, 1500);   // just before its first command, as a rule
+    choose(120);
+    spend(750000000);
+    CHECK(idle() && home() && !rate().why && (hw.rates.empty() || hw.rates == std::to_string(hz) + " 120 "));
+    CHECK(!sleepOnce());
+    WAIT(hw.lit && wuji_display_shown(), 2500);
+    done();
+}
+static void chosenBack() {                    // the way back to 120 fails as the screen goes off: the panel goes off, on and off for that one wish, and the machine may sleep
+    offered();
+    const uint32_t hz = pick();
+    choose(hz);
+    stays(hz, 1800);
+    gAnimate = false;
+    spend(20000000);
+    hw.refuse = 1u << rnd(4);
+    if (rnd(2)) {
+        sheng_display_standby_notify(true);
+        WAIT(rate().lost, 1000);
+        if (rnd(2)) {spend(rnd(900) * 1000000ull); CHECK(sleepOnce() == EAGAIN);}
+        else if (rnd(2)) {                    // or it is dark in the middle all the same: from the beginning, then
+            WAIT(rate().step == kRateBack && rate().t0, 1500);
+            sheng_display_standby_sleep_quiesce();
+            sheng_display_standby_wake_async();
+        }
+        if (rnd(3)) {
+            WAIT(gState->state == SHENG_DISP_STATE_ASLEEP && idle(), 3000);
+            const uint32_t n = gState->audit.sleeps;
+            CHECK(n == 2 || n == 3);
+            spend(rnd(9000) * 1000000ull);
+            CHECK(!hw.on && idle() && gState->audit.sleeps == n && !sleepOnce());
+        }
+        lights();
+    } else {                                  // or the whole machine's sleep: not over a panel at another rate. What has been stopped by then goes on with the wake
+        CHECK(wuji_display_sleep(1500) == EIO && gState->frozen);
+        spend(rnd(500) * 1000000ull);
+        wuji_display_wake();
+    }
+    WAIT(hw.lit && wuji_display_shown() && idle(), 3500);
+    CHECK(home() && rate().lost == 1 && rate().good == 120 && !sleepOnce());
+    WAIT(hw.lit && wuji_display_shown(), 2500);
+    lights();
+    spend(3000000000);
+    CHECK(home() && idle() && rate().keep == 120 && rate().lost == 1);   // not again by itself
+    choose(hz);
+    stays(hz, 1800);
     done();
 }
 static void chosenDark() {                    // it leaves with 120, the machine may sleep at once, and the chosen one is back after the light
@@ -1441,7 +1541,7 @@ static void chosenRaces() {                   // frames from three sides, in the
         spend(rnd(900) * 1000000ull);
     }
     gStall = 400;
-    stays(hz, 9000);                          // 120 chosen before another was there is measured as if asked for: 5 s
+    stays(hz, 2500);
     done();
 }
 static void chosenPlugged() {                 // an external display is no reason against it: macOS paces its frames at the chosen rate already
@@ -1474,7 +1574,7 @@ static void chosenDeaf() {                    // 120 was not taken as the screen
     CHECK(gState->audit.sleeps == 2 && hw.lit && home() && rate().why == kWhyNumber);
     settle();
 }
-static void chosenDead() {                    // and not then either: dark again before it was measured, twice, ends none of that, and nothing is chosen any more
+static void chosenDead() {                    // and not then either: a wish for the dark before it was measured, twice, waits for the end of that, and nothing is chosen any more
     offered();
     choose(144);
     stays(144, 1800);
@@ -1484,21 +1584,14 @@ static void chosenDead() {                    // and not then either: dark again
     WAIT(rate().cycled && !gState->cycle && !gState->shut, 5000);
     for (unsigned n = 0; n < 2; ++n) {
         gAnimate = false;
-        if (n) {
-            sheng_display_standby_notify(true);
-            WAIT(!hw.on, 2500);
-            lights();
-            WAIT(hw.lit && rate().step == kRateBack && !gState->shut, 2500);
-            gAnimate = false;
-        }
         spend(rnd(300) * 1000000ull);
         sheng_display_standby_notify(true);
         WAIT(!hw.on, 2500);
-        CHECK(rate().step == kRateBack && wuji_display_sleep(1500) == EAGAIN);
+        CHECK(rate().step == kRateFault && rate().dead && !rate().good && rate().lost == 2 + n && wuji_display_sleep(1500) == EAGAIN);
         lights();
-        WAIT(rate().step == kRateFault, 3000);
-        CHECK(rate().dead && !rate().good && rate().lost == 2 + n);
+        WAIT(hw.lit && rate().step == kRateBack && !gState->shut, 2500);   // with each light once more
     }
+    WAIT(rate().step == kRateFault, 1000);
     const unsigned c = gCommands;
     choose(165);
     spend(3000000000);
@@ -1557,8 +1650,11 @@ static void torch() {                         // a lock that is taken is no dark
     CHECK(!wuji_display_lit(&now) && now == offs + 1);
 }
 static void chaos() {                         // anything may fail at any time: no transfer to a panel whose rate is not known, nor at another's count, no sleep
-    booted();                                 // that is not one, and in the end the picture goes on at 120, or it is said that it does not
+    const bool all = rnd(2);                  // that is not one, and in the end the picture goes on at 120, or it is said that it does not
+    if (all) gRates = 47;
+    booted();
     for (unsigned n = 5 + rnd(8); n--;) {
+        if (all && rnd(2)) choose(kTimings[rnd(4)].hz);
         switch (rnd(9)) {
         case 0: hw.refuse = rnd(256); break;
         case 1: hw.garble = rnd(3); break;
@@ -1578,6 +1674,7 @@ static void chaos() {                         // anything may fail at any time: 
         spend(rnd(rnd(3) ? 700 : 9000) * 1000000ull);
     }
     hw.refuse = hw.garble = hw.lost = hw.dimmed = hw.offs = hw.ons = 0;
+    choose(120);
     gAnimate = gLevels = false;
     spend(50000000);
     frame();
@@ -1599,9 +1696,9 @@ static void chaos() {                         // anything may fail at any time: 
 }
 static const struct {const char *name; void (*run)();} kScenarios[] = {
 #define S(f) {#f, f}
-    S(trial), S(survey), S(baseline), S(noBaseline), S(badBaseline), S(darkens), S(levels), S(prompt), S(races), S(numbers), S(sleeps), S(relights), S(changes), S(stops), S(refused), S(refusedTwice), S(neverStill), S(garbled), S(garbledForGood), S(dsiOff), S(lateFrame), S(drifts),
+    S(trial), S(again), S(survey), S(baseline), S(noBaseline), S(badBaseline), S(darkens), S(levels), S(prompt), S(races), S(numbers), S(sleeps), S(relights), S(changes), S(stops), S(refused), S(refusedTwice), S(neverStill), S(garbled), S(garbledForGood), S(dsiOff), S(lateFrame), S(drifts),
     S(lostResume), S(badWakeCycle), S(badWakeDark), S(badCount), S(latePlug), S(earlyOff), S(levelRace), S(lightTimeout), S(surveySleep), S(surveyTimeout), S(manual120),
-    S(failBack), S(absentFlag), S(lifetime), S(half), S(badWakeIdle), S(passiveLost), S(surveyLate), S(zeroCached), S(toler), S(offFailures), S(offers), S(chosen), S(chosenEarly),
+    S(failBack), S(absentFlag), S(lifetime), S(half), S(badWakeIdle), S(passiveLost), S(surveyLate), S(zeroCached), S(toler), S(offFailures), S(offers), S(chosen), S(chosenEarly), S(chosenUnsurveyed), S(chosenBriefly), S(chosenBack),
     S(chosenDark), S(chosenSleep), S(chosenFails), S(chosenTrial), S(chosenRaces), S(chosenPlugged), S(chosenDeaf), S(chosenDead), S(chosenMany), S(switchPending),
     S(surveyWrites), S(noIntf1), S(blind), S(lateLevel), S(lostAsleep), S(torch), S(chaos),
     S(wrongNumber), S(deafOnce), S(deafForGood), S(cannotGoOff), S(doors), S(plugged), S(texts), S(many),

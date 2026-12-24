@@ -199,7 +199,7 @@ struct Audit {
 struct RateRow {uint32_t hz, bit, count; uint8_t timing;};   // bit: of wuji-rates
 struct Rate {
     uint32_t allowed;       // wuji-rates
-    uint32_t want, id;      // the last request, and its number
+    uint32_t want, id;      // the last request, and its number; 0: only keep has changed
     uint32_t keep;          // the rate of macOS's own display mode (native_legacy_panel_run): it stays
     uint32_t doing, hz;     // the one being served
     uint32_t set, good;     // sent last, and its number of transfers measured; 0: not known
@@ -438,7 +438,8 @@ const RateRow *rateRow(uint32_t hz) {
     for (const RateRow &row : kRates) if (row.hz == hz) return &row;
     return nullptr;
 }
-constexpr unsigned kTrialMs = 20000, kFirstMs = 500, kLongMs = 5000, kSettleMs = 50, kSurveyMs = 250, kCycleMs = 10000;
+constexpr unsigned kTrialMs = 20000, kFirstMs = 500, kLongMs = 5000, kSettleMs = 50, kSurveyMs = 250, kCycleMs = 10000,
+                   kSurveyBeginsMs = 300000;   // after the boot: 39 to 61 s in 173 of them
 constexpr uint32_t kBase = 120, kAgain = ~0u;   // kAgain: wuji_backlight_panel_open
 enum RateStep : uint32_t {kRateIdle, kRateBase, kRateFirst, kRateLong, kRateHeld, kRateBack, kRateFault};
 enum RateWhy : uint32_t {kWhyNone, kWhyDark, kWhyBusy, kWhyState, kWhyMoving, kWhyCommand, kWhyCount, kWhyFrames, kWhyNumber, kWhyLate,
@@ -583,6 +584,7 @@ void rateFault(StandbyState *st, uint32_t why) {
 void rateWorse(StandbyState *st, uint32_t why) {
     Rate &r = st->rate;
     rateNote(r, why);
+    r.keep = kBase;   // else each darkness would come to this
     r.set = 0;
     r.t0 = 0;
     ++r.lost;
@@ -596,6 +598,10 @@ void rateWorse(StandbyState *st, uint32_t why) {
     r.until = deadlineIn(kCycleMs);
     WUJI_LOG("wuji panel rate: 120 Hz: %s: the panel goes off and on once\n", rateWhyText(why));
 }
+
+// 120 Hz did not come back as the screen went off, and the panel has been off for it: lit again to send and measure 120, whatever macOS wants, and dark
+// after that. Else the machine would not sleep until somebody lights it.
+bool rateMends(const Rate &r) {return (r.allowed & kOffered) && r.step == kRateBack && r.cycled;}
 
 // One look, by the worker with st->lock held, before it plans anything else: 0: look again at once (the lock may have been let go), else for how
 // long at most nothing is due. *run: the transfers must not stop for a still picture.
@@ -613,10 +619,11 @@ unsigned rateStep(StandbyState *st, bool *run) {
     uint32_t why = kWhyNone;
     switch (r.step) {
     case kRateIdle:
-        if (r.id == r.doing) {              // nobody asks for one: the one that stays, and 120 before the panel goes off
-            const uint32_t stay = lit ? r.keep : kBase;
-            if (r.set == stay) return kIdleMs;
-            r.want = stay;                  // sent stays: the 120 of before the darkness has not been measured yet
+        if (r.id == r.doing || !r.want) {   // no trial: the one that stays, which macOS sets before the survey begins; 120 till then, and before the panel goes off
+            if (!r.want) r.why = kWhyNone;     // of the choice before
+            r.doing = r.id;
+            r.want = lit && (survey || msSince(0) > kSurveyBeginsMs) ? r.keep : kBase;
+            if (r.set == r.want) return kIdleMs;   // sent stays: the 120 of before the darkness has not been measured yet
         } else r.sent = false;
         r.doing = r.id;
         r.hz = r.want;
@@ -665,14 +672,14 @@ unsigned rateStep(StandbyState *st, bool *run) {
             rateFault(st, kWhyNone);
             return 0;
         }
-        if (!rateOn(st)) return kIdleMs;   // it goes on when the panel is lit
+        if (!rateOn(st)) {r.t0 = 0; return kIdleMs;}   // it goes on when the panel is lit
         if (st->shut || r.set != kBase) {
             if ((why = rateSend(st, kBase, false))) rateWorse(st, why);
             return 0;
         }
-        if (!lit) {
+        if (!lit && !rateMends(r)) {
             r.t0 = 0;
-            if ((r.allowed & kOffered) && !r.cycled) r.step = kRateIdle;   // read back, that has to do: else the machine would not sleep
+            if (r.allowed & kOffered) r.step = kRateIdle;   // read back, that has to do: else the machine would not sleep
             return kIdleMs;
         }
         *run = true;
@@ -723,7 +730,7 @@ void standbyWorkerThread(void *arg, wait_result_t) {
             const unsigned soon = rateStep(st, &run);   // before the panel goes off: it leaves with 120 Hz
             if (!soon) continue;
             if (st->shut) run = true;                   // stillStep starts the transfers, too
-            const bool wantOff = st->wantOff || st->cycle;
+            const bool wantOff = st->cycle || (st->wantOff && !rateMends(st->rate));
 #else
             const bool wantOff = st->wantOff;
 #endif
@@ -1192,7 +1199,7 @@ extern "C" unsigned sheng_display_standby_diag_row(unsigned index, char *row, un
 // ---- the whole machine's sleep (WujiSleep.cpp) ----
 // Three steps: no picture goes to the GPU and the last one is done, the panel off, the transfers to it off. limit: a panel that is just
 // waking takes about 500 ms, then 130 ms to go off. The scanout without copies (WujiDpuPresent.cpp) is not stopped here: it must be off.
-// 0; ENXIO: no panel sleep on this boot; EIO: the panel has failed; ETIMEDOUT. wuji_display_wake undoes it, after an error too.
+// 0; ENXIO: no panel sleep on this boot; EIO: the panel has failed, or 120 Hz did not come back on the way; ETIMEDOUT. wuji_display_wake undoes it, after an error too.
 // macOS: EAGAIN: nothing was touched; the boot's survey still uses the display's registers, or a rate is tried, or 120 Hz did not come back once.
 extern "C" int wuji_display_sleep(uint32_t limit) {
     StandbyState *st = __atomic_load_n(&gState, __ATOMIC_ACQUIRE);
@@ -1226,7 +1233,10 @@ extern "C" int wuji_display_sleep(uint32_t limit) {
         thread_block(THREAD_CONTINUE_NULL);
         IOLockLock(st->lock);
     }
-    const int err = st->state == SHENG_DISP_STATE_FAULTED ? EIO : st->still ? 0 : ETIMEDOUT;
+    int err = st->state == SHENG_DISP_STATE_FAULTED ? EIO : st->still ? 0 : ETIMEDOUT;
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+    if (!err && (st->rate.step != kRateIdle || st->rate.set != kBase || st->shut)) err = EIO;
+#endif
     IOLockUnlock(st->lock);
     return err;
 }
@@ -1299,11 +1309,10 @@ extern "C" void native_legacy_panel_run(unsigned hz) {
     if (!st || !st->lock || !rateRow(hz)) return;
     IOLockLock(st->lock);
     Rate &r = st->rate;
-    if (r.keep != hz) {
-        r.keep = r.want = hz;
-        ++r.id;
-        thread_wakeup(reinterpret_cast<event_t>(&st->workEvent));
-    }
+    r.keep = hz;
+    r.want = 0;
+    ++r.id;
+    thread_wakeup(reinterpret_cast<event_t>(&st->workEvent));
     IOLockUnlock(st->lock);
 }
 extern "C" size_t wuji_panel_rate_text(char *text, size_t size) {
@@ -1316,7 +1325,7 @@ extern "C" size_t wuji_panel_rate_text(char *text, size_t size) {
     const uint32_t fps = r.ms ? (uint32_t)((uint64_t)r.frames * 10000u / r.ms) : 0u;
     const bool ends = r.step == kRateFirst || r.step == kRateLong || r.step == kRateHeld;
     const int n = snprintf(text, size, DC("want=%u sent=%u good=%u panel=%u step=%s try=%u why=%s at=%u fps=%u.%u frames=%u te=%u ms=%u left=%u id=%u/%u lost=%u rates=%u"),
-                           r.want, r.set, r.good, r.panel, cycle ? DC("cycle") : rateStepText(r.step), r.hz, rateWhyText(r.why), r.at, fps / 10u, fps % 10u, r.frames, r.te, r.ms,
+                           r.want ? r.want : r.keep, r.set, r.good, r.panel, cycle ? DC("cycle") : rateStepText(r.step), r.hz, rateWhyText(r.why), r.at, fps / 10u, fps % 10u, r.frames, r.te, r.ms,
                            ends && r.hz != kBase ? msUntil(r.until) / 1000u : 0u, r.doing, r.id, r.lost, r.allowed | 1u);
     return n > 0 && (size_t)n < size ? (size_t)n + 1u : 0;
 }
