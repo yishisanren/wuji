@@ -59,6 +59,7 @@ bool wuji_dpu_still(void);
 bool native_legacy_freeze(void);   // LegacyDisplayProbe.cpp
 void native_legacy_thaw(void);
 void native_legacy_redraw(void);
+void native_legacy_push(void);
 void wuji_cam_stream_dark(bool dark);   // WujiCameraStream.c
 void sheng_wifi_wake(void);       // WujiWifiProbe.cpp: its thread looks at wuji_wifi_save now
 // kern.wuji_idle: what stops when nothing needs it. 1: the DPU's transfers while the panel sleeps, 2: the Wi-Fi receiver between beacons
@@ -367,6 +368,7 @@ void standbyWorkerThread(void *arg, wait_result_t) {
             if (st->frozen && !st->held && (st->state == SHENG_DISP_STATE_AWAKE || st->state == SHENG_DISP_STATE_FAULTED)) {
                 IOLockUnlock(st->lock);
                 native_legacy_thaw();       // lit again: the picture that waited comes now
+                native_legacy_push();
                 IOLockLock(st->lock);
                 st->frozen = false;         // shown from here on, not before: whoever sees that finds the copy that waited with the GPU
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
@@ -694,6 +696,7 @@ extern "C" void wuji_display_standby_hint(uint32_t hint, bool on) {
     // Both again although they held already: an older frame's flip woke the panel meanwhile (wait_awake), so it is asked once more.
     const bool off = st->hints == 3u, changed = (off || was) && wantLocked(st, off);
     IOLockUnlock(st->lock);
+    if (changed && !off) native_legacy_push();
     if (changed) WUJI_LOG("wuji disp standby: display %s (macOS)\n", off ? DC("off") : DC("on"));
 }
 
