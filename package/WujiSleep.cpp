@@ -720,7 +720,7 @@ uint32_t busiest() {
     return most;
 }
 // A computer reads along: "key 2" waits for it to go, unless somebody has pressed the key.
-bool readAlong(uint32_t spell) {return !(spell & 1) && !gS->trying && !usbState();}
+bool readAlong(uint32_t spell, bool trying) {return !(spell & 1) && !trying && !usbState();}
 // Once the round is on its way: 0, or an errno and why it goes no further. Asked before each part stops, by the Wi-Fi's thread before it cuts the network
 // (wuji_sleep_called_off), and before the cores stop. One that began by itself is for its own stretch of dark without an input since, and for a machine nobody
 // uses. An assertion is somebody's: the root domain does not let it come this far before powerd's own, of 5 s, is over.
@@ -728,7 +728,7 @@ int calledOff() {
     State *s = gS;
     IOLockLock(s->lock);
     const int abort = s->w.abort;
-    const bool reads = s->keyMode == 2, late = spent(s->w.seconds);
+    const bool reads = s->own, trying = s->trying, late = spent(s->w.seconds);   // not the key's mode: that is 0 already in a trial's last round
     const uint32_t inputs = s->dark.inputs, spell = s->dark.spell;
     IOLockUnlock(s->lock);
     if (abort) return abort;
@@ -740,7 +740,7 @@ int calledOff() {
             return ECANCELED;
         }
         what = late ? SC("time") : claimed(&now);
-        if (!what && reads && readAlong(spell)) what = SC("serial");
+        if (!what && reads && readAlong(spell, trying)) what = SC("serial");
         if (!what && busiest() >= kBusy) what = SC("traffic");
     }
     if (!what && !(what = needed())) return 0;
@@ -946,6 +946,7 @@ void autoSleep() {
     uint32_t seconds = s->keyMost ? s->keyMost : kAutoS;
     if (spent(seconds)) s->keyMode = 0;
     const uint32_t mode = s->keyOff ? 0 : s->keyMode;
+    const bool trying = s->trying;
     IOLockUnlock(s->lock);
     if (const uint32_t lasts = batteryLasts(seconds)) seconds = lasts;
     Dark d = s->dark;
@@ -967,7 +968,7 @@ void autoSleep() {
             s->traffic.n = 0;
         }
         d.rate = busiest();
-        d.serial = own && readAlong(spell);
+        d.serial = own && readAlong(spell, trying);
         const char *const said = claimed(&d);
         if (admission(seconds, true, own, &d.why) || (d.why = said) || (d.why = d.serial && mode == 2 ? SC("serial") : nullptr)) {
             if (wuji_key_news(false) > 0) (void)wuji_key_news(true);

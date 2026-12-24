@@ -139,8 +139,14 @@ __attribute__((noinline)) void park(unsigned seconds, bool l1) {
     __atomic_store_n(&wuji_wifi_parked, 1u, __ATOMIC_SEQ_CST);   // no scan and no join from here on (WifiNet.cpp)
     // Both ways down forget the frames of the management that the firmware still has: they are waited for before.
     // Which may take seconds: whether the machine is still to sleep is asked all the while, for that is what counts the bytes too, and last before the network goes.
-    bool off;
-    if (!parkUntil(5000, [&] {return (off = parkLet() || (!seconds && wuji_sleep_called_off())) || !nw_wifi_park_mgmt();}) || off) {
+    // Not at every step, for it takes several locks.
+    bool off = false;
+    uint64_t look = 0;
+    if (!parkUntil(5000, [&] {
+        const bool waits = nw_wifi_park_mgmt();
+        if (!waits || pNow() >= look) {off = parkLet() || (!seconds && wuji_sleep_called_off()); look = pNow() + 50;}
+        return off || !waits;
+    }) || off) {
         __atomic_store_n(&wuji_wifi_parked, 0u, __ATOMIC_SEQ_CST);
         nw_wifi_status now{}; nw_wifi_status_get(&now);
         if ((now.state != NW_STA_OFF) == (sheng_wifi_net_power() != 0)) {parkNote(K("result refused: busy, and the network was left alone")); return;}
