@@ -288,7 +288,8 @@ int nvt_touch_process(struct nvt_touch_core *core, const int16_t *matrix, struct
             // Keep a partial dropout, including a fading signal at the finger.
             // An otherwise quiet matrix with only distant noise is a release.
             ++slot->missed;
-            if ((active_elsewhere || reason == NVT_MISS_WEAK) && slot->age >= 2 && slot->missed <= NVT_HOLD_FRAMES) continue;
+            // wuji: and so is one during noise, but only of a finger that is reported: a new one has to be there in every frame.
+            if ((active_elsewhere || reason == NVT_MISS_WEAK || core->burst) && slot->age >= slot->due && slot->missed <= NVT_HOLD_FRAMES) continue;
             ++core->ends[slot->miss_reason];
             if (slot->tracking_id>0 && slot->tracking_id<=NVT_SLOTS) core->end_reason[slot->tracking_id]=(unsigned char)slot->miss_reason;
             slot->active=0;continue;
@@ -349,7 +350,7 @@ int nvt_touch_process(struct nvt_touch_core *core, const int16_t *matrix, struct
     if (core->burst) --core->burst;
     int count=0;
     for (int c=0;c<nfound && count<max;++c) {
-        if (found[c].slot<0 || core->slots[found[c].slot].age<core->slots[found[c].slot].due) continue;   // report from the second frame on
+        if (found[c].slot<0 || core->slots[found[c].slot].age<core->slots[found[c].slot].due) continue;   // not due yet
         out[count++]=found[c];
     }
     for (int s=0;s<NVT_SLOTS && count<max;++s) {   // held fingers, where they were last reported
