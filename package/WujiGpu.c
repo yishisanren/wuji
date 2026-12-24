@@ -3214,6 +3214,75 @@ smmu_unmap(struct smmu_ctx *c, uint64_t iova, uint64_t bytes)
 	return smmu_tlb_inv(c, iova, bytes);
 }
 
+/* Where the leaf for VA lies, NULL when there is no table for it. */
+static uint64_t *
+smmu_leaf_at(struct smmu_ctx *c, uint64_t va)
+{
+	uint64_t pool = c->tables.root_physical;
+	unsigned in = c->tcfg.input_bits, start = c->tables.start_level;
+	if (va >= (1ull << in)) {
+		return NULL;
+	}
+	uint64_t *t = (uint64_t *)c->tva;
+	for (unsigned level = start; level < 3 && t; level++) {
+		unsigned shift = 39 - 9 * level, width = level == start ? in - shift : 9;
+		uint64_t e = t[(va >> shift) & ((1u << width) - 1)];
+		t = e ? (uint64_t *)(c->tva + ((e & 0xfffffffff000ull) - pool)) : NULL;
+	}
+	return t ? &t[(va >> 12) & 511] : NULL;
+}
+
+/*
+ * wuji: the right to write the display's scanout (gpu_nc_lo..hi). The plugin has it mapped for good, and the display driver may give up a
+ * frame the plugin still has: nobody knows then when, or whether, the plugin submits that copy. Taken away here, in the page table: every
+ * mapping of the scanout leads to one spare page, and after the TLB's sync no command reaches the panel's memory, whether it was submitted
+ * before, is submitted later or runs right now. So there is nothing to race with, and nothing is refused: a refused submission is a lost
+ * device to the plugin's driver, and with it all of WindowServer's drawing. A leaf goes from one page to the other in one store and is never
+ * empty: an access that faults would end the GPU's frequency votes (gpu_fault_check). All under gpu_lock, as are pandora_gpu_bo_map and
+ * pandora_gpu_submit: a buffer that is mapped meanwhile gets the spare page too.
+ */
+static uint64_t gpu_spare_pa;                   /* one page nobody reads, from pandora_gpu_init */
+static bool gpu_scanout_off, gpu_scanout_stale; /* away; and the TLB may not know yet of the last change */
+
+/* Under the lock: point mapped buffer B at its own pages or at the spare one, if it is the scanout. false: the TLB sync did not finish. */
+static bool
+gpu_scanout_point(const struct gpu_bo *b)
+{
+	if (!b->iova || !b->pages || b->pages[0] < gpu_nc_lo || b->pages[0] >= gpu_nc_hi) {
+		return true;
+	}
+	for (uint64_t off = 0; off < b->bytes; off += 0x1000) {
+		uint64_t *leaf = smmu_leaf_at(&gpu_smmu, b->iova + off);
+		const uint64_t lpa = gpu_smmu.tables.root_physical + ((vm_offset_t)leaf - gpu_smmu.tva);
+		*leaf = (*leaf & ~0xfffffffff000ull) | (gpu_scanout_off ? gpu_spare_pa : b->pages[off >> 12]);
+		smmu_clean_run(lpa, lpa + 8);
+	}
+	__asm__ volatile ("dsb sy" ::: "memory");
+	return smmu_tlb_inv(&gpu_smmu, b->iova, b->bytes);
+}
+
+/* ON false: from a true return on, no GPU command writes the scanout. ON true: they do again; the caller knows that none of an earlier frame
+ * is left. false: the TLB did not answer in time, ask again. Nothing to do when it is so already. */
+bool pandora_gpu_scanout(bool on);
+bool
+pandora_gpu_scanout(bool on)
+{
+	bool ok = true;
+	lck_mtx_lock(&gpu_lock);
+	if (gpu_ready && (gpu_scanout_off == on || gpu_scanout_stale)) {
+		gpu_scanout_off = !on;
+		for (unsigned i = 0; i < gpu_bo_limit; i++) {
+			if (gpu_bos[i].used) {
+				ok &= gpu_scanout_point(&gpu_bos[i]);
+			}
+		}
+		gpu_scanout_stale = !ok;
+		GPU_LOG("[PUGPU]: the GPU may write the scanout: %d (TLB told: %d)\n", on, ok);
+	}
+	lck_mtx_unlock(&gpu_lock);
+	return ok;
+}
+
 /* wuji: whether mapped buffer B holds [va, va + len), without a sum that can wrap. */
 static bool
 gpu_bo_holds(const struct gpu_bo *b, uint64_t va, uint64_t len)
@@ -3696,6 +3765,9 @@ pandora_gpu_bo_map(int client, uint64_t handle, uint64_t iova, uint32_t perm)
 		b->perm = perm;
 		b->map_seq = gpu_seqno;
 		gpu_clients[client].maps++;
+		if (gpu_scanout_off) {
+			(void)gpu_scanout_point(b);     /* no command knows the address yet: nothing of it is in the TLB */
+		}
 	}
 	lck_mtx_unlock(&gpu_lock);
 	return err;
@@ -4608,18 +4680,8 @@ gpu_hang_ib(const char *tag, uint64_t base, uint32_t init, uint32_t rem)
 static uint64_t
 smmu_leaf(struct smmu_ctx *c, uint64_t va)
 {
-	uint64_t pool = c->tables.root_physical;
-	unsigned in = c->tcfg.input_bits, start = c->tables.start_level;
-	if (va >= (1ull << in)) {
-		return 0;
-	}
-	uint64_t *t = (uint64_t *)c->tva;
-	for (unsigned level = start; level < 3 && t; level++) {
-		unsigned shift = 39 - 9 * level, width = level == start ? in - shift : 9;
-		uint64_t e = t[(va >> shift) & ((1u << width) - 1)];
-		t = e ? (uint64_t *)(c->tva + ((e & 0xfffffffff000ull) - pool)) : NULL;
-	}
-	return t ? t[(va >> 12) & 511] : 0;
+	const uint64_t *leaf = smmu_leaf_at(c, va);
+	return leaf ? *leaf : 0;
 }
 
 /* 0325: the mapped buffer that holds [va, va + len), NULL when none does. */
@@ -5817,6 +5879,10 @@ pandora_gpu_init(void)
 	gpu_ext_len = (uint64_t *)(tables + t_bos + t_ext);
 	gpu_hist = (struct gpu_hist *)(tables + ((t_bos + 2 * t_ext + 15) & ~(vm_size_t)15));
 	gpu_freed = (struct gpu_freed *)(tables + ((t_bos + 2 * t_ext + t_hist + 31) & ~(vm_size_t)15));
+	if (!gpu_contig(PAGE_SIZE, &gpu_spare_pa)) {
+		GPU_LOG("[PUGPU]: no memory for the spare page\n");
+		return;
+	}
 	wuji_gpu_irq_init();   /* the GPU interrupt's attach, run by gpu_irq_start once level 14 is up (pandora_gpu_irq=0: polling) */
 	/* Reserve contiguous GPU buffer pool before launchd starts and fragments physical memory. */
 	if (level >= 13) {
