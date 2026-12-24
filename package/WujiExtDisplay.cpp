@@ -5,8 +5,9 @@
 // to its scanout, and is reported done once that has taken it, by its own frames.
 //
 // Boot-arg wuji-dp=2 (3: and WujiDp.cpp lights monitors by itself) makes it, unplugged; without it nothing here runs, not even the class's registration.
-// kern.wuji_extdisp (root): 1 plugs a 1920 x 1080 display in, 2 a 2560 x 1440 one, 0 takes it out; read: state and counters. A change is made
-// on the display's own workloop; the writer waits for it, 2 s at most, and what it asked for goes on without it. 1 and 2 are EAGAIN until
+// kern.wuji_extdisp (root): 1 plugs a 1920 x 1080 display in, 2 a 2560 x 1440 one, 40 a 3840 x 2160 and 50 a 5120 x 2880 one (112.5 MiB while it
+// is in), 0 takes it out; read: state and counters. A change is made
+// on the display's own workloop; the writer waits for it, 2 s at most, and what it asked for goes on without it. All but 0 are EAGAIN until
 // makeMonitor's thread is through, so that nothing slow is left for a write. When WindowServer exits with the display plugged in or on its
 // way in (wuji_extdisp_windowserver_exit, patches/xnu-12377/macos-0092) it is taken out and stays out for the rest of the boot, so that a
 // display WindowServer cannot take does not send it into a loop. A monitor is plugged in and out the same way, by WujiDp.cpp's thread
@@ -955,9 +956,13 @@ int extSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
     if (!kauth_cred_issuser(kauth_cred_get())) return EPERM;   // the kernel itself keeps others from writing only
     char text[384];
     if (req->newptr) {
-        if (req->newlen != 1 && req->newlen != 2) return EINVAL;   // a digit, with or without its NUL
-        const int error = SYSCTL_IN(req, text, 1);
-        return error ? error : text[0] < '0' || text[0] > '0' + EXT_1440P ? EINVAL : extAsk(static_cast<uint32_t>(text[0] - '0'));
+        if (!req->newlen || req->newlen > 3) return EINVAL;   // a digit or two, with or without a NUL
+        bzero(text, 4);
+        const int error = SYSCTL_IN(req, text, req->newlen);
+        if (error) return error;
+        static const struct { char says[3]; uint32_t to; } asks[] = {{"0", EXT_OFF}, {"1", EXT_1080P}, {"2", EXT_1440P}, {"40", EXT_4K}, {"50", EXT_5K}};
+        for (const auto &a : asks) if (!strcmp(text, a.says)) return extAsk(a.to);
+        return EINVAL;
     }
     IOLockLock(gLock);
     const char *state = ext_state(&gCtl);

@@ -179,6 +179,39 @@ struct Out {
         if (!pmic::clockRuns(cc)) return fail("DISPCC AHB clock off", cc);
         return runs(kCcMdpCbcr) || fail("MDP clock off", rd(Dispcc, kCcMdpCbcr));
     }
+    // What the display controller's own clock runs at, read only: its source, the divider, and the PLL behind it. khz 0: these do not tell.
+    struct MdpClock {uint32_t cmd, cfg, mode, opmode, l, alpha, user, khz;};
+    enum : uint32_t {MdpRcg = 0x8164, Pll0 = 0, Pll1 = 0x1000, kMdpMostKhz = 650000};
+    static MdpClock mdpClockNow() {
+        MdpClock c = {};
+        c.cmd = rd(Dispcc, MdpRcg);
+        c.cfg = rd(Dispcc, MdpRcg + 4);
+        const uint32_t from = c.cfg >> 8 & 7, div = c.cfg & 0x1f;
+        uint64_t khz = from ? 0 : 19200;         // the crystal
+        if (from == 1 || from == 4) {            // the main output of PLL0 or PLL1; another one's own divider is not known here
+            const uint32_t pll = from == 1 ? Pll0 : Pll1;
+            c.mode = rd(Dispcc, pll);
+            c.opmode = rd(Dispcc, pll + 0x04);
+            c.l = rd(Dispcc, pll + 0x10) & 0xffff;
+            c.alpha = rd(Dispcc, pll + 0x14) & 0xffff;
+            c.user = rd(Dispcc, pll + 0x18);
+            if (c.mode >> 31 && (c.mode & 1) && (c.opmode & 7) == 1 && (c.user & 1) && c.l) khz = 19200ull * c.l + (19200ull * c.alpha >> 16);   // locked, let out, runs
+        }
+        if (div > 1) khz = khz * 2 / (div + 1);
+        // The source is off, a change is asked for or written and not asked for, or there is an M and N.
+        if (!(c.cmd & (1u << 31 | 1u << 4 | 1)) && !(c.cfg & 3u << 12) && khz <= kMdpMostKhz) c.khz = static_cast<uint32_t>(khz);
+        return c;
+    }
+    bool mdpClock(MdpClock &c) {                 // three times the same, a frame apart
+        for (unsigned i = 0; i < 3; ++i) {
+            if (i) pause(17000);
+            if (!displayOn()) return false;
+            const MdpClock was = c;
+            c = mdpClockNow();
+            if (i && memcmp(&was, &c, sizeof c)) return fail("the MDP clock is not the same twice", was.khz, c.khz, c.cfg);
+        }
+        return c.khz || fail("the MDP clock cannot be told", c.cmd, c.cfg, c.mode);
+    }
     // Stage 1, first half: the AUX clock, the PHY's domain and clocks, and the lanes' shape. two lanes: the PHY's common part is not reset.
     bool phyOn(bool fourLanes, bool reversed) {
         reverse = reversed;

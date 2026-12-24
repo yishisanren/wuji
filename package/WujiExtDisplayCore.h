@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// The second display (WujiExtDisplay.cpp) without the kernel: its two modes and their EDID, who may plug it and when, and a frame's way
+// The second display (WujiExtDisplay.cpp) without the kernel: its four modes and their EDID, who may plug it and when, and a frame's way
 // into its own memory. work/t114d/host tests this file as it is.
 #ifndef WUJI_EXT_DISPLAY_CORE_H
 #define WUJI_EXT_DISPLAY_CORE_H
@@ -7,7 +7,8 @@
 #include <string.h>
 #include <sys/errno.h>
 
-enum { EXT_OFF, EXT_1080P, EXT_1440P, EXT_REAL };   // the state, and what kern.wuji_extdisp takes; but EXT_REAL, a monitor, is WujiDp.cpp's
+enum { EXT_OFF, EXT_1080P, EXT_1440P, EXT_REAL,     // the state, and what kern.wuji_extdisp takes; but EXT_REAL, a monitor, is WujiDp.cpp's
+       EXT_4K = 40, EXT_5K = 50 };               // beyond the timing IDs of a monitor's modes, which begin at EXT_REAL
 enum { EXT_OPEN, EXT_WINDOWSERVER };             // why no display is plugged any more in this boot
 
 struct ext_mode {
@@ -20,8 +21,10 @@ struct ext_mode {
 static const struct ext_mode ext_modes[] = {
 	{ 1920, 88, 44, 148, 1080, 4, 5, 36, 148500000, 53, 30, 0x1e, 0x1080, "WUJI TEST FHD" },   // CTA-861, +h +v
 	{ 2560, 48, 32, 80, 1440, 3, 5, 33, 241500000, 60, 34, 0x1a, 0x1440, "WUJI TEST QHD" },    // CVT reduced blanking, +v -h
+	{ 3840, 48, 32, 80, 2160, 3, 5, 54, 533250000, 60, 34, 0x1a, 0x2160, "WUJI TEST UHD" },    // the same
+	{ 5120, 8, 32, 40, 2880, 106, 8, 6, 936000000, 60, 34, 0x1a, 0x2880, "WUJI TEST 5KD" },    // as a monitor of that size has it (RV100 Max)
 };
-static inline const struct ext_mode *ext_mode(uint32_t state) { return state == EXT_1440P ? &ext_modes[1] : &ext_modes[0]; }
+static inline const struct ext_mode *ext_mode(uint32_t state) { return &ext_modes[state == EXT_1440P ? 1 : state == EXT_4K ? 2 : state == EXT_5K ? 3 : 0]; }
 static inline uint32_t ext_htotal(const struct ext_mode *m) { return m->w + m->hfront + m->hsync + m->hback; }
 static inline uint32_t ext_vtotal(const struct ext_mode *m) { return m->h + m->vfront + m->vsync + m->vback; }
 static inline uint64_t ext_period_ns(const struct ext_mode *m) { return (uint64_t)ext_htotal(m) * ext_vtotal(m) * 1000000000ull / m->clock; }
@@ -32,7 +35,9 @@ enum { EXT_VENDOR = 23 << 10 | 21 << 5 | 10 };   // "WUJ"
 static inline void ext_edid(const struct ext_mode *m, uint8_t e[128])
 {
 	static const uint8_t srgb[10] = { 0xee, 0x91, 0xa3, 0x54, 0x4c, 0x99, 0x26, 0x0f, 0x50, 0x54 };
-	const uint32_t hb = m->hfront + m->hsync + m->hback, vb = m->vfront + m->vsync + m->vback, mw = m->cmw * 10u, mh = m->cmh * 10u;
+	const bool wide = m->w > 4095;               // more than a detailed timing can say: it says 4K, as monitors do, and only the timing element says the mode
+	const struct ext_mode *t = wide ? ext_mode(EXT_4K) : m;
+	const uint32_t hb = t->hfront + t->hsync + t->hback, vb = t->vfront + t->vsync + t->vback, mw = m->cmw * 10u, mh = m->cmh * 10u;
 	memset(e, 0, 128);
 	memset(e + 1, 0xff, 6);
 	e[8] = EXT_VENDOR >> 8; e[9] = EXT_VENDOR & 0xff;
@@ -40,16 +45,16 @@ static inline void ext_edid(const struct ext_mode *m, uint8_t e[128])
 	e[16] = 1; e[17] = 2026 - 1990; e[18] = 1; e[19] = 4;
 	e[20] = 0xa5;                                // digital, 8 bits a color, DisplayPort
 	e[21] = m->cmw; e[22] = m->cmh; e[23] = 120;
-	e[24] = 0x06;                                // RGB 4:4:4, sRGB, the first timing is the native one
+	e[24] = wide ? 0x04 : 0x06;                  // RGB 4:4:4, sRGB, the first timing is the native one or not
 	memcpy(e + 25, srgb, sizeof srgb);
 	memset(e + 38, 1, 16);                       // no standard timings
 	uint8_t *d = e + 54;
-	d[0] = (uint8_t)(m->clock / 10000); d[1] = (uint8_t)(m->clock / 10000 >> 8);
-	d[2] = (uint8_t)m->w; d[3] = (uint8_t)hb; d[4] = (uint8_t)((m->w >> 8) << 4 | hb >> 8);
-	d[5] = (uint8_t)m->h; d[6] = (uint8_t)vb; d[7] = (uint8_t)((m->h >> 8) << 4 | vb >> 8);
-	d[8] = (uint8_t)m->hfront; d[9] = (uint8_t)m->hsync; d[10] = (uint8_t)(m->vfront << 4 | m->vsync);
+	d[0] = (uint8_t)(t->clock / 10000); d[1] = (uint8_t)(t->clock / 10000 >> 8);
+	d[2] = (uint8_t)t->w; d[3] = (uint8_t)hb; d[4] = (uint8_t)((t->w >> 8) << 4 | hb >> 8);
+	d[5] = (uint8_t)t->h; d[6] = (uint8_t)vb; d[7] = (uint8_t)((t->h >> 8) << 4 | vb >> 8);
+	d[8] = (uint8_t)t->hfront; d[9] = (uint8_t)t->hsync; d[10] = (uint8_t)(t->vfront << 4 | t->vsync);
 	d[12] = (uint8_t)mw; d[13] = (uint8_t)mh; d[14] = (uint8_t)((mw >> 8) << 4 | mh >> 8);
-	d[17] = m->sync;
+	d[17] = t->sync;
 	e[75] = 0xfc;                                // the name: 13 characters
 	memcpy(e + 77, m->name, 13);
 	e[93] = e[111] = 0x10;                       // two empty descriptors
@@ -74,7 +79,7 @@ struct ext_ctl {
 
 static inline int ext_ask(struct ext_ctl *c, uint32_t to, uint32_t *ticket)
 {
-	if (to > EXT_REAL) return EINVAL;
+	if (to > EXT_REAL && to != EXT_4K && to != EXT_5K) return EINVAL;
 	if (c->gone) return ENXIO;
 	if (!to) {
 		if (c->writer == EXT_WAITS) c->status = ECANCELED;
