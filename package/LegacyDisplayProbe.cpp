@@ -317,29 +317,24 @@ void native_legacy_copy_timing_observed(uint64_t ticks,uint64_t bytes) {
 static struct {IOLock *lock;bool on;uint64_t out,number;void *display;IOMemoryDescriptor *memory;uint64_t stride;uint32_t width,height,format;uint64_t frame;} gpuFreeze;
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
 // For the reader of kern.wuji_sleep only, since the last thaw. [0]: a picture begun after it has arrived, by the swaps' numbers; [1]: one was asked for,
-// [2]: with somebody listening. The number is taken as the copy is offered: the request may be gone by the time it ends (early-retire).
-extern "C" {volatile uint32_t native_legacy_picture[3];}
-static uint32_t gCopyId,gThawId;
+// [2]: with somebody listening. The display driver says whose picture it draws as it begins: the request may be gone by the time that ends (early-retire).
+extern "C" {volatile uint32_t native_legacy_picture[3];uint32_t native_legacy_drawing;}
+static uint32_t gThawId;
 #endif
-// The display driver, once for each frame it offered: its copy has ended, or is not made. Whether it was shown, or given up long ago, is nothing to this.
+// The display driver, for each frame it offered: its copy has ended, or is not made. Whether it was shown, given up long ago or never reported is nothing to
+// this, and a time that has run out is no end.
 void native_legacy_gpu_over(uint64_t frame) {
     if(!gpuFreeze.lock)return;
     IOLockLock(gpuFreeze.lock);
     if(gpuFreeze.number==frame)gpuFreeze.out=0;
     IOLockUnlock(gpuFreeze.lock);
 }
-#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
-static void copyOffered(void *display) {
-    const void *request=static_cast<IOMobileFramebufferLegacy *>(display)->pendingSwapRequest();
-    if(request)memcpy(&gCopyId,static_cast<const unsigned char *>(request)+kRequestSwapID,sizeof(gCopyId));
-}
-#endif
 __attribute__((noinline)) void native_legacy_transfer_observed(IOReturn status,const void *request,uint64_t bytes) {
     native_legacy_transfer_calls=native_legacy_transfer_calls+1;
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
-    if(status==kIOReturnSuccess && gpuFreeze.lock) {
+    if(status==kIOReturnSuccess && !native_legacy_picture[0] && gpuFreeze.lock) {
         IOLockLock(gpuFreeze.lock);
-        if((int32_t)(gCopyId-gThawId)>0)native_legacy_picture[0]=1;
+        if((int32_t)(native_legacy_drawing-gThawId)>0)native_legacy_picture[0]=1;
         IOLockUnlock(gpuFreeze.lock);
     }
 #endif
@@ -354,9 +349,6 @@ __attribute__((noinline)) void native_legacy_transfer_observed(IOReturn status,c
     }
 }
 bool native_legacy_gpu_offer(void *display,IOMemoryDescriptor *memory,uint64_t stride,uint32_t width,uint32_t height,uint32_t format,uint64_t frame) {
-#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
-    copyOffered(display);
-#endif
     if (&wuji_dpu_offer && wuji_dpu_offer(gpuHandoffPresenter,display,memory,stride,width,height,format,frame)) return true;
     if (!gpuHandoffPresenter || !gpuFreeze.lock)
         return gpuHandoffPresenter && native_gop_gpu_offer(gpuHandoffPresenter,display,memory,stride,width,height,format,frame);
@@ -433,11 +425,12 @@ extern "C" void native_legacy_thaw(void) {
     if (native_legacy_object) gThawId=__atomic_load_n(reinterpret_cast<const uint32_t *>(native_legacy_object+kLegacyLastSwapID),__ATOMIC_ACQUIRE);
     for (auto &n : native_legacy_picture) n=0;
 #endif
+    // In one hold with taking it from here: between the two nobody would have it, and a revoke would take it for the client's.
+    const bool taken=held.memory && native_gop_gpu_offer(gpuHandoffPresenter,held.display,held.memory,held.stride,held.width,held.height,held.format,held.frame);
     IOLockUnlock(gpuFreeze.lock);
     if (!held.memory) return;
     // A copy the GPU does not take is made by the CPU (NativeLegacyDisplay.cpp finishGpuSwap).
-    if (!native_gop_gpu_offer(gpuHandoffPresenter,held.display,held.memory,held.stride,held.width,held.height,held.format,held.frame))
-        native_legacy_gpu_finished(held.display,held.frame,kIOReturnUnsupported);
+    if (!taken) native_legacy_gpu_finished(held.display,held.frame,kIOReturnUnsupported);
     held.memory->release();
 }
 void native_legacy_gpu_fallback_observed(int status) {
