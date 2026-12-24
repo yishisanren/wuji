@@ -283,17 +283,22 @@ extern "C" unsigned native_legacy_prepare_report(char *out,unsigned cap) {
     return at;
 }
 extern "C" {void wuji_display_standby_hint(uint32_t hint,bool on);bool wuji_display_dark(void);void wuji_display_frame(void);}   // WujiDisplayStandby.cpp
+static bool noLayers(const void *request) {   // of this one: another client's may be refused at the same time
+    uint32_t masks[3];memcpy(masks,static_cast<const unsigned char *>(request)+(&native_legacy_request_layout?native_legacy_request_layout[2]:792),sizeof(masks));
+    return !(masks[0]|masks[1]|masks[2]);
+}
 void native_legacy_swap_validation_observed(bool accepted,unsigned reason,const void *request,const void *surface) {
     if(accepted)native_legacy_swap_stage(0);
     if(accepted)native_legacy_swap_accepted_count=native_legacy_swap_accepted_count+1;
     else {native_legacy_swap_rejected_count=native_legacy_swap_rejected_count+1;recordRejectedSwap(reason,request,surface);}
-    if(accepted && surface)wuji_display_standby_hint(1,false);
-    else if(!accepted && reason==2 && !surface && !(native_legacy_rej_state[0]|native_legacy_rej_state[1]|native_legacy_rej_state[2]))wuji_display_standby_hint(1,true);
+    if(!accepted && reason==2 && !surface && noLayers(request))wuji_display_standby_hint(1,true);
     native_legacy_swap_validation_calls=native_legacy_swap_validation_calls+1;
     native_legacy_swap_validation_result=accepted;native_legacy_swap_validation_reason=reason;
     native_legacy_swap_request=(uintptr_t)request;native_legacy_swap_surface=(uintptr_t)surface;
     native_legacy_swap_validation_checkpoint(accepted,reason,request,surface);
 }
+// It is in the family's queue. Accepted is not enough: the family may refuse it still, and then nothing is to light the panel.
+extern "C" void native_legacy_swap_queued_observed(const void *,const void *surface) {if(surface)wuji_display_standby_hint(1,false);}
 // Time of the pixel copy into the scanout buffer (counter ticks): swaps completed, last/maximum/sum, for the banner.
 volatile uint64_t native_legacy_copy_n,native_legacy_copy_last,native_legacy_copy_max,native_legacy_copy_sum,native_legacy_copy_bytes_last,native_legacy_copy_bytes_sum;
 void native_legacy_copy_timing_observed(uint64_t ticks,uint64_t bytes) {

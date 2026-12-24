@@ -683,7 +683,8 @@ extern "C" void sheng_display_standby_notify(bool off) {
 
 // macOS lets the display sleep without either: it sets the backlight to 0 and sends a frame without layers (masks 0/0/0), which
 // GopFramebuffer refuses. That frame also comes alone, about 80 s into a boot with the screen in use, so the panel goes off when both hold
-// (1 the frame, 2 the backlight) and on when either ends. LegacyDisplayProbe.cpp calls this for every frame, WujiBacklight.cpp for every level.
+// (1 the frame, 2 the backlight) and on when either ends. LegacyDisplayProbe.cpp calls this for every such frame and every one with a picture that
+// is queued, WujiBacklight.cpp for every level.
 extern "C" void wuji_display_standby_hint(uint32_t hint, bool on) {
     StandbyState *st = __atomic_load_n(&gState, __ATOMIC_ACQUIRE);
     if (!st || !st->lock || !st->workerStarted || (!on && !(__atomic_load_n(&st->hints, __ATOMIC_RELAXED) & hint))) return;
