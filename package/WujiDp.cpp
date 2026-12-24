@@ -424,6 +424,13 @@ void tell(unsigned *offers, bool &absent) {
     absent = true;
     if (gOut->cancel || gone()) { (void)wuji_extdisp_unplug(); *offers = 0; }
 }
+// How long to wait before the next look at the monitor, while macOS has its display: not beyond the moment in which it is to know. Never 0, which would ask
+// for the port without a sleep.
+uint32_t untilNext() {
+    if (!gOut->lost) return kWatchMs;
+    const uint64_t now = nowMs(), over = gOut->lost + kDropMs;
+    return now >= over ? 1 : over - now < kWatchMs ? static_cast<uint32_t>(over - now) : kWatchMs;
+}
 // The way down begins here. The DSP's port reads registers behind this link's clock, and nothing can restart the DSP: however long it takes, the clock stays
 // until the DSP has let go. Meanwhile we are `busy`, so the built-in screen stays on, and the desktop with it. No lock is held, and automatic has no reset
 // armed.
@@ -458,13 +465,17 @@ bool down(unsigned *offers = nullptr) {
     (void)shield(true);                          // without one it goes off all the same
     o.quietOff();
     if ((o.stages || gOut->turned) && !o.stuck) {
-        bool absent = false;
-        for (bool said = false; wuji_port0_take(said ? kWatchMs : kPortMs); said = true) {
-            if (!said) {
-                (void)shield(false);
-                WUJI_LOG("wuji dp: out: the PHY goes back once USB is through with the port\n");
-            }
-            tell(offers, absent);
+        if (wuji_port0_take(0)) {                // USB has it, for however long
+            (void)shield(false);
+            bool absent = false, said = false;
+            const uint64_t from = nowMs();
+            do {
+                tell(offers, absent);
+                if (!said && nowMs() - from >= kPortMs) {
+                    WUJI_LOG("wuji dp: out: the PHY goes back once USB is through with the port\n");
+                    said = true;
+                }
+            } while (wuji_port0_take(offers && *offers ? untilNext() : kWatchMs));
         }
         (void)shield(true);
         o.phyOff();
@@ -489,7 +500,7 @@ void failed(const char *level) {
 const char *enter() {
     static const char dark[] = "dark, as the built-in screen";
     if (gOut->quiet) return dark;                // without the port: this is asked ten times a second, all night
-    if (wuji_port0_take(kPortMs)) return "USB is switching the port over";
+    for (const uint64_t until = nowMs() + kPortMs; wuji_port0_take(kWatchMs); ) if (!stay() || nowMs() >= until) return "USB is switching the port over";
     const bool on = take();
     if (on && !shield(true)) return nullptr;
     if (on) letGo();
@@ -758,7 +769,7 @@ bool returns() {
     uint64_t since = 0;
     wuji_dpaudio_absent();
     state("HPD went away: back in a moment?");
-    for (; !gOut->cancel && !timeUp() && !gone(); IOSleep(kWatchMs)) if (plugIn(&seen, &since)) {
+    for (; !gOut->cancel && !timeUp() && !gone(); IOSleep(untilNext())) if (plugIn(&seen, &since)) {
         WUJI_LOG("wuji dp: out: HPD went away and is back: macOS has kept its display\n");
         gOut->link = seen;
         gOut->lost = 0;
@@ -810,7 +821,7 @@ int session(uint32_t level, bool first) {
             IOSleep(kWatchMs);
             continue;
         }
-        if (!stay()) {                           // another plug while the port was waited for: it is not ours to turn to this one any more
+        if (!stay() || timeUp()) {               // while the port was waited for: another plug, and it is not ours to turn to this one any more; or it is over
             wuji_port0_give();
             letGo();
             (void)shield(false);

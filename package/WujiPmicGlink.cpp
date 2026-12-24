@@ -168,9 +168,8 @@ void display(const Pan &p) {
     if (!panDisplay(p) || g.suspect) {unlink(); return;}
     const uint8_t pins = p.state & 0x3f;
     struct wuji_dp_link l = {g.link.generation, g.link.interrupts, p.orientation, pins, panLanes(pins), p.mux, (p.state & 0x40) != 0, g.link.connection};
-    if (p.state & 0x80) l.interrupts++;
-    if (!g.linked || l.interrupts != g.link.interrupts || l.orientation != g.link.orientation || l.pins != g.link.pins || l.hpd != g.link.hpd)
-        l.generation++;
+    if (p.state & 0x80) {l.interrupts++; l.generation++;}
+    if (!g.linked || l.orientation != g.link.orientation || l.pins != g.link.pins || l.hpd != g.link.hpd) l.generation++;   // both, with an interrupt
     g.link = l;
     g.linked = true;
 }
