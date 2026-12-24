@@ -161,7 +161,7 @@ static_assert(WSL_QUEUE_MS + stopAllMs() + WSL_QUIET_MS + WSL_GUARD_ENTER_S * 10
 //   battery   all of its values have come                 they do not                                 -
 //   sensors, audio   the DSP answers                      it does not                                 a round of its own: it does not
 //   wifi      the chip is as it was left and the radio    nobody can say that it keeps off the        a round of its own: no Wi-Fi until the
-//             is as the user has it                       memory, or it does not say anything         next boot, but the chip is shut out
+//             is as the user has it                       memory, or nothing is said in 15 s          next boot, but the chip is shut out
 //   files     the write-out has ended                     it does not                                 -
 //   disk      no command is lost or still out             one is                                      -
 // kStuckMs counts for one and the same copy or submission, from its own beginning, and is on top of kBackMs; so is the USB's restart.
@@ -494,7 +494,7 @@ void release() {__atomic_store_n(&wuji_sleep_hold, 0u, __ATOMIC_SEQ_CST);}
 uint32_t faults() {return __atomic_load_n(&gS->faults, __ATOMIC_ACQUIRE);}
 void record(int32_t *rc, uint32_t *ms, unsigned part, int32_t value, uint64_t from) {
     IOLockLock(gS->lock);
-    rc[part] = value;
+    __atomic_store_n(&rc[part], value, __ATOMIC_RELAXED);      // the Wi-Fi's thread may look just then (calledOff)
     ms[part] = (uint32_t)(nowMs() - from);
     IOLockUnlock(gS->lock);
 }
@@ -512,7 +512,7 @@ void startAgain() {
     const bool own = s->own, alone = s->alone;                 // the next round's, once this one is over
     (void)guardShrink(WSL_GUARD_AWAKE_S);                      // one that never slept as well: what is wrong now is not to be found out two hours later
     startParts();
-    const uint64_t until = nowMs() + kBackMs;
+    const uint64_t began = nowMs(), until = began + kBackMs;
     // The watchdog bites 30 s after the last ping that was taken, whatever else is back. What is not on the disk yet goes there first. After a fault it
     // is meant to.
     const bool fed = !s->slept || faults() || !waitFor(nowMs() + kFedMs, [] {return !boot_reset_watchdog_ping();});
@@ -521,15 +521,15 @@ void startAgain() {
         WUJI_LOG("wuji sleep: round %u: the watchdog takes no ping: %u s since the last\n", s->w.round, boot_reset_watchdog_ago());
         (void)onThread(&gSyncBusy, syncThread, nowMs() + kFilesMs);
     }
-    // The display and the GPU late, to see as much of what they do as can be; the disk last, when the files' own writes are over: nothing comes between
-    // its answer and the guard. The display again after the GPU: another copy may be under way by now, and the reset may go away right here.
-    static const uint8_t order[] SL_CONST = {Cores, Usb, Touch, Battery, Sensors, Audio, Wifi, Files, Display, Gpu, Display, Disk};
+    // The Wi-Fi early, whose word is late after 15 s. The display and the GPU late, to see as much of what they do as can be; the disk last, when the
+    // files' own writes are over: nothing comes between its answer and the guard. The display again after the GPU: another copy may be under way by now,
+    // and the reset may go away right here.
+    static const uint8_t order[] SL_CONST = {Cores, Wifi, Usb, Touch, Battery, Sensors, Audio, Files, Display, Gpu, Display, Disk};
     bool good = fed;
     for (const uint8_t part : order) {
         if (!asked(part)) continue;
-        const uint64_t from = nowMs();
         const int err = partBack(part, until);
-        if (err || s->back[part] < 0) record(s->back, s->backMs, part, err, from);
+        if (err || s->back[part] < 0) record(s->back, s->backMs, part, err, began);
         // A tablet in somebody's hands is not reset for what it can be used without; it only sleeps by itself no more.
         const bool spared = err && own && (part == Usb || part == Sensors || part == Audio || (part == Wifi && wuji_wifi_woke() == -1));
         if (spared) {
@@ -653,7 +653,7 @@ IOReturn sleepWake(void *, void *, natural_t message, IOService *, void *argumen
 
 // ---- the power manager's hook ----
 // What the sleep does not stop: none of it may be on. Asked as a round begins, when wuji_sleep_hold is up already, and again before the cores stop.
-int32_t stopped(Part part) {return wuji_sleep_holds() ? gS->stopped[part] : -1;}   // the last round's do not count
+int32_t stopped(Part part) {return wuji_sleep_holds() ? __atomic_load_n(&gS->stopped[part], __ATOMIC_RELAXED) : -1;}   // the last round's do not count
 // Stopped, the audio still takes requests, and serves them after the wake: one that comes meanwhile ends the round, even if it is over again.
 bool needAudio() {
     return wuji_audio_busy() || (!stopped(Audio) && !wuji_audio_still()) || (wuji_sleep_holds() && native_audio_requests[16] != gS->audioAsks);
