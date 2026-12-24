@@ -681,7 +681,7 @@ public:
         // The original user clients wait for the powered word, as NativeLegacyDisplay::announcePoweredByFirmware explains.
         OriginalLegacyStateRequest on = { 1, 0, 0, 1, 1, {} };
         applyStateRequest(&on, false);
-        colorRemap = 6;
+        colorRemap = 0;                          // normal colours, as the built-in display says: WindowServer copies no mirrored picture to a display with another value
         static IOPMPowerState states[2] = {};
         states[0].version = states[1].version = 1;
         states[1].capabilityFlags = kIOPMDeviceUsable;
