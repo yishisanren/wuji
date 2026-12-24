@@ -103,7 +103,13 @@ bool fifoKick(const uint32_t *words, unsigned count, uint32_t bytes, bool lowPow
     return done;
 }
 
-// pudding_dsi_send_bl: DCS long write (0x39, word count 3) of 0x51, high byte, low byte. Called only from the work loop.
+// pudding_dsi_send_bl: DCS long write (0x39, word count 3) of 0x51, high byte, low byte. Under the FIFO lock.
+bool kickLevel(uint32_t level) {
+    const uint32_t words[2] = {0xc0390003u, 0xff000000u | ((level & 0xffu) << 16) | (((level >> 8) & 0xffu) << 8) | 0x51u};
+    return fifoKick(words, 2, 8u, false);
+}
+
+// Called only from the work loop.
 bool sendLevel(uint32_t level, bool last) {
     if (!gDsi || !gCmdMode || !gFifo) return false;
     if (gStalled && !last) return false;
@@ -115,8 +121,7 @@ bool sendLevel(uint32_t level, bool last) {
         IOLockUnlock(gFifo);
         return true;
     }
-    const uint32_t words[2] = {0xc0390003u, 0xff000000u | ((level & 0xffu) << 16) | (((level >> 8) & 0xffu) << 8) | 0x51u};
-    const bool done = fifoKick(words, 2, 8u, false);
+    const bool done = kickLevel(level);
     IOLockUnlock(gFifo);
     gStalled = !done;
     if (done) native_backlight_stats[2] = (int32_t)level;
@@ -410,10 +415,25 @@ extern "C" uint32_t wuji_backlight_panel_wake(void) {
     if (!gFifo) return 0;
     IOLockLock(gFifo);
     const uint32_t kept = gGate & (kGateKept | kMaxLevel);
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+    if ((kept & kGateKept) && (kept & kMaxLevel)) native_backlight_stats[2] = (int32_t)(kept & kMaxLevel);   // the wake lights the panel with it
+#endif
     gGate = 0;
     IOLockUnlock(gFifo);
     return kept;
 }
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+// The gate opens again on a panel that did not sleep (its refresh rate was changed): the level kept meanwhile, or the last one once more as
+// Android does 3 ms after every change of rate, goes out before any newer one can.
+extern "C" void wuji_backlight_panel_resume(void) {
+    if (!gFifo) return;
+    IOLockLock(gFifo);
+    const uint32_t kept = gGate, level = kept & kGateKept ? kept & kMaxLevel : (uint32_t)native_backlight_stats[2] & kMaxLevel;
+    if (((kept & kGateKept) || level) && kickLevel(level)) native_backlight_stats[2] = (int32_t)level;   // 0 and not kept: none written since boot
+    gGate = 0;
+    IOLockUnlock(gFifo);
+}
+#endif
 // The level to light a woken panel with: the one kept while it slept, else the last one written, never 0 (the standby wrote 51 00 00
 // before display off; a 0 from a fade-out would leave a woken panel dark until the next brightness request), else the DT default.
 extern "C" uint32_t wuji_backlight_wake_level(void) {

@@ -68,6 +68,15 @@ struct State {
     uint64_t stats[11];
 };
 State g;   // zero-filled (__bss): the native __DATA has no room for initialized state
+}  // namespace
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+// 0: no survey on this boot, 1: to come or running, 2: over. It changes and counts the transfers: WujiDisplayStandby.cpp leaves them alone till then.
+extern "C" {volatile uint32_t wuji_dpu_survey;}
+#define SURVEY(is) __atomic_store_n(&wuji_dpu_survey, (is), __ATOMIC_RELEASE)
+#else
+#define SURVEY(is) ((void)0)
+#endif
+namespace {
 
 void release(Slot &s) {
     if (!s.memory) return;
@@ -244,6 +253,7 @@ void startThread(void *, wait_result_t) {
     } else {
         WUJI_LOG("wuji dpu: no 32-bit boot framebuffer: nothing done\n");
     }
+    SURVEY(2u);
     thread_terminate(current_thread());
 }
 }  // namespace
@@ -251,7 +261,9 @@ void startThread(void *, wait_result_t) {
 extern "C" void wuji_dpu_start(void) {
     if (!(wuji_dpu_flags() & WUJI_F_DISPLAY120)) return;
     thread_t thread = nullptr;
+    SURVEY(1u);
     if (kernel_thread_start(startThread, nullptr, &thread) == KERN_SUCCESS) thread_deallocate(thread);
+    else SURVEY(0u);
 }
 
 extern "C" void wuji_dpu_note_prepare(void) {

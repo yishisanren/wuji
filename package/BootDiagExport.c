@@ -278,6 +278,25 @@ SNS_TEXT(d_typec, "USB-C ports; write 1 read the UCSI buffer, 2 ask for both por
 SYSCTL_PROC(_kern, OID_AUTO, wuji_typec, CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, wuji_port, "A", d_typec);
 SNS_TEXT(d_dp, "Display plug; write 1 listen, 2 to 4 census of clock registers");
 SYSCTL_PROC(_kern, OID_AUTO, wuji_dp, CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 1, wuji_port, "A", d_dp);
+// kern.wuji_panel_hz (WujiDisplayStandby.cpp): root writes one of the panel's refresh rates and it is tried for 20 s; read how it goes.
+extern int wuji_panel_rate(uint32_t) __attribute__((weak_import));
+extern size_t wuji_panel_rate_text(char *, size_t) __attribute__((weak_import));
+static int wuji_panel_hz SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+  char text[256];
+  if (!&wuji_panel_rate) return ENOTSUP;
+  if (!req->newptr) return SYSCTL_OUT(req, text, wuji_panel_rate_text(text, sizeof text));
+  if (req->newlen < 1 || req->newlen > 4) return EINVAL;
+  const int result = SYSCTL_IN(req, text, req->newlen);
+  uint32_t hz = 0;
+  for (size_t n = 0; !result && n < req->newlen && (text[n] || !n); ++n) {
+    if (text[n] < '0' || text[n] > '9') return EINVAL;
+    hz = hz * 10 + (uint32_t)(text[n] - '0');
+  }
+  return result ? result : wuji_panel_rate(hz);
+}
+SNS_TEXT(d_panel_hz, "Panel refresh rate: write 60, 120, 144 or 165 to try it for 20 s; read the last trial");
+SYSCTL_PROC(_kern, OID_AUTO, wuji_panel_hz, CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, wuji_panel_hz, "A", d_panel_hz);
 // kern.wuji_usb_ma: the input current limit, mA, as last read (WujiBattery.cpp); written: another one for the computer's port that is plugged in.
 extern int wuji_battery_usb_limit(uint32_t) __attribute__((weak_import));
 extern volatile int32_t native_charger_stats[16] __attribute__((weak_import));
