@@ -1121,11 +1121,15 @@ wuji_dpu_transfers(void)
 }
 
 static uint32_t dpu_kept;   /* the autorefresh configuration while wuji_dpu_refresh has it off, else 0 */
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+bool wuji_dpu_sure;         /* on is read back: once the MDP clock or the panel's link is changed (WujiDisplayStandby.cpp) */
+#endif
 /*
  * The boot loader's autorefresh sends the frame buffer to the panel on every tear effect, also when the panel sleeps or the picture has not
  * changed (it shows its own memory). off: it stops, with dpu_autorefresh_set's steps (the DPU then reads no memory and the DSI link carries
  * only the panel's commands); one caller, WujiDisplayStandby.cpp's thread. on: as it was, one write (Linux setup_autorefresh_config), from
- * any thread. Returns whether it changed. Only without WUJI_F_DPU_SCANOUT: its flips wait for a transfer.
+ * any thread; with wuji_dpu_sure four at most, and if none of them holds the next start tries again. Returns whether it changed. Only without
+ * WUJI_F_DPU_SCANOUT: its flips wait for a transfer.
  */
 bool
 wuji_dpu_refresh(bool on)
@@ -1136,6 +1140,17 @@ wuji_dpu_refresh(bool on)
 		if (was) {
 			dpu_wr(i + INTF_AUTOREFRESH, was);
 			__asm__ volatile ("dsb sy" ::: "memory");
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+			for (unsigned n = 0; wuji_dpu_sure && !(dpu_rd(i + INTF_AUTOREFRESH) & AUTOREFRESH_EN); n++) {
+				if (n == 3u) {
+					__atomic_store_n(&dpu_kept, was, __ATOMIC_SEQ_CST);
+					WUJI_LOG("wuji dpu: the transfers do NOT start\n");
+					break;
+				}
+				dpu_wr(i + INTF_AUTOREFRESH, was);
+				__asm__ volatile ("dsb sy" ::: "memory");
+			}
+#endif
 		}
 		return was != 0u;
 	}

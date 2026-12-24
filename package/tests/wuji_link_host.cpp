@@ -159,7 +159,7 @@ static void faults(unsigned k) {
     const uint64_t t0 = gNow;
     const int err = wuji_link_switch(to);
     if (err != want) gText += row.what + std::string(": ") + std::to_string(err);
-    CHECK(err == want && lk.met && gNow - t0 < 30000000);
+    CHECK(err == want && lk.met && gNow - t0 < 100000000);
     const unsigned writes = lk.writes;
     if (err == EIO) {
         lk.fault = kFine;

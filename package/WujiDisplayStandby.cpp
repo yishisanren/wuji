@@ -71,6 +71,7 @@ bool wuji_dpu_rate_set(uint32_t count);
 bool wuji_dpu_rate_is(uint32_t count);
 uint32_t wuji_dpu_tear_effects(void);
 void wuji_dpu_pace(uint32_t p[5]);
+extern bool wuji_dpu_sure;
 int boot_reset_guard(unsigned which, uint32_t seconds);   // BootReset.c
 #endif
 bool native_legacy_freeze(void);   // LegacyDisplayProbe.cpp
@@ -654,6 +655,13 @@ void rateWorse(StandbyState *st, uint32_t why) {
     WUJI_LOG("wuji panel rate: 120 Hz: %s: the panel goes off and on once\n", rateWhyText(why));
 }
 
+// The transfers stand still, or are not known to go: all of 120 Hz once more, and then on as before.
+void rateAgain(StandbyState *st) {
+    st->shut = true;
+    st->rate.cycled = false;
+    st->rate.step = kRateBack;
+}
+
 // 120 Hz did not come back as the screen went off, and the panel has been off for it: lit again to send and measure 120, whatever macOS wants, and dark
 // after that. Else the machine would not sleep until somebody lights it.
 bool rateMends(const Rate &r) {return (r.allowed & kOffered) && r.step == kRateBack && r.cycled;}
@@ -713,7 +721,7 @@ uint32_t linkChange(StandbyState *st, uint32_t from, uint32_t to, bool *again) {
 // Until the next boot, whatever anybody asks for: no transfer, no command, and whoever waits for the panel goes on.
 void linkLost(StandbyState *st) {
     Rate &r = st->rate;
-    st->lost = st->shut = r.dead = true;
+    st->lost = st->shut = true;
     st->cycle = st->check = false;
     __atomic_store_n(&st->unlit, true, __ATOMIC_RELEASE);
     st->state = SHENG_DISP_STATE_FAULTED;
@@ -731,14 +739,9 @@ void linkLost(StandbyState *st) {
 bool linkStep(StandbyState *st) {
     Rate &r = st->rate;
     const uint32_t from = r.link, to = r.linkWant;
-    if (from == to || from == kLinkOdd || r.set != kBase || st->mode < SHENG_DISP_MODE_SOFT || st->held || st->frozen || !rateLit(st) || !rateReady(st) ||
+    if (from == to || r.set != kBase || st->mode < SHENG_DISP_MODE_SOFT || st->held || st->frozen || !rateLit(st) || !rateReady(st) ||
         !wuji_dpu_rate_ready() || wuji_dpout_busy()) return false;
-    if (from && !wuji_dpu_rate_is(kRates[0].count)) {   // the boot's change to one transfer per tear effect did not hold: 120 Hz first
-        r.set = 0;
-        r.cycled = false;
-        r.step = kRateBack;
-        return true;
-    }
+    if (from && !wuji_dpu_rate_is(kRates[0].count)) {rateAgain(st); return true;}   // the boot's change to one transfer per tear effect did not hold: 120 Hz first
     st->moving = true;
     st->shut = from != 0;                         // 0: only a look
     IOLockUnlock(st->lock);
@@ -762,15 +765,11 @@ bool linkStep(StandbyState *st) {
     r.t0 = 0;
     if (from && !is) {linkLost(st); return true;}
     r.link = is ? is : kLinkOdd;
-    if (went && !again) r.good = kBase;           // measured
+    if (went) r.good = kBase;                     // measured, or it will be
     if (r.link == kLinkOdd || (from && tried && is != to)) r.linkWant = r.link;   // not again by itself
     if (tried) WUJI_LOG("wuji panel rate: the panel's link is at %u Mbit/s\n", is);
-    if (again) {
-        st->shut = true;
-        r.set = 0;
-        r.cycled = false;
-        r.step = kRateBack;
-    } else (void)wuji_dpu_refresh(true);          // a frame that was not let in
+    if (again) rateAgain(st);
+    else (void)wuji_dpu_refresh(true);            // a frame that was not let in
     return true;
 }
 // After the machine's sleep, before the first command and the first transfer.
@@ -879,10 +878,13 @@ unsigned rateStep(StandbyState *st, bool *run) {
 }
 
 // WujiMdpClock.c changes the clock here, with the panel's transfers stopped for about a frame. The external display asks for it with its stream stopped;
-// if it is off it cannot begin meanwhile: either wuji_dpout_busy or wuji_display_on says so. true: done, look again at everything.
+// if it is off it cannot begin meanwhile: either wuji_dpout_busy or wuji_display_on says so. It hears of it when the transfers go again; those that were to
+// stand still anyway do so. true: done, look again at everything.
 bool mdpStep(StandbyState *st) {
     if (!wuji_mdp_due()) return false;
-    if (!rateReady(st)) {(void)wuji_mdp_change(false); return false;}
+    if (!rateReady(st)) {(void)wuji_mdp_change(false); wuji_mdp_told(false); return false;}
+    if (st->shut && st->rate.step == kRateBack) return false;   // the transfers first
+    wuji_dpu_sure = true;
     const bool shut = st->shut;
     st->shut = st->moving = true;
     IOLockUnlock(st->lock);
@@ -892,8 +894,12 @@ bool mdpStep(StandbyState *st) {
     IOLockLock(st->lock);
     st->moving = false;
     st->shut = shut;
-    if (!shut && !st->held) (void)wuji_dpu_refresh(true);
     st->rate.t0 = 0;                            // a measurement begins again
+    if (shut || st->held || wuji_dpu_rate_go()) wuji_mdp_told(true);
+    else {
+        WUJI_LOG("wuji panel rate: the transfers do not go on after the MDP clock: 120 Hz once more\n");
+        rateAgain(st);
+    }
     return still;
 }
 #endif
@@ -1144,7 +1150,7 @@ extern "C" void sheng_display_standby_probe(void) {
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
     (void)PE_parse_boot_argn(DC("wuji-rates"), &st->rate.allowed, sizeof st->rate.allowed);
     st->rate.want = st->rate.keep = st->rate.set = kBase;   // the boot loader's, not measured yet
-    if (st->rate.allowed & kLink) st->rate.linkWant = kLinkFast;
+    if (st->rate.allowed & kLink) {st->rate.linkWant = kLinkFast; wuji_dpu_sure = true;}
 #endif
     st->lock = IOLockAlloc();
     if (!st->lock) {
@@ -1512,7 +1518,7 @@ extern "C" int wuji_panel_rate(uint32_t hz) {
     if (!row) return EINVAL;
     StandbyState *st = __atomic_load_n(&gState, __ATOMIC_ACQUIRE);
     if (!st || !st->lock || !st->workerStarted) return ENXIO;
-    if ((row != kRates && !(st->rate.allowed & row->bit)) || ((link || hz > kBase) && !(st->rate.allowed & kLink))) return ENOTSUP;
+    if ((row != kRates && !(st->rate.allowed & row->bit)) || (link && !(st->rate.allowed & kLink))) return ENOTSUP;
     if ((link || row != kRates) && wuji_dpout_busy()) return EBUSY;
     int err = 0;
     IOLockLock(st->lock);

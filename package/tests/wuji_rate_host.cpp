@@ -184,7 +184,7 @@ static bool gUnseen;                          // the machine has slept, and nobo
 static bool (*gUnknown)() = [] {return false;};   // the driver says that it does not know the rate
 static uint32_t countOf(uint32_t hz) {for (auto &t : kTimings) if (t.hz == hz) return t.count; return 0;}
 // What is wrong with the transfers over the panel's link: at the new rate, or at both.
-enum Bad {kGood, kSlow, kHalf, kFew, kMute, kOffTear, kError, kUnlocked, kDrift, kBads};   // kFew: 18 out of 20
+enum Bad {kGood, kSlow, kHalf, kFew, kMute, kOffTear, kError, kUnlocked, kDrift, kApart, kBads};   // kFew: 18 out of 20; kApart: the panel's lines begin each 8.9 ms
 static Bad gBad;
 static bool gBadBoth;
 static bool bad(Bad what);
@@ -194,12 +194,15 @@ static uint64_t pictureNs() {return 2560ull * 2770;}   // at 1160 Mbit/s
 static bool linkClocked() {return true;}
 static bool bad(Bad) {return false;}
 static void linkStepped(unsigned) {}
+static void ccRuns() {}
 #else
 static uint64_t pictureNs();                  // by the link and the MDP clock, whatever the panel's rate
 static bool linkClocked();
 static void linkStepped(unsigned step);
+static void ccRuns();                         // the MDP clock takes what has been written, if it is time
 #endif
 static void advance() {
+    ccRuns();
     if (!hw.next) hw.next = gNow + period();
     for (; hw.next <= gNow; hw.next += period()) {
         if (!hw.on || hw.mute == hw.hz || bad(kMute)) continue;
@@ -222,6 +225,8 @@ static void advance() {
 }
 static bool moving() {advance(); return gNow < hw.ends || gNow < hw.stuck;}
 constexpr uint32_t kIntf1 = 0x1000 + 0x18d000 + 0x1000;
+constexpr unsigned kStarts = 4;               // so many writes that get lost are one start that does, with wuji_dpu_sure
+static void (*gStarts)();                     // as the transfers are started
 static bool gNoReads;
 static bool (*gReplay)(uint32_t off, uint32_t *v);
 static uint32_t hwRead(uint32_t off) {
@@ -237,7 +242,7 @@ static uint32_t hwRead(uint32_t off) {
     case 0x288: v = hw.sync; break;
     case 0x294: v = 2560; break;
     case 0x298: v = (hw.blind ? hw.frames / 7 : hw.tes) << 16 |
-                    (uint32_t)std::min<uint64_t>(0xffff, 2560 + (gNow - hw.last) * 192 / 10000 / (hw.sync & 0x7ffffu)); break;
+                    (uint32_t)std::min<uint64_t>(0xffff, 2560 + (bad(kApart) ? gNow % 8900000 : gNow - hw.last) * 192 / 10000 / (hw.sync & 0x7ffffu)); break;
     case 0x2b0: v = gNow < hw.stuck ? 100 : gNow < hw.ends ? 2560 - (uint32_t)std::min<uint64_t>(2560, ((hw.ends - gNow) * 2560 + pictureNs() - 1) / pictureNs()) : 2560; break;
     case 0x2b4: v = hw.ar; break;
     default: failed(__LINE__, "a register nobody reads");
@@ -256,8 +261,9 @@ static void hwWrite(uint32_t off, uint32_t v) {
         hw.sync = v;
     } else if (off - kIntf1 == 0x2b4) {
         if (v >> 31) ++hw.starts;
+        if (v >> 31 && gStarts) gStarts();
         if (v >> 31 && (gStep == 11 || gStep == 12)) linkStepped(13);
-        if (v >> 31 && hw.lost && gUnknown()) --hw.lost; else hw.ar = v;   // elsewhere it is as it always was
+        if (v >> 31 && hw.lost) --hw.lost; else hw.ar = v;
     }
     else failed(__LINE__, "a register nobody writes");
 }
@@ -342,7 +348,8 @@ extern "C" bool wuji_dpout_busy(void) {IOLockLock(&gOut); const bool b = gBusy; 
 extern "C" int wuji_dpout_quiesce(uint32_t ms) {CHECK(!me->holds); if (gHangs) {spend(ms * 1000000ull); return ETIMEDOUT;} ++gQuiesced; return 0;}
 extern "C" void wuji_dpout_resume(void) {++gResumed;}
 static unsigned gTaken, gReading;             // the census' permit; so many tries of getting it run out of time
-extern "C" int wuji_clocks_take(uint32_t ms) {CHECK(!me->holds && !gTaken); if (gReading) {--gReading; spend(ms * 1000000ull); return ETIMEDOUT;} ++gTaken; return 0;}
+static void (*gTakes)();                      // while somebody waits for it
+extern "C" int wuji_clocks_take(uint32_t ms) {CHECK(!me->holds && !gTaken); if (gTakes) gTakes(); if (gReading) {--gReading; spend(ms * 1000000ull); return ETIMEDOUT;} ++gTaken; return 0;}
 extern "C" void wuji_clocks_give(void) {CHECK(gTaken == 1); --gTaken;}
 extern "C" bool native_legacy_freeze(void) {return true;}
 extern "C" void native_legacy_thaw(void) {}
@@ -367,6 +374,9 @@ static struct {
     uint32_t cfg = 0x100105, wanted = 0x100105;   // as it runs, as it was written last
     uint64_t busy = 0;                        // the update ends
     bool updating = false, stuck = false, off = false, forced = false, unlocked = false, deaf = false;   // deaf: the update ends and changes nothing
+    uint64_t takes = 0;                       // an update, 0: some 100 us
+    bool given = false;                       // the driver has given up waiting for the last one: it may come whenever it likes
+    unsigned loses = 0, starts = 0;           // after the next change so many starts of the transfers do nothing; how many there were before it
     unsigned touched = 0, maps = 0, votes = 0, changes = 0;
     int refuse = 0;                           // the next vote's errno
     unsigned slow = 0;                        // ms, each of them
@@ -378,6 +388,7 @@ static void ccRuns() {
     if (!cc.updating || cc.stuck || gNow < cc.busy) return;
     cc.updating = false;
     if (cc.deaf) {cc.wanted = cc.cfg; return;}
+    if (!cc.given) CHECK(!(hw.ar >> 31) && gNow >= hw.ends && gNow >= hw.stuck && !gStream);   // just then nobody takes a picture from it
     cc.cfg = cc.wanted;
     CHECK(cc.top || ccKhz() <= 337000);       // the voltage first
 }
@@ -403,7 +414,7 @@ static void ccWrite(uint32_t at, uint32_t v) {
     CHECK(cc.clean && !(hw.ar >> 31) && !moving() && !gStream && !cc.updating);   // neither display takes anything from it now
     ++cc.touched;
     if (at == 0x8168) {CHECK((v & ~7u) == 0x100100 && (v & 7) >= 3 && (v & 7) <= 5); cc.wanted = v;}
-    else if (at == 0x8164) {CHECK(v & 1 && !(v >> 31) && (v & 2) == (cc.forced ? 2u : 0u)); cc.updating = true; cc.busy = gNow + 1000 * rnd(400); ++cc.changes;}
+    else if (at == 0x8164) {CHECK(v & 1 && !(v >> 31) && (v & 2) == (cc.forced ? 2u : 0u)); cc.updating = true; cc.busy = gNow + (cc.takes ? cc.takes : 1000 * rnd(400)); ++cc.changes; cc.starts = hw.starts; if (cc.loses) {hw.lost = cc.loses; cc.loses = 0;}}
     else failed(__LINE__, "a register of DISP_CC nobody writes");
 }
 static bool linkIdle() {return hw.hz == 120 && !(hw.ar >> 31) && !moving() && !gSending && gGate & kGateAsleep && !gStream;}
@@ -819,7 +830,7 @@ static void neverStill() {                    // a transfer that does not end: n
     hw.stuck = ~0ull;
     WAIT(gState->shut, 400);
     const bool lost = rnd(2);                 // and the start after it gets lost: the next frame has what to start them with
-    hw.lost = lost;
+    hw.lost = lost ? kStarts : 0;
     hw.stuck = gNow + 100000000;
     frame();                                  // the last one for a while: it is shown all the same
     WAIT(gNow > hw.stuck && idle(), 3000);
@@ -1051,7 +1062,7 @@ static void lostResume() {                    // the start of the transfers gets
     const unsigned n = getenv("NOTE") ? 1 : 1 + rnd(4);
     CHECK(!wuji_panel_rate(165));
     if (!stopping()) return;
-    hw.lost = n;
+    hw.lost = n * kStarts;
     gAnimate = false;
     goOn();
     const bool frames = !getenv("NOTE") && rnd(2);   // which would start them again, and nobody would know
@@ -1162,7 +1173,7 @@ static void earlyOff() {                      // it is to go dark after the tran
     const bool off = getenv("NOTE") || rnd(2);
     const uint32_t had = dpu_kept;
     gAnimate = gLevels = false;
-    if (!getenv("NOTE")) hw.lost = rnd(2);    // and the start after that gets lost: what they go on with is not
+    if (!getenv("NOTE")) hw.lost = rnd(2) * kStarts;   // and the start after that gets lost: what they go on with is not
     const bool lost = hw.lost;
     const unsigned writes = gLevelWrites;
     if (off) sheng_display_standby_notify(true); else gBusy = true;
@@ -1634,7 +1645,7 @@ static void chosenFails() {                   // back to 120, and not again by i
     if (what == 0) hw.mute = hz; else if (what == 1) hw.off = hz; else if (what == 2) hw.refuse = 1u << rnd(4);
     else {gLevels = false; spend(400000000); hw.dimmed = 0;}
     choose(hz);
-    if (what == 3) {if (!stopping()) return; hw.lost = 1; goOn();}
+    if (what == 3) {if (!stopping()) return; hw.lost = kStarts; goOn();}
     WAIT(idle() && rate().doing == 1, 5000);
     CHECK(home() && rate().good == 120 && rate().want == 120 && rate().why == (what == 0 ? kWhyFrames : what == 1 ? kWhyNumber : what == 2 ? kWhyCommand : kWhyResume));
     const unsigned n = gCommands;
@@ -1883,6 +1894,11 @@ static void mdpNever() {                      // whoever is content with what th
     CHECK(wuji_mdp_clock(MdpExternal, 505501) == ERANGE && wuji_mdp_clock(MdpUsers, 0) == EINVAL);
     CHECK(!wuji_mdp_state() && !wuji_mdp_due() && !mdp && !cc.maps && !cc.touched && !cc.votes);
     CHECK(sysctlRead().find("mdp=") == std::string::npos);
+    cc.cfg = cc.wanted = 0x100104;            // the boot loader has left more: that is enough as it is, and goes when nobody needs it
+    CHECK(plug() && !wuji_mdp_clock(MdpExternal, 404000) && !cc.changes && cc.top && (wuji_mdp_state() & 0xffff) == 404);
+    CHECK(!wuji_mdp_clock(MdpExternal, 0));
+    gBusy = false;
+    WAIT(ccKhz() == 337000 && !cc.top, 2300);
 }
 static void mdpExternal() {                   // for a while, by way of more and less; the picture goes on
     booted();
@@ -1916,6 +1932,28 @@ static void mdpExternal() {                   // for a while, by way of more and
     done();
     CHECK(!gState->audit.sleeps && !rate().lost);
 }
+// An update has not ended for as long as the transfers may stand still for it: they go on, the voltage stays, and nothing is changed on this boot any more. khz: at least.
+static void stuckMdp(uint32_t khz) {
+    CHECK(mdp->stuck && cc.updating && cc.top && gState->rate.step == kRateIdle && !gState->shut && !gState->moving);
+    CHECK(sysctlRead().find(" mdp=" + std::to_string(khz / 1000) + "/1/" + std::to_string(ETIMEDOUT)) != std::string::npos);
+    const unsigned touched = cc.touched, votes = cc.votes, starts = hw.starts, guards = gGuards;
+    frame();
+    CHECK(near(transfers(100), 12));
+    gBusy = true;
+    CHECK(!wuji_mdp_clock(MdpExternal, 0) && !wuji_mdp_clock(MdpExternal, 337000));   // one that is content with the boot loader's goes on as ever
+    CHECK(wuji_mdp_clock(MdpExternal, 404000) == ETIMEDOUT && wuji_mdp_clock(MdpExternal, 505500) == ETIMEDOUT && mdp->want[MdpExternal] == 337000);
+    CHECK(near(transfers(100), 12) && hw.starts - starts < 3);   // nobody is stopped for that
+    cc.given = true;
+    cc.stuck = false;
+    frame();
+    WAIT((advance(), !cc.updating), 100);     // now it comes: both were enough for whoever had one
+    gBusy = false;
+    spend(2200000000);
+    CHECK(cc.touched == touched && cc.votes == votes && cc.top && !wuji_mdp_due() && gGuards == guards);
+    CHECK(wuji_mdp_clock(MdpPanel, 505500) == ETIMEDOUT && !mdp->want[MdpPanel] && cc.touched == touched && cc.votes == votes);
+    if (rnd(2)) {CHECK(!sleepOnce()); WAIT(hw.lit && wuji_display_shown(), 2500);}
+    done();
+}
 static void mdpFails() {                      // each step may fail: that is said, it is no slower than before, and it can be asked again
     quiet();
     CHECK(plug());
@@ -1930,29 +1968,32 @@ static void mdpFails() {                      // each step may fail: that is sai
     if (what == 4) {cc.off = true; cc.clean = false;}
     if (what == 5) {cc.unlocked = true; cc.clean = false;}
     const unsigned votes = cc.votes;
-    CHECK(wuji_mdp_clock(MdpExternal, 505500) == (what < 3 ? ETIMEDOUT : what == 3 ? EBUSY : ENXIO));
+    const int err = what < 2 ? ETIMEDOUT : what == 2 ? EIO : what == 3 ? EBUSY : ENXIO;
+    CHECK(wuji_mdp_clock(MdpExternal, 505500) == err);
     CHECK(ccKhz() == had && mdp->want[MdpExternal] == (more ? 404000 : 0) && !mdp->ask);
     if (what >= 3) CHECK(cc.votes == votes);
-    CHECK(sysctlRead().find(" mdp=" + std::to_string(had / 1000) + (more || what < 3 ? "/1/" : "/0/") + std::to_string(what < 3 ? ETIMEDOUT : what == 3 ? EBUSY : ENXIO)) != std::string::npos);
+    CHECK(sysctlRead().find(" mdp=" + std::to_string(had / 1000) + (more || what < 3 ? "/1/" : "/0/") + std::to_string(err)) != std::string::npos);
     CHECK(near(transfers(500), hw.ar >> 31 ? 60 : 0));
-    if (what != 1 || rnd(2)) {cc.updating = false; cc.wanted = cc.cfg;}   // or it comes later, after all
+    if (what == 1) {stuckMdp(had); return;}
+    cc.updating = false;
+    cc.wanted = cc.cfg;
     cc.stuck = cc.deaf = cc.off = cc.unlocked = false;
     cc.clean = true;
     spend(1000000);
     CHECK(!wuji_mdp_clock(MdpExternal, 505500) && ccKhz() == 505500 && cc.top);
     if (rnd(2)) {                             // nor back down: once is enough, and what it is then is looked at before it counts for anything
         const bool late = rnd(2);
-        if (late) cc.stuck = true; else cc.off = true, cc.clean = false;
+        if (late) cc.stuck = true; else {cc.off = true; cc.clean = false;}
         CHECK(!wuji_mdp_clock(MdpExternal, 0));
         gBusy = false;
         spend(2200000000);
         const unsigned touched = cc.touched;
         spend(4500000000);
         CHECK(cc.touched == touched && cc.top && !wuji_mdp_due());
-        cc.stuck = cc.off = false;
+        if (late) {stuckMdp(337000); return;}
+        cc.off = false;
         cc.clean = true;
-        ccRuns();
-        CHECK(ccKhz() == (late ? 337000 : 505500));
+        CHECK(ccKhz() == 505500);
         CHECK(plug() && !wuji_mdp_clock(MdpExternal, 404400) && ccKhz() == 404400);
     }
     cc.refuse = rnd(2) ? ETIMEDOUT : 0;       // the voltage stays up: no harm
@@ -1961,6 +2002,124 @@ static void mdpFails() {                      // each step may fail: that is sai
     WAIT(ccKhz() == 337000, 2200);
     spend(200000000);
     CHECK(!wuji_mdp_due());
+}
+static void mdpLate() {                       // T355's: an update that takes longer ends while the transfers still stand, up and down; one that takes too long is given up
+    quiet();
+    CHECK(plug());
+    frame();
+    const uint64_t takes = (1 + rnd(18)) * 1000000ull;
+    const bool down = rnd(2);
+    if (!down) cc.takes = takes;
+    uint64_t from = gNow;
+    CHECK(!wuji_mdp_clock(MdpExternal, 491400) && ccKhz() == 505500 && hw.ar >> 31 && !cc.updating);
+    CHECK(gNow - from < (gSwitch ? 200000000 : 60000000));
+    cc.takes = takes;
+    CHECK(!wuji_mdp_clock(MdpExternal, 0));
+    gBusy = false;
+    frame();
+    WAIT(ccKhz() == 337000 && !cc.top && !gState->moving, 2300);
+    CHECK(hw.ar >> 31 && !mdp->stuck && !mdp->error);
+    CHECK(plug());
+    cc.takes = rnd(2) ? 25000000 : ~0ull - gNow - 1000000000;
+    from = gNow;
+    gAnimate = true;
+    start([] {while (!gQuit) {if (gAnimate) frame(); spend(8333333);}});
+    CHECK(wuji_mdp_clock(MdpExternal, 491400) == ETIMEDOUT && gNow - from < (gSwitch ? 250000000 : 80000000));
+    CHECK(gNow - from >= 20000000 && hw.ar >> 31);
+    cc.given = true;                          // T355's: it comes with the next transfer under way, and is no surprise: 337 MHz at least is all that is said
+    CHECK(mdp->stuck && mdp->khz == 337000 && cc.top && near(transfers(100), 12) && !gCommands);
+    CHECK(wuji_mdp_clock(MdpExternal, 491400) == ETIMEDOUT && !wuji_mdp_clock(MdpExternal, 337000));
+    gBusy = false;
+    done();
+}
+static void mdpLost() {                       // T355's: the start of the transfers after the change gets lost, up or down: nobody hears of success before they go
+    const bool down = rnd(2), still = rnd(2);
+    const unsigned loses = (const unsigned[]) {1, kStarts - 1, kStarts, kStarts + 1, 2 * kStarts, 3 * kStarts - 1}[rnd(6)];
+    gRates = (const uint32_t[]) {79, 15, 0}[rnd(3)];
+    quiet();
+    CHECK(plug());
+    if (down) CHECK(!wuji_mdp_clock(MdpExternal, 491400) && ccKhz() == 505500 && cc.changes == 1);
+    if (!still) {frame(); WAIT(hw.ar >> 31, 100);}   // or stillStep was just stopping them, and has seen it
+    else {spend(1000000000); CHECK(!(hw.ar >> 31));}
+    cc.loses = loses;
+    if (down) {
+        CHECK(!wuji_mdp_clock(MdpExternal, 0));
+        gBusy = false;
+        WAIT(ccKhz() == 337000 && !cc.top, 2300);
+    } else {
+        for (unsigned n = 0;; ++n) {
+            const int e = wuji_mdp_clock(MdpExternal, 491400);
+            if (!e) break;
+            CHECK(e == EAGAIN && loses >= 2 * kStarts && n < 99 && !mdp->want[MdpExternal] && cc.top);
+            CHECK(!wuji_mdp_clock(MdpExternal, 0));   // one that is content with the boot loader's need not wait
+            if (rnd(2)) spend(rnd(300) * 1000000ull);
+        }
+        CHECK(hw.starts > cc.starts + loses && !gState->shut && ccKhz() == 505500 && mdp->want[MdpExternal] == 491400);
+    }
+    frame();
+    WAIT(hw.ar >> 31 && !gState->shut && rate().step == kRateIdle && !gState->moving && hw.lit, 9000);
+    CHECK(!hw.lost && cc.changes == 1u + down && transfers(50) > 3);
+    CHECK((gCommands == 0) == (loses < kStarts) && gState->audit.sleeps == (loses >= 2 * kStarts));
+    CHECK(home() && !rate().dead);
+    gBusy = true;
+    if (down) CHECK(!wuji_mdp_clock(MdpExternal, 491400));
+    cc.loses = 2 * kStarts * rnd(2);           // and the next time: once more off and on, if need be
+    const unsigned sleeps = gState->audit.sleeps + (cc.loses != 0);
+    CHECK(!wuji_mdp_clock(MdpExternal, 0));
+    gBusy = false;
+    WAIT(ccKhz() == 337000 && !cc.top, 2300);
+    frame();
+    WAIT(hw.ar >> 31 && !gState->shut && rate().step == kRateIdle && !gState->moving && hw.lit, 9000);
+    CHECK(gState->audit.sleeps == sleeps && home() && !rate().dead && transfers(50) > 3);
+    done();
+}
+static void mdpHeld() {                       // it goes down as the machine goes to sleep: nothing starts the transfers any more
+    quiet();
+    CHECK(plug() && !wuji_mdp_clock(MdpExternal, 505500));
+    CHECK(!wuji_mdp_clock(MdpExternal, 0));
+    spend(1000000000);
+    gBusy = false;
+    const unsigned starts = hw.starts;
+    const int e = wuji_display_sleep(1500);
+    if (e) {CHECK(e == EAGAIN); done(); return;}   // it was just going down
+    CHECK(hw.starts == starts && ccKhz() == 337000 && !cc.top && !(hw.ar >> 31));
+    wuji_display_wake();
+    WAIT(hw.lit && wuji_display_shown() && hw.ar >> 31, 2500);
+    done();
+}
+static void mdpStarts() {                     // a new picture after a still one: its start may get lost altogether, and the next one makes up for it
+    quiet();
+    CHECK(plug() && !wuji_mdp_clock(MdpExternal, 505500));
+    spend(1000000000);
+    const unsigned starts = hw.starts;
+    hw.lost = rnd(kStarts + 1);
+    const bool all = hw.lost == kStarts;
+    wuji_display_frame();                     // frame() starts them twice
+    CHECK(hw.ar >> 31 == !all && !hw.lost);
+    if (all) CHECK(!transfers(100) && hw.starts == starts + kStarts);
+    frame();
+    CHECK(hw.ar >> 31 && near(transfers(100), 12));
+    CHECK(!wuji_mdp_clock(MdpExternal, 0));
+    gBusy = false;
+    done();
+}
+static void mdpCrosses() {                    // more is asked for just as it has gone down, before anybody was told: that is another question
+    quiet();
+    CHECK(plug() && !wuji_mdp_clock(MdpExternal, 505500) && !wuji_mdp_clock(MdpExternal, 0));
+    static bool over;
+    gStarts = [] {
+        if (cc.changes < 2) return;
+        gStarts = nullptr;
+        gBusy = true;
+        start([] {CHECK(!wuji_mdp_clock(MdpExternal, 505500) && ccKhz() == 505500 && mdp->want[MdpExternal] == 505500); over = true;});
+        spend(1000000);
+    };
+    gBusy = false;
+    WAIT(over, 5000);
+    CHECK(cc.changes == 3);
+    CHECK(!wuji_mdp_clock(MdpExternal, 0));
+    gBusy = false;
+    done();
 }
 static void mdpNotNow() {                     // nothing is touched while the survey runs, in the dark, or with a transfer that does not end
     gText = sysctlRead;
@@ -1984,6 +2143,13 @@ static void mdpNotNow() {                     // nothing is touched while the su
     lights();
     WAIT(hw.lit && wuji_display_shown(), 2500);
     CHECK(!wuji_mdp_clock(MdpExternal, 404000) && ccKhz() == 404400);
+    gAnimate = false;
+    spend(20000000);
+    sheng_display_standby_notify(true);       // dark again: more is refused, and what it has is not asked for twice
+    WAIT(gState->state == SHENG_DISP_STATE_ASLEEP, 2500);
+    CHECK(wuji_mdp_clock(MdpExternal, 505500) == EAGAIN && !wuji_mdp_clock(MdpExternal, 404000) && ccKhz() == 404400 && cc.changes == 1);
+    lights();
+    WAIT(hw.lit && wuji_display_shown(), 2500);
     CHECK(!wuji_mdp_clock(MdpExternal, 0));
     gAnimate = false;
     spend(20000000);
@@ -1999,6 +2165,9 @@ static void mdpNotNow() {                     // nothing is touched while the su
     WAIT(hw.lit && wuji_display_shown(), 2500);
     WAIT(linked(), 15000);                     // the external display was in its way
     spend(2500000000);
+    CHECK(plug() && !wuji_mdp_clock(MdpExternal, 404000) && !wuji_mdp_clock(MdpExternal, 0));   // the last answer was a yes
+    gBusy = false;
+    WAIT(ccKhz() == 337000 && !cc.top, 2300);
     gHangs = true;                            // that thread waits for something else: whoever has given up gets nothing later
     sheng_display_standby_notify(true);
     spend(700000000);
@@ -2064,7 +2233,9 @@ static void mdpShut() {                       // the transfers stand still becau
     held(165);
     hw.garble = 2;
     WAIT(rate().step == kRateFault, 24000);
-    CHECK(gState->shut && plug() && !wuji_mdp_clock(MdpExternal, 404000) && ccKhz() == 404400);
+    CHECK(gState->shut && plug() && ccKhz() == 404400);
+    const unsigned starts = hw.starts;
+    CHECK(!wuji_mdp_clock(MdpExternal, 505500) && ccKhz() == 505500 && hw.starts == starts);
     frame();
     CHECK(gState->shut && !transfers(200));
 }
@@ -2158,7 +2329,7 @@ static void chaos() {                         // anything may fail at any time: 
         switch (rnd(9)) {
         case 0: hw.refuse = rnd(256); break;
         case 1: hw.garble = rnd(3); break;
-        case 2: hw.lost = rnd(3); break;
+        case 2: hw.lost = rnd(3) * kStarts; break;
         case 3: hw.dimmed = rnd(3); break;
         case 4: hw.offs = rnd(3); break;
         case 5: hw.ons = rnd(4); break;
@@ -2391,23 +2562,27 @@ static void linkBad() {                       // it is changed, and the transfer
     };
     linkBoot();
     WAIT(over() && gRound > 1, 40000);
-    if (both && what != kSlow && what != kError) {gone(); return;}   // 1160 may be slow, and an error that stays says nothing more
+    if (both && what != kSlow && what != kError && what != kApart) {gone(); return;}   // 1160 may be slow, nobody looks at its pace, and an error that stays says nothing more
     linkStands(1160);
     atEnd();
 }
 static void linkLater() {                     // not now: nothing is touched, and it goes there by itself as soon as it may
-    const unsigned what = gCase % 11;
+    const unsigned what = gCase % 14;
     linkSetUp();
+    if (what == 11) {gReading = 1; start([] {WAIT(!gReading, 60000); gBusy = true;});}   // an external display takes the turn
     if (what == 0) gReading = 1 + rnd(3);
     if (what == 1) gGuardFails = 1;           // no watchdog: not by itself
     if (what == 2) gBusy = true;
     if (what == 3) {gAnimate = false; start([] {WAIT(gState && gState->workerStarted, 9000); WAIT(wuji_dpu_survey == 2, 40000); sheng_display_standby_notify(true);});}
     if (what == 4) start([] {WAIT(gState && gState->workerStarted, 9000); CHECK(!sheng_display_standby_control(1, 1));});
-    if (what == 5) gReading = 9;              // and the screen goes off while it waits for that
+    if (what == 5 && gCase / 14 & 1) gReading = 9;   // and the screen goes off while it waits for that, in vain or not
+    else if (what == 5) gTakes = [] {if (gState->moving) {gTakes = nullptr; gAnimate = false; start([] {sheng_display_standby_notify(true);}); spend(3000000);}};
     if (what == 6) gCtrl = 0;
     if (what == 7) gStepped = [] {if (gStep == 13) gHog = 60;};                      // the looks at the pace are held up twice: a third time
     if (what == 10) gStepped = [] {if (gStep == 13) gHog = ~0u;};                    // all of them are: that is no yes to the new rate, and no no to the old one
     if (what == 8) gStepped = [] {gStuckDsi = gStep == 2;};                          // DSI0 stays busy: nothing of the clocks is touched, and all of 120 Hz goes out once more
+    if (what == 12) gStepped = [] {if (gStep == 1) hw.stuck = gNow + 150000000;};     // a transfer does not end in time: the same, behind the panel's off and on
+    if (what == 13) gStepped = [] {if (gStep == 13 && gRound == 1) gReplay = [](uint32_t off, uint32_t *v) {*v = 2560; return off == 0x2b0 && hw.ar >> 31;}; else gReplay = nullptr;};   // no picture is seen going out
     linkBoot();
     if (what == 3 || what == 5) gAnimate = false;
     WAIT(wuji_dpu_survey == 2, 40000);
@@ -2420,15 +2595,16 @@ static void linkLater() {                     // not now: nothing is touched, an
         byHand(1489);
     }
     if (what == 7) {WAIT(over(), 9000); CHECK(!gHog && gRound == 1);}
-    if (what == 8) {
+    if (what == 8 || what == 12) {
         WAIT(over(), 9000);
         CHECK(!lk.writes && rate().link == 1160 && gCommands == 2 && rate().good == 120 && home());
         gStuckDsi = false;
+        gStepped = [] {};
         byHand(1489);
     }
-    if (what == 10) {
+    if (what == 10 || what == 13) {
         WAIT(over(), 9000);
-        CHECK(gRound == 2 && gHog);
+        CHECK(gRound == 2 && (gHog || what == 13));
         gHog = 0;
         linkStands(1160);
         byHand(1489);
@@ -2452,13 +2628,32 @@ static void linkLater() {                     // not now: nothing is touched, an
         WAIT(over() && rate().link == 1160, 9000);
         byHand(1489);
     }
+    if (what == 11) {                         // it is unplugged with a still picture, and the turn does not come at once: the frame that comes meanwhile is shown all the same
+        WAIT(gBusy, 9000);
+        gAnimate = false;
+        spend(3000000000);
+        WAIT(!(hw.ar >> 31), 3000);
+        CHECK(rate().link == 1160 && rate().linkWant == 1489 && !lk.writes);
+        spend(200000000);
+        gReading = 2;
+        gBusy = false;
+        WAIT(gReading == 1, 3000);
+        frame();
+        CHECK(gState->shut && !(hw.ar >> 31));
+        WAIT(!gReading, 600);
+        CHECK(hw.ar >> 31);
+        WAIT(over(), 9000);
+        gAnimate = true;
+    }
     if (what > 1 && what < 7) {
-        if (what == 5) {WAIT(gReading < 9, 9000); gAnimate = false; sheng_display_standby_notify(true);}
+        if (what == 5) {WAIT(gReading < 9 && !gTakes, 9000); gAnimate = false; sheng_display_standby_notify(true);}
         spend(6000000000);
         CHECK(!lk.writes && !gGuards && home() && rate().linkWant == 1489 && rate().link != 1489);
         CHECK(wuji_panel_rate(144) == (what == 2 ? EBUSY : what == 4 ? ENXIO : EAGAIN));
         gReading = 0;
+        if (what == 2) {gAnimate = false; spend(3000000000); WAIT(!(hw.ar >> 31), 3000);}
         gBusy = false;
+        if (what == 2) {WAIT(gState->moving, 3000); frame(); CHECK(hw.ar >> 31 && !rate().link);}   // the first look takes more than a second, and stops nothing
         gCtrl = 5;
         if (what == 4) CHECK(!sheng_display_standby_control(1, 2));
         lights();
@@ -2494,8 +2689,10 @@ static void linkLooks() {                     // what is there after the machine
     linkSetUp();
     if (what == 9) {                          // something else has changed it just before the first write: hands off, and 120 Hz as ever
         static unsigned had;
+        static bool whole;                    // all of it: that is the other rate
+        whole = gCase / 20 & 1;
         if (slow) {linkBoot(); WAIT(over(), 40000);}
-        gStepped = [] {if (gStep == 2) {lk.phy[0x5e4 / 4] ^= 1; had = lk.writes; gStepped = [] {};}};
+        gStepped = [] {if (gStep == 2) {if (whole) {memcpy(lk.phy, linkColumn() == 1489 ? gBoot : gFast, sizeof lk.phy); lk.lock = 0;} else lk.phy[0x5e4 / 4] ^= 1; had = lk.writes; gStepped = [] {};}};
         if (!slow) linkBoot(); else CHECK(!wuji_panel_rate(1160));
         WAIT(rate().link == 1 && over(), 40000);
         spend(5000000000);
@@ -2540,8 +2737,11 @@ static void linkLooks() {                     // what is there after the machine
     case 7: lk.root[rnd(2)].updating = true; for (auto &r : lk.root) r.ends = ~0ull; break;
     }
     if (what == 1) {                          // it sleeps again before anybody has looked, or while somebody does
+        static bool looks;
+        looks = rnd(2);
+        if (looks) gSeen = [](uint32_t at, uint32_t v) {looks = false; gSeen = seenLater; spend(3000000); return seenLater(at, v);};
         wuji_display_wake();
-        spend(rnd(400000));
+        if (looks) WAIT(!looks, 2500); else spend(rnd(400000));
         int e = 0;
         WAIT(!(e = wuji_display_sleep(1500)), 9000);
         gUnseen = true;
@@ -2553,6 +2753,25 @@ static void linkLooks() {                     // what is there after the machine
     lights();
     WAIT(hw.lit && wuji_display_shown() && !gUnseen && !gState->check, 2500);
     linkStands(mbps);
+    atEnd();
+}
+static void linkAwake() {                     // the machine does not get to sleep, for an external display that does not stop: the panel has stayed on, and what came meanwhile is shown
+    linkSetUp();
+    linkBoot();
+    WAIT(over(), 40000);
+    gAnimate = false;
+    spend(3000000000);
+    WAIT(!(hw.ar >> 31), 3000);
+    gHangs = true;
+    CHECK(wuji_display_sleep(1500) == ETIMEDOUT && gState->check && hw.lit);
+    wuji_display_frame();
+    CHECK(!(hw.ar >> 31));                    // not before somebody has looked at the link
+    wuji_display_wake();
+    gHangs = false;
+    WAIT(!gState->check, 4500);               // it still waits for that display
+    WAIT(hw.ar >> 31, 100);
+    lights();
+    linkStands(1489);
     atEnd();
 }
 static void withoutLink() {                     // without 64 nobody looks at the link, whatever else happens
@@ -2623,10 +2842,10 @@ static const struct {const char *name; void (*run)(); unsigned cases = 0;} kScen
     S(lostResume), S(badWakeCycle), S(badWakeDark), S(badCount), S(latePlug), S(earlyOff), S(levelRace), S(lightTimeout), S(surveySleep), S(surveyTimeout), S(manual120),
     S(failBack), S(absentFlag), S(lifetime), S(half), S(badWakeIdle), S(passiveLost), S(surveyLate), S(zeroCached), S(toler), S(offFailures), S(offers), S(chosen), S(chosenEarly), S(chosenUnsurveyed), S(chosenBriefly), S(chosenBack),
     S(chosenDark), S(chosenSleep), S(chosenFails), S(chosenTrial), S(chosenRaces), S(chosenPlugged), S(chosenDeaf), S(chosenDead), S(chosenMany), S(switchPending),
-    S(surveyWrites), S(noIntf1), S(blind), S(lateLevel), S(lostAsleep), S(torch), S(chaos), S(paceReplay), S(pace), S(mdpNever), S(mdpExternal), S(mdpFails), S(mdpNotNow), S(mdpFrame), S(mdpAgain), S(mdpShut), S(mdpPanel), S(mdpMany),
+    S(surveyWrites), S(noIntf1), S(blind), S(lateLevel), S(lostAsleep), S(torch), S(chaos), S(paceReplay), S(pace), S(mdpNever), S(mdpExternal), S(mdpFails), S(mdpLate), S(mdpLost), S(mdpHeld), S(mdpStarts), S(mdpCrosses), S(mdpNotNow), S(mdpFrame), S(mdpAgain), S(mdpShut), S(mdpPanel), S(mdpMany),
     S(wrongNumber), S(deafOnce), S(deafForGood), S(cannotGoOff), S(doors), S(plugged), S(texts), S(many),
-    {"linkSteps", linkSteps, 2 * kSteps * kComers}, {"linkFaults", linkFaults, kFaultCases}, {"linkBad", linkBad, 2 * (kBads + 2) * kComers}, {"linkLater", linkLater, 22}, {"linkHand", linkHand, 24}, {"linkLooks", linkLooks, 40},
-    S(withoutLink), S(linkOnly), S(linkMany),
+    {"linkSteps", linkSteps, 2 * kSteps * kComers}, {"linkFaults", linkFaults, kFaultCases}, {"linkBad", linkBad, 2 * (kBads + 2) * kComers}, {"linkLater", linkLater, 28}, {"linkHand", linkHand, 24}, {"linkLooks", linkLooks, 40},
+    S(linkAwake), S(withoutLink), S(linkOnly), S(linkMany),
 };
 #else
 struct {const char *name; void (*run)(); unsigned cases;} kScenarios[] = {{"", nullptr, 0}};

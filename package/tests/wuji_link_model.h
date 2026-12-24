@@ -61,7 +61,7 @@ static void linkStepped(unsigned step) {if (step == gStep) return; if (step == 1
 static uint32_t (*gSeen)(uint32_t at, uint32_t v) = [](uint32_t, uint32_t v) {return v;};   // what is read of the PHY and the PLL later on
 static bool linkFails(LinkFault f) {if (lk.fault != f || lk.met >= lk.first) return false; ++lk.met; return true;}
 static uint64_t linkTakes() {return gNow + 1000 * rnd(300);}
-static uint64_t linkNever() {return lk.late ? gNow + 700000 : ~0ull;}
+static uint64_t linkNever() {return lk.late ? gNow + 25000000 : ~0ull;}
 static void linkReset() {memcpy(lk.phy, gBoot, sizeof lk.phy); lk.lock = 0;}
 static uint32_t linkColumn() {                   // whose registers they are
     bool slow = true, fast = true;

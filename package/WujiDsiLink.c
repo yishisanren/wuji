@@ -109,11 +109,12 @@ cc_wr(uint32_t at, uint32_t v)
 	link_cc[at / 4u] = v;
 	__asm__ volatile ("dsb sy" ::: "memory");
 }
+/* 20 ms at most, as for the MDP clock: what is still under way after that is not touched again, and then there is no picture until the next boot. */
 static bool
 cc_is(uint32_t at, uint32_t mask, uint32_t want)
 {
 	for (unsigned us = 0; (cc_rd(at) & mask) != want; us++) {
-		if (us == 500u) {
+		if (us == 20000u) {
 			return false;
 		}
 		delay(1);
