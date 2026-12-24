@@ -804,7 +804,7 @@ struct Out {
     // ---- modes ----
     // The first is where the display begins: 1080p60, then what the monitor prefers, or the largest it has if that is too much for us, as 4K and 5K
     // are. 60 Hz only in this version.
-    // room: of both pages together.
+    // out: room for two. room: of both pages together.
     static uint8_t pixelBytes(const DpTimingMode &m, uint64_t room) {
         for (uint8_t n = 4; n >= 3; --n) if (2 * ((static_cast<uint64_t>(m.hdisplay) * m.vdisplay * n + 4095) & ~4095ull) <= room) return n;
         return 0;
@@ -812,7 +812,7 @@ struct Out {
     bool usable(const DpTimingMode &m, uint8_t bw, uint8_t n, uint64_t room) const {
         return m.vrefreshMhz >= 59000 && m.vrefreshMhz <= 61000 && !(m.hdisplay & 7) && pixelBytes(m, room) && dpModeFitsAll(m, edid, bw, n, 2560, tmdsMaxKhz);
     }
-    unsigned modes(DpTimingMode out[2], uint8_t bw, uint8_t n, uint64_t room) const {
+    unsigned modes(DpTimingMode *out, uint8_t bw, uint8_t n, uint64_t room) const {
         int fhd = -1, wish = -1, best = -1;
         for (uint32_t i = 0; i < edid.modeCount; ++i) {
             const DpTimingMode &m = edid.modes[i];

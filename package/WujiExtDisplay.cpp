@@ -107,7 +107,7 @@ enum : uint32_t {
 };
 const char kUuid[] = "57554A49-4558-5444-8053-500000000001";   // IOMFBUUID; without one QuartzCore makes one up at every plug. A monitor: its own
 struct Monitor {                                 // EXT_REAL: what is known of it
-    struct ext_mode mode[2];
+    struct ext_mode mode[WUJI_EXT_MODES];
     uint32_t modes, now, edidBytes;
     uint8_t edid[256];
 };
@@ -981,7 +981,7 @@ void wuji_extdisp_windowserver_exit(void) {
 }
 
 int wuji_extdisp_plug(const struct wuji_ext_monitor *m) {
-    if (!m->modes || m->modes > 2 || m->now >= m->modes || (m->edid_bytes != 128 && m->edid_bytes != 256)) return EINVAL;
+    if (!m->modes || m->modes > WUJI_EXT_MODES || m->now >= m->modes || (m->edid_bytes != 128 && m->edid_bytes != 256)) return EINVAL;
     return extAsk(EXT_REAL, m);
 }
 int wuji_extdisp_unplug(void) {

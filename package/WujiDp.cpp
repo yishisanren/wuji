@@ -89,6 +89,7 @@ enum : uint32_t {
 };
 // The boot loader's splash memory, 0xfc800000 to 0xff300000 in the device tree: the built-in display's picture, then nothing.
 enum : uint32_t {kSplash = 0xfc800000, kHead = 0xfa0000, kTail = kSplash + kHead, kTailBytes = 0xff300000 - kTail};
+enum : uint32_t {kWidest = 5120};               // of a line that is painted here
 enum : uint32_t {L1 = 1, L2a = 2, L2b = 4, L3 = 8, L4 = 16, L5 = 32};
 
 const struct {uint32_t at, bytes;} kWindow[Wins] = {{0x00139000, 0x1000}, {0x00150000, 0x1000}, {0x00127000, 0x1000}, {0x01fd5000, 0x1000}, {0x09ba2000, 0x10000},
@@ -148,10 +149,10 @@ struct Dpout {
     uint64_t lost;                               // when it was first seen to be another; 0: it is not
     bool linked, turned;                         // turned: the AUX switch's pin is ours
     uint32_t pageBytes, underruns;
-    DpTimingMode mode[2];
-    struct ext_mode shown[2];
+    DpTimingMode mode[WUJI_EXT_MODES];
+    struct ext_mode shown[WUJI_EXT_MODES];
     unsigned modes;
-    uint32_t row[2560];
+    uint32_t row[kWidest];
 };
 Dpout *gOut;                                     // set once, before the sysctl is there
 
@@ -300,6 +301,7 @@ void paint(unsigned page, Picture what) {
     static const uint32_t bars[8] = {0xffffffff, 0xffffff00, 0xff00ffff, 0xff00ff00, 0xffff00ff, 0xffff0000, 0xff0000ff, 0xff000000};
     const uint32_t w = gOut->out.mode.hdisplay, h = gOut->out.mode.vdisplay;
     uint32_t *row = gOut->row;
+    if (w > kWidest) return;                     // light() has refused it
     for (uint32_t y = 0; y < h; ++y) {
         const bool top = y < h * 3 / 4;
         if (!y || y == 8 || y == h * 3 / 4 || y == h - 8) for (uint32_t x = 0; x < w; ++x) {
@@ -610,6 +612,16 @@ unsigned find(const struct ext_mode &m) {        // among the monitor's modes as
     while (i < gOut->modes && !same(gOut->shown[i], m)) ++i;
     return i;
 }
+// What macOS has been told of, all of it, by the numbers it has for them. A number that is none is the last one.
+struct Offer {
+    struct ext_mode mode[WUJI_EXT_MODES];
+    const struct ext_mode &operator[](unsigned want) const { return mode[want < WUJI_EXT_MODES ? want : WUJI_EXT_MODES - 1]; }
+    bool is(const struct ext_mode *list, unsigned n) const {
+        for (unsigned i = 0; i < n; ++i) if (!same(list[i], (*this)[i])) return false;
+        return true;
+    }
+    void set(const struct ext_mode *list, unsigned n) { for (unsigned i = 0; i < WUJI_EXT_MODES; ++i) mode[i] = list[i < n ? i : n - 1]; }
+};
 struct ext_mode other(const struct ext_mode &m) {   // the monitor's other mode than that one; w 0: it has none
     for (unsigned i = 0; i < gOut->modes; ++i) if (!same(gOut->shown[i], m)) return gOut->shown[i];
     return {};
@@ -660,6 +672,7 @@ bool light(uint32_t level, struct ext_mode &lit, const struct ext_mode &good, bo
 
     if (first) gOut->doing = "5";
     if (first && !landed()) return o.fail("log");
+    if (m.hdisplay > kWidest) return o.fail("wider than a line of ours", m.hdisplay);
     o.bytes = Out::pixelBytes(m, kTailBytes);
     gOut->pageBytes = (static_cast<uint32_t>(m.hdisplay) * m.vdisplay * o.bytes + 4095) & ~4095u;
     paint(0, first ? Bars : Black);
@@ -795,7 +808,8 @@ bool returns() {
 // plugs            a plug                 of macOS' display, for one of the cable
 // drops            HPD away               so often before there was a picture, since the last one
 int session(uint32_t level, bool first) {
-    struct ext_mode offer[2] = {}, aim = {}, good = {};
+    Offer offer = {};
+    struct ext_mode aim = {}, good = {};
     enum {Both, Alone, Settled} list = Both;
     unsigned offers = 0, plugs = 0, failures = 0, rounds = 0, drops = 0;
     bool given = false, theirs = false;
@@ -851,7 +865,7 @@ int session(uint32_t level, bool first) {
         } else if (level > 4) {
             const struct ext_mode *shown = list == Both ? gOut->shown : &lit;
             const unsigned modes = list == Both ? gOut->modes : 1;
-            const bool news = modes != offers || !same(shown[0], offer[0]) || !same(shown[modes - 1], offer[modes - 1]);
+            const bool news = modes != offers || !offer.is(shown, modes);
             bool late = false;                   // macOS has asked before its display was out
             if (offers && (!same(lit, aim) || (news && plugs < kPlugs))) {
                 WUJI_LOG("wuji dp: out: the monitor has other modes than before\n");
@@ -872,8 +886,7 @@ int session(uint32_t level, bool first) {
                 end = whyNot();
             } else {
                 offers = modes;
-                offer[0] = shown[0];
-                offer[1] = shown[modes - 1];
+                offer.set(shown, modes);
                 if (list != Both) WUJI_LOG("wuji dp: out: %u x %u is the only mode from here on\n", lit.w, lit.h);
                 first = false;
                 gOut->doing = "5, later";

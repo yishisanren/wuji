@@ -35,8 +35,9 @@ void wuji_dpout_mode(uint32_t index);
 
 /* WujiExtDisplay.cpp, for WujiDp.cpp's thread. */
 struct ext_mode;
+enum { WUJI_EXT_MODES = 8 };                     /* the most modes of one monitor, for every table of them on both sides */
 struct wuji_ext_monitor {
-	const struct ext_mode *mode;                 /* `modes` of them, 1 or 2; `now` is the one it runs at */
+	const struct ext_mode *mode;                 /* `modes` of them, 1 to WUJI_EXT_MODES; `now` is the one it runs at */
 	uint32_t modes, now;
 	const uint8_t *edid;                         /* 128 or 256 bytes, checked */
 	uint32_t edid_bytes;
