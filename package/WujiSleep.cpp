@@ -556,6 +556,7 @@ void startAgain() {
     }
     wsl_restored(&s->w, s->slept, good, nowMs());
     const wsl w = s->w;
+    const bool down = s->slept;                                // the next round, which clears it, may begin once this one is over
     if (w.stage == WslAwake) {
         do read_random(&number, sizeof number); while (!number);
         s->number = number;
@@ -565,7 +566,7 @@ void startAgain() {
     IOLockUnlock(s->lock);
     WUJI_LOG("wuji sleep: round %u %s: result %d, drivers %s, faults %#x, reset in %u s\n", w.round, kStages[w.stage], w.result,
              good ? SC("back") : SC("NOT all back"), faults(), boot_reset_guard_left(BR_GUARD_SLEEP));
-    if (s->slept && !native_legacy_picture[0])
+    if (down && !native_legacy_picture[0])
         WUJI_LOG("wuji sleep: round %u: no new picture yet: asked=%u heard=%u\n", w.round, native_legacy_picture[1], native_legacy_picture[2]);
     // Only here: a computer that writes it back has read what this port sends after the wake.
     if (number && !own) WUJI_LOG("wuji sleep: round %u number %08X\n", w.round, number);
