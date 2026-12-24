@@ -33,6 +33,9 @@ struct mdp_clock {
 };
 static struct mdp_clock *mdp;
 
+/* The kernel's __TEXT_EXEC is nearly full, and none of this is in a hurry. */
+#pragma clang attribute push (__attribute__((minsize)), apply_to = function)
+
 static struct mdp_clock *
 mdp_get(void)
 {
@@ -260,3 +263,4 @@ wuji_mdp_state(void)
 	IOLockUnlock(m->lock);
 	return s;
 }
+#pragma clang attribute pop

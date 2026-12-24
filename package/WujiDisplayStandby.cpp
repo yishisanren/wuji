@@ -712,7 +712,7 @@ bool mdpStep(StandbyState *st) {
     IOLockLock(st->lock);
     st->moving = false;
     st->shut = shut;
-    if (!shut) (void)wuji_dpu_refresh(true);
+    if (!shut && !st->held) (void)wuji_dpu_refresh(true);
     st->rate.t0 = 0;                            // a measurement begins again
     return still;
 }

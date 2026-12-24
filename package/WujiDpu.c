@@ -1242,7 +1242,7 @@ pace_us(uint64_t since)
 	absolutetime_to_nanoseconds(mach_absolute_time() - since, &ns);
 	return (uint32_t)(ns / 1000u);
 }
-void wuji_dpu_pace(uint32_t p[5]);
+void wuji_dpu_pace(uint32_t p[5]) __attribute__((minsize));   /* the kernel's __TEXT_EXEC is nearly full */
 void
 wuji_dpu_pace(uint32_t p[5])
 {
