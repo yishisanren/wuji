@@ -91,14 +91,21 @@ static int miss_reason(const struct nvt_slot *slot, const struct nvt_contact *fo
 
 // The cost of giving a finger blob j (j >= nfound: no blob): the squared distance from where the finger is heading, the radius
 // squared for no blob, more than that for a blob out of reach or too weak to keep a finger.
-static long track_cost(const struct nvt_slot *slot, const struct nvt_contact *found, int nfound, int j, int predict) {
+static long track_cost(const struct nvt_slot *slot, const struct nvt_contact *found, int nfound, int j, int predict, int burst) {
     const long r2=(long)TRACK_RADIUS*TRACK_RADIUS;
     if (j>=nfound) return r2;
     if (found[j].peak<NVT_UP_THRESHOLD) return 4*r2;
     const int steps = predict ? slot->missed + 1 : 0;
     const long px=slot->x+(long)slot->dx*steps,py=slot->y+(long)slot->dy*steps;
     const long dx=found[j].x-px,dy=found[j].y-py,d=dx*dx+dy*dy;
-    const long limit = slot->missed ? (long)REJOIN_RADIUS * REJOIN_RADIUS : r2;
+    const long back = (long)REJOIN_RADIUS * REJOIN_RADIUS, limit = slot->missed ? back : r2;
+    // wuji: a frame of noise pulls a finger aside, and it is expected twice as far off in the next: one that is back where it was
+    // last reported is the same, within 100 px, or 24 px once it was missed or just now reported, which is at the place it began.
+    // Dearer than any place another finger is expected at.
+    if (d > limit && burst && slot->age >= slot->due) {
+        const long rx=found[j].x-slot->rx,ry=found[j].y-slot->ry,near=rx*rx+ry*ry;
+        if (near <= (slot->missed || slot->age == slot->due ? back : r2/4)) return (slot->missed ? back : r2/2)+near;
+    }
     return d <= limit ? d : 4*r2;
 }
 
@@ -123,7 +130,7 @@ static void assign_tracks(const struct nvt_touch_core *core, const struct nvt_co
             const int i0=p[j0];long delta=__LONG_MAX__;int j1=0;
             for (int j=1;j<=m;++j) {
                 if (used[j]) continue;
-                const long cur=track_cost(&core->slots[rows[i0]],found,nfound,j-1,predict)-u[i0]-v[j];
+                const long cur=track_cost(&core->slots[rows[i0]],found,nfound,j-1,predict,core->burst)-u[i0]-v[j];
                 if (cur<minv[j]) {minv[j]=cur;way[j]=j0;}
                 if (minv[j]<delta) {delta=minv[j];j1=j;}
             }
@@ -139,7 +146,7 @@ static void assign_tracks(const struct nvt_touch_core *core, const struct nvt_co
     for (int j=1;j<=nfound;++j) {
         if (!p[j]) continue;
         const int s=rows[p[j]];
-        if (track_cost(&core->slots[s],found,nfound,j-1,predict)<=r2) match[s]=j-1;
+        if (track_cost(&core->slots[s],found,nfound,j-1,predict,core->burst)<=r2) match[s]=j-1;
     }
 }
 
@@ -288,7 +295,8 @@ int nvt_touch_process(struct nvt_touch_core *core, const int16_t *matrix, struct
             // Keep a partial dropout, including a fading signal at the finger.
             // An otherwise quiet matrix with only distant noise is a release.
             ++slot->missed;
-            if ((active_elsewhere || reason == NVT_MISS_WEAK) && slot->age >= 2 && slot->missed <= NVT_HOLD_FRAMES) continue;
+            // wuji: one during noise is kept too, but only of a finger that is reported: a new one has to be there in every frame.
+            if ((active_elsewhere || reason == NVT_MISS_WEAK || core->burst) && slot->age >= slot->due && slot->missed <= NVT_HOLD_FRAMES) continue;
             ++core->ends[slot->miss_reason];
             if (slot->tracking_id>0 && slot->tracking_id<=NVT_SLOTS) core->end_reason[slot->tracking_id]=(unsigned char)slot->miss_reason;
             slot->active=0;continue;
@@ -349,7 +357,7 @@ int nvt_touch_process(struct nvt_touch_core *core, const int16_t *matrix, struct
     if (core->burst) --core->burst;
     int count=0;
     for (int c=0;c<nfound && count<max;++c) {
-        if (found[c].slot<0 || core->slots[found[c].slot].age<core->slots[found[c].slot].due) continue;   // report from the second frame on
+        if (found[c].slot<0 || core->slots[found[c].slot].age<core->slots[found[c].slot].due) continue;   // not due yet
         out[count++]=found[c];
     }
     for (int s=0;s<NVT_SLOTS && count<max;++s) {   // held fingers, where they were last reported
