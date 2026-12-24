@@ -11,14 +11,22 @@
  *             with its length}}; the EID is in another TLV that is not read
  *             0x38 change provisioning session: 0x01 {0 primary GW, 1 activate}, 0x10 {u8 slot, AID with its length}
  *   DMS 0x02  0x2d operating mode, answer 0x01 u8; 0x2e set it, 0x01 u8: 0 online, 1 low power
- *   NAS 0x03  0x24 serving system: 0x01 {u8 registration, CS, PS, network, radios, a u8 each}, 0x10 u8 roaming indicator
+ *   NAS 0x03  0x24 serving system: 0x01 {u8 registration, CS, PS, network, radios, a u8 each}, 0x10 u8 roaming indicator, 0x12 the
+ *             network {u16 country, u16 network, its name with its length}
  *             0x22 register: 0x01 u8 1 automatic
+ *             0x25 home network: 0x01 as 0x12 above
+ *             0x33 system selection: 0x17 u8 how long, 0 until the modem is switched off, 1 for good; 0x21 u32 usage, 1 voice first, 2 data
+ *             0x34 what that is now: 0x1f u32 usage, 0x22 u16 the radios that are switched off
+ *             0x4d system info: 0x19 LTE, 0x4b NR, each with {.., u8 valid, u8 domain, u8 cause} of a refusal behind its first 16 bytes; what is
+ *             before and behind that says where the tablet is, and is not read
+ *             0x4f signal: 0x14 LTE {i8 RSSI, i8 RSRQ, i16 RSRP, i16 SNR}, 0x17 NR {i16 RSRP, i16 SNR}, 0x18 NR i16 RSRQ
  *   DPM 0x2f  0x20 open port: 0x11 {u8 count, u32 type, interface, the modem's receiving endpoint, its sending one}
  *   WDA 0x1a  0x20 data format: u32 each, 0x11 link layer (2 raw IP), 0x12 up, 0x13 down (5 QMAP), 0x15 packets, 0x16 bytes at a time;
  *             0x17 {u32 type, interface}
  *   WDS 0x01  0xa2 bind: 0x10 {u32 type, interface}, 0x11 u8 mux; 0xaf subscription: 0x01 u32 1 the first; 0x4d family: 0x01 u8 4
  *             0x20 start: 0x19 u8 4, with an APN 0x14 its text, 0x16 0, 0x35 1, 0x39 1, 0x3c 1; answer 0x01 u32 handle, 0x10 u16
- *             reason, 0x11 {u16 type, u16 reason}; 0x21 stop: 0x01 u32 handle; 0x22 indication: 0x01 u8 1 over
+ *             reason, 0x11 {u16 type, u16 reason}; 0x21 stop: 0x01 u32 handle; 0x22 indication: 0x01 u8 1 over,
+ *             0x10 and 0x11 as in the answer to 0x20
  *             0x2d settings: 0x10 u32 which; answer u32 each, 0x15 0x16 DNS, 0x1e address, 0x20 gateway, 0x21 mask, 0x29 MTU */
 #ifndef WUJI_CELL_QMI_H
 #define WUJI_CELL_QMI_H
@@ -26,13 +34,20 @@
 
 enum { CellUim, CellDms, CellNas, CellDpm, CellWda, CellWds, CellServices };
 /* In this order; CellPing is no request but the session itself, CellStop belongs to the way back, CellHome to a refused CellStart. */
-enum { CellCard, CellSlot, CellSlots, CellProvision, CellMode, CellOnline, CellLow, CellServing, CellRegister, CellPort, CellFormat, CellBind,
+enum { CellCard, CellSlot, CellSlots, CellProvision, CellMode, CellUse, CellOnline, CellLow, CellServing, CellRegister, CellPort, CellFormat, CellBind,
 	CellSubscription, CellFamily, CellStart, CellSettings, CellPing, CellStop, CellHome, CellAsks };
 /* Per service: its number, and where to begin again once it has gone. */
 static const struct {uint8_t number, first;} cell_services[CellServices] IPA_CONST = {
 	{0x0b, CellCard}, {0x02, CellMode}, {0x03, CellServing}, {0x2f, CellPort}, {0x1a, CellFormat}, {0x01, CellBind},
 };
 #define CELL_LONGEST_BODY 46u
+/* CellUse, all of it, and the only 0x33 there is: until the modem is switched off (1 in place of the first 0 would write it down for good), data
+ * before voice. Voice first is a modem that leaves a network where nobody makes calls for it (T246). */
+#define CELL_USE_BODY 0x17, 1, 0, 0, 0x21, 4, 0, 2, 0, 0, 0
+#define CELL_USE_IS(t, n, n1, good, u, m, m1, use, a, b, c) ((t) == 0x17 && (n) == 1 && !(n1) && (good) == 0 && (u) == 0x21 && (m) == 4 && \
+	!(m1) && (use) == 2 && !(a) && !(b) && !(c))
+#define CELL_USE_ONLY(...) CELL_USE_IS(__VA_ARGS__)
+_Static_assert(CELL_USE_ONLY(CELL_USE_BODY), "0x33: for this start only, data before voice, nothing else");
 /* changes: it changes what the modem does, and gets a "next:" line. body: the TLVs that are always the same. */
 static const struct {
 	uint8_t service, message, changes, seconds, bytes, body[CELL_LONGEST_BODY];
@@ -43,6 +58,7 @@ static const struct {
 	[CellSlots] = {CellUim, 0x47, 0, 10, 0, {0}, "the slots' status"},
 	[CellProvision] = {CellUim, 0x38, 1, 10, 5, {1, 2, 0, 0, 1}, "slot 1's application made the primary one"},
 	[CellMode] = {CellDms, 0x2d, 0, 10, 0, {0}, "the operating mode"},
+	[CellUse] = {CellNas, 0x33, 1, 10, 11, {CELL_USE_BODY}, "data before voice, for this start only"},
 	[CellOnline] = {CellDms, 0x2e, 1, 10, 4, {1, 1, 0, 0}, "the modem online"},
 	[CellLow] = {CellDms, 0x2e, 1, 10, 4, {1, 1, 0, 1}, "the modem to low power"},
 	[CellServing] = {CellNas, 0x24, 0, 10, 0, {0}, "the serving system"},
@@ -120,6 +136,32 @@ cell_number(const QcomQmiMessage *m, uint8_t type)
 	uint32_t size = 0;
 	const uint8_t *v = qcom_qmi_tlv(m, type, &size);
 	return v && size == 4 ? cell_get32(v) : 0;
+}
+
+static inline uint16_t
+cell_le16(const uint8_t *v)
+{
+	return (uint16_t)((uint32_t)v[0] | (uint32_t)v[1] << 8);
+}
+
+/* Why a dial was refused, or a session has ended; 0: not told. */
+struct cell_end {uint16_t reason, type, detail;};
+static inline struct cell_end
+cell_end_read(const QcomQmiMessage *m)
+{
+	uint32_t size = 0, more = 0;
+	const uint8_t *v = qcom_qmi_tlv(m, 0x10, &size), *detail = qcom_qmi_tlv(m, 0x11, &more);
+	const bool all = detail && more == 4;
+	return (struct cell_end){v && size == 2 ? cell_le16(v) : 0, all ? cell_le16(detail) : 0, all ? cell_le16(detail + 2) : 0};
+}
+
+/* The country of a network {u16 country, u16 network, its name with its length}; 0: not told. It is compared, and never printed. */
+static inline uint16_t
+cell_country(const QcomQmiMessage *m, uint8_t type)
+{
+	uint32_t size = 0;
+	const uint8_t *v = qcom_qmi_tlv(m, type, &size);
+	return v && size >= 5 && size >= 5u + v[4] ? cell_le16(v) : 0;
 }
 
 /* ---- the card ---- */
@@ -249,6 +291,7 @@ struct cell_serving {
 	uint8_t attached;               /* the packet domain: 1 yes */
 	uint8_t roaming;                /* 0 roaming, 1 at home (libqmi), CELL_NOT_TOLD */
 	uint8_t radio;                  /* 5 UMTS, 8 LTE, 12 NR; 0 none */
+	uint16_t country;               /* 0: not told */
 };
 #define CELL_NOT_TOLD 0xffu
 static inline bool
@@ -259,8 +302,82 @@ cell_serving_read(const QcomQmiMessage *m, struct cell_serving *s)
 	if (!v || size < 5 || size < 5u + v[4]) {
 		return false;
 	}
-	*s = (struct cell_serving){v[0], v[2], roaming && more == 1 ? roaming[0] : CELL_NOT_TOLD, v[4] ? v[5] : 0};
+	*s = (struct cell_serving){v[0], v[2], roaming && more == 1 ? roaming[0] : CELL_NOT_TOLD, v[4] ? v[5] : 0,
+		cell_country(m, 0x12)};
 	return true;
+}
+/* Where we are registered. Domestic: not at home as the modem sees it, but in the card's own country, where one network carries another's cards.
+ * Roaming: the modem says so, and one of the countries is not told. Only the first two are dialled in. */
+enum { CellNowhere, CellAtHome, CellDomestic, CellAbroad, CellRoaming };
+static inline unsigned
+cell_place(const struct cell_serving *s, uint16_t home)
+{
+	if (s->registration != 1) {
+		return CellNowhere;
+	}
+	if (s->roaming == 1) {
+		return CellAtHome;
+	}
+	if (home && s->country == home) {
+		return CellDomestic;
+	}
+	return s->roaming == CELL_NOT_TOLD ? CellNowhere : home && s->country ? CellAbroad : CellRoaming;
+}
+
+/* What NAS is asked besides, each time the network is looked at: these four questions, all without a body. */
+enum { CellExtraHome, CellExtraSystem, CellExtraSignal, CellExtraUse, CellExtras };
+static const uint8_t cell_extras[CellExtras] IPA_CONST = {0x25, 0x4d, 0x4f, 0x34};
+struct cell_extra {
+	uint16_t country;       /* the home network's */
+	uint8_t refused[2];     /* LTE, NR: the cause, 3GPP's */
+	int16_t signal[2][3];   /* LTE, NR: RSRP in dBm, RSRQ in dB, SNR in 0.1 dB */
+	uint16_t off;           /* the radios that are switched off, a bit each */
+	uint8_t use;            /* 1 voice first, 2 data first */
+	uint8_t told;           /* a bit for each question that was answered; what is 0 above was not told */
+};
+static inline int16_t
+cell_level(const uint8_t *v)
+{
+	const int16_t level = (int16_t)cell_le16(v);
+	return level == INT16_MIN ? 0 : level;  /* the modem's word for none */
+}
+static inline void
+cell_extra_read(struct cell_extra *x, unsigned what, const QcomQmiMessage *m)
+{
+	uint32_t size = 0;
+	const uint8_t *v;
+	x->told |= (uint8_t)(1u << what);
+	switch (what) {
+	case CellExtraHome:
+		x->country = cell_country(m, 1);
+		break;
+	case CellExtraSystem:
+		for (unsigned i = 0; i < 2; i++) {
+			v = qcom_qmi_tlv(m, i ? 0x4b : 0x19, &size);
+			x->refused[i] = v && size >= 19 && v[16] ? v[18] : 0;
+		}
+		break;
+	case CellExtraSignal:
+		v = qcom_qmi_tlv(m, 0x14, &size);
+		if (v && size == 6) {
+			x->signal[0][0] = cell_level(v + 2);
+			x->signal[0][1] = (int8_t)v[1];
+			x->signal[0][2] = cell_level(v + 4);
+		}
+		v = qcom_qmi_tlv(m, 0x17, &size);
+		if (v && size == 4) {
+			x->signal[1][0] = cell_level(v);
+			x->signal[1][2] = cell_level(v + 2);
+		}
+		v = qcom_qmi_tlv(m, 0x18, &size);
+		x->signal[1][1] = v && size == 2 ? cell_level(v) : 0;
+		break;
+	default:
+		v = qcom_qmi_tlv(m, 0x22, &size);
+		x->off = v && size == 2 ? cell_le16(v) : 0;
+		x->use = (uint8_t)cell_number(m, 0x1f);
+		break;
+	}
 }
 
 /* Whose card it is, and the APN with it: LineageOS' apns-conf.xml, the last one AOSP's apns-full-conf.xml. */
@@ -273,7 +390,7 @@ cell_home_read(const QcomQmiMessage *m)
 {
 	uint32_t size = 0;
 	const uint8_t *v = qcom_qmi_tlv(m, 1, &size);
-	if (!v || size < 5 || size < 5u + v[4] || ((uint32_t)v[0] | (uint32_t)v[1] << 8) != 460) {
+	if (cell_country(m, 1) != 460) {
 		return CellHomeOther;
 	}
 	switch ((uint32_t)v[2] | (uint32_t)v[3] << 8) {
