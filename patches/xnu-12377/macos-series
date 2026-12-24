@@ -108,3 +108,4 @@ macos-0108-wuji-modem-read.patch
 0109-wuji-workloop-owner-hint.patch
 macos-0110-wuji-outside-memory.patch
 macos-0111-wuji-paging-space.patch
+macos-0112-wuji-smooth-floors.patch

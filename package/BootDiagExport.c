@@ -290,6 +290,9 @@ static int wuji_usb_ma SYSCTL_HANDLER_ARGS {
 }
 SNS_TEXT(d_usb_ma, "Input current limit of the USB port, mA; write 500 to 2000 for a computer's port");
 SYSCTL_PROC(_kern, OID_AUTO, wuji_usb_ma, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, wuji_usb_ma, "I", d_usb_ma);
+extern int32_t wuji_smooth;   // bsd/dev/wuji_cpu.c, patch macos-0112
+SNS_TEXT(d_smooth, "1: the touch boost's CPU floors while pictures follow one another; 0: only after a touch");
+SYSCTL_INT(_kern, OID_AUTO, wuji_smooth, CTLFLAG_RW | CTLFLAG_LOCKED, &wuji_smooth, 0, d_smooth);
 #endif
 
 #include "WujiSleep.h"
