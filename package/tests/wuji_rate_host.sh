@@ -10,6 +10,8 @@ for h in IOKit/{IOLib,IOLocks} kern/{thread,clock,sched_prim} mach/mach_time pex
 FLAGS="-std=gnu++20 -O1 -g -Wall -Wextra -Werror -Wno-unused-function -Wno-unused-parameter -Wno-unused-variable -Wno-unused-const-variable -Wno-c99-designator
   -Wno-reorder-init-list -Wno-missing-field-initializers -Wno-tautological-pointer-compare -Wno-c99-extensions -Wno-pointer-bool-conversion -fsanitize=undefined -fno-sanitize-recover=all
   -I$O/stub -DXNU_TARGET_OS_OSX=1 -Dweak_import=weak"
+# macOS declares getcontext and the others only then, and before any other header.
+if [ "$(uname)" = Darwin ]; then FLAGS+=" -D_XOPEN_SOURCE=600 -D_DARWIN_C_SOURCE -include ucontext.h -Wno-deprecated-declarations"; fi
 build() { # <package> <out> [flags]: the sources as they are, but for the barrier
   local d=$1 out=$2; shift 2; mkdir -p "$out"
   python3 -I - "$d" "$out" "$*" <<'PY'
