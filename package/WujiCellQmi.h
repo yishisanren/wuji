@@ -58,7 +58,7 @@ static const struct {
 	[CellSlots] = {CellUim, 0x47, 0, 10, 0, {0}, "the slots' status"},
 	[CellProvision] = {CellUim, 0x38, 1, 10, 5, {1, 2, 0, 0, 1}, "slot 1's application made the primary one"},
 	[CellMode] = {CellDms, 0x2d, 0, 10, 0, {0}, "the operating mode"},
-	[CellUse] = {CellNas, 0x33, 1, 10, 11, {CELL_USE_BODY}, "data before voice, for this start only"},
+	[CellUse] = {CellNas, 0x33, 1, 10, sizeof((uint8_t[]){CELL_USE_BODY}), {CELL_USE_BODY}, "data before voice, for this start only"},
 	[CellOnline] = {CellDms, 0x2e, 1, 10, 4, {1, 1, 0, 0}, "the modem online"},
 	[CellLow] = {CellDms, 0x2e, 1, 10, 4, {1, 1, 0, 1}, "the modem to low power"},
 	[CellServing] = {CellNas, 0x24, 0, 10, 0, {0}, "the serving system"},
@@ -155,13 +155,15 @@ cell_end_read(const QcomQmiMessage *m)
 	return (struct cell_end){v && size == 2 ? cell_le16(v) : 0, all ? cell_le16(detail) : 0, all ? cell_le16(detail + 2) : 0};
 }
 
-/* The country of a network {u16 country, u16 network, its name with its length}; 0: not told. It is compared, and never printed. */
+/* The country of a network {u16 country, u16 network, its name with its length}; 0: not told, or no country's number: two of those are not the same
+ * country. It is compared, and never printed. */
 static inline uint16_t
 cell_country(const QcomQmiMessage *m, uint8_t type)
 {
 	uint32_t size = 0;
 	const uint8_t *v = qcom_qmi_tlv(m, type, &size);
-	return v && size >= 5 && size >= 5u + v[4] ? cell_le16(v) : 0;
+	const uint16_t country = v && size >= 5 && size >= 5u + v[4] ? cell_le16(v) : 0;
+	return country <= 999 ? country : 0;
 }
 
 /* ---- the card ---- */
@@ -307,7 +309,8 @@ cell_serving_read(const QcomQmiMessage *m, struct cell_serving *s)
 	return true;
 }
 /* Where we are registered. Domestic: not at home as the modem sees it, but in the card's own country, where one network carries another's cards.
- * Roaming: the modem says so, and one of the countries is not told. Only the first two are dialled in. */
+ * Abroad: another country, whether the modem says that it roams or nothing. Roaming: it says so, and one of the countries is not told. Only the
+ * first two are dialled in, and the last two end a session. */
 enum { CellNowhere, CellAtHome, CellDomestic, CellAbroad, CellRoaming };
 static inline unsigned
 cell_place(const struct cell_serving *s, uint16_t home)
@@ -318,10 +321,10 @@ cell_place(const struct cell_serving *s, uint16_t home)
 	if (s->roaming == 1) {
 		return CellAtHome;
 	}
-	if (home && s->country == home) {
-		return CellDomestic;
+	if (home && s->country) {
+		return s->country == home ? CellDomestic : CellAbroad;
 	}
-	return s->roaming == CELL_NOT_TOLD ? CellNowhere : home && s->country ? CellAbroad : CellRoaming;
+	return s->roaming == CELL_NOT_TOLD ? CellNowhere : CellRoaming;
 }
 
 /* What NAS is asked besides, each time the network is looked at: these four questions, all without a body. */

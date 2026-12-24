@@ -1972,6 +1972,7 @@ cell_changed(struct mp_run *m, bool card)
 			m->cell.due = ms_since(m->started) + cell_pause(m);
 		}
 		m->cell.with_apn = m->cell.apn_worked = m->cell.no_apn = false;
+		m->cell.country = 0;            /* it stood in for the last card's */
 	}
 }
 
@@ -2122,6 +2123,10 @@ cell_watched(const struct mp_run *m)
 static void
 cell_use_told(struct mp_run *m)
 {
+	if (m->cell.used == UseAsked) {         /* NAS went before it answered: what is known is from before */
+		m->cell.used_before = m->cell.extra.use;
+		m->cell.extra.use = 0;
+	}
 	if (m->cell.used == UseAsked || m->cell.used == UseOver) {
 		m->cell.used = UseTold;
 		TELL("cell: who comes first: %u before, %u now (1 voice, 2 data, 0: not told)%s", m->cell.used_before, m->cell.extra.use,
@@ -2276,6 +2281,7 @@ cell_ask(struct mp_run *m, unsigned ask)
 		m->cell.dial.port = m->cell.at[s].port;
 		m->cell.dial.number = number;
 		m->cell.dial.out = sent;
+		m->cell.end = (struct cell_end){0, 0, 0};       /* that of a dial refused for its APN */
 	}
 	if (ask == CellServing && m->cell.stays) {      /* behind it: it is the one that is waited for */
 		for (unsigned what = CellExtraHome + 1; what < CellExtras; what++) {
@@ -2431,10 +2437,8 @@ cell_serving_told(struct mp_run *m, const QcomQmiMessage *msg)
 	const uint32_t told = (uint32_t)s.registration << 24 | (uint32_t)s.attached << 16 | (uint32_t)s.roaming << 8 | s.radio;
 	const bool news = ((told ^ m->cell.told) & (mp_quiet ? 0xff00ffffu : ~0u)) != 0, ends = m->value == 7;
 	m->cell.radio = s.radio;
-	m->cell.place = (uint8_t)cell_place(&s, m->cell.extra.country);
-	if (m->cell.up_at && m->cell.place == CellRoaming && s.country && s.country == m->cell.country) {
-		m->cell.place = CellDomestic;   /* a home country that is not told ends no session in the country it was made in */
-	}
+	/* While a session is up, the country it was made in stands in for a home country that is not told. */
+	m->cell.place = (uint8_t)cell_place(&s, m->cell.extra.country || !m->cell.up_at ? m->cell.extra.country : m->cell.country);
 	const bool ours = m->cell.place == CellAtHome || m->cell.place == CellDomestic;
 	m->cell.country = ours ? s.country : 0;
 	if (news) {
@@ -2761,7 +2765,8 @@ cell_answered(struct mp_run *m, uint32_t node, uint32_t port, const uint8_t *dat
 	} else if (ask == CellProvision) {
 		m->cell.provision_error = error;
 	}
-	if (m->cell.stays && m->cell.step_gen != m->cell.gen) { /* something has happened since it was asked: only what it has begun is kept */
+	/* Something has happened since it was asked: only what it has begun is kept. What becomes of CellUse is told once (cell_used()). */
+	if (m->cell.stays && m->cell.step_gen != m->cell.gen && ask != CellUse) {
 		m->cell.handle = handle ? handle : m->cell.handle;
 		if (dial && !handle) {
 			m->cell.refusal = error;
