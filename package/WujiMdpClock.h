@@ -1,0 +1,31 @@
+/* SPDX-License-Identifier: BSD-2-Clause-Patent */
+/* The display controller's own clock, which both displays run from (WujiMdpClock.c): who needs how much of it. */
+#ifndef WUJI_MDP_CLOCK_H
+#define WUJI_MDP_CLOCK_H
+#include <stdbool.h>
+#include <stdint.h>
+#ifdef __cplusplus
+extern "C" {
+#endif
+enum wuji_mdp_user { MdpPanel, MdpExternal, MdpUsers };
+/*
+ * At least kHz while `who` is using it; 0 takes that back. 337000 as the boot loader left it, 404400 or 505500. Sleeps: no lock may be held.
+ * 0: it runs that fast, and does until this user takes it back or asks for less. Else an errno: it runs no slower than before, what `who` had asked for
+ * before still holds, and a vote for the voltage may be left over. ERANGE: more than there is. EAGAIN: not now, ask again: the panel is dark, or the
+ * boot's survey is not over, or its transfers did not stop, or (MdpPanel) the external display is on. Others: the clock is not as it should be.
+ * It changes only while the panel's transfers stand still, about one frame, on the standby's thread:
+ *   MdpExternal: any thread, but for more only while its own stream is stopped; for less any time, and that takes effect when wuji_dpout_busy() ends.
+ *   MdpPanel: that thread itself, with the transfers stopped.
+ */
+int wuji_mdp_clock(enum wuji_mdp_user who, uint32_t kHz);
+
+/* For WujiDisplayStandby.cpp. due: there is something to change now. change: does it; the transfers stand still, or do not (still false: whoever waits hears
+ * EAGAIN). state: MHz | vote << 16 | last errno << 24, 0: nobody has ever asked for more than the boot loader's. */
+bool wuji_mdp_due(void);
+int wuji_mdp_change(bool still);
+uint32_t wuji_mdp_state(void);
+void wuji_display_look(void);              /* WujiDisplayStandby.cpp: its thread looks at all this now */
+#ifdef __cplusplus
+}
+#endif
+#endif

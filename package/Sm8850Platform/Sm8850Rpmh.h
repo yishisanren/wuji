@@ -42,7 +42,7 @@ int wuji_rpmh_arc(const char *name, uint32_t level, uint32_t *index);
  * users' votes. Level 0 withdraws: down to the highest of the rest, or nothing written when nobody else is recorded. A first vote
  * replaces the boot loader's, which cannot be read: vote UINT32_MAX, the top, where something else may hang on the resource. SH0 and MC0,
  * the way to the memory, are never below what the boot loader voted, which is known, and a withdrawal goes back to it. */
-enum rpmh_user { RpmhOthers, RpmhCamera, RpmhVideo, RpmhModem, RpmhUsers };
+enum rpmh_user { RpmhOthers, RpmhCamera, RpmhVideo, RpmhModem, RpmhDisplay, RpmhUsers };
 int wuji_rpmh_vote(enum rpmh_user user, const char *name, uint32_t level);
 #ifdef __cplusplus
 }

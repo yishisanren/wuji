@@ -1,10 +1,10 @@
 #!/bin/bash
-# Host tests of kern.wuji_panel_hz: the scenarios of wuji_rate_host.cpp, and what the panel and INTF1 see while no rate is asked for against the commit
-# before it. MUTATE=1: each deliberate defect of wuji_rate_mutants.sh must make a scenario fail; PART=k/n: only every nth of them, from the kth.
-# usage: [MUTATE=1] [PART=1/4] [SEEDS=n] [BASE=<commit>] package/tests/wuji_rate_host.sh
+# Host tests of kern.wuji_panel_hz: the scenarios of wuji_rate_host.cpp, and what the panel, INTF1 and DSI0 see against two older commits: the one before it
+# while no rate is asked for, and the one before the link and the clock (WujiMdpClock.c) while neither is asked for. MUTATE=1: each deliberate defect of wuji_rate_mutants.sh must make a scenario fail; PART=k/n: only every nth of them, from the kth.
+# usage: [MUTATE=1] [MUTANTS=<file>] [PART=1/4] [SEEDS=n] [BASE=<commit>] [LINK=<commit>] package/tests/wuji_rate_host.sh
 set -euo pipefail
 P=$(cd "$(dirname "$0")/.." && pwd); O=${OUT:-$HOME/.cache/wuji-rate-host}; mkdir -p "$O"    # used again by the next run
-BASE=${BASE:-ec5034a}; SEEDS=${SEEDS:-120}; JOBS=${JOBS:-4}; CXX=${CXX:-clang++}
+BASE=${BASE:-ec5034a}; LINK=${LINK:-4bac6b9}; SEEDS=${SEEDS:-120}; JOBS=${JOBS:-4}; CXX=${CXX:-clang++}
 for h in IOKit/{IOLib,IOLocks} kern/{thread,clock,sched_prim} mach/mach_time pexpert/pexpert libkern/libkern; do
   mkdir -p "$O/stub/${h%/*}"; : > "$O/stub/$h.h"; done
 FLAGS="-std=gnu++20 -O1 -g -Wall -Wextra -Werror -Wno-unused-function -Wno-unused-parameter -Wno-unused-variable -Wno-unused-const-variable -Wno-c99-designator
@@ -32,6 +32,11 @@ s = (d / 'WujiBacklight.cpp').read_text()
 s = (d / 'WujiDisplayStandby.cpp').read_text()
 (out / 'WujiDisplayStandby.cpp').write_text(s)
 if 'OLD' not in sys.argv[3]:
+    s = (d / 'WujiMdpClock.c').read_text()
+    for a, b in (('__asm__ volatile ("dsb ld" ::: "memory");', ''), ('__asm__ volatile ("dsb sy" ::: "memory");', ''), ('m->cc[at / 4u] = v;', 'ccWrite(at, v);'), ('= m->cc[at / 4u];', '= ccRead(at);')):
+        assert s.count(a) == 1, a
+        s = s.replace(a, b)
+    (out / 'mdp.inc').write_text(s)
     s = (d / 'WujiDpuPresent.cpp').read_text()
     (out / 'present.inc').write_text(cut(s, '#if defined(XNU_TARGET_OS_OSX)', 'namespace {') + 'namespace {\n' + cut(s, 'void startThread(', 'extern "C" void wuji_dpu_note_prepare'))
     s = (d / 'BootDiagExport.c').read_text()
@@ -39,22 +44,25 @@ if 'OLD' not in sys.argv[3]:
 PY
   $CXX $FLAGS "$@" -I"$out" -I"$d" -o "$out/t" "$P/tests/wuji_rate_host.cpp"
 }
-B=$O/base-$BASE; mkdir -p "$B"; git -C "$P" archive "$BASE" . | tar -x -C "$B"
-build "$P" "$O/new" & a=$!; build "$B" "$O/old" -DOLD -Wno-unknown-warning-option -Wno-unused-but-set-global & b=$!; wait $a; wait $b
+for c in "$BASE" "$LINK"; do mkdir -p "$O/base-$c"; git -C "$P" archive "$c" . | tar -x -C "$O/base-$c"; done
+build "$P" "$O/new" & a=$!; W="-Wno-unknown-warning-option -Wno-unused-but-set-global"
+build "$O/base-$BASE" "$O/old" -DOLD=1 $W & b=$!; build "$O/base-$LINK" "$O/link" -DOLD=2 $W & c=$!; wait $a; wait $b; wait $c
 "$O/old/t" trace > "$O/old.trace"; "$O/new/t" trace > "$O/new.trace"; cmp "$O/old.trace" "$O/new.trace"
 echo "no rate asked for: $(wc -l < "$O/new.trace") reads, writes and commands, the same and at the same time as $BASE"
+for r in 0 9 41; do "$O/link/t" trace $r > "$O/link.trace"; "$O/new/t" trace $r > "$O/new.trace"; cmp "$O/link.trace" "$O/new.trace"
+  echo "wuji-rates=$r: $(wc -l < "$O/new.trace") reads, writes, commands and answers, the same and at the same time as $LINK"; done
 "$O/new/t" list | xargs -P "$JOBS" -I{} timeout 100 "$O/new/t" {} "$SEEDS"
 [ -n "${MUTATE:-}" ] || exit 0
-n=0 PART=${PART:-1/1} ran=()
+n=0 PART=${PART:-1/1} FIRST= ran=()   # FIRST: the scenarios that catch it, as a rule
 one() {
   local n=$1 m="$O/m$1" what="${3//$'\n'/ } -> ${4:-nothing}" why
-  mkdir -p "$m"; cp "$P"/{WujiDpu.c,WujiDisplayStandby.cpp,WujiDpuPresent.cpp,WujiBacklight.cpp,BootDiagExport.c} "$P"/*.h "$m"
+  mkdir -p "$m"; cp -r "$P/Sm8850Platform" "$P"/{WujiMdpClock.c,WujiDpu.c,WujiDisplayStandby.cpp,WujiDpuPresent.cpp,WujiBacklight.cpp,BootDiagExport.c} "$P"/*.h "$m"
   python3 -I - "$m/$2" "$3" "$4" <<'PY' || { echo "BROKEN $n: $what"; return; }
 import sys
 p, a, b = sys.argv[1:]; t = open(p).read(); assert t.count(a) == 1, (t.count(a), a); open(p, 'w').write(t.replace(a, b))
 PY
   build "$m" "$m/out" 2> "$m/err" || { echo "BROKEN $n: $what: $(grep -m1 error "$m/err")"; return; }
-  for s in $("$m/out/t" list); do
+  for s in $("$m/out/t" list | grep "^$FIRST"; "$m/out/t" list | grep -v "^$FIRST"); do
     if ! why=$(ulimit -v 1000000; timeout 60 "$m/out/t" "$s" "${MSEEDS:-40}" 2>&1); then   # one that never ends may eat it all
       echo "caught $n: ${what:0:130}: $s: $(grep -aoE 'FAILED.*|runtime error.*|Alarm clock' <<< "$why" | head -1 | cut -c1-110)"; return; fi
   done
@@ -67,7 +75,7 @@ mutant() {
   while [ "$(jobs -rp | wc -l)" -ge "$JOBS" ]; do wait -n || true; done
   one "$n" "$@" > "$O/result.$n" &
 }
-. "$P/tests/wuji_rate_mutants.sh"
+. "${MUTANTS:-$P/tests/wuji_rate_mutants.sh}"
 wait
 cat "${ran[@]}"
 c=$(cat "${ran[@]}" | grep -c ^caught)
