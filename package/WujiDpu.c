@@ -416,6 +416,17 @@ dpu_autorefresh_set(uint32_t cfg, uint32_t vdisplay, uint32_t *us)
 	return idle;
 }
 
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+/* WujiDpuPresent.cpp: the survey writes only between these two. false: it took too long, and the transfers are somebody else's by now. */
+bool wuji_dpu_survey_writes(bool begin);
+#define SURVEY_WRITES() wuji_dpu_survey_writes(true)
+#define SURVEY_WROTE()  ((void)wuji_dpu_survey_writes(false))
+static bool dpu_intf1;   /* the survey has seen a CTL drive INTF1 */
+#else
+#define SURVEY_WRITES() true
+#define SURVEY_WROTE()  ((void)0)
+#endif
+
 static void
 dpu_autorefresh_120(void)
 {
@@ -433,12 +444,20 @@ dpu_autorefresh_120(void)
 	}
 	DPU_NEXT("DPU INTF1 autorefresh (write: frame count 1)", DPU_MDSS_PA + i + INTF_AUTOREFRESH);
 	uint32_t us = 0;
+	if (!SURVEY_WRITES()) {
+		return;
+	}
 	const bool idle = dpu_autorefresh_set(AUTOREFRESH_EN | 1u, vdisplay, &us);
+	SURVEY_WROTE();
 	const uint32_t after = dpu_transfer_rate();
 	WUJI_LOG("wuji dpu: 120 Hz: autorefresh %08x -> %08x (transfer done %u, %u us): intf1 %u -> %u transfers/s\n",
 	    ar, dpu_rd(i + INTF_AUTOREFRESH), (unsigned)idle, us, before, after);
 	if (after == 0u || 2u * after < 3u * before) {
+		if (!SURVEY_WRITES()) {
+			return;
+		}
 		const bool idle2 = dpu_autorefresh_set(ar, vdisplay, &us);
+		SURVEY_WROTE();
 		WUJI_LOG("wuji dpu: 120 Hz: no gain, autorefresh back to %08x (transfer done %u, %u us): intf1 %u transfers/s\n",
 		    dpu_rd(i + INTF_AUTOREFRESH), (unsigned)idle2, us, dpu_transfer_rate());
 	}
@@ -474,6 +493,9 @@ wuji_dpu_probe(uint64_t fb)
 		    n, dpu_rd(c + 0x14u), dpu_rd(c + CTL_FLUSH), dpu_rd(c + CTL_START), intf, fetch, pipe, dpu_rd(c + 0x130u),
 		    dpu_rd(c + 0xe4u), dpu_rd(c + 0xe8u));
 	}
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+	__atomic_store_n(&dpu_intf1, (intf_used & (1u << 1)) != 0u, __ATOMIC_RELEASE);
+#endif
 	uint32_t pipes = 0;
 	uint64_t fetch = 0;
 	DPU_NEXT("DPU SSPP vig0-3 dma0-5", DPU_MDSS_PA + DPU_MDP + dpu_sspp[0].base);
@@ -1154,21 +1176,26 @@ wuji_dpu_still(void)
 #define INTF_TEAR_EVENTS  0x298u   /* bits 31:16: tear effects seen; the vendor's sde_hw_intf_get_vsync_info reads its frame count there */
 #define AUTOREFRESH_EACH  (AUTOREFRESH_EN | 1u)
 
-/* The boot loader's command mode set-up as this file knows it, and nothing else that owns the transfers. */
+/* INTF1 is in use, nothing else owns the transfers, and it is set up for command mode as the boot loader left it. Only while the panel is on. */
 bool
 wuji_dpu_rate_ready(void)
 {
 	const uint32_t i = DPU_INTF(1);
-	return dpu_va && !sc.ready && (dpu_rd(i + INTF_TEAR_CHECK) & 1u) && (dpu_rd(i + INTF_TEAR_INIT) & 0xffffu) &&
+	return dpu_va && __atomic_load_n(&dpu_intf1, __ATOMIC_ACQUIRE) && !sc.ready && (dpu_rd(i + INTF_TEAR_CHECK) & 1u) && (dpu_rd(i + INTF_TEAR_INIT) & 0xffffu) &&
 	    (dpu_rd(i + INTF_TEAR_SYNC) & (TEAR_COUNTER | TEAR_EXT_TE)) == (TEAR_COUNTER | TEAR_EXT_TE);
 }
 
-/* No transfer runs or will start, and there is a configuration to go on with. */
+/* No transfer runs or will start, and there is a configuration to go on with: also after a start that got lost and took the kept one with it. */
 bool
 wuji_dpu_rate_stop(void)
 {
+	uint32_t none = 0u;
 	(void)wuji_dpu_refresh(false);
-	return __atomic_load_n(&dpu_kept, __ATOMIC_SEQ_CST) && wuji_dpu_still();
+	if (!wuji_dpu_still()) {
+		return false;
+	}
+	(void)__atomic_compare_exchange_n(&dpu_kept, &none, AUTOREFRESH_EACH, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+	return true;
 }
 
 /* Only after wuji_dpu_rate_stop. The transfers go on with one per tear effect. false: the count reads back as something else. */
@@ -1184,7 +1211,7 @@ wuji_dpu_rate_set(uint32_t count)
 	return dpu_rd(i + INTF_TEAR_SYNC) == sync;
 }
 
-/* The count, and one transfer per tear effect: running, or what they go on with. */
+/* The count, and one transfer per tear effect: running, or what they go on with. Neither after a start that got lost. */
 bool
 wuji_dpu_rate_is(uint32_t count)
 {
