@@ -99,9 +99,12 @@ static long track_cost(const struct nvt_slot *slot, const struct nvt_contact *fo
     const long px=slot->x+(long)slot->dx*steps,py=slot->y+(long)slot->dy*steps;
     const long dx=found[j].x-px,dy=found[j].y-py,d=dx*dx+dy*dy;
     const long limit = slot->missed ? (long)REJOIN_RADIUS * REJOIN_RADIUS : r2;
-    // wuji: noise moves a finger's last raw place as well (6 px were enough to lose it): back where it was last reported is back.
-    const long rx=found[j].x-slot->rx,ry=found[j].y-slot->ry;
-    if (d > limit && burst && slot->missed && slot->age >= slot->due && rx*rx+ry*ry <= limit) return rx*rx+ry*ry;
+    // wuji: a frame of noise pulls a finger aside, and it is expected twice as far off in the next: one that is back where it was
+    // last reported (within 100 px, 24 px once it was missed) is the same. Dearer than what another finger is expected at.
+    if (d > limit && burst && slot->age > slot->due) {
+        const long rx=found[j].x-slot->rx,ry=found[j].y-slot->ry,near=rx*rx+ry*ry;
+        if (near <= (slot->missed ? limit : r2/4)) return r2/2+near;
+    }
     return d <= limit ? d : 4*r2;
 }
 
@@ -291,7 +294,7 @@ int nvt_touch_process(struct nvt_touch_core *core, const int16_t *matrix, struct
             // Keep a partial dropout, including a fading signal at the finger.
             // An otherwise quiet matrix with only distant noise is a release.
             ++slot->missed;
-            // wuji: and so is one during noise, but only of a finger that is reported: a new one has to be there in every frame.
+            // wuji: one during noise is kept too, but only of a finger that is reported: a new one has to be there in every frame.
             if ((active_elsewhere || reason == NVT_MISS_WEAK || core->burst) && slot->age >= slot->due && slot->missed <= NVT_HOLD_FRAMES) continue;
             ++core->ends[slot->miss_reason];
             if (slot->tracking_id>0 && slot->tracking_id<=NVT_SLOTS) core->end_reason[slot->tracking_id]=(unsigned char)slot->miss_reason;

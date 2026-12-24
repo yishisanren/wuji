@@ -610,7 +610,7 @@ unsigned gFingerFrames;   // frames with a contact, all of them: the down/up lin
 nvt_touch_core *gCore;   // WujiTouchCore.c's state (12 KB), allocated when the loop starts: kept out of the kernel's __DATA
 int32_t *gBase;   // baseline x 64 (allocBuffers)
 int16_t *gDelta;
-int16_t *gLow;    // per cell: frames far below the baseline, no finger beside it, since it was last at it
+int16_t *gLow;    // per cell: frames far below the baseline since it was last at it, those with a finger beside it not counted
 int16_t *gSure;   // per cell: frames at the baseline since that was taken (or moved): from kSettled on it is known to be right
 int32_t *gRawDelta;   // thpFrame's scratch
 unsigned gBaseCount;
@@ -667,7 +667,7 @@ void thpFrame(const uint8_t *d, unsigned rows, unsigned cols) {
         lineLevel[l] = (v[21] + v[22]) / 2;
     }
     const int near = (int)gThp.thr / 4, far = -(int)gThp.thr / 2;
-    // Nobody there: no finger, reported or not yet, no palm, no noise. What those read is no drift.
+    // Nobody there in the frame before: no finger, reported or not yet, no palm, no noise. What those read is no drift.
     const bool quiet = gCore && gCore->quiet_frames;
     bool noisy = false;
     for (unsigned i = 0; i < kCells; i++) {
@@ -686,7 +686,7 @@ void thpFrame(const uint8_t *d, unsigned rows, unsigned cols) {
         // whose baseline was never seen to be right, 1/1024: noise can be in one just taken or moved, and reads as a finger that
         // stays when it is over (165: eight of them, 28 minutes). That one is gone after 7 s, and a real one there would be too.
         if (v <= far) {
-            if (besideFinger(i)) {gLow[i] = 0; continue;}
+            if (besideFinger(i)) continue;
             noisy = true; if (gLow[i] < kSettled) gLow[i]++;
         } else if (v > -near) gLow[i] = 0;
         int rate = 0;
@@ -699,7 +699,7 @@ void thpFrame(const uint8_t *d, unsigned rows, unsigned cols) {
         // Less 1/64 of the shift: what all cells follow together drifted away without end (170 in 12 minutes), but not under a finger.
         gBase[i] += (raw * 64 - (rate == 64 ? sign : 0) - gBase[i]) / rate;
     }
-    // Noise in this frame: new fingers have to last longer (NVT_BURST_SETTLE), and one that is down may miss a few frames.
+    // Noise in this frame: new fingers have to last 8 frames (NVT_BURST_SETTLE), not 2, and one that is down may miss 3.
     if (gCore && noisy) gCore->burst = NVT_BURST_SETTLE + 1;
     // wuji: fingers from UniXNU-sheng's touch core (WujiTouchCore.c: steepest-ascent blobs, a centroid over each blob above 30 % of its
     // peak, edge compensation, least-cost tracking, a two-frame onset, dropout grace and an adaptive low-pass filter), on the grid's
