@@ -438,10 +438,12 @@ extern "C" const unsigned native_legacy_request_layout[6] = {
 #endif
 ''')
 compile_cpp(support, OUT / 'LegacyDisplaySupport27.o')
-# The keystore state service (AppleKeyStoreState) and its probe, unchanged from iPadOS 17.
+# The keystore state service (AppleKeyStoreState) and its probe.
 keystore_source = ROOT / 'kits/wuji/KeyStoreProbe.cpp'
 compile_cpp(keystore_source, OUT / 'KeyStoreProbe.o')
 print(run(['python3', ROOT / 'scripts/build-arm-driver.py', 'NativeKeyStoreEvents'], text=True), end='')
+# compiled again with patches/AppleKeyStoreState: here, as this is the object that is linked
+print(run([sys.executable, (ROOT / 'kits/wuji').resolve().parent / 'scripts/build-wuji-patched.py', 'AppleKeyStoreState'], text=True, cwd=ROOT), end='')
 keyevents = ROOT / 'build/apple-key-store-state'
 keyevents_late = keyevents / 'NativeKeyStoreEvents.late.o'
 run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func', '--globalize-symbol=__GLOBAL__sub_I_NativeKeyStoreEvents.cpp',

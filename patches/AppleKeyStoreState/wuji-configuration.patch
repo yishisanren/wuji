@@ -1,0 +1,82 @@
+AppleKeyStoreState: what aks_get_configuration() asks for, on macOS
+
+System Settings' Lock Screen pane reads the grace period of the password through selector 31, gets NULL without it, and ends. Its output buffer has
+0x8000 bytes: such a one arrives as a descriptor that is not wired yet. Both after AppleKeyStoreState 5b99277, of which the rest (another handle that
+counts as the device's, soft lock, reference keys) is not taken: login and lock work as they are.
+
+--- a/NativeKeyStoreEvents.cpp
++++ b/NativeKeyStoreEvents.cpp
+@@ -16,6 +16,8 @@
+ //   10       aks_wrap_key                          scalars in: bag, class; scalar out: class; struct in: key; struct out: blob
+ //   11       aks_unwrap_key                        scalars in: bag, class; struct in: blob; struct out: key
+ //   23       aks_get_bag_uuid                      scalar in: bag; struct out: 16 bytes derived from the identity
++//   31       aks_get_configuration (macOS)         struct out: the same DER, the keys macOS writes itself; gp = 0: the password at once.
++//            Without it MKBDeviceGetGracePeriod() is NULL, which the Lock Screen pane of System Settings does not survive.
+ //   40       aks_generation                        scalars in: bag, operation; scalar out: generation 0
+ //   160      aks_enable_cache_flow                 succeeds, no outputs
+ #include <IOKit/IOService.h>
+@@ -139,8 +141,13 @@
+ }
+ IOReturn writeOutput(IOExternalMethodArguments *args, const uint8_t *data, size_t n) {
+     if (args->structureOutputDescriptor) {
+-        if (n > args->structureOutputDescriptor->getLength()) return kIOReturnNoSpace;
+-        args->structureOutputDescriptor->writeBytes(0, data, n);
++        IOMemoryDescriptor *memory = args->structureOutputDescriptor;
++        if (n > memory->getLength()) return kIOReturnNoSpace;
++        IOReturn rc = memory->prepare();   // XNU hands over what is above 4096 bytes unwired, and writeBytes() panics on that
++        if (rc != kIOReturnSuccess) return rc;
++        size_t wrote = memory->writeBytes(0, data, n);
++        memory->complete();
++        if (wrote != n) return kIOReturnVMError;
+         args->structureOutputDescriptorSize = (uint32_t)n;
+         return kIOReturnSuccess;
+     }
+@@ -206,13 +213,9 @@
+     size_t body = (2 + kl) + (2 + derIntegerContent(value, c));
+     return 2 + body;
+ }
+-}  // namespace
+-
+ // DER SET of SEQUENCE{UTF8String, INTEGER}. Returns the length, or 0 when the buffer is too small.
+-extern "C" size_t native_aks_encode_state(uint8_t *out, size_t capacity, uint32_t lockState) {
+-    struct Entry { const char *key; uint64_t value; };
+-    const Entry entries[] = {{"ss", kStateFlags}, {"sls", lockState}, {"sb", 0}, {"sfa", 0}, {"sgs", 0},
+-                             {"sas", 0}, {"sgpe", 0}, {"srcd", 0}, {"sms", 0}, {"bh", 0}};
++struct Entry { const char *key; uint64_t value; };
++template <size_t N> size_t encodeEntries(uint8_t *out, size_t capacity, const Entry (&entries)[N]) {
+     size_t total = 0;
+     for (const Entry &e : entries) total += entrySize(e.key, e.value);
+     DerWriter w{out, capacity};
+@@ -226,6 +229,13 @@
+     }
+     return w.ok ? w.n : 0;
+ }
++}  // namespace
++
++extern "C" size_t native_aks_encode_state(uint8_t *out, size_t capacity, uint32_t lockState) {
++    const Entry entries[] = {{"ss", kStateFlags}, {"sls", lockState}, {"sb", 0}, {"sfa", 0}, {"sgs", 0},
++                             {"sas", 0}, {"sgpe", 0}, {"srcd", 0}, {"sms", 0}, {"bh", 0}};
++    return encodeEntries(out, capacity, entries);
++}
+ 
+ class AppleKeyStoreUserClient final : public IOUserClient {
+     OSDeclareDefaultStructors(AppleKeyStoreUserClient)
+@@ -272,6 +282,18 @@
+         case kSelWrapKey: rc = wrapKey(args); break;
+         case kSelUnwrapKey: rc = unwrapKey(args); break;
+         case kSelBagUuid: rc = bagUuid(args); break;
++#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
++        case 31: {   // aks_get_configuration
++            if (args->scalarInputCount > 1 || args->scalarOutputCount != 0) { rc = kIOReturnBadArgument; break; }
++            if (args->scalarInputCount == 1 && args->scalarInput && (int32_t)args->scalarInput[0] < -3) { rc = kAksNotFound; break; }
++            // The defaults of macOS (AppleKeyStoreState 5b99277), without the identifiers of the user and the group.
++            static const Entry entries[] = {{"etp", 172800}, {"epp", 604800}, {"mua", 10}, {"cf", 1}, {"bd", 5}, {"gp", 0}, {"cpg", 0}};
++            uint8_t der[128];
++            size_t n = encodeEntries(der, sizeof der, entries);
++            rc = n ? writeOutput(args, der, n) : kIOReturnNoSpace;
++            break;
++        }
++#endif
+         case kSelGeneration:
+             if (args->scalarInputCount != 2 || !args->scalarOutput || args->scalarOutputCount != 1) { rc = kIOReturnBadArgument; break; }
+             args->scalarOutput[0] = 0;

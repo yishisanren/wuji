@@ -76,6 +76,10 @@ static const char lite_jobs[] __attribute__((section("__DATA_CONST,__const")))=
 // other reader still see /defaults/vmm-present): the Apple ID daemons adid, fairplayd, fairplaydeviceidentityd and akd then take the
 // FairPlayIOKit and Anisette paths of a physical Mac. A kernel without the patch ignores it.
 // wuji: wifip2pd too, which refuses every client of awdl0 (AirDrop) "because virtual machine does not support Wi-Fi", and rapportd.
+// wuji: sharingd, which AirDrop's window talks to, and Weather with its widget, whose animated sky stays empty otherwise (UniXNU-sheng).
+// The kernel keeps 255 bytes of the list.
+// wuji: vm-swapin-io=1 reads what a waiting program needs back from the swap files ahead of background work; the profile's
+// macos-swapin-io-priority patch turns it on by itself only with native-apfs-root, and this tablet boots from native-ufs-root.
 // wuji: iPadOS passes its switches on the command line and its kernel does not read this table (only the static keys do). The macOS
 // kernel does (macos-0083), so its table lists what this tablet uses and nothing else. Left out of sheng's list: uefi-watchdog (the
 // watchdog is programmed for 30 s here, patch 0037), boot-payload-release and armcpu-edge (not tried on this SoC yet; both can be given
@@ -83,7 +87,8 @@ static const char lite_jobs[] __attribute__((section("__DATA_CONST,__const")))=
 #if XNU_TARGET_OS_OSX
 char PE_builtin_boot_args[]="sched_preemption_disable_debug_mode=0 interrupt-masked-debug-mode=0 validation_disables=0x19040"
     " owner-dataprotect=1 disable-jobs=com.apple.cameracaptured disable-watchdogd=1 offline-legacy-cpu-present=1"
-    " timebase-user=1 cs-lazy=1 acm_fastsim=1 gpu-bundle-system=1 vmm-hide=adid,fairplayd,fairplaydeviceidentityd,akd,wifip2pd,rapportd";
+    " timebase-user=1 cs-lazy=1 acm_fastsim=1 gpu-bundle-system=1 vm-swapin-io=1"
+    " vmm-hide=adid,fairplayd,fairplaydeviceidentityd,akd,wifip2pd,rapportd,sharingd,Weather,WeatherWidget";
 #else
 char PE_builtin_boot_args[]="owner-staged-apps=1 owner-dataprotect=1 uefi-watchdog=1 disable-jobs=com.apple.cameracaptured sched_preemption_disable_debug_mode=0 interrupt-masked-debug-mode=0 validation_disables=0x19040";
 #endif

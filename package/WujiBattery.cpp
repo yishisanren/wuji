@@ -108,6 +108,7 @@ uint64_t gGuardLastNs, gGuardRowNs;
 volatile uint32_t gAsk;
 uint32_t gAskTaken, gAskCycle, gAskDone;
 IOInterruptEventSource *gInbox;
+volatile uint32_t gUsbMa;       // kern.wuji_usb_ma's wish, 0 none: the work loop takes it
 #endif
 }
 extern "C" void boot_reset_watchdog_stop(void) __attribute__((weak_import));   // BootReset.c
@@ -183,6 +184,7 @@ class WujiBattery : public IOPMPowerSource {
     uint32_t refreshes = 0;
     ShengBattmgr bm;
     uint32_t sdpLimit = 0;
+    bool sdpAsked = false;       // by kern.wuji_usb_ma, not usb-sdp-ma: for this plug only
     uint8_t qtiIds = 1;  // wuji: ShengBattmgr.h qti_ids, kept across the codec's re-inits as sheng keeps sdpLimit
     ShengAdspChannel *channel = nullptr;
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
@@ -547,6 +549,22 @@ class WujiBattery : public IOPMPowerSource {
         sheng_battmgr_refresh(&bm, 0);
         handle(BmAnswer);
     }
+    void takeLimit() {
+        const uint32_t ma = __atomic_exchange_n(&gUsbMa, 0u, __ATOMIC_ACQ_REL);
+        if (!ma || !wasUp) return;
+        WUJI_LOG("wuji battery: %u mA asked of the USB port, type %d\n", ma, bm.limit_port);
+        if (bm.limit_port != 1) return;         // a charger's limit is the firmware's
+        sdpAsked = true;
+        sdpLimit = bm.sdp_limit_ua = bm.limit_due = ma * 1000u;
+        bm.limit_tries = 0;
+        handle(BmAnswer);
+    }
+    // At the end of a cycle: another port has not been asked about.
+    void dropLimit() {
+        if (!sdpAsked || bm.limit_port == 1) return;
+        sdpAsked = false;
+        sdpLimit = bm.sdp_limit_ua = 0;
+    }
 #endif
     void handle(int result) {
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
@@ -554,7 +572,7 @@ class WujiBattery : public IOPMPowerSource {
 #endif
         if (result == BmCycleDone) publish();
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
-        if (result == BmCycleDone) tellPower();
+        if (result == BmCycleDone) {tellPower(); dropLimit();}
 #endif
         pump();
         counters();
@@ -598,7 +616,7 @@ class WujiBattery : public IOPMPowerSource {
         if (__atomic_load_n(&gQuiet, __ATOMIC_ACQUIRE) == 1) self->pump();
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
         const bool woke = __atomic_load_n(&gQuiet, __ATOMIC_ACQUIRE) == 3;
-        if (!woke) self->takeAsk();
+        if (!woke) {self->takeAsk(); self->takeLimit();}
 #endif
         for (;;) {
             uint8_t data[kMessage];
@@ -696,6 +714,16 @@ public:
 };
 OSDefineMetaClassAndStructors(WujiBattery, IOPMPowerSource)
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+// kern.wuji_usb_ma (BootDiagExport.c): how much may be drawn from a computer's port, until it is unplugged or the next boot. The caller knows
+// the port and what else hangs on it. The firmware still backs off when the voltage sags.
+extern "C" int wuji_battery_usb_limit(uint32_t ma) {
+    if (ma < 500 || ma > 2000) return EINVAL;
+    IOInterruptEventSource *inbox = __atomic_load_n(&gInbox, __ATOMIC_ACQUIRE);
+    if (!inbox) return ENXIO;
+    __atomic_store_n(&gUsbMa, ma, __ATOMIC_RELEASE);
+    inbox->interruptOccurred(nullptr, nullptr, 0);
+    return 0;
+}
 extern "C" void wuji_battery_cycle(uint32_t number) {
     __atomic_store_n(&gAsk, number, __ATOMIC_RELEASE);
     if (IOInterruptEventSource *inbox = __atomic_load_n(&gInbox, __ATOMIC_ACQUIRE)) inbox->interruptOccurred(nullptr, nullptr, 0);
