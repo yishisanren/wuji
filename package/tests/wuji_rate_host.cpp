@@ -322,7 +322,7 @@ static bool gStuckDsi;                        // it never is idle
 static uint32_t rd(uint32_t off) {
     if (gTrace) printf("%llu dsi %x\n", (unsigned long long)gNow, off);
     CHECK(linkClocked() && !gUnseen && !gHandsOff);
-    if (off == 8 && (gStep == 1 || gStep == 13) && gGate & kGateAsleep) linkStepped(2);
+    if (off == 8 && (gStep == 1 || gStep == 13) && !(hw.ar >> 31)) linkStepped(2);
     if (bad(kError)) gErrors |= 0x100;        // it stays
     return off == 4 ? gCtrl : off == 8 ? gSending || gStuckDsi : off == 0xb4 ? gErrors : off < 0x100 && off != 0x3c ? 0 : gCtrl;
 }
@@ -429,7 +429,7 @@ static void ccWrite(uint32_t at, uint32_t v) {
 static bool linkIdle() {return hw.hz == 120 && !(hw.ar >> 31) && !moving() && !gSending && gGate & kGateAsleep && !gStream;}
 #include "wuji_link_model.h"
 extern "C" vm_offset_t ml_io_map(vm_offset_t pa, vm_size_t n) {if (const vm_offset_t va = linkMap(pa, n)) return va; CHECK(pa == 0x9ba2000 && n >= 0x816c); ++cc.maps; return 0x1000;}
-static bool bad(Bad what) {return gBad == what && (gBadBoth || linkColumn() == 1489) && !(gGate & kGateAsleep);}   // that is, once the transfers go again
+static bool bad(Bad what) {return gBad == what && (gBadBoth || linkColumn() == 1489) && (gStep == 13 || !(gGate & kGateAsleep));}   // that is, once the transfers go again
 static uint64_t pictureNs() {return 2560ull * std::max(linkMbps() == 1489 ? 2160u : 2770u, 800000000 / ccKhz()) + (bad(kSlow) ? 600000 : 0);}
 static unsigned gGuard, gGuards, gGuardFails;   // seconds, 0: none; how often it was set; so many times it is not
 static bool linkSeen();                       // somebody has had a first look at it
@@ -2656,6 +2656,7 @@ static void linkStops() {
         if (!armed || (at == 0x6b0) != (place != 3) || (place == 2 && looks && looks--)) return v;
         armed = false;
         lk.off = 1u << what;
+        start([] {for (unsigned i = 0; i < 40; ++i) {setLevel(0x122 + i); spend(16000000);}});   // somebody dims it just then
         return v;
     };
     if (way == 1 || way == 2) {

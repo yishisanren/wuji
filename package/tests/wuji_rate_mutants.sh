@@ -409,8 +409,14 @@ mutant $S 'return kept && wuji_dpu_still() && wuji_link_quiet();' 'return kept &
 mutant $S '    (void)wuji_link_errors(seen, false);
     (void)wuji_link_errors(seen, true);
 ' ''
-mutant $S '    if (!wuji_backlight_panel_open(kAgain)) return false;' ''
-mutant $S 'if (!wuji_backlight_panel_open(kAgain)) return false;' '(void)wuji_backlight_panel_open(kAgain);'
+mutant $S ' && wuji_link_rate() == mbps && wuji_backlight_panel_open(kAgain);' ' && wuji_link_rate() == mbps;'
+mutant $S ' && wuji_backlight_panel_open(kAgain);' ' && (wuji_backlight_panel_open(kAgain), true);'
+mutant $S '    (void)wuji_link_errors(seen, false);
+    (void)wuji_link_errors(seen, true);
+    IOLockLock(st->lock);' '    (void)wuji_link_errors(seen, false);
+    (void)wuji_link_errors(seen, true);
+    if (!wuji_backlight_panel_open(kAgain)) return false;
+    IOLockLock(st->lock);'
 mutant $S 'return !why && (!fast ||' 'return (!fast ||'
 mutant $S '(!fast || (paceIs' '((paceIs'
 mutant $S '(!fast || (paceIs(p[1], kBase) && ' '(!fast || ('

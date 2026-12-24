@@ -679,7 +679,8 @@ bool linkStop(void) {
 }
 // The transfers go on, at 120 Hz: as many as there should be, one for each tear effect, over the new link none that takes longer than kPictureUs, no new error
 // in DSI0 since they do (what the change itself has left there is only said). A look at the pace that was held up (0 us) says nothing; five such say no to the
-// new link. The old one has done without, and no to that is the end of the picture: the number of transfers is enough.
+// new link. The old one has done without, and no to that is the end of the picture: the number of transfers is enough. Until all of it is right a level is
+// kept: the clocks may stand still, and the backlight's thread does not look. The one that goes out then is the last thing asked of the link.
 bool linkWorks(StandbyState *st, uint32_t mbps, uint32_t seen[5]) {
     const uint32_t *p = st->rate.pace;            // of this thread
     const bool fast = mbps == kLinkFast;
@@ -687,7 +688,6 @@ bool linkWorks(StandbyState *st, uint32_t mbps, uint32_t seen[5]) {
     uint32_t why = kWhyNone;
     (void)wuji_link_errors(seen, false);
     (void)wuji_link_errors(seen, true);
-    if (!wuji_backlight_panel_open(kAgain)) return false;
     IOLockLock(st->lock);
     st->rate.t0 = 0;
     while (rateMeasure(st, kBase, true, &left, &why)) {
@@ -699,7 +699,7 @@ bool linkWorks(StandbyState *st, uint32_t mbps, uint32_t seen[5]) {
     for (unsigned n = 1; n < 5 && fast && !why && (!p[1] || !p[3]); ++n) ratePace(st, kBase);
     IOLockUnlock(st->lock);
     return !why && (!fast || (paceIs(p[1], kBase) && p[4] + 1u >= p[0] && p[4] <= p[0] + 1u && p[3] && p[3] <= kPictureUs)) &&
-           !wuji_link_errors(seen, false) && wuji_link_rate() == mbps;
+           !wuji_link_errors(seen, false) && wuji_link_rate() == mbps && wuji_backlight_panel_open(kAgain);
 }
 // The rate that it is at in the end, 0: lost, also once its clocks are seen to stand still: then nothing asks DSI0 or INTF1 any more, not even to stop the
 // transfers. *again: it is where it was and the transfers were stopped for nothing: all of 120 Hz once more.
