@@ -144,6 +144,11 @@ static inline struct sheng_disp_standby_decision sheng_disp_standby_plan(
     return d;
 }
 
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+// For the CPU governor (xnu's bsd/dev/wuji_cpu.c, macos-0112), which takes no lock: one more each time the panel is to go dark or light, so odd while it is
+// dark, whoever asked for that, and another number after a darkness that began and ended between two looks.
+extern "C" {volatile uint32_t wuji_display_turns;}
+#endif
 namespace {
 // Every string kept out of the kernel's full __TEXT (WujiLog.h): DC("text") is a constant in __DATA_CONST.
 #define DC(literal) ([]() -> const char * { \
@@ -201,6 +206,15 @@ struct StandbyState {
 
 // The kernel's __DATA is full: one pointer.
 StandbyState *volatile gState;
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+// After every change of one of these four. Caller holds st->lock.
+__attribute__((noinline)) void turnLocked(const StandbyState *st) {
+    const bool dark = st->wantOff || st->inSystemSleep || st->held || (st->hints & 2u);
+    if (dark != (wuji_display_turns & 1u)) __atomic_store_n(&wuji_display_turns, wuji_display_turns + 1u, __ATOMIC_RELEASE);
+}
+#else
+void turnLocked(const StandbyState *) {}
+#endif
 
 uint32_t msSince(uint64_t startAbs) {
     uint64_t ns = 0;
@@ -526,6 +540,7 @@ void standbyWaitAwakeSlow(StandbyState *st) {
     st->wantOff = false;
     st->inSystemSleep = false;
     st->offRequestedAt = 0;
+    turnLocked(st);
     thread_wakeup(reinterpret_cast<event_t>(&st->workEvent));
     while (st->state != SHENG_DISP_STATE_AWAKE && st->state != SHENG_DISP_STATE_FAULTED) {
         if (mach_absolute_time() >= deadline) {
@@ -636,6 +651,7 @@ extern "C" int sheng_display_standby_control(int set, int value) {
     if (value < static_cast<int>(SHENG_DISP_MODE_SOFT)) {
         st->wantOff = false;
         st->offRequestedAt = 0;
+        turnLocked(st);
     } else if (st->state == SHENG_DISP_STATE_FAULTED) {
         // Explicit root sysctl write resets faulted state for a fresh test.
         st->audit.consec_timeouts = 0u;
@@ -659,6 +675,7 @@ static bool wantLocked(StandbyState *st, bool off) {
         st->offRequestedAt = 0;
     }
     st->wantOff = off;
+    turnLocked(st);
     if (off ? changed : st->state != SHENG_DISP_STATE_AWAKE) thread_wakeup(reinterpret_cast<event_t>(&st->workEvent));
     return changed;
 }
@@ -695,6 +712,7 @@ extern "C" void wuji_display_standby_hint(uint32_t hint, bool on) {
     __atomic_store_n(&st->hints, on ? st->hints | hint : st->hints & ~hint, __ATOMIC_RELAXED);
     // Both again although they held already: an older frame's flip woke the panel meanwhile (wait_awake), so it is asked once more.
     const bool off = st->hints == 3u, changed = (off || was) && wantLocked(st, off);
+    turnLocked(st);
     IOLockUnlock(st->lock);
     if (changed && !off) native_legacy_push();
     if (changed) WUJI_LOG("wuji disp standby: display %s (macOS)\n", off ? DC("off") : DC("on"));
@@ -742,6 +760,7 @@ extern "C" void sheng_display_standby_sleep_quiesce(void) {
         return;
     }
     st->inSystemSleep = true;
+    turnLocked(st);
     thread_wakeup(reinterpret_cast<event_t>(&st->workEvent));
     while (st->state != SHENG_DISP_STATE_ASLEEP && st->state != SHENG_DISP_STATE_FAULTED) {
         if (mach_absolute_time() >= deadline) break;
@@ -758,6 +777,7 @@ extern "C" void sheng_display_standby_wake_async(void) {
     if (!st || !st->lock || !st->workerStarted) return;
     IOLockLock(st->lock);
     st->inSystemSleep = false;
+    turnLocked(st);
     if (st->state != SHENG_DISP_STATE_AWAKE) {
         thread_wakeup(reinterpret_cast<event_t>(&st->workEvent));
     }
@@ -816,6 +836,7 @@ extern "C" int wuji_display_sleep(uint32_t limit) {
     st->frozen = true;
     st->still = false;
     __atomic_store_n(&st->held, true, __ATOMIC_SEQ_CST);
+    turnLocked(st);
     IOLockUnlock(st->lock);
     while (!native_legacy_freeze()) {
         if (mach_absolute_time() >= deadline) return ETIMEDOUT;
@@ -844,6 +865,7 @@ extern "C" void wuji_display_wake(void) {
     st->wantOff = false;
     st->offRequestedAt = 0;
     __atomic_store_n(&st->held, false, __ATOMIC_SEQ_CST);
+    turnLocked(st);
     st->still = false;
     thread_wakeup(reinterpret_cast<event_t>(&st->workEvent));
     IOLockUnlock(st->lock);

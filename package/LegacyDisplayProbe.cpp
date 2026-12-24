@@ -82,7 +82,7 @@ volatile int native_legacy_pm_status=-1;
 volatile uint32_t native_legacy_swap_validation_calls,native_legacy_swap_validation_result,native_legacy_swap_validation_reason;
 volatile uint64_t native_legacy_swap_request,native_legacy_swap_surface;
 volatile uint32_t native_legacy_transfer_calls;
-extern "C" {volatile uint32_t native_legacy_transfer_good;}   // of those, the ones that arrived
+extern "C" {volatile _Atomic(uint32_t) native_legacy_transfer_good;}   // of those, the ones that arrived; also for the CPU governor, which takes no lock
 volatile int native_legacy_transfer_status=-1;
 volatile uint64_t native_legacy_transfer_bytes,native_legacy_transfer_request;
 volatile uint32_t native_legacy_retirement_calls,native_legacy_retired_generation,native_legacy_presented_generation,native_legacy_retired_frames;
