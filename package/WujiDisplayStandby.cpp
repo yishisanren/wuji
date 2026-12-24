@@ -718,6 +718,16 @@ extern "C" void sheng_display_standby_wait_awake(void) {
     wuji_display_frame();
 }
 
+// GopFramebuffer, before it tries a frame again that macOS has not sent again: the panel is to go off, or is, or the machine is to sleep.
+extern "C" bool sheng_display_standby_off_wanted(void) {
+    StandbyState *st = __atomic_load_n(&gState, __ATOMIC_ACQUIRE);
+    if (!st || !st->lock) return false;
+    IOLockLock(st->lock);
+    const bool off = st->wantOff || st->inSystemSleep || st->held;
+    IOLockUnlock(st->lock);
+    return off;
+}
+
 // Platform sleep (ShengSleep.cpp on sheng; wuji has none yet): enter the standby before the system sleeps, bounded at 500 ms.
 extern "C" void sheng_display_standby_sleep_quiesce(void) {
     StandbyState *st = __atomic_load_n(&gState, __ATOMIC_ACQUIRE);
