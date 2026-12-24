@@ -363,19 +363,25 @@ uint32_t aux(uint32_t *level = nullptr) {        // the AUX switch's pin
 }
 
 // ---- the sound ----
-// Every round while the picture is on: the controller's half goes on when it is asked for, then the DSP may; and the other way round. What fails here is
-// the sound's only. false: something could not be taken back.
+// Every round while the picture is on: the controller's half goes on when it is asked for, then the DSP may; and the other way round, also for another
+// source. What fails here is the sound's only. false: something could not be taken back.
 bool sound() {
     Out &o = gOut->out;
-    const bool asked = wuji_dpaudio_asked();
+    const bool select = wuji_dpaudio_select(), asked = wuji_dpaudio_asked() && (!o.sounds || o.selects == select);
     if (asked && !o.sounds) {
-        const bool select = wuji_dpaudio_select();
         o.why = nullptr;
         const bool on = shield(true) ? o.fail("no reset can be armed") : o.soundOn(select);
+        uint32_t is[6] = {};
+        if (on) {                                // under the reset too: nobody has read the status here before
+            is[0] = rd(Dp, kDpOffLink + kLinkAudioCfg);
+            is[1] = rd(Dp, kDpOffLink + kLinkAudioStatus);
+            is[2] = rd(Dp, kDpOffLink + kLinkAudioAcr);
+            is[3] = rd(Dp, kDpOffLink + kLinkAudioSdp);
+            is[4] = rd(Dp, kDpOffLink + kLinkMainlinkLevels);
+            is[5] = select ? rd(Mdss, kMdssAudioSelect) : ~0u;
+        }
         (void)shield(false);
         if (on) {
-            const uint32_t l = kDpOffLink, is[6] = {rd(Dp, l + kLinkAudioCfg), rd(Dp, l + kLinkAudioStatus), rd(Dp, l + kLinkAudioAcr), rd(Dp, l + kLinkAudioSdp),
-                                                    rd(Dp, l + kLinkMainlinkLevels), select ? rd(Mdss, kMdssAudioSelect) : ~0u};
             WUJI_LOG("wuji dp: out: sound on: %u lanes at %u Mbit/s: engine %x status %x rate %x packets %x levels %x source %x\n", o.lanes, kDpPllRates[o.rate].linkKhz / 100,
                      is[0], is[1], is[2], is[3], is[4], is[5]);
             told([&](Told &t) { t.sounds = true; memcpy(t.sound, is, sizeof t.sound); });
@@ -403,8 +409,8 @@ bool sound() {
 }
 // The way down begins here. The DSP's port reads registers behind this link's clock, and nothing can restart the DSP: however long it takes, the clock stays
 // until the DSP has let go. Meanwhile we are `busy`, so the built-in screen stays on, and the desktop with it. No lock is held, and automatic has no reset
-// armed.
-void hush() {
+// armed. offers: the session's, when macOS keeps its display for what comes next; without the monitor nothing does, so it goes now, and is 0.
+void hush(unsigned *offers) {
     Out &o = gOut->out;
     if (!o.sounds) return;
     wuji_dpaudio_revoke();
@@ -418,6 +424,11 @@ void hush() {
             state("STUCK: the sound does not end, the link stays on: restart the tablet");
             ++said;
         }
+        if (offers && *offers && (gOut->cancel || !here())) {
+            wuji_dpaudio_absent();
+            (void)wuji_extdisp_unplug();
+            *offers = 0;
+        }
     }
     if (said) WUJI_LOG("wuji dp: out: the DSP has let go of the link\n");
     (void)shield(true);
@@ -427,9 +438,9 @@ void hush() {
 
 // ---- the levels ----
 // The hardware back as it was. false: not all of it is.
-bool down() {
+bool down(unsigned *offers = nullptr) {
     Out &o = gOut->out;
-    hush();
+    hush(offers);
     (void)shield(true);                          // without one it goes off all the same
     o.quietOff();
     if ((o.stages || gOut->turned) && !o.stuck) {
@@ -825,7 +836,7 @@ int session(uint32_t level, bool first) {
         // No picture any more, macOS told if it is to know, then the display controller stopped and everything under it.
         scan(false);
         if (offers && end != Dark && end != Mode && (!bad || over)) { wuji_dpaudio_absent(); (void)wuji_extdisp_unplug(); offers = 0; }
-        const bool undone = down();
+        const bool undone = down(&offers);
         if (bad || !undone) failed(gOut->doing);
         error = bad || !undone ? EIO : 0;
         if (gOut->sealed) break;

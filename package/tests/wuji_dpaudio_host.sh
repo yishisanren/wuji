@@ -1,10 +1,10 @@
 #!/bin/bash
 # Host tests of the external display's sound: the scenarios of wuji_dpaudio_host.cpp, the microphones' with it linked, and the speaker with it off
-# against the commit before the microphones, byte for byte (as wuji_mic_host.sh). MUTATE=1: each deliberate defect must make the scenarios fail.
+# against the commit before the display's, byte for byte (as wuji_mic_host.sh). MUTATE=1: each deliberate defect must make the scenarios fail.
 # usage: [MUTATE=1] [BASE=<commit>] package/tests/wuji_dpaudio_host.sh
 set -euo pipefail
 P=$(cd "$(dirname "$0")/.." && pwd); O=${OUT:-$HOME/.cache/wuji-dpaudio-host}; mkdir -p "$O"    # used again by the next run
-BASE=${BASE:-50194a8}
+BASE=${BASE:-8b81c77}
 export ASAN_OPTIONS=detect_leaks=0
 CXX=${CXX:-clang++}; CC=${CC:-clang}
 for h in IOKit/{IOLib,IOMemoryDescriptor,IOBufferMemoryDescriptor,IODeviceMemory} libkern/c++/OSMetaClass mach/{kmod,mach_time} \
@@ -21,15 +21,16 @@ build() { # <package> <out> [flags]
   $CXX -fsanitize=address,undefined -o "$out/t" "$out"/*.o
 }
 new=$P/tests/wuji_dpaudio_host.cpp
-mkdir -p "$O/base"; git -C "$P" archive "$BASE" . | tar -x -C "$O/base"
-build "$P" "$O/new" "$new" & build "$O/base" "$O/old" -DOLD_AUDIO -Wno-unknown-warning-option -Wno-unused-but-set-global "$P/tests/wuji_mic_host.cpp" & wait %1; wait %2
-"$O/new/t" & t=$!
+B=$O/base-$BASE; mkdir -p "$B"; git -C "$P" archive "$BASE" . | tar -x -C "$B"
+old=; [ -f "$B/WujiMic.c" ] || old=-DOLD_AUDIO        # a commit before the microphones
+build "$P" "$O/new" "$new" & build "$B" "$O/old-$BASE" $old -Wno-unknown-warning-option -Wno-unused-but-set-global "$P/tests/wuji_mic_host.cpp" & wait %1; wait %2
+"$O/new/t" & t=$!; "$O/new/t" old & u=$!
 for f in 0x4 0x1000004 0x5000004; do
-  "$O/old/t" trace $f > "$O/old.$f" 2> /dev/null; "$O/new/t" trace $f > "$O/new.$f" 2> /dev/null
+  "$O/old-$BASE/t" trace $f > "$O/old.$f" 2> /dev/null; "$O/new/t" trace $f > "$O/new.$f" 2> /dev/null
   cmp "$O/old.$f" "$O/new.$f"
   echo "wuji-f $f, the display's sound off: $(grep -c packet "$O/new.$f") packets, $(wc -l < "$O/new.$f") events, the same as $BASE"
 done
-wait $t
+wait $t; wait $u
 [ -n "${MUTATE:-}" ] || exit 0
 JOBS=${JOBS:-4}
 n=0

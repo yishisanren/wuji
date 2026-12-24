@@ -1,13 +1,13 @@
 #!/bin/bash
 # Host test of hal/ShengAudioPlugIn.c's input and of the external display's device (audio_plugin_host.c), with the address and then the thread sanitizer,
-# against a service that has the display's sound, three that do not, and beside the plug-in of BASE: the built-in device's every answer is the same, byte
+# against services that have the display's sound (1, and 6, of before the ring's gate), some that do not or give less, and beside the plug-in of BASE: the built-in device's every answer is the same, byte
 # for byte. MUTATE=1: each deliberate defect must make it fail. usage: [MUTATE=1] [BASE=<commit>] package/tests/audio_plugin_host.sh
 set -euo pipefail
 R=$(cd "$(dirname "$0")/../.." && pwd); T=$R/package/tests; O=$(mktemp -d); trap 'rm -rf "$O"' EXIT
 CC=${CC:-clang}
 export ASAN_OPTIONS=detect_leaks=0                    # a monitor's name and UID are never released (checkDisplay)
 JOBS=${JOBS:-6}
-BASE=${BASE:-1e2f08f}
+BASE=${BASE:-8b81c77}
 # build <plug-in> <out dir> <sanitizers> [flags]: the constants are the present plug-in's
 build() {
   mkdir -p "$2"
@@ -34,7 +34,10 @@ PY
 git -C "$R" show "$BASE:hal/ShengAudioPlugIn.c" > "$O/old.c"
 build "$R/hal/ShengAudioPlugIn.c" "$O/a" address,undefined & a=$!; build "$R/hal/ShengAudioPlugIn.c" "$O/b" thread & b=$!; build "$O/old.c" "$O/o" address,undefined -DOLD_PLUGIN & o=$!
 wait $a; wait $b; wait $o
-"$O/a/t" & a=$!; "$O/b/t" & b=$!; for k in 0 2 3; do "$O/a/t" $k; done; wait $a; wait $b
+services() { # <plug-in's directory>: the test against each service, at the same time: they mostly sleep
+  local k p=(); for k in 0 1 2 3 4 5 6; do timeout 60 "$1/t" $k & p+=($!); done; for k in "${p[@]}"; do wait "$k" || return; done
+}
+services "$O/a" & a=$!; "$O/b/t" & b=$!; wait $a; wait $b
 same() { # <plug-in's directory>: what the built-in device says and does, as before; 2: with a display on, but for the plug-in's own answers and the trace of what it was asked
   local k; for k in 0 1 2; do "$1/t" dump $k > "$1/dump.$k"; done
   cmp "$O/o/dump.0" "$1/dump.0" && cmp "$O/o/dump.0" "$1/dump.1" && cmp <(grep -v "^1 \|^control" "$O/o/dump.0") <(grep -v "^control" "$1/dump.2")
@@ -48,9 +51,9 @@ one() {
 import sys
 s, d, a, b = sys.argv[1:]; t = open(s).read(); assert t.count(a) == 1, (t.count(a), a); open(d, 'w').write(t.replace(a, b))
 PY
-  build "$O/$1.c" "$O/$1" address,undefined 2> "$O/$1.err" || { echo "BROKEN $1: $2: $(grep -m1 error "$O/$1.err")"; return; }
+  build "$O/$1.c" "$O/$1" "${SAN:-address,undefined}" 2> "$O/$1.err" || { echo "BROKEN $1: $2: $(grep -m1 error "$O/$1.err")"; return; }
   local why what="${2:0:110} -> ${3:0:60}"; what=${what//$'\n'/ }
-  why=$(timeout 25 "$O/$1/t" 2>&1 && timeout 25 "$O/$1/t" 0 2>&1 && timeout 25 "$O/$1/t" 2 2>&1 && timeout 25 "$O/$1/t" 3 2>&1 && same "$O/$1" 2>&1) && { echo "MISSED $1: $what"; return; }
+  why=$(services "$O/$1" 2>&1 && same "$O/$1" 2>&1) && { echo "MISSED $1: $what"; return; }
   echo "caught $1: $what: $(grep -aoE 'FAILED.*|Assertion.*failed|runtime error.*|differ.*|不同.*' <<< "$why" | head -1 | cut -c1-120)"
 }
 mutant() { n=$((n + 1)); [[ " ${SOME:-$n} " = *" $n "* ]] || { echo "not run: $n" > "$O/result.$n"; return; }; while [ "$(jobs -rp | wc -l)" -ge "$JOBS" ]; do wait -n || true; done; one "$n" "$@" > "$O/result.$n" & }
@@ -78,15 +81,31 @@ mutant '    pthread_mutex_unlock(&gLock);
     static const AudioObjectPropertyAddress lists' '    if (changed) gHost->PropertiesChanged(gHost, kVolume, 2, NULL);
     pthread_mutex_unlock(&gLock);
     static const AudioObjectPropertyAddress lists'
-mutant 'mapType(ShengAudioMemoryDisplayRing, &ring)) return;' 'mapType(ShengAudioMemoryDisplayRing, &ring) > 0) return;'
-mutant 'p->magic != SHENG_AUDIO_DISPLAY_MAGIC || p->version != SHENG_AUDIO_DISPLAY_VERSION ||' ''
+mutant '!mapType(ShengAudioMemoryDisplayRing, SHENG_AUDIO_RING_FRAMES * sizeof *gDisplayRing, &ring) &&' 'mapType(ShengAudioMemoryDisplayRing, SHENG_AUDIO_RING_FRAMES * sizeof *gDisplayRing, &ring) < 1 &&'
+mutant 'p->magic == SHENG_AUDIO_DISPLAY_MAGIC &&
+        p->version == SHENG_AUDIO_DISPLAY_VERSION &&' ''
+mutant 'if (size < bytes) {' 'if (!size) {'
+mutant 'if (size < bytes) {IOConnectUnmapMemory64(gConnect, type, mach_task_self(), address); return -1;}' 'if (size < bytes) return -1;'
+mutant 'SHENG_AUDIO_TRACE_OFFSET + sizeof(ShengAudioTrace), &control' 'sizeof(ShengAudioControl), &control'
+mutant 'SHENG_AUDIO_RING_FRAMES * SHENG_AUDIO_OUT_CHANNELS * sizeof *gOut' 'SHENG_AUDIO_RING_FRAMES * sizeof *gOut'
+mutant 'SHENG_AUDIO_RING_FRAMES * SHENG_AUDIO_IN_CHANNELS * sizeof *gIn' 'SHENG_AUDIO_RING_FRAMES'
+mutant 'ShengAudioMemoryDisplay, sizeof(ShengAudioDisplay), &page' 'ShengAudioMemoryDisplay, 64, &page'
+mutant 'SHENG_AUDIO_RING_FRAMES * sizeof *gDisplayRing' 'SHENG_AUDIO_RING_FRAMES'
+mutant '        if (ring) IOConnectUnmapMemory64(gConnect, ShengAudioMemoryDisplayRing, mach_task_self(), (uintptr_t)ring);
+' ''
+mutant '        IOConnectUnmapMemory64(gConnect, ShengAudioMemoryDisplay, mach_task_self(), (uintptr_t)page);
+' ''
+mutant '== ShengAudioRingShut) return;' '== 9) return;'
+mutant '== ShengAudioRingShut) return;' '!= ShengAudioRingOpen) return;'
+SAN=thread mutant 'static _Atomic Float32 gDisplayVolume' 'static Float32 gDisplayVolume'
 mutant 'kDisplayPlugs = 56' 'kDisplayPlugs = 1'
 mutant 'kDisplayPlugs = 56' 'kDisplayPlugs = 64'
 mutant 'return ofDisplay(o) ? 6 + o % kDisplayIds : o;' 'return o;'
 mutant 'ofDisplay(device) && device == displayDevice()' 'ofDisplay(device)'
 mutant 'const Boolean is = isDisplay(device);' 'const Boolean is = true;'
 mutant 'if (ofDisplay(asked) && asked / kDisplayIds * kDisplayIds != displayDevice()) return kAudioHardwareBadObjectError;' ''
-mutant '*(ofDisplay(asked) ? &gDisplayVolume : &gVolume) =' 'gVolume ='
+mutant 'if (ofDisplay(asked)) gDisplayVolume = v;' 'if (0) ;'
+mutant '        else gVolume = v;' '        gVolume = v;'
 mutant 'if (gControl && !ofDisplay(asked)) {' 'if (gControl) {'
 mutant 'gHost->PropertiesChanged(gHost, asked, 2, changed);' 'gHost->PropertiesChanged(gHost, kVolume, 2, changed);'
 mutant 'n < 2 && list[n] && (n + 1)' 'n < 2 && (n + 1)'

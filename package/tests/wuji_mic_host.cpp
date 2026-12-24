@@ -56,6 +56,7 @@ extern "C" void hostLog(const char *f, ...) {
     vsnprintf(b, sizeof b, f, ap);
     va_end(ap);
     gLog += b;
+    if (gLog.size() > 4 << 20) {gLog.erase(4000); failed(__LINE__, "a log without an end");}
     if (gTrace) printf("%llu log %s", (unsigned long long)gNow, b);
     if (gVerbose) printf("%8llu %s", (unsigned long long)gNow, b);
 }
