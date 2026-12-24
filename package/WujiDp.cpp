@@ -424,9 +424,10 @@ void tell(unsigned *offers, bool &absent) {
     absent = true;
     if (gOut->cancel || gone()) { (void)wuji_extdisp_unplug(); *offers = 0; }
 }
-// How long to wait before the next tell(): not beyond the moment in which macOS is to know. Never 0, which would ask for the port without a sleep.
-uint32_t untilNext(const unsigned *offers) {
-    if (!offers || !*offers || !gOut->lost) return kWatchMs;
+// How long to wait before the next look at the monitor, while macOS has its display: not beyond the moment in which it is to know. Never 0, which would ask
+// for the port without a sleep.
+uint32_t untilNext() {
+    if (!gOut->lost) return kWatchMs;
     const uint64_t now = nowMs(), over = gOut->lost + kDropMs;
     return now >= over ? 1 : over - now < kWatchMs ? static_cast<uint32_t>(over - now) : kWatchMs;
 }
@@ -474,7 +475,7 @@ bool down(unsigned *offers = nullptr) {
                     WUJI_LOG("wuji dp: out: the PHY goes back once USB is through with the port\n");
                     said = true;
                 }
-            } while (wuji_port0_take(untilNext(offers)));
+            } while (wuji_port0_take(offers && *offers ? untilNext() : kWatchMs));
         }
         (void)shield(true);
         o.phyOff();
@@ -768,7 +769,7 @@ bool returns() {
     uint64_t since = 0;
     wuji_dpaudio_absent();
     state("HPD went away: back in a moment?");
-    for (; !gOut->cancel && !timeUp() && !gone(); IOSleep(kWatchMs)) if (plugIn(&seen, &since)) {
+    for (; !gOut->cancel && !timeUp() && !gone(); IOSleep(untilNext())) if (plugIn(&seen, &since)) {
         WUJI_LOG("wuji dp: out: HPD went away and is back: macOS has kept its display\n");
         gOut->link = seen;
         gOut->lost = 0;
