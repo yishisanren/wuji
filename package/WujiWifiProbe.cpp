@@ -198,7 +198,7 @@ void boardHealth() {
     gHealthAt = now + 100;
     const int err = wuji_wifi_board_health();
     if (!err) return;
-    if (wuji_wifi_parked || __atomic_load_n(&gParkAsk, __ATOMIC_ACQUIRE)) parkIsolate(K("the health check"), err);   // somebody waits for it, as the radio comes back too
+    if (wuji_wifi_parked || __atomic_load_n(&gParkAsk, __ATOMIC_ACQUIRE) + 1 > 1) parkIsolate(K("the health check"), err);   // somebody waits for it, as the radio comes back too; ~0 is still being made
     native_wifi_mhi[0] = (uint32_t)-30;
     uint32_t f[10] = {};
     if (wuji_wifi_board_fault(f))
