@@ -416,9 +416,17 @@ bool sound() {
     }
     return !o.stuck;
 }
+// Where the way down waits for others, without a lock and with no reset armed. offers: the session's, when macOS keeps its display for what comes next; once the
+// monitor is gone nothing does, so it goes now, and is 0. The sound device does not wait for that.
+void tell(unsigned *offers, bool &absent) {
+    if (!offers || !*offers || (!gOut->cancel && here())) return;
+    if (!absent) wuji_dpaudio_absent();
+    absent = true;
+    if (gOut->cancel || gone()) { (void)wuji_extdisp_unplug(); *offers = 0; }
+}
 // The way down begins here. The DSP's port reads registers behind this link's clock, and nothing can restart the DSP: however long it takes, the clock stays
 // until the DSP has let go. Meanwhile we are `busy`, so the built-in screen stays on, and the desktop with it. No lock is held, and automatic has no reset
-// armed. offers: the session's, when macOS keeps its display for what comes next; once the monitor is gone nothing does, so it goes now, and is 0.
+// armed.
 void hush(unsigned *offers) {
     Out &o = gOut->out;
     if (!o.sounds) return;
@@ -434,11 +442,7 @@ void hush(unsigned *offers) {
             state("STUCK: the sound does not end, the link stays on: restart the tablet");
             ++said;
         }
-        if (offers && *offers && (gOut->cancel || !here())) {
-            if (!absent) wuji_dpaudio_absent();
-            absent = true;
-            if (gOut->cancel || gone()) { (void)wuji_extdisp_unplug(); *offers = 0; }
-        }
+        tell(offers, absent);
     }
     if (said) WUJI_LOG("wuji dp: out: the DSP has let go of the link\n");
     (void)shield(true);
@@ -454,9 +458,13 @@ bool down(unsigned *offers = nullptr) {
     (void)shield(true);                          // without one it goes off all the same
     o.quietOff();
     if ((o.stages || gOut->turned) && !o.stuck) {
-        for (bool said = false; wuji_port0_take(kPortMs); said = true) if (!said) {
-            (void)shield(false);
-            WUJI_LOG("wuji dp: out: the PHY goes back once USB is through with the port\n");
+        bool absent = false;
+        for (bool said = false; wuji_port0_take(said ? kWatchMs : kPortMs); said = true) {
+            if (!said) {
+                (void)shield(false);
+                WUJI_LOG("wuji dp: out: the PHY goes back once USB is through with the port\n");
+            }
+            tell(offers, absent);
         }
         (void)shield(true);
         o.phyOff();
@@ -750,7 +758,7 @@ bool returns() {
     uint64_t since = 0;
     wuji_dpaudio_absent();
     state("HPD went away: back in a moment?");
-    for (; !gOut->cancel && !gone(); IOSleep(kWatchMs)) if (plugIn(&seen, &since)) {
+    for (; !gOut->cancel && !timeUp() && !gone(); IOSleep(kWatchMs)) if (plugIn(&seen, &since)) {
         WUJI_LOG("wuji dp: out: HPD went away and is back: macOS has kept its display\n");
         gOut->link = seen;
         gOut->lost = 0;
@@ -773,7 +781,7 @@ bool returns() {
 // given            a mode given up        the other one was, since macOS asked or everything began anew
 // rounds           a wait                 everything has failed so often since a mode held
 // plugs            a plug                 of macOS' display, for one of the cable
-// drops            HPD away               so often in a row before there was a picture
+// drops            HPD away               so often before there was a picture, since the last one
 int session(uint32_t level, bool first) {
     struct ext_mode offer[2] = {}, aim = {}, good = {};
     enum {Both, Alone, Settled} list = Both;
@@ -794,12 +802,18 @@ int session(uint32_t level, bool first) {
     }
     if ((error = windows())) return error;
     for (;;) {
+        if (gOut->cancel || gOut->sealed || timeUp()) break;
         if (!here() && (!offers || !returns())) break;
         fresh();
         if (const char *why = enter()) {
-            if (gOut->cancel || gOut->sealed || timeUp()) break;
             state(why);
             IOSleep(kWatchMs);
+            continue;
+        }
+        if (!stay()) {                           // another plug while the port was waited for: it is not ours to turn to this one any more
+            wuji_port0_give();
+            letGo();
+            (void)shield(false);
             continue;
         }
         IOLockLock(gOut->lock);                  // macOS may have asked in the dark, too, or until its display was out
@@ -870,7 +884,8 @@ int session(uint32_t level, bool first) {
         const bool over = bad && !stale && (++failures >= (!offers && rounds ? 1 : same(lit, good) ? kTries : kTriesNew) || out || end == Refused);
         // No picture any more, macOS told if it is to know, then the display controller stopped and everything under it.
         scan(false);
-        const bool dropped = offers && end == Dropped && (drew ? drops = 0 : ++drops) < kTries;
+        if (drew) drops = 0;
+        const bool dropped = offers && end == Dropped && (drew || ++drops < kTries);
         if (offers && end != Dark && end != Mode && (!bad || over)) {
             wuji_dpaudio_absent();
             if (!dropped) { (void)wuji_extdisp_unplug(); offers = 0; }
