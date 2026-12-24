@@ -144,7 +144,7 @@ constexpr char kStages[WslStages][12] SL_CONST = {"idle", "queued", "quieting", 
 constexpr uint16_t kStopMs[Parts] SL_CONST = {2000, 5000, 3000, 1000, 2500, 3000, 2500, 5000, 1000, 500, 0};
 constexpr uint32_t kStopAllMs = 26000;
 // By itself (autoSleep): so long after the display went dark, for so long, and after a round that came to nothing or was refused no sooner than that.
-constexpr uint32_t kAskedMs = 5000, kDarkMs = 60000, kAutoS = 3600, kLowS = 600, kAgainMs = 300000, kThriceMs = 1800000, kRefusedMs = 10000;
+constexpr uint32_t kAskedMs = 5000, kDarkMs = 60000, kClaimMs = 10000, kAutoS = 3600, kLowS = 600, kAgainMs = 300000, kThriceMs = 1800000, kRefusedMs = 10000;
 constexpr uint32_t kTries = 2, kTryS = 900;                    // on top of the seconds of each
 constexpr uint32_t kAckUs = 28000000, kDiskMs = 3000, kUsbRestartMs = 10000;
 static_assert(kStopAllMs + 2000 <= kAckUs / 1000, "the root domain would not wait for the last part");
@@ -937,8 +937,9 @@ int confirm(uint32_t round, uint32_t number) {
 }
 // ---- by itself ----
 // The worker's, twice a second. The machine sleeps kAskedMs after the display went dark because the power key was pressed or a round of its own is over,
-// kDarkMs after it did so by itself; and always kDarkMs after an input or whatever admission() minds. The display goes dark first, for as long as it is
-// lit the system itself is in use.
+// kDarkMs after it did so by itself; and always kDarkMs after an input or whatever admission() minds. What a program says holds it for as long as it is said
+// and kClaimMs more, no minute anew: macOS's own services say so for a second or two every half minute, all night. The display goes dark first, for as long
+// as it is lit the system itself is in use.
 void autoSleep() {
     State *s = gS;
     if (wuji_sleep_holds()) {(void)busiest(); return;}
@@ -972,8 +973,12 @@ void autoSleep() {
         const char *const said = claimed(&d);
         if (admission(seconds, true, own, &d.why) || (d.why = said) || (d.why = d.serial && mode == 2 ? SC("serial") : nullptr)) {
             if (wuji_key_news(false) > 0) (void)wuji_key_news(true);
-            d.from = now;
-            d.wait = kDarkMs;
+            if (said && d.why == said) {
+                if (d.after < now + kClaimMs) d.after = now + kClaimMs;
+            } else {
+                d.from = now;
+                d.wait = kDarkMs;
+            }
         }
         due = !d.why && now - d.from >= d.wait && now >= d.after;
         if (due && d.rate >= kBusy) {
