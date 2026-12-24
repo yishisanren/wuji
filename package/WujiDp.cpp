@@ -594,6 +594,7 @@ void readMonitor() {
     }
     WUJI_LOG("wuji dp: out: monitor %s %04x '%s', DPCD %x.%x, %u lanes of %u at most %u Mbit/s, %u modes of %u usable\n", o.edid.mfg, o.edid.productCode, o.edid.name, o.dpcd.rev >> 4, o.dpcd.rev & 15,
              o.mostLanes(), o.dpcd.maxLanes, kDpPllRates[o.fastest()].linkKhz / 100, gOut->modes, o.edid.modeCount);
+    WUJI_LOG("wuji dp: out: MST %02x (ff: not read), downstream port %02x, count %02x, screens %02x\n", o.mstCap, o.dpcdRaw[5], o.dpcdRaw[7], o.status[0]);
     told([&](Told &t) {
         memcpy(t.maker, o.edid.mfg, sizeof t.maker);
         memcpy(t.name, o.edid.name, sizeof t.name);

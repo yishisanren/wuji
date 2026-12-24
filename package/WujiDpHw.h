@@ -55,7 +55,7 @@ struct Out {
     bool reverse, four;
     DpcdCaps dpcd;
     EdidSummary edid;
-    uint8_t dpcdRaw[16], edidRaw[256], status[8];
+    uint8_t dpcdRaw[16], edidRaw[256], status[8], mstCap;   // DPCD 0x21, bit 0: a dock that can split one link between screens
     uint32_t edidLen, tmdsMaxKhz, auxCtrl, auxXfers, auxError, auxIntr;
     int rate;                                    // index of kDpPllRates, of the link as trained
     uint8_t lanes, swing, pre, tps, tries;
@@ -351,6 +351,7 @@ struct Out {
         }
         if (!dpcd.valid) return fail("DPCD makes no sense", dpcdRaw[0], dpcdRaw[1], dpcdRaw[2]);
         (void)dpcdRead(0x00200, status, 8);
+        if (dpcdRead(0x00021, &mstCap, 1, 2)) mstCap = 0xff;
         // An HDMI or DVI adapter says how fast its TMDS side can go.
         if ((dpcd.raw[5] & 1) && !dpcdRead(0x00080, branch, 4, 6) && (dpcd.raw[5] & 0x10) && ((branch[0] & 7) == 2 || (branch[0] & 7) == 3))
             tmdsMaxKhz = branch[1] * 2500u;
