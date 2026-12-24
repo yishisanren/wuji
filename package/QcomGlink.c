@@ -209,6 +209,27 @@ int qcom_glink_owes(const QcomGlink *g)
     return 0;
 }
 
+/* A pointer that is none says nothing of what is there. */
+static int fifo_rests(const QcomGlinkFifo *f)
+{
+    const uint32_t head = *f->head;
+    return head == *f->tail && head < f->length && !(head & 7);
+}
+
+int qcom_glink_quiet(const QcomGlink *g)
+{
+    if (g->broken || !g->version_agreed || !g->rx.data) return 1;
+    for (unsigned i = 0; i < QCOM_GLINK_MAX_CHANNELS; ++i) if (g->channel[i].used && !g->channel[i].up) return 1;
+    if (!fifo_rests(&g->tx) || !fifo_rests(&g->rx)) return 2;
+    if (qcom_glink_owes(g)) return 3;
+    for (unsigned i = 0; i < QCOM_GLINK_MAX_CHANNELS; ++i) {
+        const QcomGlinkChannel *c = &g->channel[i];
+        for (unsigned k = 0; c->used && k < c->intent_count; ++k) if (c->local[k].fill) return 3;
+        for (unsigned k = 0; c->used && k < QCOM_GLINK_MAX_REMOTE_INTENTS; ++k) if (c->remote[k].valid && c->remote[k].busy) return 3;
+    }
+    return 0;
+}
+
 /* Our receive buffer holds nothing any more. */
 static void forget(QcomGlinkChannel *c, unsigned index)
 {
