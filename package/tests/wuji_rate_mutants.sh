@@ -2,8 +2,8 @@
 D=WujiDpu.c S=WujiDisplayStandby.cpp P0=WujiDpuPresent.cpp B0=BootDiagExport.c L=WujiBacklight.cpp
 # Nothing is on its way when the panel is switched.
 mutant $S '        if (!wuji_dpu_still()) why = kWhyMoving;' ''
-mutant $S 'if (!st->held && !st->shut) (void)wuji_dpu_refresh(true);' 'if (!st->held) (void)wuji_dpu_refresh(true);'
-mutant $S 'if (!st->held && !st->shut) (void)wuji_dpu_refresh(true);' 'const bool go = !st->held && !st->shut; IOLockUnlock(st->lock); if (go) (void)wuji_dpu_refresh(true); IOLockLock(st->lock);'
+mutant $S 'if (!st->held && !st->shut && !st->check) (void)wuji_dpu_refresh(true);' 'if (!st->held && !st->check) (void)wuji_dpu_refresh(true);'
+mutant $S 'if (!st->held && !st->shut && !st->check) (void)wuji_dpu_refresh(true);' 'const bool go = !st->held && !st->shut; IOLockUnlock(st->lock); if (go) (void)wuji_dpu_refresh(true); IOLockLock(st->lock);'
 mutant $S '        (void)wuji_dpu_refresh(false);
         if (!wuji_dpu_still())' '        if (!wuji_dpu_still())'
 mutant $S '        st->shut = !wuji_dpu_rate_go() && sent;' '        (void)wuji_dpu_rate_go();'
@@ -163,8 +163,8 @@ mutant $S '            thread_wakeup(reinterpret_cast<event_t>(&st->workEvent));
     IOLockUnlock(st->lock);
     return err;'
 # The commands, the count, the number.
-mutant $S '{144, 2, 50, 0x05}' '{144, 2, 50, 0x06}'
-mutant $S '{165, 4, 44, 0x00}' '{165, 4, 50, 0x00}'
+mutant $S '{144, 2, 50, 0, 0x05}' '{144, 2, 50, 0, 0x06}'
+mutant $S '{165, 4, 44, 404000, 0x00}' '{165, 4, 50, 404000, 0x00}'
 mutant $S ' || !dcsShort(st, 0x38, true)' ''
 mutant $S '!dcsLong2(st, 0x2f, row.timing, true)' '!dcsLong2(st, 0x2f, row.timing, false)'
 mutant $S '!dcsLong2(st, 0x2f, row.timing, true)) why = kWhyCommand;' '!dcsLong2(st, 0x2f, row.timing, true)) why = kWhyNone;'
@@ -185,9 +185,9 @@ mutant $S 'r.sent = true; r.good = r.panel = 0; r.set' 'r.sent = true; r.set'
 mutant $S '    if (why) r.good = r.panel = 0;' ''
 mutant $S '    if (why) r.good = r.panel = 0;' '    if (why) r.good = 0;'
 # Who is let in.
-mutant $S 'if (row != kRates && !(st->rate.allowed & row->bit)) return ENOTSUP;' ''
-mutant $S 'if (row != kRates && !(st->rate.allowed & row->bit)) return ENOTSUP;' 'if (row != kRates && !st->rate.allowed) return ENOTSUP;'
-mutant $S 'if (row != kRates && wuji_dpout_busy()) return EBUSY;' ''
+mutant $S '(row != kRates && !(st->rate.allowed & row->bit)) || ' ''
+mutant $S '(row != kRates && !(st->rate.allowed & row->bit)) || ' '(row != kRates && !st->rate.allowed) || '
+mutant $S 'if ((link || row != kRates) && wuji_dpout_busy()) return EBUSY;' 'if (link && wuji_dpout_busy()) return EBUSY;'
 mutant $S 'st->state != SHENG_DISP_STATE_AWAKE || st->wantOff || st->inSystemSleep || st->held) err = EAGAIN;' 'false) err = EAGAIN;'
 mutant $B0 'req->newlen > 4) return EINVAL;
   const int result = SYSCTL_IN(req, text, req->newlen);
@@ -197,14 +197,14 @@ mutant $B0 'req->newlen > 4) return EINVAL;
 mutant $B0 "    if (text[n] < '0' || text[n] > '9') return EINVAL;
     hz" '    hz'
 # The rate that System Settings has chosen (wuji-rates + 32).
-mutant $S '    if (why && why != kWhyDark && why != kWhyNewer && r.hz == r.keep) r.keep = kBase;' ''
-mutant $S 'why && why != kWhyDark && why != kWhyNewer && r.hz == r.keep' 'why && why != kWhyNewer && r.hz == r.keep'
-mutant $S 'why && why != kWhyDark && why != kWhyNewer && r.hz == r.keep' 'why && why != kWhyDark && r.hz == r.keep'
-mutant $S 'why && why != kWhyDark && why != kWhyNewer && r.hz == r.keep' 'why && why != kWhyDark && why != kWhyNewer'
+mutant $S '    if (why && why != kWhyDark && why != kWhyNewer && why != kWhyBusy && r.hz == r.keep) r.keep = kBase;' ''
+mutant $S 'why && why != kWhyDark && why != kWhyNewer && why != kWhyBusy && r.hz == r.keep' 'why && why != kWhyNewer && why != kWhyBusy && r.hz == r.keep'
+mutant $S 'why && why != kWhyDark && why != kWhyNewer && why != kWhyBusy && r.hz == r.keep' 'why && why != kWhyDark && why != kWhyBusy && r.hz == r.keep'
+mutant $S 'why && why != kWhyDark && why != kWhyNewer && why != kWhyBusy && r.hz == r.keep' 'why && why != kWhyDark && why != kWhyNewer && why != kWhyBusy'
 mutant $S 'r.want = lit && (survey ||' 'r.want = (survey ||'
-mutant $S 'r.want = lit && (survey || msSince(0) > kSurveyBeginsMs) ? r.keep : kBase;' 'r.want = kBase;'
-mutant $S 'lit && (survey || msSince(0) > kSurveyBeginsMs) ?' 'lit ?'
-mutant $S 'lit && (survey || msSince(0) > kSurveyBeginsMs) ?' 'lit && survey ?'
+mutant $S 'r.want = lit && (survey || msSince(0) > kSurveyBeginsMs) && !rateBlocked(r) ? r.keep : kBase;' 'r.want = kBase;'
+mutant $S 'lit && (survey || msSince(0) > kSurveyBeginsMs) &&' 'lit &&'
+mutant $S 'lit && (survey || msSince(0) > kSurveyBeginsMs) &&' 'lit && survey &&'
 mutant $S 'if (r.id == r.doing || !r.want) {' 'if (r.id == r.doing) {'
 mutant $S '            if (!r.want) r.why = kWhyNone;     // of the choice before' ''
 mutant $S 'if (!r.want) r.why = kWhyNone;' 'r.why = kWhyNone;'
@@ -222,7 +222,8 @@ mutant $S 'return (r.allowed & kOffered) && r.step == kRateBack && r.cycled;' 'r
 mutant $S 'if (!rateOn(st)) {r.t0 = 0; return kIdleMs;}' 'if (!rateOn(st)) return kIdleMs;'
 mutant $S '    r.keep = kBase;   // else each darkness would come to this' ''
 mutant $S '(st->rate.step != kRateIdle || st->rate.set != kBase || st->shut)) err = EIO;' 'false) err = EIO;'
-mutant $S '        if (hz == kBase) r.keep = kBase;' ''
+mutant $S '        else if (hz == kBase) r.keep = kBase;' ''
+mutant $S 'why != kWhyNewer && why != kWhyBusy && r.hz' 'why != kWhyNewer && r.hz'
 mutant $S 'r.hz != kBase && r.hz != r.keep && wuji_dpout_busy()' 'r.hz != kBase && wuji_dpout_busy()'
 mutant $S '(allowed & kOffered) && (allowed & kRates[index].bit)' '(allowed & kRates[index].bit)'
 mutant $S '(allowed & kOffered) && (allowed & kRates[index].bit)' '(allowed & kOffered)'
@@ -257,18 +258,18 @@ mutant $S '    st->shut = st->moving = true;
     const bool still' '    st->shut = st->moving = true;
     IOLockUnlock(st->lock);
     const bool still'
-mutant $S '    if (!shut) (void)wuji_dpu_refresh(true);
+mutant $S '    if (!shut && !st->held) (void)wuji_dpu_refresh(true);
     st->rate.t0' '    st->rate.t0'
-mutant $S '    if (!shut) (void)wuji_dpu_refresh(true);
-    st->rate.t0 = 0;                            //' '    if (!shut) (void)wuji_dpu_refresh(true);
+mutant $S '    if (!shut && !st->held) (void)wuji_dpu_refresh(true);
+    st->rate.t0 = 0;                            //' '    if (!shut && !st->held) (void)wuji_dpu_refresh(true);
     //'
+mutant $S 'if (!shut && !st->held)' 'if (!shut)'
 mutant $S '    st->shut = shut;' '    st->shut = false;'
 mutant $S 'if (!rateReady(st)) {(void)wuji_mdp' 'if (false) {(void)wuji_mdp'
 mutant $S '{(void)wuji_mdp_change(false); return false;}' 'return false;'
 mutant $S '    ++st->looks;
     thread_wakeup(reinterpret_cast<event_t>(&st->workEvent));' '    ++st->looks;'
 mutant $S ' || st->looks != looks) continue;' ') continue;'
-mutant $S 'dsiReady() && !st->moving && ' 'dsiReady() && '
 mutant $S ' || st->moving) {IOLock' ') {IOLock'
 mutant $M '	if (!m && kHz <= 337000u) {
 		return 0;
@@ -334,3 +335,110 @@ mutant $D '!end || gap >= 5000u' '!end'
 mutant $D 'gap = pace_us(t0) - was;' 'gap = at - was;'
 mutant $D '3u * PACE_US' 'at + PACE_US'
 mutant $D '			p[4] = wuji_dpu_transfers();' ''
+# The panel's link: when it is changed, who has to wait, and what becomes of it when anything goes wrong.
+FIRST=link
+mutant $S '    (void)wuji_dpu_refresh(false);
+    const bool kept' '    const bool kept'
+mutant $S 'const bool kept = wuji_backlight_panel_sleep();' 'const bool kept = true;'
+mutant $S 'return kept && wuji_dpu_still() && wuji_link_quiet();' 'return kept && wuji_link_quiet();'
+mutant $S 'return kept && wuji_dpu_still() && wuji_link_quiet();' 'return kept && wuji_dpu_still();'
+mutant $S '    (void)wuji_link_errors(seen, false);
+    (void)wuji_link_errors(seen, true);
+' ''
+mutant $S 'if (!wuji_backlight_panel_open(kAgain) || !wuji_dpu_rate_go()) return false;' 'if (!wuji_dpu_rate_go()) return false;'
+mutant $S 'if (!wuji_backlight_panel_open(kAgain) || !wuji_dpu_rate_go()) return false;' '(void)wuji_backlight_panel_open(kAgain); if (!wuji_dpu_rate_go()) return false;'
+mutant $S 'if (!wuji_backlight_panel_open(kAgain) || !wuji_dpu_rate_go()) return false;' 'if (!wuji_backlight_panel_open(kAgain)) return false;'
+mutant $S 'return !why && (!fast ||' 'return (!fast ||'
+mutant $S '(!fast || (paceIs' '((paceIs'
+mutant $S '(!fast || (paceIs(p[1], kBase) && ' '(!fast || ('
+mutant $S 'p[3] && p[3] <= kPictureUs))' 'p[3] <= kPictureUs))'
+mutant $S 'p[3] && p[3] <= kPictureUs))' 'p[3]))'
+mutant $S '           !wuji_link_errors(seen, false) && wuji_link_rate() == mbps;' '           wuji_link_rate() == mbps;'
+mutant $S '           !wuji_link_errors(seen, false) && wuji_link_rate() == mbps;' '           !wuji_link_errors(seen, false);'
+mutant $S 'n < 5 && fast && !why && (!p[1] || !p[3]); ++n' 'false; ++n'
+mutant $S '    if (!linkStop()) return from;' '    (void)linkStop();'
+mutant $S 'if (wuji_link_rate() != from) return kLinkOdd;' ''
+mutant $S 'if (wuji_link_rate() != from) return kLinkOdd;' 'if (!wuji_link_rate()) return kLinkOdd;'
+mutant $S '    *again = false;
+' ''
+mutant $S 'if (linkWorks(st, to, seen)) return to;' 'return to;'
+mutant $S 'err = linkStop() && !wuji_link_switch(from) ? EIO : EFAULT;' 'err = !wuji_link_switch(from) ? EIO : EFAULT;'
+mutant $S 'err = linkStop() && !wuji_link_switch(from) ? EIO : EFAULT;' 'err = linkStop() ? EIO : EFAULT;'
+mutant $S 'err = linkStop() && !wuji_link_switch(from) ? EIO : EFAULT;' 'err = EFAULT;'
+mutant $S '    if (err != EIO) return 0;' ''
+mutant $S 'if (linkWorks(st, from, seen)) return from;' 'return from;'
+mutant $S 'if (linkWorks(st, from, seen)) return from;
+    (void)linkStop();' 'if (linkWorks(st, from, seen)) return from;'
+mutant $S 'st->lost = st->shut = r.dead = true;' 'st->shut = r.dead = true;'
+mutant $S 'st->lost = st->shut = r.dead = true;' 'st->lost = r.dead = true;'
+mutant $S 'st->lost = st->shut = r.dead = true;' 'st->lost = st->shut = true;'
+mutant $S '    __atomic_store_n(&st->unlit, true, __ATOMIC_RELEASE);
+    st->state = SHENG_DISP_STATE_FAULTED;
+    __atomic_store_n(&st->waitNeeded' '    st->state = SHENG_DISP_STATE_FAULTED;
+    __atomic_store_n(&st->waitNeeded'
+mutant $S '    st->state = SHENG_DISP_STATE_FAULTED;
+    __atomic_store_n(&st->waitNeeded, 0u, __ATOMIC_RELEASE);' '    __atomic_store_n(&st->waitNeeded, 0u, __ATOMIC_RELEASE);'
+mutant $S 'if (from == to || from == kLinkOdd || r.set != kBase' 'if (from == to || r.set != kBase'
+mutant $S 'from == kLinkOdd || r.set != kBase ||' 'from == kLinkOdd ||'
+mutant $S 'r.set != kBase || st->mode < SHENG_DISP_MODE_SOFT ||' 'r.set != kBase ||'
+mutant $S 'st->held || st->frozen || !rateLit(st) || !rateReady(st) ||' 'st->held || st->frozen || !rateReady(st) ||'
+mutant $S 'st->held || st->frozen || !rateLit(st) || !rateReady(st) ||' 'st->held || st->frozen || !rateLit(st) ||'
+mutant $S '!wuji_dpu_rate_ready() || wuji_dpout_busy()) return false;
+    if (from &&' '!wuji_dpu_rate_ready()) return false;
+    if (from &&'
+mutant $S 'if (from && !wuji_dpu_rate_is(kRates[0].count)) {' 'if (false) {'
+mutant $S '    st->moving = true;
+    st->shut = from != 0; ' '    st->shut = from != 0; '
+mutant $S '    st->shut = from != 0;  ' '    st->shut = false;  '
+mutant $S '    st->shut = from != 0;  ' '    st->shut = true;  '
+mutant $S 'else if (!wuji_clocks_take(kQuiesceMs)) {' 'else if (wuji_clocks_take(kQuiesceMs) || true) {'
+mutant $S 'tried = rateLit(st) && r.linkWant == to && !wuji_dpout_busy();' 'tried = r.linkWant == to && !wuji_dpout_busy();'
+mutant $S 'tried = rateLit(st) && r.linkWant == to && !wuji_dpout_busy();' 'tried = rateLit(st) && r.linkWant == to;'
+mutant $S 'if (went) is = linkChange' 'is = linkChange'
+mutant $S '            (void)boot_reset_guard(BR_GUARD_LINK, 0);' ''
+mutant $S '        wuji_clocks_give();' ''
+mutant $S 'if (from && !is) {linkLost(st); return true;}' ''
+mutant $S '    st->moving = st->shut = false;' '    st->shut = false;'
+mutant $S '    st->moving = st->shut = false;' '    st->moving = false;'
+mutant $S 'if (went && !again) r.good' 'if (tried && !again) r.good'
+mutant $S 'if (went && !again) r.good' 'if (went) r.good'
+mutant $S 'if (r.link == kLinkOdd || (from && tried && is != to)) r.linkWant = r.link;' ''
+mutant $S 'if (r.link == kLinkOdd || (from && tried && is != to)) r.linkWant = r.link;' 'if (from && tried && is != to) r.linkWant = r.link;'
+mutant $S 'if (r.link == kLinkOdd || (from && tried && is != to)) r.linkWant = r.link;' 'if (r.link == kLinkOdd || (from && is != to)) r.linkWant = r.link;'
+mutant $S 'if (r.link == kLinkOdd || (from && tried && is != to)) r.linkWant = r.link;' 'r.linkWant = r.link;'
+mutant $S '    } else (void)wuji_dpu_refresh(true);          // a frame that was not let in' '    }                                             //'
+mutant $S '        st->shut = true;
+        r.set = 0;
+        r.cycled = false;
+        r.step = kRateBack;
+    } else' '    } else'
+mutant $S 'const bool same = wuji_link_rate() == st->rate.link;' 'const bool same = wuji_link_rate() != 0;'
+mutant $S 'const bool same = wuji_link_rate() == st->rate.link;' 'const bool same = true;'
+mutant $S '    if (st->held) return;                         // it' '    //'
+mutant $S '    else if (!st->shut) (void)wuji_dpu_refresh(true);
+}' '}'
+mutant $S '            if (st->check && !st->held) {linkCheck(st); continue;}' ''
+mutant $S '            if (st->check && !st->held) {linkCheck(st); continue;}' '            if (st->check) {linkCheck(st); continue;}'
+mutant $S '&& !st->check) (void)' ') (void)'
+mutant $S '    st->check = st->rate.link > kLinkOdd;' ''
+mutant $S '    st->check = st->rate.link > kLinkOdd;' '    st->check = true;'
+mutant $S 'st->rate.id != st->rate.doing || st->moving) {' 'st->rate.id != st->rate.doing) {'
+mutant $S 'dsiReady() && linkKnown(st) && (' 'dsiReady() && ('
+mutant $S 'if (linkKnown(st)) st->transfers' 'st->transfers'
+mutant $S 'if (a.mmio_ready && linkKnown(st)) {' 'if (a.mmio_ready) {'
+mutant $S 'return !st->moving && !st->lost && !st->check;' 'return !st->lost && !st->check;'
+mutant $S 'return !st->moving && !st->lost && !st->check;' 'return !st->moving && !st->check;'
+mutant $S 'return !st->moving && !st->lost && !st->check;' 'return !st->moving && !st->lost;'
+mutant $S '    if (st->lost) {IOLockUnlock(st->lock); return -3;}' ''
+mutant $S 'r.link == kLinkFast && r.linkWant == kLinkFast' 'r.link == kLinkFast'
+mutant $S 'row.hz > kBase && !linkFast(r) ? kWhyLink' 'row.hz > kRates[1].hz && !linkFast(r) ? kWhyLink'
+mutant $S 'else if (hz > kBase && !linkFast(r)) err' 'else if (false) err'
+mutant $S 'r.linkWant == kLinkFast ? EAGAIN : ENOTSUP;' 'ENOTSUP;'
+mutant $S 'else if (link && r.link == kLinkOdd) err = ENXIO;' ''
+mutant $S 'if ((link || row != kRates) && wuji_dpout_busy())' 'if (row != kRates && wuji_dpout_busy())'
+mutant $S '((link || hz > kBase) && !(st->rate.allowed & kLink))' '(link && !(st->rate.allowed & kLink))'
+mutant $S '((link || hz > kBase) && !(st->rate.allowed & kLink))' '(hz > kBase && !(st->rate.allowed & kLink))'
+mutant $S ' && (kRates[index].hz <= kBase || (allowed & kLink))' ''
+mutant $S 'const uint32_t why = r.why ? r.why : rateBlocked(r);' 'const uint32_t why = r.why;'
+mutant $S 'if ((r.allowed & kLink) && n > 0' 'if (n > 0'
+mutant $S 'paceIs(r.pace[1], hz)) {*why' 'false) {*why'

@@ -56,7 +56,12 @@ extern "C" {
 #endif
 
 extern "C" void wuji_soccp_probe(unsigned mode);  // WujiSoccp.cpp
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+extern "C" uint32_t wuji_display_transfers(void);     // WujiDisplayStandby.cpp
+#else
 extern "C" uint32_t wuji_dpu_transfers(void);         // WujiDpu.c
+#define wuji_display_transfers wuji_dpu_transfers
+#endif
 // sheng's statistics words, unchanged: [0] stage (1 class up, 2 channel registered, 3 channel up, 4 published; negative: the step that
 // failed), [1] percent, [2] mV, [3] mA, [4] temperature (raw), [5] flags (bit 0 present, 1 external, 2 charging, 3 full, 4 notifications
 // enabled), [6] refresh cycles, [7] answers, [8] timeouts | errors << 16, [9] notifications, [10] USB type (raw), [11] full mAh, [12]
@@ -392,7 +397,7 @@ class WujiBattery : public IOPMPowerSource {
         }
         WUJI_LOG("wuji power: bat %lld uV %lld uA %lld uAh temp %lld st %lld | usb %lld uV %lld uA icl %lld | in %lld mW bat %lld mW "
                  "sys %lld mW | dQ %lld uAh in %llu s (%lld mW) | panel %u\n", uv, (bm.valid >> BmCurrent) & 1 ? ua : -1, uah, get(BmTemperature),
-                 get(BmStatus), usbUv, usbUa, get(BmUsbLimit), in, bat, in + bat, dq, gRowAt ? secs : 0ull, dqMw, wuji_dpu_transfers());
+                 get(BmStatus), usbUv, usbUa, get(BmUsbLimit), in, bat, in + bat, dq, gRowAt ? secs : 0ull, dqMw, wuji_display_transfers());
         gRowAt = now;
         if ((bm.valid >> BmCharge) & 1) gRowUah = (int32_t)uah;
     }

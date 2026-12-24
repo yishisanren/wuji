@@ -283,7 +283,7 @@ extern int wuji_panel_rate(uint32_t) __attribute__((weak_import));
 extern size_t wuji_panel_rate_text(char *, size_t) __attribute__((weak_import));
 static int wuji_panel_hz SYSCTL_HANDLER_ARGS {
 #pragma unused(oidp, arg1, arg2)
-  char text[256];
+  char text[320];
   if (!&wuji_panel_rate) return ENOTSUP;
   if (!req->newptr) return SYSCTL_OUT(req, text, wuji_panel_rate_text(text, sizeof text));
   if (req->newlen < 1 || req->newlen > 4) return EINVAL;
@@ -295,7 +295,7 @@ static int wuji_panel_hz SYSCTL_HANDLER_ARGS {
   }
   return result ? result : wuji_panel_rate(hz);
 }
-SNS_TEXT(d_panel_hz, "Panel refresh rate: write 60, 120, 144 or 165 to try it for 20 s; read the last trial");
+SNS_TEXT(d_panel_hz, "Panel refresh rate: write 60, 120, 144 or 165 to try it for 20 s, 1160 or 1489 for the link; read the last trial");
 SYSCTL_PROC(_kern, OID_AUTO, wuji_panel_hz, CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, wuji_panel_hz, "A", d_panel_hz);
 // kern.wuji_usb_ma: the input current limit, mA, as last read (WujiBattery.cpp); written: another one for the computer's port that is plugged in.
 extern int wuji_battery_usb_limit(uint32_t) __attribute__((weak_import));

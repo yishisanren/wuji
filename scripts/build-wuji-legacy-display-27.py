@@ -1176,6 +1176,10 @@ if MACOS:
     compile_c(ROOT / 'kits/wuji/WujiMdpClock.c', OUT / 'WujiMdpClock.o')
     data_const_strings(OUT / 'WujiMdpClock.o')
     input_objects.append(OUT / 'WujiMdpClock.o')
+    # The panel's DSI link at the vendor's rate (kits/wuji/WujiDsiLink.c).
+    compile_c(ROOT / 'kits/wuji/WujiDsiLink.c', OUT / 'WujiDsiLink.o')
+    data_const_strings(OUT / 'WujiDsiLink.o')
+    input_objects.append(OUT / 'WujiDsiLink.o')
 # Panel standby (kits/wuji/WujiDisplayStandby.cpp, disp-standby=1/2): GopFramebuffer's display power hooks, as UniXNU-sheng PR #183.
 compile_cpp(ROOT / 'kits/wuji/WujiDisplayStandby.cpp', OUT / 'WujiDisplayStandby.o')
 input_objects.append(OUT / 'WujiDisplayStandby.o')
@@ -1230,7 +1234,7 @@ sources = [
     WIFI / 'tools/source-lock.json', *sorted(WIFI_PATCHES.glob('*.patch')),
 ]
 if MACOS:
-    sources += [ROOT / f'kits/wuji/{name}' for name in ('WujiPmicGlink.cpp', 'WujiPmicGlink.h', 'WujiPmicGlinkCore.h', 'WujiDp.cpp', 'WujiDp.h', 'WujiDpHw.h', 'WujiDpProto.h', 'WujiMdpClock.c', 'WujiMdpClock.h')]
+    sources += [ROOT / f'kits/wuji/{name}' for name in ('WujiPmicGlink.cpp', 'WujiPmicGlink.h', 'WujiPmicGlinkCore.h', 'WujiDp.cpp', 'WujiDp.h', 'WujiDpHw.h', 'WujiDpProto.h', 'WujiMdpClock.c', 'WujiMdpClock.h', 'WujiDsiLink.c', 'WujiDsiLink.h')]
     sources += [*(ROOT / f'kits/wuji/{name}' for name in ('WujiSleep.cpp', 'WujiSleep.h', 'WujiSleepCore.h', 'WujiPark.h', 'WujiTorch.c', 'WujiDpAudio.c')),
                 ROOT / 'kits/wuji/ShengEthernet.cpp', ROOT / 'kits/wuji/WifiAwdlIoucRing.h',
                 ROOT / 'kits/wuji/WifiAwdl.cpp', ROOT / 'kits/wuji/WifiAwdl.h', ROOT / 'kits/wuji/WifiAwdlCore.h', ROOT / 'kits/wuji/WifiAwdlDiag.h',

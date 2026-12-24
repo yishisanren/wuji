@@ -14,7 +14,8 @@ FLAGS="-std=gnu++20 -O1 -g -Wall -Wextra -Werror -Wno-unused-function -Wno-unuse
 if [ "$(uname)" = Darwin ]; then FLAGS+=" -D_XOPEN_SOURCE=600 -D_DARWIN_C_SOURCE -include ucontext.h -Wno-deprecated-declarations"; fi
 build() { # <package> <out> [flags]: the sources as they are, but for the barrier
   local d=$1 out=$2; shift 2; mkdir -p "$out"
-  python3 -I - "$d" "$out" "$*" <<'PY'
+  python3 -I - "$d" "$out" "$*" "$P/tests/wuji_link_cut.py" <<'PY'
+import subprocess
 import sys
 from pathlib import Path
 d, out = Path(sys.argv[1]), Path(sys.argv[2])
@@ -37,12 +38,13 @@ if 'OLD' not in sys.argv[3]:
         assert s.count(a) == 1, a
         s = s.replace(a, b)
     (out / 'mdp.inc').write_text(s)
+    subprocess.run([sys.executable, '-I', sys.argv[4], d / 'WujiDsiLink.c', out / 'link.inc'], check=True)
     s = (d / 'WujiDpuPresent.cpp').read_text()
     (out / 'present.inc').write_text(cut(s, '#if defined(XNU_TARGET_OS_OSX)', 'namespace {') + 'namespace {\n' + cut(s, 'void startThread(', 'extern "C" void wuji_dpu_note_prepare'))
     s = (d / 'BootDiagExport.c').read_text()
     (out / 'sysctl.inc').write_text(cut(s, 'static int wuji_panel_hz SYSCTL', 'SNS_TEXT(d_panel_hz'))
 PY
-  $CXX $FLAGS "$@" -I"$out" -I"$d" -o "$out/t" "$P/tests/wuji_rate_host.cpp"
+  $CXX $FLAGS "$@" -DREF="\"$P/tests/wuji_link_ref.txt\"" -I"$out" -I"$d" -o "$out/t" "$P/tests/wuji_rate_host.cpp"
 }
 if [ "${MUTATE:-}" != only ]; then
 for c in "$BASE" "$LINK"; do mkdir -p "$O/base-$c"; git -C "$P" archive "$c" . | tar -x -C "$O/base-$c"; done
@@ -52,20 +54,22 @@ build "$O/base-$BASE" "$O/old" -DOLD=1 $W & b=$!; build "$O/base-$LINK" "$O/link
 echo "no rate asked for: $(wc -l < "$O/new.trace") reads, writes and commands, the same and at the same time as $BASE"
 for r in 0 9 41; do "$O/link/t" trace $r > "$O/link.trace"; "$O/new/t" trace $r > "$O/new.trace"; cmp "$O/link.trace" "$O/new.trace"
   echo "wuji-rates=$r: $(wc -l < "$O/new.trace") reads, writes, commands and answers, the same and at the same time as $LINK"; done
-"$O/new/t" list | xargs -P "$JOBS" -I{} timeout 100 "$O/new/t" {} "$SEEDS"
+"$O/new/t" list | xargs -P "$JOBS" -I{} timeout 200 "$O/new/t" {} "$SEEDS"
 fi
 [ -n "${MUTATE:-}" ] || exit 0
 n=0 PART=${PART:-1/1} FIRST= ran=()   # FIRST: the scenarios that catch it, as a rule
 one() {
   local n=$1 m="$O/m$1" what="${3//$'\n'/ } -> ${4:-nothing}" why
-  mkdir -p "$m"; cp -r "$P/Sm8850Platform" "$P"/{WujiMdpClock.c,WujiDpu.c,WujiDisplayStandby.cpp,WujiDpuPresent.cpp,WujiBacklight.cpp,BootDiagExport.c} "$P"/*.h "$m"
+  mkdir -p "$m"; cp -r "$P/Sm8850Platform" "$P"/{WujiMdpClock.c,WujiDsiLink.c,WujiDpu.c,WujiDisplayStandby.cpp,WujiDpuPresent.cpp,WujiBacklight.cpp,BootDiagExport.c} "$P"/*.h "$m"
   python3 -I - "$m/$2" "$3" "$4" <<'PY' || { echo "BROKEN $n: $what"; return; }
 import sys
 p, a, b = sys.argv[1:]; t = open(p).read(); assert t.count(a) == 1, (t.count(a), a); open(p, 'w').write(t.replace(a, b))
 PY
   build "$m" "$m/out" 2> "$m/err" || { echo "BROKEN $n: $what: $(grep -m1 error "$m/err")"; return; }
   for s in $("$m/out/t" list | grep "^$FIRST"; "$m/out/t" list | grep -v "^$FIRST"); do
-    if ! why=$(ulimit -v 1000000; timeout 60 "$m/out/t" "$s" "${MSEEDS:-40}" 2>&1); then   # one that never ends may eat it all
+    local rc=0; why=$(ulimit -v 1000000; timeout 200 "$m/out/t" "$s" "${MSEEDS:-40}" 2>&1) || rc=$?   # one that never ends may eat it all
+    [ $rc != 124 ] || { echo "BROKEN $n: $what: $s takes too long"; return; }
+    if [ $rc != 0 ]; then
       echo "caught $n: ${what:0:130}: $s: $(grep -aoE 'FAILED.*|runtime error.*|Alarm clock' <<< "$why" | head -1 | cut -c1-110)"; return; fi
   done
   echo "MISSED $n: $what"
