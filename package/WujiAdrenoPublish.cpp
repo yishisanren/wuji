@@ -118,12 +118,28 @@ publish_metal(void)
 	accelerator->setProperty("IOGLBundleName", "AppleMetalOpenGLRenderer");
 	wuji_metal_stage = 4;
 	IOService *attachParent = IOService::getPlatform();
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+	/* System Information lists the GPU that is the first child of a service named "sgx", by its model (UniXNU-sheng 58f8ebb). No device_type
+	 * "sgx" here: with it the report names Apple as the vendor and the chip as the GPU. */
+	accelerator->setProperty("model", "Adreno 840");
+	IOService *node = new IOService;
+	if (node && node->init()) {
+		node->setName("sgx");
+		if (attachParent && node->attach(attachParent)) {
+			attachParent = node;
+		}
+	}
+	OSSafeReleaseNULL(node);   /* the registry's reference keeps it */
+#endif
 	if (!attachParent || !accelerator->attach(attachParent)) {
 		accelerator->release();
 		wuji_metal_status = kIOReturnNotAttached;
 		return;
 	}
 	accelerator->registerService();
+	if (attachParent != IOService::getPlatform()) {
+		attachParent->registerService();
+	}
 	accelerator->release();   /* the registry's reference keeps it */
 	wuji_metal_stage = 5;
 }
