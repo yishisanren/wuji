@@ -800,6 +800,37 @@ void touchRevive() {
     wr(gPin[4], 4, 0u); IOSleep(10); wr(gPin[4], 4, 2u); IOSleep(105);
     WUJI_LOG("wuji touch: no frame after the wake: GPII %d, reset, controller %s\n", err, !err && detected() ? "answers" : "silent");
 }
+// ---- the frequency the chip scans the grid at ----
+// It has four (IC info: 221.3, 377.0, 434.4 and 758.1 kHz) and starts with the second after each reset. That one hears the panel at 165 Hz: 145 to 190
+// on a cell with nobody there and the lowest brightness, a finger's worth, and at 144 Hz 124 with a moving picture. The fourth: 67 at most at every rate,
+// brightness and picture tried (work/t371/report.md). wuji-touch-scan=0 to 3: that one, from the first frame on; without it nothing is sent and every
+// frame counts. The command is the one that Lenovo's touch library sends each time the screen goes on.
+// A cell reads another level at each, so the baseline is one frequency's: frames of another are not used, and it stays as it is until the chip is back.
+struct Scan {unsigned want, missed, tries;} gScan = {~0u, 0, 0};
+constexpr unsigned kScans = 4, kScanTries = 6, kScanAgain = 32;   // frames between two tries
+// Whether the grid of this frame (package 0x0a; bytes 6 and 7: the frequency, 8: its number) is to be used.
+bool scanned(const uint8_t *grid) {
+    Scan &s = gScan;
+    if (s.want >= kScans) return true;
+    if (grid[8] == s.want) {
+        if (s.tries) WUJI_LOG("wuji touch: scans at frequency %u (%u.%u kHz), %u tries\n", s.want, (grid[6] | grid[7] << 8) / 10u, (grid[6] | grid[7] << 8) % 10u, s.tries);
+        s.missed = s.tries = 0;
+        return true;
+    }
+    if (++s.missed % kScanAgain != 2) return false;   // one frame alone is a slip; a second: the chip has begun again
+    if (gActive) liftAll();
+    if (s.tries++ < kScanTries) {
+        const uint8_t n = (uint8_t)s.want, cmd[] = {0, 0, 5, 0x9c, n, (uint8_t)(5 + 0x9c + n), 0};   // length, command, number, their sum in 16 bits
+        if (const int err = gdixWrite(0x10274, cmd, sizeof cmd)) WUJI_LOG("wuji touch: frequency %u asked for, SPI %d\n", s.want, err);
+        return false;
+    }
+    WUJI_LOG("wuji touch: frequency %u asked for %u times, still at %u: left there\n", s.want, kScanTries, grid[8]);
+    s.want = kScans;
+    if (gCore) nvt_touch_reset(gCore);
+    for (unsigned i = 0; i < kCells; i++) gBase[i] = 0;
+    gBaseCount = 0;
+    return true;
+}
 // The running loop: a frame whenever the IRQ line is low; while touched every frame, otherwise at most 60 a second (apfs-45 read every frame the panel made, about 120 a
 // second, each 3402 bytes with the CPU spinning on the DMA: the tablet ran hot); the grid's range every 2 s.
 void touchLoop() {
@@ -811,6 +842,8 @@ void touchLoop() {
     PE_parse_boot_argn("wuji-touch-swap", &gThp.swap, sizeof(gThp.swap));
     PE_parse_boot_argn("wuji-touch-flip", &gThp.flip, sizeof(gThp.flip));
     PE_parse_boot_argn("wuji-touch-sign", &gThp.sign, sizeof(gThp.sign));
+    static const char kScanArg[] __attribute__((section("__DATA_CONST,__const"))) = "wuji-touch-scan";
+    PE_parse_boot_argn(kScanArg, &gScan.want, sizeof(gScan.want));
     IOLog("wuji touch: running, threshold %u swap %u flip %u\n", gThp.thr, gThp.swap, gThp.flip);
     gCore = static_cast<nvt_touch_core *>(IOMallocZeroData(sizeof(nvt_touch_core)));
     if (!gCore) IOLog("wuji touch: no memory for the touch core\n");
@@ -849,7 +882,7 @@ void touchLoop() {
                 // A frame of the grid, not just any, and somebody to use it. After the reset the second: its number is new, the first may be an old one again.
                 if (waking == 2) waking = 3;
                 else if (waking && gCore && __atomic_load_n(&gSink, __ATOMIC_ACQUIRE)) {gWoke = waking == 1 ? 1 : 2; waking = 0;}
-                thpFrame(frame + o + 12, 28, 44);
+                if (scanned(frame + o)) thpFrame(frame + o + 12, 28, 44);
                 break;
             }
             o += plen;
