@@ -3,6 +3,7 @@
 // never happen is asked every millisecond: the link's clock off while the DSP has anything of the port, or a command for it on its way.
 //   wuji_dpaudio_host trace <wuji-f>    as wuji_mic_host's: this sound is linked, but off
 //   wuji_dpaudio_host                   the microphones' scenarios, then this sound's
+//   wuji_dpaudio_host old               this sound's with a plug-in that does not look whether the ring is open
 #define DP_AUDIO
 #include "wuji_mic_host.cpp"
 extern "C" void dp_unit_reset(void);
@@ -20,7 +21,8 @@ struct DpDsp {
     // What a scenario changes; the n-th command, counted from 1, 0 none.
     unsigned refuse = 0, lose = 0, slow = 0, slowMs = 0;
     std::string refuseAll;                                       // every command of this name
-    bool noBlocks = false;
+    bool noBlocks = false, gives = false;                        // gives: a stop gives back the blocks that have not been played
+    uint32_t apm = 1;                                            // who answers the graphs' commands
     unsigned wrong = 0;                                          // in the answer to a block: 1 the module, 2 the memory's handle, 3 the address
     uint32_t blockStatus = 0, writeStatus = 0;
     uint64_t noRoomUntil = 0;
@@ -81,13 +83,15 @@ static int dpSend(const uint8_t *p, uint32_t n) {
         case 0x01001000: assert(!x.open && (a == 0x4010 || dp.port.open)); x.open = true; break;
         case 0x01001001: assert(x.open); x.prepared = true; break;
         case 0x01001002: assert(x.prepared); x.started = true; dp.playedUs = gNow * 1000; break;
-        case 0x01001003: x.started = x.prepared = false; dp.writes.clear(); break;
+        case 0x01001003:
+            for (const Packet &w : dp.writes) if (dp.gives) dpReply(0x60a0, 0x05001004, le(w.bytes.data() + 16), {le(w.bytes.data() + 24), 1, 77, 0}, gNow + 2);
+            x.started = x.prepared = false; dp.writes.clear(); break;
         default: assert(x.open); x = {}; dp.writes.clear(); break;
         }
     }
     if (dp.sent) dp.sent(number);
     if (dp.lose == number) return QcomGlinkOk;
-    dpReply(to, 0x02001005, token, {op, refused ? 9u : 0u}, gNow + (dp.slow == number ? dp.slowMs : 2));
+    dpReply(to == 1 ? dp.apm : to, 0x02001005, token, {op, refused ? 9u : 0u}, gNow + (dp.slow == number ? dp.slowMs : 2));
     return QcomGlinkOk;
 }
 static void dpMs() {
@@ -109,12 +113,21 @@ static void dpMs() {
 }
 extern "C" void dp_unit_answered(void) {if (dp.pending) --dp.pending;}
 static void dpBoot() {dp = DpDsp(); dp_unit_reset(); gDpOid = nullptr;}
+static ShengAudioDisplay *page;
+static uint32_t *pcm;
+static bool gOldPlugIn;
 extern "C" void real_wuji_dpaudio_turn(bool quiet, bool gone);
 extern "C" void wuji_dpaudio_turn(bool quiet, bool gone) {
     gSentInTurn = gCommandsInTurn = 0;
     const uint64_t t = gNow;
     const size_t opens = dp.log.size();
+    const uint32_t ring = page ? page->ring : 0;
     real_wuji_dpaudio_turn(quiet, gone);
+    if (page) {                                                  // open while the ring is emptied, and from its first period on; what is in it then comes from after that
+        assert(page->ring == ShengAudioRingShut || page->ring == ShengAudioRingOpen);
+        if (page->ring == ShengAudioRingOpen && !gone) assert(dp.stream.started || (page->plug && !dpHolds() && !strcmp((const char *)page->name, "Display test")));
+        if (page->ring != ring && ring == ShengAudioRingShut) for (unsigned i = 0; i < SHENG_AUDIO_RING_FRAMES; ++i) assert(!pcm[i] && "old sound in a ring that opens");
+    }
     quiet = g->warm || g->commanding;
     gone = (g->slave & kFatal) || g->glink.broken;
     assert(!g->sending && gNow == t && gCommandsInTurn <= 1 && gSentInTurn - gCommandsInTurn <= 8 && !(gone && gSentInTurn));
@@ -123,23 +136,23 @@ extern "C" void wuji_dpaudio_turn(bool quiet, bool gone) {
 }
 
 // ---- the plug-in ----
-static ShengAudioDisplay *page;
-static uint32_t *pcm;
 static uint32_t gFrame;                                          // the music: every frame another one, never 0
 static uint64_t gWritten;
 static void plugIn() {
     page = static_cast<ShengAudioDisplay *>(sheng_audio_memory(ShengAudioMemoryDisplay)->getBytesNoCopy());
     pcm = static_cast<uint32_t *>(sheng_audio_memory(ShengAudioMemoryDisplayRing)->getBytesNoCopy());
-    CHECK(page->magic == SHENG_AUDIO_DISPLAY_MAGIC && page->version == 1 && page->ring_frames == 65536 && page->lead_frames == 14400);
+    CHECK(page->ring == ShengAudioRingShut && page->magic == SHENG_AUDIO_DISPLAY_MAGIC && page->version == 1 && page->ring_frames == 65536 && page->lead_frames == 14400);
 }
 static bool gMusic;
 static void music() {                                            // each 10 ms: up to the lead ahead of now, added to what is there, as the plug-in does
     if (!gMusic) return;
     const uint64_t to = framesNow() + page->lead_frames;
-    for (uint64_t f = std::max(gWritten, framesNow()); f < to; ++f) pcm[f & 65535] += 0x10001 * (++gFrame % 30000 + 1);
-    gWritten = to;
-    page->written = to;
-    page->written_host = mach_absolute_time();
+    if (gOldPlugIn || page->ring != ShengAudioRingShut) {
+        for (uint64_t f = std::max(gWritten, framesNow()); f < to; ++f) pcm[f & 65535] += 0x10001 * (++gFrame % 30000 + 1);
+        page->written = to;
+        page->written_host = mach_absolute_time();
+    }
+    gWritten = to;                                               // shut: this cycle's sound is nowhere
     gPlan.push_back({gNow + 10, music});
 }
 static int start() {page->start = page->plug; ++gInAsker; const int r = sheng_audio_request(ShengAudioStartDisplay); --gInAsker; return r;}
@@ -237,8 +250,10 @@ static void dpScenarios() {
 
     beginPlaying("the screen goes dark and comes back, again and again: the device and what plays stay, nothing old is heard");
     for (unsigned i = 0; i < 4; ++i) {
-        CHECK(dark(200) && page->plug == 1 && says("wanted=1") && !dpHolds());
+        CHECK(page->ring == ShengAudioRingOpen && dark(200) && page->plug == 1 && says("wanted=1") && !dpHolds() && page->ring == ShengAudioRingShut);
+        const std::vector<uint32_t> was(pcm, pcm + SHENG_AUDIO_RING_FRAMES);
         serveFor(2000 + i * 333);
+        CHECK(page->ring == ShengAudioRingShut && (gOldPlugIn || !memcmp(was.data(), pcm, sizeof(uint32_t) * was.size())));
         const size_t before = dp.played.size();
         light();
         watchFor(1500);
@@ -393,6 +408,29 @@ static void dpScenarios() {
         watchFor(1500);
         CHECK(says("error=no block comes back") && !page->plug && !dpHolds());
     }
+    // An answer to a close from somebody else, right in all the rest: the clock waits for the DSP's own.
+    for (unsigned step : {11u, 13u}) for (uint32_t from : {0u, 0x60a0u, 2u}) {
+        beginPlaying("a close is answered by another module");
+        dp.slow = step; dp.slowMs = 800;
+        dp.sent = [=](unsigned n) {if (n == step) dpReply(from, 0x02001005, dp.tokens.back(), {0x01001004, 0}, gNow + 1);};
+        CHECK(!pull(600) && dp.pending == 1 && dp.log.size() == step && !wuji_dpaudio_released() && says("stale=1 ") && pull(400) && !dpHolds() && names() == DP_UP DP_DOWN);
+        char line[200];
+        snprintf(line, sizeof line, "stale answer 2001005 (to 1001004) from %x token %x status 0 block ffffffff high", from, dp.tokens[dp.tokens.size() - (step == 11 ? 3 : 1)]);
+        CHECK(count(line) == 1 && count("stale answer") == 1 && count(step == 11 ? "waiting at stream close: token" : "waiting at port close: token") == 1 && count("from 1, blocks") == 1);
+        dp.sent = nullptr;
+    }
+    beginDp("the graphs' commands are answered under another number: the open's is the one");
+    dp.apm = 0x5001;
+    watchRound(); playOn(); watchFor(1500);
+    CHECK(names() == DP_UP && musicGood(20000) && pull(200) && names() == DP_UP DP_DOWN && says("stale=0 "));
+    beginPlaying("the blocks that are left come back after the stop: counted, and not worth a line");
+    dp.gives = true;
+    CHECK(pull(200) && !says("stale=0 ") && !count("stale answer"));
+    beginPlaying("blocks whose answers do not fit: the first few lines say why, without an address");
+    dp.wrong = 3;
+    watchFor(1500);
+    CHECK(count("stale answer 5001004 (to 0) from 60a0 token") == 4 && count("high 1 handle 4d") == 4 && count("blocks ff handle 4d") == 4 && !count("block af"));
+
     beginPlaying("blocks do not come back");
     dp.noBlocks = true;
     watchFor(1200);
@@ -420,13 +458,13 @@ static void dpScenarios() {
 
     beginPlaying("the channel goes and comes back: it is closed then, not before");
     g->channel->up = 0;
-    CHECK(!dark(5000) && dpHolds() && !wuji_dpaudio_released());
+    CHECK(!says("STUCK") && !dark(50) && says("STUCK") && !dark(5000) && dpHolds() && !wuji_dpaudio_released() && says("STUCK") && says("waiting_ms=0"));
     g->channel->up = 1;
-    CHECK(dark(200) && !dpHolds());
+    CHECK(dark(200) && !dpHolds() && !says("STUCK"));
     beginDp("no channel at the start");
     g->channel->up = 0;
     watchRound(); playOn(); watchFor(300);
-    CHECK(says("error=the channel is down") && wuji_dpaudio_released() && !page->plug);
+    CHECK(says("error=the channel is down") && wuji_dpaudio_released() && !page->plug && !says("STUCK"));
 
     beginPlaying("the DSP dies: nothing is sent any more, the clock stays");
     g->slave |= kFatal;
@@ -434,6 +472,20 @@ static void dpScenarios() {
         const size_t n = dp.tokens.size();
         CHECK(!pull(9000) && dp.tokens.size() == n && says("state=the DSP is gone") && says("STUCK") && !page->plug && !wuji_dpaudio_asked());
         CHECK(sys("3") != 0 && dp.tokens.size() == n);
+    }
+    for (unsigned how = 0; how < 4; ++how) {                     // with a device, a tone, the display that is none, or nothing at that moment
+        beginDp("the DSP is dead: no device any more, whatever is asked for", how < 2);
+        if (how == 0) {watchRound(); playOn(); watchFor(500);}
+        if (how == 1) at(300, [] {g->slave |= kFatal;}); else if (how == 2) CHECK(!sys("2") && page->plug);
+        if (how == 1) {for (unsigned i = 0; i < 9; ++i) at(i * 100, watchRound); CHECK(page->plug && sys("3"));}
+        g->slave |= kFatal;
+        serveFor(300);
+        CHECK(!page->plug && says("state=the DSP is gone") && !wuji_dpaudio_asked() && wuji_dpaudio_idle() == (how > 1));
+        const size_t n = dp.tokens.size();
+        for (const char *v : {"6", "7"}) CHECK(!sys(v) && !page->plug);
+        light("Next", 0x99);
+        serveFor(500);
+        CHECK(sys("2") == EBUSY && sys("3") == EBUSY && start() && !page->plug && !wuji_dpaudio_asked() && dp.tokens.size() == n && page->ring == (how == 0 ? ShengAudioRingOpen : ShengAudioRingShut));
     }
     beginDp("the DSP dies while nothing plays: the clock may go");
     watchFor(300);
@@ -550,7 +602,7 @@ static void dpScenarios() {
     CHECK(!sys("2") && page->plug == 1 && !strcmp((const char *)page->name, "Display test") && !page->uid && sys("2") == EBUSY && !wuji_dpaudio_asked());
     playOn();
     serveFor(30000);
-    CHECK(says("state=test display") && dp.tokens.empty() && says("late=0 "));
+    CHECK(says("state=test display") && dp.tokens.empty() && says("late=0 ") && page->ring == ShengAudioRingOpen);
     playOff(); serveFor(1000); playOn(); serveFor(1000);
     CHECK(page->plug == 1);
     serveFor(29000);
@@ -567,6 +619,7 @@ static void dpScenarios() {
         CHECK(sys(v) == ETIMEDOUT && dp.tokens.empty());          // nobody gives the controller
         for (unsigned i = 0; i < 60; ++i) at(i * 100, watchRound);
         const uint64_t from = gNow;
+        at(1500, [] {CHECK(dp.stream.started && page->ring == ShengAudioRingShut);});     // the tone does not come out of the ring
         CHECK(sys(v) == 0 && gNow - from < 3500 && gNow - from > 2500 && names() == DP_UP DP_DOWN && !dpHolds() && dp.portBits == (*v == '3' ? 16 : 32));
         size_t left = 0, right = 0, both = 0, firstRight = 0, lastLeft = 0, first = 0;
         int peak = 0;
@@ -618,7 +671,8 @@ static void dpScenarios() {
 int main(int argc, char **argv) {
     gVerbose = getenv("VERBOSE") != nullptr;
     if (argc == 3 && !strcmp(argv[1], "trace")) return trace((uint32_t)strtoul(argv[2], nullptr, 0));
-    if (!getenv("ONLY_DP")) scenarios();
+    gOldPlugIn = argc == 2 && !strcmp(argv[1], "old");
+    if (!getenv("ONLY_DP") && !gOldPlugIn) scenarios();
     dpScenarios();
     printf("wuji_dpaudio_host: all scenarios passed\n");
     return 0;

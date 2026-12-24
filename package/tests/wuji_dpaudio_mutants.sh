@@ -98,3 +98,30 @@ mutant $D '	if (now >= d.fake) {' '	if (false) {'
 mutant $D '		d.fake = 0;
 		show();
 		d.monitor = true;' '		d.monitor = true;'
+# T230: the dead DSP's device, the ring's gate, whose close it is, the lines about what is stale, a channel that is down.
+mutant $D ' || !d.attached || d.gone ? NoDevice' ' || !d.attached ? NoDevice'
+mutant $D '		d.gone = true;
+		d.fake = 0;' '		d.gone = true;'
+mutant $D '		show();                      /* no device any more in this boot */' ''
+mutant $D '!at_rest() || d.gone) {
+			error = EBUSY;
+		} else {
+			d.fake' '!at_rest()) {
+			error = EBUSY;
+		} else {
+			d.fake'
+mutant $D '(d.playing && !d.test) || d.faking ?' 'd.playing || d.faking ?'
+mutant $D '(d.playing && !d.test) || d.faking ?' '(d.playing && !d.test) ?'
+mutant $D '(d.playing && !d.test) || d.faking ?' 'true ?'
+mutant $D '(d.playing && !d.test) || d.faking ?' '(d.step >= StartFe && d.step <= Run && !d.test) || d.faking ?'
+mutant $D '			d.page->ring = ShengAudioRingShut;' ''
+mutant $D '(a->result_opcode != WAR_OP_GRAPH_CLOSE || a->src_port == d.from)' 'true'
+mutant $D '(a->result_opcode != WAR_OP_GRAPH_CLOSE || a->src_port == d.from)' '(a->result_opcode != WAR_OP_GRAPH_CLOSE || a->src_port == WAR_APM_IID)'
+mutant $D '			d.from = d.step == OpenBe ? a->src_port : d.from;' ''
+mutant $D '	if (d.stray >= TOLD) {
+		return;
+	}' ''
+mutant $D '(d.playing || (a->opcode != WAR_OP_WRITE_DONE' '(true || (a->opcode != WAR_OP_WRITE_DONE'
+mutant $D '(d.playing || (a->opcode != WAR_OP_WRITE_DONE' '((a->opcode != WAR_OP_WRITE_DONE'
+mutant $D '		d.cut = sent < 0;' ''
+mutant $D '((d.gone || d.cut) && !at_rest())' '(d.gone && !at_rest()) || d.cut'
