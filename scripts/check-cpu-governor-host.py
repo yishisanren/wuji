@@ -26,6 +26,8 @@ static uint32_t blanks_; static uint32_t blankFrames() {return blanks_;} static 
 static bool wuji_dpout_busy() {return false;} static bool early = true; static bool native_legacy_freeze(); static void native_legacy_push() {} static void gpuCopyOver(bool) {} static void native_legacy_swap_stage(int) {}
 extern "C" void wuji_display_frame(void) {}
 static uint32_t native_legacy_transfer_calls, native_legacy_prepare_reason, native_legacy_prepare_attempts; static int native_legacy_transfer_status; static uint64_t native_legacy_transfer_request, native_legacy_transfer_bytes; static void (*boot_progress_stage)(const char *);
+// what the same functions use where the resolution, the refresh rate and what waits for a picture are merged: here none of it does anything
+static struct {IOLock *lock;} gpuFreeze; static volatile uint32_t native_legacy_picture[3], wuji_dpu_survey; static uint32_t native_legacy_drawing, gThawId, gCopyId;
 @@TURNS@@
 @@COUNT@@
 @@STATE@@
@@ -290,7 +292,8 @@ def display(change=None):
     line = lambda t, k: next(l for l in t.splitlines() if k in l and l.startswith('extern "C" {volatile')) + "\n"
     parts = [part(s, k) for k in ("__attribute__((noinline)) void turnLocked(", "void standbyWaitAwakeSlow(", 'extern "C" int sheng_display_standby_control(', "static bool wantLocked(", 'extern "C" void sheng_display_standby_notify(',
         'extern "C" void wuji_display_standby_hint(', 'extern "C" bool wuji_display_dark(', 'extern "C" void sheng_display_standby_sleep_quiesce(', 'extern "C" void sheng_display_standby_wake_async(', 'extern "C" int wuji_display_sleep(', 'extern "C" void wuji_display_wake(')]
-    return (DISPLAY.replace("@@TURNS@@", line(s, "wuji_display_turns")).replace("@@COUNT@@", line(probe, "native_legacy_transfer_good")).replace("@@STATE@@", part(s, "struct Audit {") + part(s, "struct StandbyState {"))
+    rate = "".join(l + "\n" for l in s.splitlines() if l.startswith("enum RateStep ")) + (part(s, "struct Rate {") if "struct Rate {" in s else "")      # in StandbyState once the refresh rate is merged
+    return (DISPLAY.replace("@@TURNS@@", line(s, "wuji_display_turns")).replace("@@COUNT@@", line(probe, "native_legacy_transfer_good")).replace("@@STATE@@", part(s, "struct Audit {") + rate + part(s, "struct StandbyState {"))
         .replace("@@CODE@@", "".join(parts) + part(probe, "__attribute__((noinline)) void native_legacy_transfer_observed(")))
 
 
