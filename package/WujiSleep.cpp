@@ -207,8 +207,9 @@ struct State {
     // by itself, and the power key
     uint32_t keyMode, keyMost;                                 // "key N [SECONDS]"
     bool alone, own;                                           // autoSleep has begun the round, and it confirms itself
+    bool trying;                                               // "try": a computer that reads along is there on purpose
     bool keyAtEnd;                                             // the key had been pressed as the wait ended, whatever ended it
-    uint64_t tryUntil;                                         // "try": no round begins after that, contMs(); 0: "key"
+    uint64_t tryUntil;                                         // no round by itself lasts beyond that, contMs(); 0: no limit
     uint32_t tries;                                            // rounds since
     const char *keyOff;                                        // why it no longer sleeps by itself, until the next boot
     Dark dark;
@@ -231,6 +232,17 @@ uint64_t absMs(uint64_t t) {uint64_t ns; absolutetime_to_nanoseconds(t, &ns); re
 uint64_t nowMs() {return absMs(mach_absolute_time());}
 uint64_t contMs() {return absMs(mach_continuous_time());}      // the sleeps too
 Clocks clocks() {return {counter(), mach_absolute_time(), mach_continuous_time()};}
+
+// "try", and everything on an image that goes back by itself soon, from its start on: so many rounds and so much time, which no "key" takes away, only
+// begins anew. Both with the lock held.
+void allow(uint32_t seconds, bool trying) {
+    unsigned reset = 0;
+    const bool trial = PE_parse_boot_argn(SC("wuji-autoreset"), &reset, sizeof reset) && reset && reset <= 7200;
+    gS->tries = 0;
+    gS->trying = trying;
+    gS->tryUntil = trying || trial ? contMs() + (kTries * (seconds ? seconds : kAutoS) + kTryS) * 1000ull : 0;
+}
+bool spent(uint32_t seconds) {return gS->tryUntil && contMs() + seconds * 1000ull >= gS->tryUntil;}   // for a round of so many more
 
 // The reset no later than so many seconds from now. BR_GUARD_OVER: it has run out, and the watchdog gets no more pings.
 int guardShrink(uint32_t seconds) {
@@ -581,7 +593,7 @@ void startAgain() {
     IOLockLock(s->lock);
     if (alone && w.stage == WslCancelled && w.result != ECANCELED) s->dark.after = nowMs() + (++s->dark.givenUp < 3 ? kAgainMs : kThriceMs);
     s->dark.spell = 0;                                         // that one is over, even if it stays dark
-    const bool again = timer && s->keyMode && !s->keyOff;
+    const bool again = timer && s->keyMode && !s->keyOff && !spent(s->w.seconds);
     IOLockUnlock(s->lock);
     if (again && !wuji_key_news(false)) {                      // nor when the key cannot be read: it could not light it
         // WindowServer lights the display, a moment after the first picture perhaps.
@@ -708,7 +720,7 @@ uint32_t busiest() {
     return most;
 }
 // A computer reads along: "key 2" waits for it to go, unless somebody has pressed the key.
-bool readAlong(uint32_t spell) {return !(spell & 1) && !gS->tryUntil && !usbState();}
+bool readAlong(uint32_t spell) {return !(spell & 1) && !gS->trying && !usbState();}
 // Once the round is on its way: 0, or an errno and why it goes no further. Asked before each part stops, by the Wi-Fi's thread before it cuts the network
 // (wuji_sleep_called_off), and before the cores stop. One that began by itself is for its own stretch of dark without an input since, and for a machine nobody
 // uses. An assertion is somebody's: the root domain does not let it come this far before powerd's own, of 5 s, is over.
@@ -716,7 +728,7 @@ int calledOff() {
     State *s = gS;
     IOLockLock(s->lock);
     const int abort = s->w.abort;
-    const bool reads = s->keyMode == 2;
+    const bool reads = s->keyMode == 2, late = spent(s->w.seconds);
     const uint32_t inputs = s->dark.inputs, spell = s->dark.spell;
     IOLockUnlock(s->lock);
     if (abort) return abort;
@@ -727,7 +739,7 @@ int calledOff() {
             because(SC("input"));
             return ECANCELED;
         }
-        what = claimed(&now);
+        what = late ? SC("time") : claimed(&now);
         if (!what && reads && readAlong(spell)) what = SC("serial");
         if (!what && busiest() >= kBusy) what = SC("traffic");
     }
@@ -931,10 +943,10 @@ void autoSleep() {
     State *s = gS;
     if (wuji_sleep_holds()) {(void)busiest(); return;}
     IOLockLock(s->lock);
-    if (s->tryUntil && contMs() >= s->tryUntil) s->keyMode = 0;
-    const uint32_t mode = s->keyOff ? 0 : s->keyMode, most = s->keyMost;
+    uint32_t seconds = s->keyMost ? s->keyMost : kAutoS;
+    if (spent(seconds)) s->keyMode = 0;
+    const uint32_t mode = s->keyOff ? 0 : s->keyMode;
     IOLockUnlock(s->lock);
-    uint32_t seconds = most ? most : kAutoS;
     if (const uint32_t lasts = batteryLasts(seconds)) seconds = lasts;
     Dark d = s->dark;
     const char *const was = d.why;
@@ -1052,8 +1064,7 @@ extern "C" int wuji_sleep_command(const char *text) {
         IOLockLock(gS->lock);
         gS->keyMode = value;
         gS->keyMost = number;
-        gS->tries = 0;
-        gS->tryUntil = what == 5 ? contMs() + (kTries * number + kTryS) * 1000ull : 0;
+        allow(number, what == 5);
         ring();
         IOLockUnlock(gS->lock);
         if (!value) (void)wuji_user_input();
@@ -1120,6 +1131,7 @@ extern "C" void wuji_sleep_probe(void) {
     armcpu_sleep_fault_hook = cpuFault;
     __atomic_store_n(&wuji_sleep_pm_hook, pmHook, __ATOMIC_RELEASE);   // from here on nothing but a round can put the system to sleep
     if (!gS) return;
+    allow(0, false);
     thread_t t = nullptr;
     if (kernel_thread_start(worker, nullptr, &t) == KERN_SUCCESS) thread_deallocate(t);
 }
