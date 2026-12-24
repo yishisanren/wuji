@@ -514,7 +514,7 @@ class WujiExtDisplay : public IOMobileFramebufferLegacy {
             turn(to);
             wuji_dpout_mode(to);
         }
-        __atomic_store_n(&asked, timingID, __ATOMIC_RELEASE);
+        if (mode) __atomic_store_n(&asked, timingID, __ATOMIC_RELEASE);
         return kIOReturnSuccess;
     }
     bool tellMode(uint32_t k) {                  // k: which one of a monitor's
