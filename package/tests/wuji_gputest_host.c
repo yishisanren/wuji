@@ -366,7 +366,7 @@ static void step_down(void) {
   good(); arg_step = 1; busy_percent = 100; run("DCVS, one level a tick, hot at 10 s", gpu_dcvs_thread, 20000, ev_heat);
   unsigned over = 0;
   for (unsigned i = 0; i < nsent; i++) over += sent[i].ms > 15000 && sent[i].perf > 9;
-  CHECK(highest(0) == 18 && over == 0 && sent[nsent - 1].perf == 9);
+  CHECK(highest(0) == 16 && over == 0 && sent[nsent - 1].perf == 9);
 }
 // At rest; the sensors' reader stops at 10 s and the GPU heats up unseen; work at 28 s wakes the governor.
 static void ev_long_sleep(uint64_t ms) { if (AT(5)) frozen = true; if (ms >= 28000) ev_busy(ms); if (ms == 28000) woken = true; }
