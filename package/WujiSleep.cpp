@@ -4,6 +4,7 @@
 // it, when no core runs? The power key ends a sleep as well. "key 1" or "key 2" (2 from the start with wuji-sleep=2): the machine sleeps by itself once the
 // display is dark (autoSleep), until the key is pressed or kAutoS is over (kLowS with little charge), and then again; with 1 the computer has to confirm
 // each round like any other, with 2 the round does so itself, for a tablet in use has no computer beside it. "key 3" only says when it would. "key 0": never.
+// "try N SECONDS" is "key N SECONDS" for kTries rounds and kTryS besides, whatever becomes of the computer, which may read along; then it is "key 0".
 // The rules are WujiSleepCore.h's; this file is who calls whom.
 //   the sysctl's writer     checks that nothing needs the machine, arms the reset (BR_GUARD_SLEEP), hands the request to the root domain
 //   sleepWake               the root domain's last word to kernel clients: answered once the worker has stopped the drivers
@@ -144,6 +145,7 @@ constexpr uint16_t kStopMs[Parts] SL_CONST = {2000, 5000, 3000, 1000, 2500, 3000
 constexpr uint32_t kStopAllMs = 26000;
 // By itself (autoSleep): so long after the display went dark, for so long, and after a round that came to nothing or was refused no sooner than that.
 constexpr uint32_t kAskedMs = 5000, kDarkMs = 60000, kAutoS = 3600, kLowS = 600, kAgainMs = 300000, kThriceMs = 1800000, kRefusedMs = 10000;
+constexpr uint32_t kTries = 2, kTryS = 900;                    // on top of the seconds of each
 constexpr uint32_t kAckUs = 28000000, kDiskMs = 3000, kUsbRestartMs = 10000;
 static_assert(kStopAllMs + 2000 <= kAckUs / 1000, "the root domain would not wait for the last part");
 static_assert(WSL_QUEUE_MS + kStopAllMs + WSL_QUIET_MS + WSL_GUARD_ENTER_S * 1000 < WSL_GUARD_S * 1000, "a round that takes all of its time would not sleep");
@@ -205,6 +207,8 @@ struct State {
     uint32_t keyMode, keyMost;                                 // "key N [SECONDS]"
     bool alone, own;                                           // autoSleep has begun the round, and it confirms itself
     bool keyAtEnd;                                             // the key had been pressed as the wait ended, whatever ended it
+    uint64_t tryUntil;                                         // "try": no round begins after that, contMs(); 0: "key"
+    uint32_t tries;                                            // rounds since
     const char *keyOff;                                        // why it no longer sleeps by itself, until the next boot
     Dark dark;
     Traffic traffic;
@@ -224,6 +228,7 @@ void waitOn() {__asm__ volatile("dsb sy\n\twfi" ::: "memory");}
 #endif
 uint64_t absMs(uint64_t t) {uint64_t ns; absolutetime_to_nanoseconds(t, &ns); return ns / 1000000;}
 uint64_t nowMs() {return absMs(mach_absolute_time());}
+uint64_t contMs() {return absMs(mach_continuous_time());}      // the sleeps too
 Clocks clocks() {return {counter(), mach_absolute_time(), mach_continuous_time()};}
 
 // The reset no later than so many seconds from now. BR_GUARD_OVER: it has run out, and the watchdog gets no more pings.
@@ -702,7 +707,7 @@ uint32_t busiest() {
     return most;
 }
 // A computer reads along: "key 2" waits for it to go, unless somebody has pressed the key.
-bool readAlong(uint32_t spell) {return !(spell & 1) && !gS->keyMost && !usbState();}
+bool readAlong(uint32_t spell) {return !(spell & 1) && !gS->tryUntil && !usbState();}
 // Once the round is on its way: 0, or an errno and why it goes no further. Asked before each part stops, by the Wi-Fi's thread before it cuts the network
 // (wuji_sleep_called_off), and before the cores stop. One that began by itself is for its own stretch of dark without an input since, and for a machine nobody
 // uses. An assertion is somebody's: the root domain does not let it come this far before powerd's own, of 5 s, is over.
@@ -925,6 +930,7 @@ void autoSleep() {
     State *s = gS;
     if (wuji_sleep_holds()) {(void)busiest(); return;}
     IOLockLock(s->lock);
+    if (s->tryUntil && contMs() >= s->tryUntil) s->keyMode = 0;
     const uint32_t mode = s->keyOff ? 0 : s->keyMode, most = s->keyMost;
     IOLockUnlock(s->lock);
     uint32_t seconds = most ? most : kAutoS;
@@ -970,9 +976,11 @@ void autoSleep() {
     s->dark = d;
     IOLockUnlock(s->lock);
     if (d.why && d.why != was) WUJI_LOG("wuji sleep: dark, but not by itself: %s\n", d.why);
-    if (!due || mode == 3 || !begin(seconds, false, true, own)) return;
+    if (!due || mode == 3) return;
+    const int err = begin(seconds, false, true, own);
     IOLockLock(s->lock);
-    s->dark.after = now + kRefusedMs;
+    if (err) s->dark.after = now + kRefusedMs;
+    else if (s->tryUntil && ++s->tries >= kTries) s->keyMode = 0;   // the last one: after it the display stays lit
     IOLockUnlock(s->lock);
 }
 void worker(void *, wait_result_t) {
@@ -1039,15 +1047,17 @@ extern "C" int wuji_sleep_command(const char *text) {
     if (!gS) return ENOTSUP;
     uint32_t value = 0, number = 0;
     const int what = wsl_parse(text, &value, &number);
-    if (what == 4) {
+    if (what >= 4) {
         IOLockLock(gS->lock);
         gS->keyMode = value;
         gS->keyMost = number;
+        gS->tries = 0;
+        gS->tryUntil = what == 5 ? contMs() + (kTries * number + kTryS) * 1000ull : 0;
         ring();
         IOLockUnlock(gS->lock);
         if (!value) (void)wuji_user_input();
     }
-    return !what ? EINVAL : what == 4 ? 0 : what == 2 ? confirm(value, number) : begin(value, what == 3, false, false);
+    return !what ? EINVAL : what >= 4 ? 0 : what == 2 ? confirm(value, number) : begin(value, what == 3, false, false);
 }
 
 // ---- for the Wi-Fi's thread, and for wuji_user_input() ----

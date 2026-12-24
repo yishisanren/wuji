@@ -9,7 +9,7 @@ extern "C" {
 #endif
 void wuji_sleep_probe(void);                        /* LegacyDisplayProbe.cpp, once */
 /* kern.wuji_sleep (BootDiagExport.c). */
-int wuji_sleep_command(const char *text);           /* "N", "ok ROUND NUMBER", "hang" or "key N [SECONDS]"; only asks, never waits for the sleep */
+int wuji_sleep_command(const char *text);           /* "N", "ok ROUND NUMBER", "hang", "key N [SECONDS]" or "try N SECONDS"; only asks, never waits for the sleep */
 int wuji_sleep_text(char *text, size_t size, size_t *length);
 #define WUJI_SLEEP_TEXT 3072u
 /* Not 0 from the moment a round is asked for until it is over: nothing that the sleep does not stop may begin meanwhile. A driver looks with
