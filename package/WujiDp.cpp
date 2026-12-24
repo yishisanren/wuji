@@ -3,7 +3,7 @@
 // here is who does what when.
 //
 // Boot-arg wuji-dp=2 makes kern.wuji_dpout (root) and nothing else: no thread, no mapping, no register before the first write. wuji-dp=3 is the same with
-// a 6 written to it as it is made.
+// a 6 written to it as it is made. With wuji-dp-low=1 as well the two pictures lie in memory of their own (kLow), or level 3 does not pass.
 //   1   look at the AUX switch's pin                          2   two lanes: PHY up, the PLL locks at four rates, everything back
 //   3   the two pictures' memory: whose it is, a few pages written and read back
 //   4   reserve: once the computer's cable is out and a monitor is in, up to the controller's own test pattern for 5 s
@@ -66,6 +66,7 @@ uint32_t boot_reset_guard_left(unsigned);
 uint32_t boot_log_ask(void) __attribute__((weak_import));             // BootLog.c
 int boot_log_landed(uint32_t) __attribute__((weak_import));
 boolean_t pmap_valid_page(ppnum_t);                                   // also memory adopted from below the span
+uint64_t arm_vm_dp_low(uint64_t *) __attribute__((weak_import));      // arm_vm_init.c, macos-0113: where kLow is and its bytes, or 0 and 0
 bool wuji_dpu_ready(void) __attribute__((weak_import));               // WujiDpu.c, which is not in a build without the GPU's firmware
 extern volatile uint32_t wuji_sleep_hold __attribute__((weak_import)); // WujiSleep.h, once it is there: a round of the machine's sleep is on
 }
@@ -94,6 +95,9 @@ enum : uint32_t {
 };
 // The boot loader's splash memory, 0xfc800000 to 0xff300000 in the device tree: the built-in display's picture, then nothing.
 enum : uint32_t {kSplash = 0xfc800000, kHead = 0xfa0000, kTail = kSplash + kHead, kTailBytes = 0xff300000 - kTail};
+// wuji-dp-low=1: what the kernel keeps back for the pictures instead, a block for each, and nobody has a mapping of it but us.
+enum : uint32_t {kLowBytes = 5120 * 2880 * 4};
+const uint32_t kLow[2] = {0xe0000000, 0xe3840000};
 enum : uint32_t {kWidest = 5120};               // of a line that is painted here
 enum : uint32_t {L1 = 1, L2a = 2, L2b = 4, L3 = 8, L4 = 16, L5 = 32, L46 = 64};
 // The picture in two halves: 64 pixels wider than one of them, which begins at its left edge, the other one 64 further on. So the red stripe is only seen at
@@ -117,6 +121,8 @@ struct Told {                                    // for the reader
     uint32_t modes, pll, wrong;                  // pll: rates locked, two lanes in bits 0-3, four in 4-7
     uint32_t width, height, mhz, bytes, khz, streamLanes, tps, swing, pre;
     uint32_t underruns, relights, plugs;
+    struct {uint32_t pages, wrong, unrestored;} picture[2];   // kLow: pages written, words that were not what had been written, or what had been there before
+    uint32_t runs;                               // of level 3 with it, in this boot
     uint32_t mdp;                                // kHz: read by 30, and by 46 before it reserves, at each plug and after the 30 s; 0: not since the command, or it does not tell
     bool sounds;
     uint32_t sound[6];                           // read back: the engine, its status, the rate, the packets, the levels, the display controller's source
@@ -127,6 +133,7 @@ struct Flag {                                    // changed under the lock, read
     void operator=(bool to) { __atomic_store_n(&is, to, __ATOMIC_RELEASE); }
     Flag &operator=(const Flag &) = delete;
 };
+struct Block {uint32_t at, bytes; vm_offset_t to;};   // for pictures: the display controller's address, and ours
 struct Dpout {
     IOLock *lock, *flip;
     // Under lock.
@@ -148,7 +155,9 @@ struct Dpout {
     uint64_t flown;
     uint32_t copyUs;                             // the longest copy of a picture to its page; read without it
     // The thread's.
-    vm_offset_t window[Wins], tail;
+    vm_offset_t window[Wins];
+    bool low, clean;                             // the pictures are in kLow; nothing of it is in a cache any more
+    Block block[2];                              // a page's each; in the tail, which has one mapping, the second one begins behind the present mode's first page
     Out out;
     uint32_t marks;
     bool reserved, always;                       // what this run is: a reservation has a time to end
@@ -157,7 +166,7 @@ struct Dpout {
     struct wuji_dp_link link;                    // the connection begun with, or the last one that came back
     uint64_t lost;                               // when it was first seen to be another; 0: it is not
     bool linked, turned;                         // turned: the AUX switch's pin is ours
-    uint32_t pageBytes, underruns;
+    uint32_t underruns;
     DpTimingMode mode[WUJI_EXT_MODES];
     struct ext_mode shown[WUJI_EXT_MODES];
     unsigned modes;
@@ -218,7 +227,15 @@ int shield(bool on) {
 }  // namespace
 
 namespace wuji_dp {
+void drained();
+void clean(vm_offset_t at, uint32_t bytes);
 #ifdef __arm64__
+void drained() { __asm__ volatile("dsb sy" ::: "memory"); }
+void clean(vm_offset_t at, uint32_t bytes) {     // out of every cache, whoever put it there; drained() waits for it
+    uint64_t type;
+    __asm__ volatile("mrs %0, ctr_el0" : "=r"(type));
+    for (vm_offset_t a = at; a < at + bytes; a += 4u << (type >> 16 & 15)) __asm__ volatile("dc civac, %0" : : "r"(a) : "memory");
+}
 __attribute__((noinline)) uint32_t rd(Win w, uint32_t off) {   // plain loads and stores of a register: the hypervisor takes no other
     uint32_t v;
     __asm__ volatile("ldr %w0, [%1]\n\tdsb ld" : "=r"(v) : "r"(gOut->window[w] + off) : "memory");
@@ -269,7 +286,7 @@ bool take() {
 void letGo(bool seal = false) {
     IOLockLock(gOut->lock);
     gOut->sealed = gOut->sealed || gOut->out.stuck || seal;
-    gOut->busy = bool(gOut->sealed);             // for good: the clocks stay on and the machine awake
+    gOut->busy = bool(gOut->sealed);             // for good: neither the screen nor the machine goes to sleep
     IOLockWakeup(gOut->lock, &gOut->busy, false);
     IOLockUnlock(gOut->lock);
 }
@@ -295,15 +312,11 @@ void paintRow(volatile uint64_t *to, const uint32_t *from, uint32_t width, uint3
         to[2] = p[5] >> 8 | p[6] << 16 | p[7] << 40;
     }
 }
-void drained() {
-#ifdef __arm64__
-    __asm__ volatile("dsb sy" ::: "memory");
-#endif
-}
-uint32_t pageAt(unsigned page) { return kTail + page * gOut->pageBytes; }
+uint32_t room() { return gOut->low ? 2 * kLowBytes : kTailBytes; }   // for both pages
+uint32_t pageAt(unsigned page) { return gOut->block[page].at; }
 volatile uint64_t *pageRow(unsigned page, uint32_t y) {
     const Out &o = gOut->out;
-    return reinterpret_cast<volatile uint64_t *>(gOut->tail + page * static_cast<vm_offset_t>(gOut->pageBytes) + static_cast<vm_offset_t>(y) * o.mode.hdisplay * o.bytes);
+    return reinterpret_cast<volatile uint64_t *>(gOut->block[page].to + static_cast<vm_offset_t>(y) * o.mode.hdisplay * o.bytes);
 }
 enum Picture {Black, Bars, BarsBack};            // eight bars over a grey ramp in a white frame; the other way round on the second page
 void paint(unsigned page, Picture what) {
@@ -327,34 +340,73 @@ void paintStill(uint32_t h) {                    // 8 bars, white lines above an
     for (uint32_t y = 0; y < h; ++y) {
         if (!y || y == 8 || y == h - 8) for (uint32_t x = 0; x < kStillW; ++x)
             row[x] = x < kStillAside ? 0xffff0000 : x >= kStillW - kStillAside ? 0xff0000ff : y < 8 || y >= h - 8 ? 0xffffffff : bars[(x - kStillAside) * 8 / (kStillW - 2 * kStillAside)];
-        paintRow(reinterpret_cast<volatile uint64_t *>(gOut->tail + static_cast<vm_offset_t>(y) * kStillW * 4), row, kStillW, 4);
+        paintRow(reinterpret_cast<volatile uint64_t *>(gOut->block[0].to + static_cast<vm_offset_t>(y) * kStillW * 4), row, kStillW, 4);
     }
     drained();
 }
-// Level 3. Whether the memory behind the built-in display's picture is nobody's, as the device tree says, then a few pages of it written.
+// Level 3 in kLow. All six pages are kept, then written, before one is read again: two addresses that come out at one place show, whichever they are.
+int blocks() {
+    for (Block &b : gOut->block) if (!b.to && !(b.to = ml_io_map_unmappable(b.at, b.bytes, 6 /* VM_WIMG_WCOMB */))) return ENOMEM;
+    if (!gOut->clean) {                          // the firmware has used it through its caches: what they still hold would come over a picture later
+        for (const Block &b : gOut->block) clean(b.to, b.bytes);
+        drained();
+        gOut->clean = true;
+    }
+    static constexpr uint32_t words = 512, page[] = {0, kLowBytes / 2, kLowBytes - words * 8}, pages = sizeof page / sizeof *page;
+    uint64_t *const kept = static_cast<uint64_t *>(IOMallocData(2 * pages * words * 8));
+    if (!kept) return ENOMEM;
+    decltype(Told::picture) is = {{pages, 0, 0}, {pages, 0, 0}};
+    auto each = [kept, &is](auto what) {
+        for (uint32_t i = 0; i < 2 * pages * words; ++i) {
+            const Block &b = gOut->block[i / (pages * words)];
+            const uint32_t off = page[i / words % pages] + i % words * 8;
+            what(*reinterpret_cast<volatile uint64_t *>(b.to + off), kept[i], (b.at + off) * 0x9e3779b97f4a7c15ull, is[i / (pages * words)]);
+        }
+        drained();
+    };
+    each([](volatile uint64_t &m, uint64_t &was, uint64_t, auto &) { was = m; });
+    each([](volatile uint64_t &m, uint64_t, uint64_t mark, auto &) { m = mark; });
+    each([](volatile uint64_t &m, uint64_t, uint64_t mark, auto &t) { t.wrong += m != mark; });
+    each([](volatile uint64_t &m, uint64_t was, uint64_t, auto &) { m = was; });
+    each([](volatile uint64_t &m, uint64_t was, uint64_t, auto &t) { t.unrestored += m != was; });
+    IOFreeData(kept, 2 * pages * words * 8);
+    told([&is](Told &t) { memcpy(t.picture, is, sizeof is); });
+    if (!is[0].wrong && !is[1].wrong && !is[0].unrestored && !is[1].unrestored) return 0;
+    WUJI_LOG("wuji dp: out: picture memory: %u and %u words of three pages each read back wrong, %u and %u are not as they were\n", is[0].wrong, is[1].wrong, is[0].unrestored, is[1].unrestored);
+    return EIO;
+}
+// Level 3. Whether the memory behind the built-in display's picture is nobody's, as the device tree says, or kLow, as the kernel does, then a few pages of it
+// written.
 int memory() {
     PE_Video video = {};
     if (PE_current_console(&video)) return ENXIO;
+    uint64_t given = 0;
+    if (gOut->low && (!&arm_vm_dp_low || arm_vm_dp_low(&given) != kLow[0] || given != room())) {
+        WUJI_LOG("wuji dp: out: picture memory: the kernel has kept none back, and with wuji-dp-low=1 no other is taken\n");
+        return ENODEV;
+    }
     const uint64_t at = video.v_baseAddr, bytes = static_cast<uint64_t>(video.v_rowBytes) * video.v_height;
     unsigned managed = 0;
-    for (uint64_t a = kTail; a < static_cast<uint64_t>(kTail) + kTailBytes; a += PAGE_SIZE) managed += pmap_valid_page(static_cast<ppnum_t>(a >> PAGE_SHIFT)) != 0;
+    for (unsigned i = 0; i <= gOut->low; ++i) for (uint64_t a = gOut->block[i].at, end = a + gOut->block[i].bytes; a < end; a += PAGE_SIZE) managed += pmap_valid_page(static_cast<ppnum_t>(a >> PAGE_SHIFT)) != 0;
     uint32_t outside = 0;                        // VIG_0 and 1, both rectangles, what they are told to fetch and what they do
     for (unsigned i = 0; i < 8; ++i) {
         const uint32_t fetched = rd(Mdss, Out::Vig0 + (i & 1) * 0x9000 + 0x1000 + (i >> 1 & 1) * 0x2000 + (i >> 2 ? 0x64 : 0x4c));
         outside += fetched && (fetched < kSplash || fetched >= kTail);
     }
     const bool tables = &wuji_dpu_ready && wuji_dpu_ready();
-    WUJI_LOG("wuji dp: out: picture memory %#x, %u bytes, behind the built-in display's (%#llx, %#llx bytes): %u pages xnu's, %u fetches elsewhere, SMMU %s\n", kTail, kTailBytes,
-             static_cast<unsigned long long>(at), static_cast<unsigned long long>(bytes), managed, outside, tables ? "with our tables" : "as the boot loader left it");
+    WUJI_LOG("wuji dp: out: picture memory %#x, %u bytes%s the built-in display's (%#llx, %#llx bytes): %u pages xnu's, %u fetches elsewhere, SMMU %s\n", gOut->block[0].at, gOut->block[0].bytes,
+             gOut->low ? ", and as many at 0xe3840000, apart from" : ", behind", static_cast<unsigned long long>(at), static_cast<unsigned long long>(bytes), managed, outside, tables ? "with our tables" : "as the boot loader left it");
     if (at != kSplash || bytes != kHead || managed || outside || tables) return EPERM;
     if (!landed()) return EIO;
-    if (!gOut->tail && !(gOut->tail = ml_io_map_unmappable(kTail, kTailBytes, 6 /* VM_WIMG_WCOMB */))) return ENOMEM;
+    if (gOut->low) return blocks();
+    vm_offset_t &tail = gOut->block[0].to;
+    if (!tail && !(tail = ml_io_map_unmappable(kTail, kTailBytes, 6 /* VM_WIMG_WCOMB */))) return ENOMEM;
     const uint32_t words = 512;
     uint64_t *kept = static_cast<uint64_t *>(IOMallocData(words * 8));
     if (!kept) return ENOMEM;
     unsigned wrong = 0;
     for (uint32_t off = 0; off < kTailBytes; off += kTailBytes / 2 - 4096 / 2) {
-        volatile uint64_t *p = reinterpret_cast<volatile uint64_t *>(gOut->tail + off);
+        volatile uint64_t *p = reinterpret_cast<volatile uint64_t *>(tail + off);
         for (uint32_t i = 0; i < words; ++i) kept[i] = p[i];
         for (uint32_t i = 0; i < words; ++i) p[i] = (kTail + off + i) * 0x9e3779b97f4a7c15ull;
         drained();
@@ -575,6 +627,7 @@ int side() {
     return good ? 0 : EIO;
 }
 int picture() {
+    if (gOut->low) told([](Told &t) { t.passed &= ~L3; bzero(t.picture, sizeof t.picture); ++t.runs; });
     fresh();
     if (const int error = windows()) return error;
     if (!take()) return EAGAIN;
@@ -618,7 +671,7 @@ bool hold(uint32_t ms) {
 }
 void readMonitor() {
     Out &o = gOut->out;
-    gOut->modes = o.modes(gOut->mode, kDpPllRates[o.fastest()].bwCode, o.mostLanes(), kTailBytes);
+    gOut->modes = o.modes(gOut->mode, kDpPllRates[o.fastest()].bwCode, o.mostLanes(), room());
     for (unsigned i = 0; i < gOut->modes; ++i) {
         const DpTimingMode &m = gOut->mode[i];
         struct ext_mode &e = gOut->shown[i];
@@ -690,7 +743,7 @@ bool light(uint32_t level, struct ext_mode &lit, const struct ext_mode &good, bo
     const DpTimingMode &m = gOut->mode[index];
     if (!o.train(pickMinRateIdxForMode(m.pclkKhz, o.fastest(), o.mostLanes()), o.fastest(), o.mostLanes())) return false;
     // A link that came down in training carries less.
-    if (!o.usable(m, kDpPllRates[o.rate].bwCode, o.lanes, kTailBytes)) return o.fail("the link is too slow for the mode", static_cast<uint32_t>(o.rate) << 8 | o.lanes, m.pclkKhz);
+    if (!o.usable(m, kDpPllRates[o.rate].bwCode, o.lanes, room())) return o.fail("the link is too slow for the mode", static_cast<uint32_t>(o.rate) << 8 | o.lanes, m.pclkKhz);
     if (!o.stream(m)) return false;
     WUJI_LOG("wuji dp: out: %ux%u at %u.%03u Hz over %u lanes at %u Mbit/s, TPS%u, swing %u, pre-emphasis %u, try %u\n", m.hdisplay, m.vdisplay, m.vrefreshMhz / 1000, m.vrefreshMhz % 1000, o.lanes,
              kDpPllRates[o.rate].linkKhz / 100, o.tps, o.swing, o.pre, o.tries);
@@ -709,8 +762,10 @@ bool light(uint32_t level, struct ext_mode &lit, const struct ext_mode &good, bo
     if (first) gOut->doing = "5";
     if (first && !landed()) return o.fail("log");
     if (m.hdisplay > kWidest) return o.fail("wider than a line of ours", m.hdisplay);
-    o.bytes = Out::pixelBytes(m, kTailBytes);
-    gOut->pageBytes = (static_cast<uint32_t>(m.hdisplay) * m.vdisplay * o.bytes + 4095) & ~4095u;
+    o.bytes = Out::pixelBytes(m, room());
+    const uint32_t size = (static_cast<uint32_t>(m.hdisplay) * m.vdisplay * o.bytes + 4095) & ~4095u;
+    if (!gOut->low) gOut->block[1] = {kTail + size, kTailBytes - size, gOut->block[0].to + size};
+    if (size > gOut->block[1].bytes) return o.fail("no room for the picture");
     paint(0, first ? Bars : Black);
     paint(1, first ? BarsBack : Black);
     gOut->page = 0;
@@ -755,7 +810,7 @@ bool halves() {
     told([&](Told &t) { t.mdp = tells ? c.khz : 0; });
     if (!tells) return false;
     if (c.khz < Out::twinKhz(*m)) return o.fail("the MDP clock is too slow for 4K", c.khz, Out::twinKhz(*m));
-    if (static_cast<uint64_t>(kStillW) * 4 * m->vdisplay > kTailBytes) return o.fail("no room for the picture");
+    if (static_cast<uint64_t>(kStillW) * 4 * m->vdisplay > gOut->block[0].bytes) return o.fail("no room for the picture");
     if (!o.train(pickMinRateIdxForMode(m->pclkKhz, o.fastest(), o.mostLanes()), o.fastest(), o.mostLanes())) return false;
     if (!dpModeFitsLink(m->pclkKhz, kDpPllRates[o.rate].bwCode, o.lanes, 24)) return o.fail("the link is too slow for the mode", static_cast<uint32_t>(o.rate) << 8 | o.lanes, m->pclkKhz);
     WUJI_LOG("wuji dp: out: next: %ux%u at %u.%03u Hz, %u kHz, in two halves over %u lanes at %u Mbit/s, TPS%u, swing %u, pre-emphasis %u, try %u; the MDP clock is %u kHz\n", m->hdisplay,
@@ -767,7 +822,7 @@ bool halves() {
         t.khz = kDpPllRates[o.rate].linkKhz; t.streamLanes = o.lanes; t.tps = o.tps; t.swing = o.swing; t.pre = o.pre;
     });
     paintStill(m->vdisplay);
-    if (!o.pipeOn(kTail, 4, kStillW, kStillW - m->hdisplay / 2)) return false;
+    if (!o.pipeOn(pageAt(0), 4, kStillW, kStillW - m->hdisplay / 2)) return false;
     (void)o.underrun();                          // of the start
     state("4K in two halves: a picture that stands still");
     const uint32_t from = rd(Mdss, Out::Intf0 + Out::IntfFrame);
@@ -780,7 +835,7 @@ bool halves() {
     told([khz](Told &t) { t.mdp = khz; });
     if (khz < Out::twinKhz(*m)) return o.fail("the MDP clock has not stayed fast enough for 4K", khz, Out::twinKhz(*m));   // first: what else is wrong comes of it
     if (o.underrun()) return o.fail("underrun", frames);
-    if (left != kTail || right != kTail) return o.fail("a pipe does not fetch the picture", left, right);
+    if (left != pageAt(0) || right != pageAt(0)) return o.fail("a pipe does not fetch the picture", left, right);
     const uint32_t want = static_cast<uint32_t>(static_cast<uint64_t>(ms) * m->vrefreshMhz / 1000000);
     if (frames + 2 + want / 500 < want || frames > want + 2 + want / 500) return o.fail("not as many frames as the mode has", frames, want);
     if (!(o.status[5] & 1)) return o.fail("the monitor is not in step with the stream", o.status[5]);
@@ -1353,11 +1408,13 @@ size_t text(char *to, size_t room) {
     if (t.khz) add("stream=%ux%u@%u.%03u lanes=%u mbps=%u tps=%u swing=%u pre=%u bytes=%u underruns=%u relights=%u copy_us=%u\n", t.width, t.height, t.mhz / 1000, t.mhz % 1000, t.streamLanes, t.khz / 100, t.tps, t.swing,
                    t.pre, t.bytes, t.underruns, t.relights, __atomic_load_n(&gOut->copyUs, __ATOMIC_RELAXED));
     if (t.sounds) add("sound engine=%x status=%x rate=%x packets=%x levels=%x source=%x\n", t.sound[0], t.sound[1], t.sound[2], t.sound[3], t.sound[4], t.sound[5]);
+    for (unsigned i = 0; t.runs && i < 2; ++i)
+        add("picture=%#x bytes=%u pages=%u wrong=%u unrestored=%u run=%u\n", kLow[i], uint32_t(kLowBytes), t.picture[i].pages, t.picture[i].wrong, t.picture[i].unrestored, t.runs);
     return at + 1;
 }
 int handler(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
     if (!kauth_cred_issuser(kauth_cred_get())) return EPERM;
-    char line[768];
+    char line[1024];
     if (!req->newptr) return SYSCTL_OUT(req, line, text(line, sizeof line));
     if (!req->newlen || req->newlen > 3) return EINVAL;
     bzero(line, 4);
@@ -1458,6 +1515,10 @@ extern "C" void wuji_dpout_start(bool automatic) {
         IOFree(d, sizeof(Dpout));
         return;
     }
+    uint32_t low = 0;
+    d->low = PE_parse_boot_argn("wuji-dp-low", &low, sizeof low) && low == 1;
+    if (d->low) for (unsigned i = 0; i < 2; ++i) d->block[i] = {kLow[i], kLowBytes, 0};
+    else d->block[0] = {kTail, kTailBytes, 0};
     __atomic_store_n(&gOut, d, __ATOMIC_RELEASE);   // the standby's worker may be asking already
     gDpoutOid.oid_parent = &sysctl__kern_children;
     gDpoutOid.oid_number = OID_AUTO;
