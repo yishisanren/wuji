@@ -175,10 +175,10 @@ mutant $S '!wuji_dpu_rate_is(rateRow(hz)->count) ? kWhyCount : kWhyNone' 'kWhyNo
 # Back to 120 Hz.
 mutant $S '        if (why) {rateWorse(st, why); return 0;}' ''
 mutant $S '            r.t0 = 0;
-            if ((r.allowed' '            if ((r.allowed'
+            if (r.allowed' '            if (r.allowed'
 mutant $S '    if (r.cycled) {rateFault(st, kWhyNone); return;}' ''
 mutant $S '    if (r.cycled) {rateFault(st, kWhyNone); return;}' '    if (true) {rateFault(st, kWhyNone); return;}'
-mutant $S 'const bool wantOff = st->wantOff || st->cycle;' 'const bool wantOff = st->wantOff;'
+mutant $S 'const bool wantOff = st->cycle || (' 'const bool wantOff = ('
 mutant $S '            st->cycle = false;          //' '            //'
 mutant $S '            if (!over) return kStillMs;' '            return kStillMs;'
 mutant $S 'r.sent = true; r.good = r.panel = 0; r.set' 'r.sent = true; r.set'
@@ -201,28 +201,40 @@ mutant $S '    if (why && why != kWhyDark && why != kWhyNewer && r.hz == r.keep)
 mutant $S 'why && why != kWhyDark && why != kWhyNewer && r.hz == r.keep' 'why && why != kWhyNewer && r.hz == r.keep'
 mutant $S 'why && why != kWhyDark && why != kWhyNewer && r.hz == r.keep' 'why && why != kWhyDark && r.hz == r.keep'
 mutant $S 'why && why != kWhyDark && why != kWhyNewer && r.hz == r.keep' 'why && why != kWhyDark && why != kWhyNewer'
-mutant $S 'stay = lit ? r.keep : kBase;' 'stay = r.keep;'
-mutant $S 'stay = lit ? r.keep : kBase;' 'stay = kBase;'
+mutant $S 'r.want = lit && (survey ||' 'r.want = (survey ||'
+mutant $S 'r.want = lit && (survey || msSince(0) > kSurveyBeginsMs) ? r.keep : kBase;' 'r.want = kBase;'
+mutant $S 'lit && (survey || msSince(0) > kSurveyBeginsMs) ?' 'lit ?'
+mutant $S 'lit && (survey || msSince(0) > kSurveyBeginsMs) ?' 'lit && survey ?'
+mutant $S 'if (r.id == r.doing || !r.want) {' 'if (r.id == r.doing) {'
+mutant $S '            if (!r.want) r.why = kWhyNone;     // of the choice before' ''
+mutant $S 'if (!r.want) r.why = kWhyNone;' 'r.why = kWhyNone;'
 mutant $S '        } else r.sent = false;' '        }
         r.sent = false;'
 mutant $S '        if (r.hz == kBase && r.set != kBase) {r.step = kRateBack; return 0;}' ''
 mutant $S '(r.set != kBase || !wuji_dpu_rate_is(kRates[0].count))' '!wuji_dpu_rate_is(kRates[0].count)'
 mutant $S 'if (r.step == kRateFirst && r.hz != r.keep) {' 'if (r.step == kRateFirst) {'
 mutant $S '        if (r.step == kRateFirst) {r.step = kRateIdle; return 0;}   // it stays' ''
-mutant $S 'if ((r.allowed & kOffered) && !r.cycled) r.step = kRateIdle;' ';'
-mutant $S 'if ((r.allowed & kOffered) && !r.cycled) r.step = kRateIdle;' 'if (r.allowed & kOffered) r.step = kRateIdle;'
+mutant $S '            if (r.allowed & kOffered) r.step = kRateIdle;' ''
+mutant $S 'if (!lit && !rateMends(r)) {' 'if (!lit) {'
+mutant $S '(st->wantOff && !rateMends(st->rate))' 'st->wantOff'
+mutant $S 'r.step == kRateBack && r.cycled;}' 'r.step == kRateBack;}'
+mutant $S 'return (r.allowed & kOffered) && r.step == kRateBack && r.cycled;' 'return r.step == kRateBack && r.cycled;'
+mutant $S 'if (!rateOn(st)) {r.t0 = 0; return kIdleMs;}' 'if (!rateOn(st)) return kIdleMs;'
+mutant $S '    r.keep = kBase;   // else each darkness would come to this' ''
+mutant $S '(st->rate.step != kRateIdle || st->rate.set != kBase || st->shut)) err = EIO;' 'false) err = EIO;'
 mutant $S '        if (hz == kBase) r.keep = kBase;' ''
 mutant $S 'r.hz != kBase && r.hz != r.keep && wuji_dpout_busy()' 'r.hz != kBase && wuji_dpout_busy()'
 mutant $S '(allowed & kOffered) && (allowed & kRates[index].bit)' '(allowed & kRates[index].bit)'
 mutant $S '(allowed & kOffered) && (allowed & kRates[index].bit)' '(allowed & kOffered)'
 mutant $S 'return index < sizeof kRates / sizeof *kRates && ' 'return '
 mutant $S 'if (!st || !st->lock || !rateRow(hz)) return;' 'if (!st || !st->lock) return;'
-mutant $S '    if (r.keep != hz) {' '    if (true) {'
-mutant $S '        r.keep = r.want = hz;' '        r.keep = hz;'
-mutant $S '        r.keep = r.want = hz;
-        ++r.id;' '        r.keep = r.want = hz;'
-mutant $S '        r.keep = r.want = hz;
-        ++r.id;
-        thread_wakeup(reinterpret_cast<event_t>(&st->workEvent));' '        r.keep = r.want = hz;
-        ++r.id;'
+mutant $S '    r.want = 0;' '    r.want = hz;'
+mutant $S '    r.want = 0;' ''
+mutant $S '    r.want = 0;
+    ++r.id;' '    r.want = 0;'
+mutant $S '    r.want = 0;
+    ++r.id;
+    thread_wakeup(reinterpret_cast<event_t>(&st->workEvent));' '    r.want = 0;
+    ++r.id;'
+mutant $S 'r.want ? r.want : r.keep, r.set' 'r.want, r.set'
 mutant $S 'st->rate.want = st->rate.keep = st->rate.set = kBase;' 'st->rate.want = st->rate.set = kBase;'
