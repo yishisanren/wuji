@@ -64,7 +64,7 @@ uint64_t gPressedAt;            // when a press that may ask for a dark display 
 uint32_t gPressed;              // wuji_inputs with the last press in it and nothing after
 volatile bool gBrief;           // such a press is over, and its release not reported yet
 IOLock *gAskLock;               // these two, wuji_power_lit and wuji_dark_spell. Only with wuji-sleep=1 or 2: without it the key is as it was before there was one
-uint64_t gAskedAt, gTakenBackAt;   // the display was asked to go dark then, 0: nobody asks; an input has taken that back then
+uint64_t gAskedAt, gTakenBackAt;   // the display was asked to go dark then, 0: nobody has, or not in the last kLateNs; an input has taken that back then
 IOLock *gPonLock;               // the PON's channels take one command at a time
 volatile bool gSwallow;         // the press that woke the machine is not told to macOS as well
 // A literal of its own in __DATA_CONST: this kernel's __TEXT is full (as WujiSleep.cpp's SC).
@@ -159,10 +159,8 @@ uint64_t nowNs() {
 // for one with this bit: that wish was taken back. If the display goes dark all the same, for the wish was under way already, it is lit again, unless there
 // is another wish by then: for kLateNs, for the input has put off the system's own dark by a minute at the least.
 constexpr int32_t kTakenBack = 1 << 30;
-void takeBack() {                                       // with gAskLock held
-    gAskedAt = 0;
-    wuji_power_lit = wuji_power_lit | kTakenBack;
-}
+void takeBack() {wuji_power_lit = wuji_power_lit | kTakenBack;}                     // these two with gAskLock held
+bool asking(uint64_t now) {return gAskedAt && now - gAskedAt < kAskNs;}
 // What the display does, once a poll.
 void darkness() {
     static const char kWhy[] __attribute__((section("__DATA_CONST,__const"))) = "power key";
@@ -171,9 +169,9 @@ void darkness() {
     const uint64_t now = nowNs();
     const bool dark = wuji_display_dark(), began = dark && !wuji_dark_spell;
     if (!dark) wuji_dark_spell = 0;
-    if (began) wuji_dark_spell = ++spells << 1 | (gAskedAt != 0);
-    if (began) gAskedAt = 0;
-    else if (gAskedAt && now - gAskedAt >= kAskNs) takeBack();   // nobody hears it: not some time later either
+    if (began) wuji_dark_spell = ++spells << 1 | asking(now);
+    if (began || now - gAskedAt >= kLateNs) gAskedAt = 0;
+    else if (gAskedAt && !asking(now)) takeBack();                  // nobody hears it: not some time later either
     const bool light = began && gTakenBackAt && now - gTakenBackAt < kLateNs;
     if (began) gTakenBackAt = 0;
     IOLockUnlock(gAskLock);
@@ -503,8 +501,9 @@ extern "C" bool wuji_user_input(void) {
     if (!lock) return false;
     (void)__atomic_fetch_add(&wuji_inputs, 1u, __ATOMIC_ACQ_REL);
     IOLockLock(lock);
-    const bool asked = gAskedAt != 0;
-    if (asked) {takeBack(); gTakenBackAt = nowNs();}
+    const uint64_t now = nowNs();
+    const bool asked = asking(now);
+    if (gAskedAt) {takeBack(); gTakenBackAt = now; gAskedAt = 0;}
     wuji_dark_spell = wuji_dark_spell & ~1u;
     IOLockUnlock(lock);
     const bool round = wuji_sleep_give_up();
