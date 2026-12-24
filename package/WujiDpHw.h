@@ -66,6 +66,7 @@ struct Out {
     uint8_t bytes;                               // a pixel
     uint32_t frame, flips;                       // the frame counter at the last flip
     bool sounds;                                 // the link carries the DSP's sound: its clock must not go while the DSP's port is open
+    bool selects;                                // and the display controller's audio source was asked for with it
     uint32_t unflushed;                          // what CTL_1 had not taken yet of the last stop, as the pipeline came up
 
     bool fail(const char *what, uint32_t a = 0, uint32_t b = 0, uint32_t c = 0) {
@@ -763,7 +764,7 @@ struct Out {
     // the DSP's (WujiDpAudio.c). select: the display controller's source for it too, which Android and Linux set and OPPO's does not. The picture stays
     // as it is if this fails.
     bool soundOn(bool select) {
-        if (stages != 5 || !pipe || rate < 0 || rate > 3 || !linkRuns()) return fail("no picture for the sound");
+        if (stages != 5 || !pipe || rate < 0 || rate > 3 || !linkRuns() || !pixelClock || !runs(kCcDptx0Pixel0Cbcr)) return fail("no picture for the sound");
         if (!mark(MarkSound)) return fail("log");
         if (!begin()) return false;
         const uint32_t l = kDpOffLink;
@@ -785,8 +786,10 @@ struct Out {
         }
         if (good) set(Dp, l + kLinkAudioCfg, 1, 1);
         if (full) good = fail("journal");
+        if (good && !(rd(Dp, l + kLinkAudioCfg) & 1)) good = fail("the audio engine does not go on", rd(Dp, l + kLinkAudioCfg));
         if (!good) { undo(5); full = false; return false; }   // full: the next journal entry is one of the picture's
         sounds = true;
+        selects = select;
         return true;
     }
     // Only once the DSP has let go of its port.
