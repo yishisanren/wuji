@@ -151,6 +151,7 @@ static const struct isp_power power[] = {
 
 /* ---- state: what is set here is still to be taken back ---- */
 enum { ArmReceiver = 1, ArmPhy = 2, ArmTpg = 4, ArmSensor = 8 };
+enum { L3iOurs = 1, L3iLost };
 static struct {
 	vm_offset_t va[Blocks];              /* mapped once, for the boot */
 	uint32_t old[POWER_STEPS];
@@ -158,7 +159,7 @@ static struct {
 	unsigned votes;
 	unsigned armed;
 	bool rear;                           /* whose run this is, until all of it is back */
-	bool l3i;                            /* our vote for it is in, or may be */
+	uint8_t l3i;                         /* our vote for it: 0 none, L3iOurs, L3iLost */
 	uint32_t cb, asid, slot, s2cr;       /* our context bank, 0: none; and what was in the free slot */
 	bool bank_on;                        /* the way back: the slot is free, the bank not yet off */
 	vm_offset_t buf[BUFS], tables;
@@ -416,8 +417,12 @@ power_up(void)
 			TRY(block_open(CamCc));
 		}
 		NEXT("power %u: %#x", isp.steps, power_at(isp.steps).reg);
+		TRY(0);                                 /* canceled: before the step counts as begun, for the way back takes it for written */
 		tally[isp.steps++].on++;
-		TRY(power_step(isp.steps - 1, &isp.old[isp.steps - 1]));
+		const int err = power_step(isp.steps - 1, &isp.old[isp.steps - 1]);
+		if (err) {
+			return err;
+		}
 	}
 	return 0;
 }
@@ -447,25 +452,32 @@ power_down(void)
 }
 
 /* ---- CSIPHY3's supplies: L1D, 1.2 V, and L3I, 0.88 V. Android switches L3I off with the camera; the storage's and USB's PHYs are on it too ---- */
+#define SUPPLY_LDO 0x04      /* the type register's */
 /* A vote cannot be read back, so the PMIC is asked. Its peripherals are named by the devicetree's regulator-ocp-notifier (periph-8c3 is l3i;
- * l1d follows from l2d, 3c2, and l4d, 3c4). Registers as Linux's qcom_spmi-regulator.c has them for this kind: 0x46 bit 7 on, 0x40 and
- * 0x41 millivolts. Not proven on this PMIC: a rail that reads as nothing sensible is an error. */
+ * l1d follows from l2d, 3c2, and l4d, 3c4). Registers as Linux's qcom_spmi-regulator.c has them for this kind: 0x04 type, 0x05 subtype,
+ * 0x08 bit 7 ready, 0x46 bit 7 on, 0x40 and 0x41 millivolts. Not proven on this PMIC, so all of it has to fit, on or off, and to read the same
+ * twice in a row (boot 53: a subtype that was 0 once): else an error, and nothing is voted. subtype: 0, any. */
 static int
-supply_look(uint32_t ppid, uint32_t low_mv, uint32_t high_mv, bool *on)
+supply_look(uint32_t ppid, uint8_t subtype, uint32_t mv, bool *on)
 {
-	static const uint8_t at[6] ISP_CONST = {0x04, 0x08, 0x40, 0x41, 0x45, 0x46};
-	uint8_t v[6] = {0};
-	int err = 0;
-	for (unsigned i = 0; !err && i < 6; i++) {
-		err = wuji_spmi_read8(ppid, at[i], &v[i]) ? EIO : 0;
+	static const uint8_t at[7] ISP_CONST = {0x04, 0x05, 0x08, 0x40, 0x41, 0x45, 0x46};
+	uint8_t was[7], v[7] = {0};
+	int err = ENXIO;
+	for (unsigned t = 0; err == ENXIO && t < 4; t++) {
+		memcpy(was, v, sizeof(v));
+		err = 0;
+		for (unsigned i = 0; !err && i < 7; i++) {
+			err = wuji_spmi_read8(ppid, at[i], &v[i]) ? EIO : 0;
+		}
+		err = err ? err : memcmp(was, v, sizeof(v)) ? ENXIO : 0;
 	}
-	const uint32_t mv = (uint32_t)v[3] << 8 | v[2];
-	*on = v[5] & 0x80;
-	if (!err && *on && (mv < low_mv || mv > high_mv)) {
+	*on = v[6] & 0x80;
+	if (!err && (v[0] != SUPPLY_LDO || !v[1] || v[1] == 0xff || (subtype && v[1] != subtype) || ((v[2] ^ v[6]) & 0x80) ||
+	    ((uint32_t)v[4] << 8 | v[3]) != mv)) {
 		err = ENXIO;
 	}
-	WUJI_LOG("wuji cam: supply %#x: %s, %u mV; type %#x status %#x mode %#x enable %#x -> %d\n", ppid, *on ? "on" : "off", mv, v[0], v[1],
-	    v[4], v[5], err);
+	WUJI_LOG("wuji cam: supply %#x: %s, %u mV; type %#x/%#x status %#x mode %#x enable %#x -> %d\n", ppid, *on ? "on" : "off", v[4] << 8 | v[3],
+	    v[0], v[1], v[2], v[5], v[6], err);
 	return err;
 }
 
@@ -476,44 +488,71 @@ wuji_cam_isp_supplies(bool *l3i)
 {
 	bool l1d = false;
 	*l3i = false;
-	const int err = supply_look(0x3c1, 1150, 1260, &l1d);
-	return err ? err : !l1d ? ENXIO : supply_look(0x8c3, 870, 920, l3i);
+	const int err = supply_look(0x3c1, 0, 1200, &l1d);
+	return err ? err : !l1d ? ENXIO : supply_look(0x8c3, WUJI_CAM_L3I_SUBTYPE, 880, l3i);
+}
+
+static int
+supplied(void)
+{
+	bool on;
+	const int err = wuji_cam_isp_supplies(&on);
+	return err ? err : on ? 0 : ENXIO;
 }
 
 /* Our own vote, only while the rail is off. The boot loader's vote for the storage or USB is the same voter's as ours: written over and then
- * withdrawn, it would be gone, and their supply with it. */
+ * withdrawn, it would be gone, and their supply with it. A vote or a withdrawal that is not seen to have done its work leaves L3iLost: not touched
+ * again in this boot, and the cameras stay busy. */
 static int
 l3i_on(void)
 {
+	QcomRpmhResource r;
 	bool on;
 	int err = wuji_cam_isp_supplies(&on);
 	if (err || on) {
 		return err;
 	}
-	NEXT("L3I on, 880 mV");
-	isp.l3i = true;                         /* before the call: one that timed out may still have gone through */
-	err = wuji_rpmh_vrm_on(kL3i, 880, 7 /* high power, the devicetree's */);
-	if (!err) {
-		IODelay(200);
-		err = wuji_cam_isp_supplies(&on);
+	err = wuji_rpmh_find(kL3i, &r);
+	if (err) {
+		return err;
 	}
-	return err ? err : on ? 0 : ENXIO;
+	NEXT("L3I on, 880 mV");
+	isp.l3i = L3iLost;
+	err = wuji_rpmh_vrm_on(kL3i, 880, 7 /* high power, the devicetree's */);
+	for (unsigned t = 0; !err && isp.l3i == L3iLost && t < 5; t++) {
+		IOSleep(1);
+		if (!supplied()) {
+			isp.l3i = L3iOurs;
+		}
+	}
+	return err ? err : isp.l3i == L3iOurs ? 0 : ENXIO;
 }
 
 static int
 l3i_off(void)
 {
-	if (!isp.l3i) {
-		return 0;
+	bool on;
+	int err = 0;
+	if (isp.l3i == L3iOurs) {
+		NEXT("our vote for L3I back");
+		isp.l3i = L3iLost;
+		err = wuji_rpmh_vrm_enable(kL3i, 0);
+		for (unsigned t = 0; !err && isp.l3i && t < 5; t++) {
+			IOSleep(1);
+			if (!wuji_cam_isp_supplies(&on) && !on) {
+				isp.l3i = 0;
+			}
+		}
 	}
-	NEXT("our vote for L3I back");
-	const int err = wuji_rpmh_vrm_enable(kL3i, 0);
-	isp.l3i = err != 0;
-	return err;
+	if (isp.l3i) {
+		WUJI_LOG("wuji cam: L3I: WHAT BECAME OF OUR VOTE IS NOT KNOWN: no camera until a restart\n");
+	}
+	return err ? err : isp.l3i ? EIO : 0;
 }
 
+/* look: =111, which votes for nothing; with L3I off there is no CSIPHY3 to look at then. */
 static int
-versions(void)
+versions(bool look)
 {
 	const unsigned b = isp.rear ? Phy3 : Phy;
 	uint32_t phy = 0;
@@ -525,7 +564,10 @@ versions(void)
 	const uint32_t tfe = rd(Tfe, 0), bus = rd(Tfe, 0x1000);
 	WUJI_LOG("wuji cam: TFE0 version %#x (Android 0x20000000), bus %#x (Android 0x60000000)\n", tfe, bus);
 	if (isp.rear) {
-		TRY(wuji_cam_isp_supplies(&there));     /* =111 votes for nothing; =112 and =113 have by now */
+		TRY(wuji_cam_isp_supplies(&there));
+		if (!there && !look) {
+			return ENXIO;
+		}
 	}
 	if (there) {
 		TRY(block_open(b));
@@ -1075,6 +1117,7 @@ static int
 rear_set(bool bars_on)
 {
 	static const uint16_t look[4] = {0x034c, 0x034e, 0x0340, 0x0342};      /* width, height, lines of a frame, clocks of a line */
+	static const uint8_t want[8] = {4080 >> 8, 4080 & 255, 3072 >> 8, 3072 & 255, 3184 >> 8, 3184 & 255, 5840 >> 8, 5840 & 255};
 	uint8_t v[8] = {0};
 	int err = 0;
 	NEXT("the rear sensor's %u registers", (unsigned)(sizeof(rear_sensor) / sizeof(rear_sensor[0])));
@@ -1084,12 +1127,14 @@ rear_set(bool bars_on)
 			IOSleep(15);
 		}
 	}
-	/* For the log alone: Android reads nothing back, and every write has been acknowledged. */
 	for (unsigned i = 0; !err && i < 8; i++) {
 		err = wuji_cam_sensor_read((uint16_t)(look[i / 2] + i % 2), &v[i]);
 	}
 	WUJI_LOG("wuji cam: rear sensor: %u x %u, %u lines of %u clocks, %d\n", v[0] << 8 | v[1], v[2] << 8 | v[3], v[4] << 8 | v[5],
 	    v[6] << 8 | v[7], err);
+	if (err || memcmp(v, want, sizeof(v))) {
+		return EIO;                                     /* more lines than that would not stay in the buffer */
+	}
 	TRY(wuji_cam_sensor_write16(0x0202, REAR_LINES));
 	TRY(wuji_cam_sensor_write16(0x0204, REAR_GAIN));
 	if (bars_on) {
@@ -1145,9 +1190,9 @@ all_same(const uint8_t *p, uint32_t n, uint8_t v)
 	return !n;
 }
 
-/* Where the write master laid the lines of a buffer, from what it left of the mark: 0 if each is there, one step after the other, with
- * nothing but the mark or a constant between them and nothing touched after the last. */
-static int
+/* Where the write master laid the lines of a buffer, from what it left of the mark: how far apart, if all of each is there, with nothing but
+ * the mark or zeros between them and nothing touched after the last; else 0. A line is all there if no 20 bytes, 16 pixels, are still the mark. */
+static uint32_t
 lines_measure(const struct shape *s, unsigned b)
 {
 	static const uint16_t steps[3] = {5100, 5104, 5120};       /* as they come, or to a multiple of 16 bytes, or Android's */
@@ -1163,12 +1208,16 @@ lines_measure(const struct shape *s, unsigned b)
 	}
 	for (uint32_t y = 0; step && y < s->height; y++) {
 		const uint8_t *line = p + y * step, *gap = line + s->line;
-		lines += !all_same(line, s->line, mark);
-		gaps += step == s->line || all_same(gap, step - s->line, mark) || all_same(gap, step - s->line, gap[0]);
+		uint32_t x = 0;
+		while (x < s->line && !all_same(line + x, 20, mark)) {
+			x += 20;
+		}
+		lines += x == s->line;
+		gaps += all_same(gap, step - s->line, mark) || all_same(gap, step - s->line, 0);
 	}
 	WUJI_LOG("wuji cam: buffer %u: written up to %u of %u: LINES OF %u BYTES EVERY %u; %u of %u written, %u gaps clean\n", b, end, isp.bytes,
 	    s->line, step, lines, s->height, gaps);
-	return step && lines == s->height && gaps == s->height ? 0 : EIO;
+	return lines == s->height && gaps == s->height ? step : 0;
 }
 
 /* Of the rear sensor's two kinds of packets we take the picture; the other one is its focus data, on channel 1, which nobody takes here. Any
@@ -1232,11 +1281,8 @@ capture(const struct shape *s)
 	isp.frame = true;
 	if (isp.rear) {
 		flush(0, 0, isp.bytes);
-		for (unsigned b = 0; b < 2; b++) {
-			const int e = lines_measure(s, b);
-			wrong = wrong ? wrong : e;
-		}
-		if (ecc || crc || bad[0] || bad[1] || bad[2]) {
+		const uint32_t step = lines_measure(s, 0);
+		if (lines_measure(s, 1) != step || !step || ecc || crc || bad[0] || bad[1] || bad[2]) {
 			wrong = EIO;
 		}
 	}
@@ -1396,7 +1442,7 @@ wuji_cam_isp_up(bool rear_one, int value)
 	if (rear_one && value > 11) {
 		TRY(l3i_on());
 	}
-	TRY(versions());
+	TRY(versions(value == 11));
 	if (value == 11) {
 		return 0;
 	}
@@ -1419,6 +1465,9 @@ wuji_cam_isp_up(bool rear_one, int value)
 			TRY(wuji_cam_exposure_write(LINES_MAX, 1024));   /* the table's, and the gain it leaves to the reset */
 		}
 		TRY(receiver_start(s, (rear_one ? 4u : 3u) << 20));     /* PHY 3 or 2, counted from 1 */
+		if (rear_one) {
+			TRY(supplied());                        /* a last look: CSIPHY3 is not touched without */
+		}
 		TRY(phy_start());
 		isp.armed |= ArmSensor;
 		if (rear_one) {
@@ -1431,16 +1480,31 @@ wuji_cam_isp_up(bool rear_one, int value)
 	return value == WUJI_CAM_RING ? 0 : capture(s);
 }
 
+/* The sensor's power goes next, whatever it answers. */
+static int
+sensor_stop(void)
+{
+	int err = EIO;
+	for (unsigned t = 0; err && t < 3; t++) {
+		err = wuji_cam_sensor_write(SENSOR_STREAM, 0);
+	}
+	if (err) {
+		WUJI_LOG("wuji cam: THE SENSOR DOES NOT TAKE ITS STOP: %d\n", err);
+	}
+	return err;
+}
+
 int
 wuji_cam_isp_stop(void)
 {
 	const int err = isp.armed & ArmReceiver ? receiver_stop() : 0;
+	int stop = 0;
 	const unsigned b = isp.rear ? Phy3 : Phy;
 	if (isp.armed & ArmTpg) {
 		tpg_reset();
 	}
 	if (isp.armed & ArmSensor && isp.rear) {
-		(void)wuji_cam_sensor_write(SENSOR_STREAM, 0);  /* one byte, and before the PHY, as Android has it for this one */
+		stop = sensor_stop();                           /* before the PHY, as Android has it for this one */
 	}
 	if (isp.armed & ArmPhy) {
 		wr(b, PHY_LANES, 0);
@@ -1449,10 +1513,10 @@ wuji_cam_isp_stop(void)
 		IODelay(30);
 	}
 	if (isp.armed & ArmSensor && !isp.rear) {
-		(void)wuji_cam_sensor_write(SENSOR_STREAM, 0);  /* its power goes next, whatever it answers */
+		stop = sensor_stop();
 	}
 	isp.armed &= ArmReceiver;
-	return err;
+	return err ? err : stop;
 }
 
 int
