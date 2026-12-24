@@ -601,13 +601,14 @@ void stopAll() {
     for (const uint8_t part : order) {
         if (err || (err = calledOff())) break;
         const uint64_t from = nowMs();
-        if (from >= until) {because(SC("time")); err = ETIMEDOUT; break;}
-        err = stopPart(part, until - from < kStopMs[part] ? (uint32_t)(until - from) : kStopMs[part]);
+        if (from + kStopMs[part] > until) {because(SC("time")); err = ETIMEDOUT; break;}   // it could not be brought to its end
+        err = stopPart(part, kStopMs[part]);
         record(s->stopped, s->stoppedMs, part, err, from);
         if (err == ENOTSUP) err = 0;                           // not on this image: nothing to stop
         if (err == EBUSY && calledOff() == ECANCELED) err = ECANCELED;
         if (err) because(kParts[part]);
     }
+    if (!err && nowMs() > until) {because(SC("time")); err = ETIMEDOUT;}
     IOLockLock(s->lock);
     err = wsl_stopped(&s->w, err, nowMs());
     IOLockUnlock(s->lock);

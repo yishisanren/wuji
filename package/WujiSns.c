@@ -946,7 +946,8 @@ int wuji_sns_sleep(uint32_t limit_ms)
     __atomic_store_n(&l->asleep, (uint32_t)Stop, __ATOMIC_RELEASE);
     wakeThread();
     int32_t seen = wuji_sensors_accel[3];
-    for (uint32_t ms = 0, quiet = 0; ms < limit_ms; ms += 20) {
+    uint32_t quiet = 0;
+    for (const uint64_t until = nowMs() + limit_ms; nowMs() < until;) {
         IOSleep(20);
         if (l->dead) return EIO;
         const int32_t now = wuji_sensors_accel[3];

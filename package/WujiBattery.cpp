@@ -786,8 +786,9 @@ extern "C" int wuji_battery_sleep(uint32_t limit) {
     if (!battery || native_battery_stats[0] < 4 || !battery->up()) return ENXIO;
     __atomic_store_n(&gQuiet, 1u, __ATOMIC_RELEASE);
     battery->poke();
-    for (uint32_t ms = 0; __atomic_load_n(&gQuiet, __ATOMIC_ACQUIRE) != 2; ms += 5) {
-        if (ms >= limit) return ETIMEDOUT;
+    const uint64_t until = uptimeNs() + limit * 1000000ull;
+    while (__atomic_load_n(&gQuiet, __ATOMIC_ACQUIRE) != 2) {
+        if (uptimeNs() >= until) return ETIMEDOUT;
         IOSleep(5);
     }
     return 0;
