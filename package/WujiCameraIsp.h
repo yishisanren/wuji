@@ -21,12 +21,14 @@ bool wuji_cam_off_asked(void);                          /* =0 is waiting */
 int wuji_cam_go_on(void);                               /* 0, or why the run has to end: =0, or the sensor's time is over */
 void wuji_cam_first_access(void);
 int wuji_cam_sensor_up(void);                           /* =3 without its way back: powered, identity right */
-int wuji_cam_sensor_write(uint16_t reg, uint8_t value);
+int wuji_cam_sensor_write(uint16_t reg, uint8_t value); /* EPERM unless this run's sensor has given its identity */
+int wuji_cam_sensor_write16(uint16_t reg, uint16_t value);
 int wuji_cam_sensor_read(uint16_t reg, uint8_t *value);
 
 /* WujiCameraIsp.c; with cam_lock held */
 #define WUJI_CAM_RING 14                                /* wuji_cam_isp_up() for the stream, not a level of kern.wuji_cam */
-int wuji_cam_isp_up(int value);                         /* 10 to 13 */
+int wuji_cam_isp_up(bool rear, int value);              /* 10 to 13 */
+int wuji_cam_isp_supplies(bool *l3i);                   /* CSIPHY3's, read only: 0 if they are known; is L3I on? */
 int wuji_cam_isp_ring_up(void *memory);
 int wuji_cam_isp_stop(void);                            /* sensor stream, write master, receiver, PHY; before the sensor's power goes */
 int wuji_cam_isp_down(void);                            /* SMMU, memory, clocks */

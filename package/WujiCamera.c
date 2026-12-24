@@ -739,7 +739,7 @@ one_level(int value)
 	int err = 0;
 	WUJI_LOG("wuji cam: BEGIN %d\n", value);
 	if (value) {
-		err = value < 10 ? way_up(value) : wuji_cam_isp_up(value);
+		err = value < 10 ? way_up(value) : wuji_cam_isp_up(false, value);
 	}
 	const int back = way_back();
 	if (value) {
@@ -876,6 +876,13 @@ wuji_cam_sensor_write(uint16_t reg, uint8_t value)
 {
 	const uint8_t out[3] = {(uint8_t)(reg >> 8), (uint8_t)reg, value};
 	return i2c_transfer(SenSda, SENSOR_ADDR, out, 3, NULL, 0);
+}
+
+int
+wuji_cam_sensor_write16(uint16_t reg, uint16_t value)
+{
+	const uint8_t out[4] = {(uint8_t)(reg >> 8), (uint8_t)reg, (uint8_t)(value >> 8), (uint8_t)value};
+	return i2c_transfer(SenSda, SENSOR_ADDR, out, 4, NULL, 0);
 }
 
 int
