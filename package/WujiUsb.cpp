@@ -777,8 +777,13 @@ bool watched() {
     IOLockUnlock(gHostLock);
     return false;
 }
-int setAuto(bool on) {
+// unlessAsked: the default of the start, which leaves alone what somebody has said before; looked at and set under the one lock.
+int setAuto(bool on, bool unlessAsked = false) {
     IOLockLock(gHostLock);
+    if (unlessAsked && gRole.used) {
+        IOLockUnlock(gHostLock);
+        return 0;
+    }
     const bool possible = gServing || !on;
     if (possible) {
         gRole.used = true;
@@ -1210,8 +1215,9 @@ bool restartTurn(Serve &s, bool failed) {
     const char *const was = gHost.stage;
     IOLockUnlock(gHostLock);
     uint64_t at = 0;
-    const bool held = !gRound || boot_reset_guard(BR_GUARD_USB, kGuardRest) == BR_GUARD_DONE;       // not: a reset is on its way
-    const bool up = held && stopPort() && startPort(s, at) && (!gRound || boot_reset_guard(BR_GUARD_USB, 0) == BR_GUARD_DONE);
+    // Not true: a reset is on its way. Before the first round nothing is armed: disarming what is not armed only asks for that.
+    const auto guarded = [](uint32_t s) {return !&boot_reset_guard || boot_reset_guard(BR_GUARD_USB, s) == BR_GUARD_DONE;};
+    const bool up = guarded(gRound ? kGuardRest : 0) && stopPort() && startPort(s, at) && guarded(0);
     IOLockLock(gHostLock);
     gHost.stage = was;                  // the last round's, not this one's
     IOLockUnlock(gHostLock);
@@ -1233,7 +1239,7 @@ void serve() {
         IOLockUnlock(gHostLock);
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
         (void)watched();
-        if (kAutoAtStart && !gRole.used) (void)setAuto(true);       // nobody said "off" before
+        if (kAutoAtStart) (void)setAuto(true, true);
 #endif
     }
     for (;;) {
