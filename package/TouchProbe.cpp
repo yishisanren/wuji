@@ -771,7 +771,7 @@ void thpFrame(const uint8_t *d, unsigned rows, unsigned cols) {
 // reads the waiting frame first.
 void liftAll() {
     if (gCore) for (unsigned s = 0; s < NVT_SLOTS; s++) gCore->slots[s].active = 0;
-    report(0, nullptr, nullptr);
+    if (gActive) report(0, nullptr, nullptr);
 }
 void liftStalled() {
     static unsigned logs;
@@ -805,7 +805,8 @@ void touchRevive() {
 // on a cell with nobody there and the lowest brightness, a finger's worth, and at 144 Hz 124 with a moving picture. The fourth: 67 at most at every rate,
 // brightness and picture tried (work/t371/report.md). wuji-touch-scan=0 to 3: that one, from the first frame on; without it nothing is sent and every
 // frame counts. The command is the one that Lenovo's touch library sends each time the screen goes on.
-// A cell reads another level at each, so the baseline is one frequency's: frames of another are not used, and it stays as it is until the chip is back.
+// A cell reads another level at each, so the baseline is one frequency's: frames of another are not used, it stays as it is, and the chip is asked until
+// it is back. Only one that has never taken the command, so before there is any baseline, is left at its own frequency: that is the one from then on.
 struct Scan {unsigned want, missed, tries;} gScan = {~0u, 0, 0};
 constexpr unsigned kScans = 4, kScanTries = 6, kScanAgain = 32;   // frames between two tries
 // Whether the grid of this frame (package 0x0a; bytes 6 and 7: the frequency, 8: its number) is to be used.
@@ -818,18 +819,16 @@ bool scanned(const uint8_t *grid) {
         return true;
     }
     if (++s.missed % kScanAgain != 2) return false;   // one frame alone is a slip; a second: the chip has begun again
-    if (gActive) liftAll();
-    if (s.tries++ < kScanTries) {
-        const uint8_t n = (uint8_t)s.want, cmd[] = {0, 0, 5, 0x9c, n, (uint8_t)(5 + 0x9c + n), 0};   // length, command, number, their sum in 16 bits
-        if (const int err = gdixWrite(0x10274, cmd, sizeof cmd)) WUJI_LOG("wuji touch: frequency %u asked for, SPI %d\n", s.want, err);
-        return false;
+    liftAll();                                       // the core's fingers that nobody was told of too
+    if (!gBaseCount && s.tries == kScanTries) {
+        WUJI_LOG("wuji touch: frequency %u asked for %u times, still at %u: left there\n", s.want, s.tries, grid[8]);
+        s.want = grid[8];
+        return true;
     }
-    WUJI_LOG("wuji touch: frequency %u asked for %u times, still at %u: left there\n", s.want, kScanTries, grid[8]);
-    s.want = kScans;
-    if (gCore) nvt_touch_reset(gCore);
-    for (unsigned i = 0; i < kCells; i++) gBase[i] = 0;
-    gBaseCount = 0;
-    return true;
+    s.tries++;
+    const uint8_t n = (uint8_t)s.want, cmd[] = {0, 0, 5, 0x9c, n, (uint8_t)(5 + 0x9c + n), 0};   // length, command, number, their sum in 16 bits
+    if (const int err = gdixWrite(0x10274, cmd, sizeof cmd)) WUJI_LOG("wuji touch: frequency %u asked for, SPI %d\n", s.want, err);
+    return false;
 }
 // The running loop: a frame whenever the IRQ line is low; while touched every frame, otherwise at most 60 a second (apfs-45 read every frame the panel made, about 120 a
 // second, each 3402 bytes with the CPU spinning on the DMA: the tablet ran hot); the grid's range every 2 s.
@@ -879,10 +878,11 @@ void touchLoop() {
             const unsigned plen = frame[o] | frame[o + 1] << 8, ptype = frame[o + 2] | frame[o + 3] << 8;
             if (plen < 4 || o + plen > n) break;
             if (ptype == 0x0a && plen >= 12 + 2 * 28 * 44) {
+                if (!scanned(frame + o)) break;
                 // A frame of the grid, not just any, and somebody to use it. After the reset the second: its number is new, the first may be an old one again.
                 if (waking == 2) waking = 3;
                 else if (waking && gCore && __atomic_load_n(&gSink, __ATOMIC_ACQUIRE)) {gWoke = waking == 1 ? 1 : 2; waking = 0;}
-                if (scanned(frame + o)) thpFrame(frame + o + 12, 28, 44);
+                thpFrame(frame + o + 12, 28, 44);
                 break;
             }
             o += plen;
