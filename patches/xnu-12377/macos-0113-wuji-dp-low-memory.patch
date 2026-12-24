@@ -1,0 +1,120 @@
+wuji-dp-low=1 sets 112.5 MiB below 4 GiB aside for the external display.
+
+The display controller reads its pictures from below 4 GiB and in one piece. Behind the screen's own memory there are 25 MiB, not enough for
+two pictures of 3840x2160 (33,177,600 bytes each) or 5120x2880 (58,982,400). With the argument, two pictures of the larger size lie at 0xe0000000,
+one behind the other, up to 0xe7080000.
+
+- UEFI's memory type there is HLOS_XNU, the last of its free ranges that it allocates from: it takes the bins and DXE_Heap first, and only then
+  from the top down. The loader's table (darwinboot-memory-outside) comes from UEFI's last map before the kernel: only if one of its runs holds all of
+  it, the memory is set aside. Without that, without a table (layout A and the daily images before) and without the argument there is none, and the
+  function says 0.
+- It is cut out of the runs before the kernel adopts or checks them: no vm_page, no mapping, no part in the write check. The reserved list
+  does not count there: a D that is packed from its C keeps all that C has not checked, this memory included.
+- memory-outside=0 (layouts B and E) adopts nothing, as before, and the kernel has not a byte less. With wuji-outside=adopt it is 117,964,800 less.
+- uint64_t arm_vm_dp_low(uint64_t *bytes): where it starts, and its length. 0 and 0 without it. Nobody has written it; map it as the screen's memory
+  is, write-combined, never cached: ml_io_map_unmappable(pa, size, VM_WIMG_WCOMB). It has no address in the physical aperture.
+- kern.wuji_memcheck says "dp 0xe0000000-0xe7080000" in front of the runs. Without the argument its text is as it was.
+
+diff --git a/osfmk/arm64/arm_vm_init.c b/osfmk/arm64/arm_vm_init.c
+index bc2a234..9ea05d7 100644
+--- a/osfmk/arm64/arm_vm_init.c
++++ b/osfmk/arm64/arm_vm_init.c
+@@ -399,6 +399,15 @@ SECURITY_READ_ONLY_LATE(vm_map_address_t)               arm_vm_outside_va_end;
+ SECURITY_READ_ONLY_LATE(static arm_vm_excluded_range_t) arm_vm_outside_table[ARM_VM_OUTSIDE_RANGES];
+ SECURITY_READ_ONLY_LATE(static unsigned int)            arm_vm_outside_count;
+ 
++/*
++ * The external display's two pictures (boot-arg wuji-dp-low=1): 5120 x 2880 x 4 bytes each, in one piece and below 4 GiB, all that the display
++ * controller reads. They lie where this firmware allocates last, and are there only if one run of the loader's table holds them whole: then the
++ * firmware has let go of every page. They are cut out of the runs, so nothing maps, adopts or checks them; memory-outside=0 leaves them there.
++ */
++#define ARM_VM_DP_LOW_BASE      0xe0000000ULL
++#define ARM_VM_DP_LOW_BYTES     (2ULL * 5120 * 2880 * 4)
++SECURITY_READ_ONLY_LATE(static uint64_t)                arm_vm_dp_low_base;
++
+ /*
+  * Bounds of the kernelcache; used for accounting.
+  */
+@@ -663,12 +672,13 @@ arm_vm_outside_init(void)
+ 	DTEntry chosen;
+ 	const uint8_t *pairs, *reserved = NULL;
+ 	unsigned int pairs_size, reserved_size = 0;
+-	uint32_t wanted = 1;
++	uint32_t wanted = 1, pictures = 0;
+ 	uint64_t base, end;
+ 	pmap_paddr_t low = ~(pmap_paddr_t)0, high = 0;
+ 
+ 	PE_parse_boot_argn("memory-outside", &wanted, sizeof(wanted));
+-	if (!wanted || SecureDTLookupEntry(NULL, "/chosen", &chosen) != kSuccess ||
++	PE_parse_boot_argn("wuji-dp-low", &pictures, sizeof(pictures));
++	if (SecureDTLookupEntry(NULL, "/chosen", &chosen) != kSuccess ||
+ 	    SecureDTGetProperty(chosen, "darwinboot-memory-outside", (void const **)&pairs, &pairs_size) != kSuccess) {
+ 		return;
+ 	}
+@@ -680,8 +690,16 @@ arm_vm_outside_init(void)
+ 		if (end <= base || base < gDramBase || end > gPhysBase || end - gDramBase > gDramSize) {
+ 			continue;
+ 		}
++		if (pictures == 1 && base <= ARM_VM_DP_LOW_BASE && end >= ARM_VM_DP_LOW_BASE + ARM_VM_DP_LOW_BYTES) {
++			arm_vm_dp_low_base = ARM_VM_DP_LOW_BASE;
++			arm_vm_outside_add(base, ARM_VM_DP_LOW_BASE, reserved, reserved_size, 0);
++			base = ARM_VM_DP_LOW_BASE + ARM_VM_DP_LOW_BYTES;
++		}
+ 		arm_vm_outside_add(base, end, reserved, reserved_size, 0);
+ 	}
++	if (!wanted) {
++		arm_vm_outside_count = 0;
++	}
+ 	for (unsigned int i = 0; i < arm_vm_outside_count; i++) {
+ 		low = MIN(low, arm_vm_outside_table[i].base);
+ 		high = MAX(high, arm_vm_outside_table[i].end);
+@@ -715,6 +733,14 @@ arm_vm_outside_range(unsigned int index, pmap_paddr_t *base, pmap_paddr_t *end)
+ 	return true;
+ }
+ 
++/* Where the external display's two pictures lie, one behind the other, and the bytes of both; 0 and 0 if there is no memory for them. */
++uint64_t
++arm_vm_dp_low(uint64_t *bytes)
++{
++	*bytes = arm_vm_dp_low_base != 0 ? ARM_VM_DP_LOW_BYTES : 0;
++	return arm_vm_dp_low_base;
++}
++
+ /* allocate a page for a page table: we support static and dynamic mappings.
+  *
+  * returns a virtual address for the allocated page
+diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
+index e516835..0e2e8b6 100644
+--- a/osfmk/arm64/machine_routines.c
++++ b/osfmk/arm64/machine_routines.c
+@@ -2340,6 +2340,7 @@ ml_memory_probe(vm_offset_t va)
+ }
+ 
+ extern bool arm_vm_outside_range(unsigned int index, pmap_paddr_t *base, pmap_paddr_t *end);
++extern uint64_t arm_vm_dp_low(uint64_t *bytes);
+ extern pmap_paddr_t arm_vm_outside_base, arm_vm_outside_end;
+ 
+ #define OUTSIDE_CHECK_PAGE(pa)          phystokv(pa)
+@@ -2419,6 +2420,8 @@ ml_outside_check_text(char *text, size_t size)
+ {
+ 	const struct outside_check * const check = &ml_outside_check;
+ 	pmap_paddr_t base, end;
++	uint64_t bytes;
++	const uint64_t pictures = arm_vm_dp_low(&bytes);
+ 	size_t at;
+ 
+ 	lck_mtx_lock(&ml_outside_check_lock);
+@@ -2429,8 +2432,12 @@ ml_outside_check_text(char *text, size_t size)
+ 		    outside_check_good(check) ? "GOOD" : check->failed ? "BAD" : "not good", check->listed, check->mapped,
+ 		    ml_outside_memory_pages, check->round, check->checks, check->compared, check->bad, check->first_bad, check->failed, check->failed_at);
+ 	}
+-	at += scnprintf(text + at, size - at, " refused %u from 0x%llx skipped %u runs", ml_outside_memory_refused,
++	at += scnprintf(text + at, size - at, " refused %u from 0x%llx skipped %u", ml_outside_memory_refused,
+ 	    ml_outside_memory_first_refused, ml_outside_memory_skipped);
++	if (pictures != 0) {
++		at += scnprintf(text + at, size - at, " dp 0x%llx-0x%llx", pictures, pictures + bytes);
++	}
++	at += scnprintf(text + at, size - at, " runs");
+ 	for (unsigned int i = 0; arm_vm_outside_range(i, &base, &end); i++) {
+ 		at += scnprintf(text + at, size - at, " 0x%llx-0x%llx", (uint64_t)base, (uint64_t)end);
+ 	}
