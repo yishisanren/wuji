@@ -2,7 +2,7 @@
 /*
  * wuji's cameras, step 2: one frame. The levels =10 to =13 of kern.wuji_cam (WujiCamera.c, boot-arg wuji-cam), root only:
  *   =10  the camera's clocks and power domains on, each one checked, and off again; no other camera register
- *   =11  and the versions of CSID0, TFE0 and CSIPHY2 read
+ *   =11  and the versions of CSID0, TFE0 and CSIPHY2 read, which have to be this tablet's
  *   =12  color bars: TPG15 -> CSID0 -> TFE0's write master 23 -> SMMU -> memory, 640x480; the sensor stays without power
  *   =13  the sensor -> CSIPHY2 -> the same way, 3264x2448; the second frame is kept
  * and the rear camera's, with CSIPHY3 and 4080x3072: =110, =111 (CSIPHY3 only if its supplies are on already), =112 (color bars out of the
@@ -492,11 +492,12 @@ wuji_cam_isp_supplies(bool *l3i)
 	return err ? err : !l1d ? ENXIO : supply_look(0x8c3, WUJI_CAM_L3I_SUBTYPE, 880, l3i);
 }
 
+/* Asked right before this camera's PHY is touched. The front one's supplies are on all the time. */
 static int
 supplied(void)
 {
-	bool on;
-	const int err = wuji_cam_isp_supplies(&on);
+	bool on = true;
+	const int err = isp.rear ? wuji_cam_isp_supplies(&on) : 0;
 	return err ? err : on ? 0 : ENXIO;
 }
 
@@ -571,6 +572,7 @@ versions(bool look)
 	}
 	if (there) {
 		TRY(block_open(b));
+		TRY(supplied());        /* again: block_open() waits before the first time */
 		wr(b, PHY_RESET, 1);    /* the version shows only out of reset, with these two written */
 		IODelay(100);
 		wr(b, PHY_RESET, 0);
@@ -584,13 +586,8 @@ versions(bool look)
 	} else {
 		WUJI_LOG("wuji cam: CSIPHY3 not read: L3I is off\n");
 	}
-	const uint32_t all[4] = {csid, tfe, bus, phy};
-	for (unsigned i = 0; i < (there ? 4 : 3); i++) {
-		if (!all[i] || all[i] == 0xffffffffu) {
-			return ENXIO;
-		}
-	}
-	return 0;
+	/* This tablet's, at every boot so far; for CSIPHY3 CSIPHY2's. Anything else is not what the rest is written for, or does not read right. */
+	return csid == 0x3000000au && tfe == 0x20000000u && bus == 0x60000000u && (!there || phy == 0x40010000u) ? 0 : ENXIO;
 }
 
 /* ---- memory and the SMMU ---- */
@@ -1158,7 +1155,7 @@ receiver_tell(void)
 	const uint32_t at = CSID_RX_LOOK;
 	WUJI_LOG("wuji cam: headers: short %#x %#x, long %#x, of no use %#x; lanes %#x %#x %#x %#x\n", rd(Csid, at + 0x10), rd(Csid, at + 0x14),
 	    rd(Csid, at + 0x18), rd(Csid, at + 8), rd(Csid, at + 0x28), rd(Csid, at + 0x2c), rd(Csid, at + 0x30), rd(Csid, at + 0x34));
-	if (isp.armed & ArmPhy) {
+	if (isp.armed & ArmPhy && !supplied()) {
 		const unsigned b = isp.rear ? Phy3 : Phy;
 		WUJI_LOG("wuji cam: CSIPHY%u lanes %#x %#x %#x %#x clock %#x; status %#x %#x %#x %#x\n", isp.rear ? 3 : 2, rd(b, 0xc0), rd(b, 0x4c0),
 		    rd(b, 0x8c0), rd(b, 0xcc0), rd(b, 0xec0), rd(b, PHY_STATUS), rd(b, PHY_STATUS + 4), rd(b, PHY_STATUS + 8), rd(b, PHY_STATUS + 12));
@@ -1191,7 +1188,8 @@ all_same(const uint8_t *p, uint32_t n, uint8_t v)
 }
 
 /* Where the write master laid the lines of a buffer, from what it left of the mark: how far apart, if all of each is there, with nothing but
- * the mark or zeros between them and nothing touched after the last; else 0. A line is all there if no 20 bytes, 16 pixels, are still the mark. */
+ * the mark or zeros between them and nothing touched after the last; else 0. A line is all there if no 20 bytes, 16 pixels, are still the mark, nor
+ * its last 5, 4 pixels. Not every 5: a flat wall may well have such pixels somewhere. */
 static uint32_t
 lines_measure(const struct shape *s, unsigned b)
 {
@@ -1212,7 +1210,7 @@ lines_measure(const struct shape *s, unsigned b)
 		while (x < s->line && !all_same(line + x, 20, mark)) {
 			x += 20;
 		}
-		lines += x == s->line;
+		lines += x == s->line && !all_same(gap - 5, 5, mark);
 		gaps += all_same(gap, step - s->line, mark) || all_same(gap, step - s->line, 0);
 	}
 	WUJI_LOG("wuji cam: buffer %u: written up to %u of %u: LINES OF %u BYTES EVERY %u; %u of %u written, %u gaps clean\n", b, end, isp.bytes,
@@ -1465,9 +1463,7 @@ wuji_cam_isp_up(bool rear_one, int value)
 			TRY(wuji_cam_exposure_write(LINES_MAX, 1024));   /* the table's, and the gain it leaves to the reset */
 		}
 		TRY(receiver_start(s, (rear_one ? 4u : 3u) << 20));     /* PHY 3 or 2, counted from 1 */
-		if (rear_one) {
-			TRY(supplied());                        /* a last look: CSIPHY3 is not touched without */
-		}
+		TRY(supplied());
 		TRY(phy_start());
 		isp.armed |= ArmSensor;
 		if (rear_one) {
@@ -1484,22 +1480,23 @@ wuji_cam_isp_up(bool rear_one, int value)
 static int
 sensor_stop(void)
 {
-	int err = EIO;
+	int err = EIO, first = 0;
 	for (unsigned t = 0; err && t < 3; t++) {
 		err = wuji_cam_sensor_write(SENSOR_STREAM, 0);
+		first = first ? first : err;
 	}
 	if (err) {
 		WUJI_LOG("wuji cam: THE SENSOR DOES NOT TAKE ITS STOP: %d\n", err);
 	}
-	return err;
+	return first;
 }
 
 int
 wuji_cam_isp_stop(void)
 {
-	const int err = isp.armed & ArmReceiver ? receiver_stop() : 0;
-	int stop = 0;
+	int err = isp.armed & ArmReceiver ? receiver_stop() : 0, stop = 0;
 	const unsigned b = isp.rear ? Phy3 : Phy;
+	unsigned left = isp.armed & ArmReceiver;
 	if (isp.armed & ArmTpg) {
 		tpg_reset();
 	}
@@ -1507,15 +1504,23 @@ wuji_cam_isp_stop(void)
 		stop = sensor_stop();                           /* before the PHY, as Android has it for this one */
 	}
 	if (isp.armed & ArmPhy) {
-		wr(b, PHY_LANES, 0);
-		wr(b, PHY_POWER, 0);
-		wr(b, PHY_RESET, 1);
-		IODelay(30);
+		bool on = true;
+		const int e = isp.rear ? wuji_cam_isp_supplies(&on) : 0;
+		if (!e && on) {
+			wr(b, PHY_LANES, 0);
+			wr(b, PHY_POWER, 0);
+			wr(b, PHY_RESET, 1);
+			IODelay(30);
+		} else {
+			WUJI_LOG("wuji cam: CSIPHY3 not stopped: %s\n", e ? "nobody knows if it has power" : "it has no power any more");
+			err = err ? err : ENXIO;
+			left |= e ? ArmPhy : 0;                 /* without power there is nothing left of what it was told */
+		}
 	}
 	if (isp.armed & ArmSensor && !isp.rear) {
 		stop = sensor_stop();
 	}
-	isp.armed &= ArmReceiver;
+	isp.armed = left;
 	return err ? err : stop;
 }
 
