@@ -16,7 +16,7 @@
  *   0       off            6, 7    on, with 16 or 32 bits at the DSP's port
  *   2       a display that is none, for 60 s: macOS' side alone, the DSP hears nothing of it
  *   3, 4    a tone, 16 or 32 bits: a second left, a second right. Answers when it is over; without a monitor nothing is sent
- *   8, 9    from the next time the controller's sound goes on, set the display controller's audio source too, or not
+ *   8, 9    set the display controller's audio source too, or not; while there is sound it goes off and on again for that
  * Read: the state.
  *
  * The graphs are UniXNU-OPPO's (WujiAudioReach.c); the timeline, the ring that is cleared as it is read and the steady lead are the speaker's
@@ -108,15 +108,16 @@ static struct {
 	/* The DSP. */
 	unsigned step, bits, tries;
 	uint8_t held;
-	bool sent, answered, slow, gone;
+	bool sent, answered, slow, gone, cut;    /* cut: the last command could not be sent, as the channel is down */
 	uint32_t serial, token, status, said[Steps];
+	uint32_t from;                       /* who has answered the port's OPEN, and answers a CLOSE */
 	uint64_t since, again;               /* the command's time; when closing is tried again */
 	/* The blocks: next is the timeline's period, slot and back count one graph's. */
 	bool playing, filled, settled;
 	uint32_t out, slot, back, slot_token[BLOCKS];
 	uint64_t next, back_at;
 	int64_t lead;
-	uint32_t sent_all, back_all, bad, stale, late, resyncs, peak;
+	uint32_t sent_all, back_all, bad, stale, stray, late, resyncs, peak;     /* stray: the stale ones in the log */
 	const char *error;
 	uint32_t detail;
 } d;
@@ -135,7 +136,7 @@ now_ms(void)
 static void
 show(void)
 {
-	const unsigned is = !d.page || !d.ring || !d.attached ? NoDevice : d.fake ? TestDevice :
+	const unsigned is = !d.page || !d.ring || !d.attached || d.gone ? NoDevice : d.fake ? TestDevice :
 	    d.monitor && d.sound && d.mode && !d.gave_up ? RealDevice : NoDevice;
 
 	if (is == d.device) {
@@ -482,6 +483,7 @@ turn(uint64_t now, bool quiet)
 		}
 		const uint32_t token = ++d.serial;
 		const int sent = wuji_audio_try_send(b, build(b, sizeof(b), token));
+		d.cut = sent < 0;
 		if (sent < 0 && d.step < Run) {
 			give_up("the channel is down", 0);
 			continue;
@@ -512,9 +514,11 @@ wuji_dpaudio_turn(bool quiet, bool gone)
 
 	if (gone && !d.gone) {
 		d.gone = true;
+		d.fake = 0;
 		if (!at_rest() || d.test || d.plug) {
 			give_up("the DSP is gone", 0);
 		}
+		show();                      /* no device any more in this boot */
 	}
 	if (d.fake) {
 		fake(now);
@@ -530,7 +534,24 @@ wuji_dpaudio_turn(bool quiet, bool gone)
 			d.test = 0;
 		}
 	}
+	if (d.page) {                        /* after run_begin() has emptied the ring */
+		__atomic_store_n(&d.page->ring, (d.playing && !d.test) || d.faking ? ShengAudioRingOpen : ShengAudioRingShut, __ATOMIC_RELEASE);
+	}
 	lck_mtx_unlock(&dpaudio_lock);
+}
+
+/* An answer that is none of ours: the first few are told, with what they were held against. at: the block's place in our part of the buffer. */
+static void
+stray(const WarAnswer *a, uint32_t at)
+{
+	if (d.stray >= TOLD) {
+		return;
+	}
+	d.stray++;
+	WUJI_LOG("audio: display: stale answer %x (to %x) from %x token %x status %x block %x high %x handle %x\n", a->opcode, a->result_opcode, a->src_port,
+	    a->token, a->status, at < BLOCKS * BLOCK ? at : ~0u, (uint32_t)((a->address - d.link.dsp - OFFSET - at) >> 32), a->handle);
+	WUJI_LOG("audio: display: waiting at %s: token %x from %x, blocks %x handle %x\n", steps[d.step].name, d.sent && !d.answered ? d.token : 0, d.from, d.out,
+	    d.link.handle);
 }
 
 bool
@@ -567,13 +588,18 @@ wuji_dpaudio_answer(const WarAnswer *a)
 			give_up("a block is refused", a->status);
 		}
 	} else if (a->opcode == WGPR_OP_BASIC_RESULT) {
-		ours = d.sent && !d.answered && a->token == d.token && a->result_opcode == steps[d.step].opcode;
+		ours = d.sent && !d.answered && a->token == d.token && a->result_opcode == steps[d.step].opcode &&
+		    (a->result_opcode != WAR_OP_GRAPH_CLOSE || a->src_port == d.from);     /* the one the clocks go by */
 		if (ours) {
 			d.status = a->status;
 			d.answered = true;
+			d.from = d.step == OpenBe ? a->src_port : d.from;
 		}
 	}
 	d.stale += !ours;
+	if (!ours && (d.playing || (a->opcode != WAR_OP_WRITE_DONE && a->result_opcode != WAR_OP_WRITE))) {     /* else the last blocks, after a stop */
+		stray(a, at);
+	}
 	lck_mtx_unlock(&dpaudio_lock);
 	return true;
 }
@@ -744,6 +770,7 @@ wuji_dpaudio_memory(unsigned which, void *descriptor, void *bytes)
 			d.page->version = SHENG_AUDIO_DISPLAY_VERSION;
 			d.page->ring_frames = RING;
 			d.page->lead_frames = SHENG_AUDIO_DISPLAY_LEAD;
+			d.page->ring = ShengAudioRingShut;
 			__atomic_store_n(&d.page->magic, SHENG_AUDIO_DISPLAY_MAGIC, __ATOMIC_RELEASE);
 		}
 		show();
@@ -823,7 +850,7 @@ command(unsigned value)
 			error = EAGAIN;
 		} else if (!d.page || !d.ring) {
 			error = ENXIO;               /* no plug-in that knows of it */
-		} else if (d.plug || d.test || d.permit || !at_rest()) {
+		} else if (d.plug || d.test || d.permit || !at_rest() || d.gone) {
 			error = EBUSY;
 		} else {
 			d.fake = now_ms() + FAKE_MS;
@@ -862,7 +889,7 @@ text(char *to, size_t room)
 #define ADD(...) (at += (size_t)scnprintf(to + at, room - at, __VA_ARGS__))
 	lck_mtx_lock(&dpaudio_lock);
 	const uint32_t waiting = d.sent ? (uint32_t)(now - d.since) : 0;
-	const bool stuck = waiting >= LOST_MS || d.tries >= 3 || (d.gone && !at_rest());
+	const bool stuck = waiting >= LOST_MS || d.tries >= 3 || ((d.gone || d.cut) && !at_rest());
 	ADD("state=%s mode=%u test=%u select=%u%s\n", d.gone ? "the DSP is gone" : d.fake ? "test display" : steps[d.step].name, d.mode, d.test, d.select,
 	    stuck ? " STUCK: the display's clock stays on, restart the tablet" : "");
 	if (d.error) {

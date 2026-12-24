@@ -13,21 +13,34 @@ static int16_t rings[2][SHENG_AUDIO_RING_FRAMES * 2];
 static char calls[1 << 20];                                       /* one letter a request: O o output on, off; I i input on, off */
 static unsigned called;
 static int refuse_input;
-static int knows;                                                 /* the service knows of the display's sound; 2: but its page is another version's; 3: it has the page, but no ring */
+static int knows;                                                 /* the service knows of the display's sound; 2: but its page is another version's; 3: it has the page, but no ring;
+                                                                     4, 5: its page, its ring is too short; 6: as 1, but its page does not say whether the ring is open */
 static uint8_t page[4096] __attribute__((aligned(4096)));
 static uint32_t display_ring[SHENG_AUDIO_RING_FRAMES];
-static unsigned maps[8];
+static unsigned maps[8], unmaps[8];
+static int shorter = -1;                                          /* a memory of the built-in device that is a byte too short */
 static int refuse_display;
+static unsigned closes;
+void IOServiceClose(io_connect_t c) {assert(c); ++closes;}
 kern_return_t IOConnectMapMemory64(io_connect_t c, uint32_t type, int task, mach_vm_address_t *address, mach_vm_size_t *size, uint32_t options)
 {
-    (void)c; (void)task; (void)size; (void)options;
+    static const mach_vm_size_t sizes[] = {4096, 65536 * 4, 65536 * 2, 4096, 65536 * 4};       /* WujiAudio.cpp's */
+    (void)c; (void)task; (void)options;
     ++maps[type & 7];
+    if (type > 4) return KERN_FAILURE;
+    *size = type == 3 && knows == 4 ? sizeof(ShengAudioDisplay) - 1 : !type && !shorter ? SHENG_AUDIO_TRACE_OFFSET + sizeof(ShengAudioTrace) - 1 : sizes[type] - ((type == 4 && knows == 5) || (int)type == shorter);
     if (type > ShengAudioMemoryInput) {
-        if (type > 4 || !knows || (knows == 3 && type == 4)) return KERN_FAILURE;
+        if (!knows || (knows == 3 && type == 4)) return KERN_FAILURE;
         *address = type == 3 ? (uintptr_t)page : (uintptr_t)display_ring;
         return 0;
     }
     *address = type == ShengAudioMemoryControl ? (uintptr_t)control : (uintptr_t)rings[type - 1];
+    return 0;
+}
+kern_return_t IOConnectUnmapMemory64(io_connect_t c, uint32_t type, int task, mach_vm_address_t address)
+{
+    (void)c; (void)task;
+    assert(type < 5 && unmaps[type]++ < maps[type] && address == (type == 3 ? (uintptr_t)page : type == 4 ? (uintptr_t)display_ring : type ? (uintptr_t)rings[type - 1] : (uintptr_t)control));
     return 0;
 }
 kern_return_t IOConnectCallScalarMethod(io_connect_t c, uint32_t selector, const uint64_t *in, uint32_t count, uint64_t *out, uint32_t *outs)
@@ -116,6 +129,9 @@ static void setUp(void)
     c->ticks_per_frame_q32 = (uint64_t)400 << 32;
     c->in_written = 1256;                                         /* half of what io() reads is there */
     for (unsigned i = 0; i < SHENG_AUDIO_RING_FRAMES; ++i) rings[1][i] = 16384;
+#ifndef OLD_PLUGIN
+    dp->ring = knows == 6 ? 0 : ShengAudioRingOpen;
+#endif
     dp->magic = SHENG_AUDIO_DISPLAY_MAGIC; dp->version = SHENG_AUDIO_DISPLAY_VERSION + (knows == 2); dp->ring_frames = SHENG_AUDIO_RING_FRAMES; dp->lead_frames = SHENG_AUDIO_DISPLAY_LEAD;
     driver = ShengAudio_Create(0, kAudioServerPlugInTypeUUID);
 }
@@ -237,7 +253,7 @@ static void look(void) {if (display) display->handler(0);}
 static void displayTests(void)
 {
     AudioObjectID l[4], d;
-    if (knows != 1) {                                             /* a service from before: no device, whatever its page says, and never a request */
+    if (knows != 1 && knows != 6) {                               /* a service from before: no device, whatever its page says, and never a request */
         monitor(1, 5, "MON"); look();
         assert(!there() && !display && sources <= 1); TOLD("");
         assert((*driver)->StartIO(driver, 20, 1) == kAudioHardwareBadObjectError && asked(20, kAudioObjectPropertyName) == kAudioHardwareBadObjectError);
@@ -270,6 +286,7 @@ static void displayTests(void)
     const ShengAudioDiag *const diag = (ShengAudioDiag *)(control + SHENG_AUDIO_DIAG_OFFSET); const uint32_t sets = diag->volume_sets, milli = diag->volume_milli;
     const Float32 speaker = number(5, kAudioLevelControlPropertyScalarValue);
     assert(number(d + 2, kAudioLevelControlPropertyScalarValue) == 0.5f && number(d + 2, kAudioLevelControlPropertyDecibelValue) == -9.0f);
+    assert(!setNumber(d + 2, kAudioLevelControlPropertyScalarValue, 0.4f) && number(d + 2, kAudioLevelControlPropertyScalarValue) == 0.4f && number(5, kAudioLevelControlPropertyScalarValue) == speaker); TOLD("22 ");
     assert(!setNumber(d + 2, kAudioLevelControlPropertyScalarValue, 1.0f) && number(d + 2, kAudioLevelControlPropertyScalarValue) == 1.0f && number(5, kAudioLevelControlPropertyScalarValue) == speaker && diag->volume_sets == sets && diag->volume_milli == milli); TOLD("22 ");
     /* IO: two users, one start and one stop; the plug it is for; its samples in its ring only, added; nothing to read */
     memset(rings[0], 0, sizeof rings[0]);
@@ -285,6 +302,14 @@ static void displayTests(void)
     mix(d, 65536 * 7 - 256, 1.0f, 1.0f); mix(d, 65536 * 7 - 256, 1.0f, 1.0f); assert(display_ring[0] == 0x7fff7fff); mix(d, 65536 * 6, 0, 0); assert(dp->written == 65536 * 7 + 256);
     assert(!setNumber(d + 2, kAudioLevelControlPropertyScalarValue, 0.0f)); mix(d, 1000, 1.0f, 1.0f); assert(!display_ring[1000]); assert(!setNumber(d + 2, kAudioLevelControlPropertyScalarValue, 0.75f)); TOLD("22 22 ");
     for (unsigned i = 0; i < 2 * SHENG_AUDIO_RING_FRAMES; ++i) assert(!rings[0][i]);
+    /* shut: not a word of the ring nor of the page, for as long as that is; open again: at once. A service that does not say it (6) gets everything */
+    if (knows == 1) {
+        static uint32_t was[SHENG_AUDIO_RING_FRAMES]; ShengAudioDisplay before; memcpy(was, display_ring, sizeof was); __atomic_store_n(&dp->ring, ShengAudioRingShut, __ATOMIC_RELEASE); memcpy(&before, page, sizeof before);
+        for (unsigned i = 0; i < 300; ++i) {now += 19200; mix(d, 65536 * 9 + i * 512, 0.5f, 0.5f);}
+        assert(!memcmp(was, display_ring, sizeof was) && !memcmp(&before, page, sizeof before));
+        __atomic_store_n(&dp->ring, ShengAudioRingOpen, __ATOMIC_RELEASE);
+    } else assert(!dp->ring);
+    {const uint32_t writes = dp->writes; display_ring[2000] = 0; mix(d, 65536 * 9 + 2000, 0.5f, 0.5f); assert(display_ring[2000] && dp->writes == writes + 1 && dp->written == 65536 * 9 + 2512 && dp->written_host == now);}
     Boolean will = 0, place = 0; assert(!(*driver)->WillDoIOOperation(driver, d, 1, kAudioServerPlugInIOOperationReadInput, &will, &place) && !will && !(*driver)->WillDoIOOperation(driver, d, 1, kAudioServerPlugInIOOperationWriteMix, &will, &place) && will);
     pass(500); start(); stop(); EXPECT("Ooi");                    /* and the speaker's comes and goes beside it */
     /* the time stamps begin where its own IO did, on the timeline of both */
@@ -310,8 +335,8 @@ static void displayTests(void)
     for (UInt32 i = 0; i < tr->count; ++i) assert(tr->entry[i][1] >> 24 <= 9);        /* one row for all of them */
     (void)setNumber(there() + 2, kAudioLevelControlPropertyScalarValue, 0.5f); told[0] = 0;
 }
-static void *lookThread(void *p) {while (!over) {look(); told[0] = 0; usleep(50);} return p;}
-static void *plugThread(void *p) {for (UInt32 n = 1000; !over; ++n) {monitor(n % 3 ? n : 0, n, "MON"); usleep(200);} return p;}
+static void *lookThread(void *p) {for (unsigned n = 0; !over; ++n) {look(); const AudioObjectID d = displayDevice(); if (d) (void)setNumber(d + 2, kAudioLevelControlPropertyScalarValue, (Float32)(n % 11) / 10); told[0] = 0; usleep(50);} return p;}
+static void *plugThread(void *p) {for (UInt32 n = 1000; !over; ++n) {__atomic_store_n(&dp->ring, n % 5 ? ShengAudioRingOpen : ShengAudioRingShut, __ATOMIC_RELEASE); monitor(n % 3 ? n : 0, n, "MON"); usleep(200);} return p;}
 static void *playThread(void *p)
 {
     for (unsigned n = 0; !over; ++n) {
@@ -330,8 +355,15 @@ int main(int argc, char **argv)
     setUp();
     if (argc > 2) return dump(atoi(argv[2]));
 #ifndef OLD_PLUGIN
-    assert(driver && !(*driver)->Initialize(driver, &host));
-    assert(maps[0] == 1 && maps[1] == 1 && maps[2] == 1 && maps[3] == 1 && maps[4] == (knows != 0));
+    /* a memory too short for what is read there is none: no device runs, and the next start tries again */
+    for (shorter = 0; shorter < 3; ++shorter) {
+        assert(driver && connectService() && !gControl && !gConnect && closes == (unsigned)shorter + 1 && unmaps[shorter] == 1);
+        memset(maps, 0, sizeof maps); memset(unmaps, 0, sizeof unmaps);
+    }
+    shorter = -1;
+    assert(!(*driver)->Initialize(driver, &host));
+    assert(maps[0] == 1 && maps[1] == 1 && maps[2] == 1 && maps[3] == 1 && maps[4] == (knows && knows != 4) && !unmaps[0] && !unmaps[1] && !unmaps[2]);
+    assert(knows == 1 || knows == 6 ? !unmaps[3] && !unmaps[4] : unmaps[3] == (knows != 0) && unmaps[4] == (knows == 2 || knows == 5));     /* half of it is given back */
     EXPECT("");
 
     displayTests();

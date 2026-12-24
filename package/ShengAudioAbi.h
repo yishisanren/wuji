@@ -104,6 +104,10 @@ typedef struct {
     volatile uint32_t late;                  /* the service: periods taken that the plug-in had not written yet */
     volatile uint32_t writes;                /* the plug-in */
     volatile uint64_t written, written_host; /* the plug-in: as out_written and out_written_host */
+    volatile uint32_t ring;                  /* the service: whether it takes from the ring now, below */
 } ShengAudioDisplay;
+/* Shut: nothing that is written now would be heard, and nobody clears it; the plug-in leaves the ring alone. It is empty when it opens.
+ * 0 is a service that does not say: the plug-in always writes, and a plug-in that does not look does so too, to no harm but old sound at the start. */
+enum {ShengAudioRingShut = 1, ShengAudioRingOpen = 2};
 
 #endif

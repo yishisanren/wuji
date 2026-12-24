@@ -91,8 +91,9 @@ typedef struct {uint32_t numer, denom;} mach_timebase_info_data_t;
 #define IOServiceGetMatchingService(a, b) 1
 #define IOServiceOpen(s, t, n, c) (*(c) = 7, KERN_SUCCESS)
 #define IOObjectRelease(s) ((void)(s))
-#define IOServiceClose(c) ((void)(c))
+void IOServiceClose(io_connect_t c);
 kern_return_t IOConnectMapMemory64(io_connect_t c, uint32_t type, int task, mach_vm_address_t *address, mach_vm_size_t *size, uint32_t options);
+kern_return_t IOConnectUnmapMemory64(io_connect_t c, uint32_t type, int task, mach_vm_address_t address);
 kern_return_t IOConnectCallScalarMethod(io_connect_t c, uint32_t selector, const uint64_t *in, uint32_t count, uint64_t *out, uint32_t *outs);
 uint64_t mach_absolute_time(void);
 #define OS_LOG_DEFAULT 0
