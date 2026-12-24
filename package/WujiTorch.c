@@ -203,7 +203,7 @@ look(void)
 }
 
 /* ---- light ---- */
-/* Waits for nobody: what cannot be asked is a no. A screen that was asked to go dark ends this light, even if that was taken back. */
+/* Waits for no hardware, only for a lock nobody sleeps with. What cannot be asked is a no. A screen that was asked to go dark ends this light, even if that was taken back. */
 static const char *
 forbidden(void)
 {

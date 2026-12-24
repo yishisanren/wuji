@@ -66,6 +66,10 @@ bool gStalled;
 IOLock *gFifo;
 uint32_t gGate;
 constexpr uint32_t kGateAsleep = 1u << 30, kGateKept = 1u << 31;
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+// macOS: a level is noted under the FIFO lock, with the write; one that did not get out is kept too (kGateKept without kGateAsleep) until a write does.
+bool gWritten;   // [2] is a level that was written: 0 is one too
+#endif
 
 uint32_t rd(uint32_t reg) {return gDsi[reg / 4];}
 void wr(uint32_t reg, uint32_t value) {gDsi[reg / 4] = value; __asm__ volatile("dsb sy" ::: "memory");}
@@ -109,6 +113,17 @@ bool kickLevel(uint32_t level) {
     return fifoKick(words, 2, 8u, false);
 }
 
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+// After a write, under the same lock. gate: what is still to be written, 0: nothing, the panel has it.
+void noteLevel(uint32_t level, uint32_t gate) {
+    if (!gate) {
+        native_backlight_stats[2] = (int32_t)level;
+        gWritten = true;
+    }
+    gGate = gate;
+}
+#endif
+
 // Called only from the work loop.
 bool sendLevel(uint32_t level, bool last) {
     if (!gDsi || !gCmdMode || !gFifo) return false;
@@ -122,9 +137,15 @@ bool sendLevel(uint32_t level, bool last) {
         return true;
     }
     const bool done = kickLevel(level);
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+    noteLevel(level, done ? 0u : kGateKept | level);
+    IOLockUnlock(gFifo);
+    gStalled = !done;
+#else
     IOLockUnlock(gFifo);
     gStalled = !done;
     if (done) native_backlight_stats[2] = (int32_t)level;
+#endif
     if (native_backlight_stats[15] <= 8 || !done)
         WUJI_LOG("wuji backlight: dcs 51 level 0x%x %s\n", level, done ? DC("ok") : DC("timed out"));
     return done;
@@ -406,32 +427,45 @@ extern "C" int wuji_backlight_fifo_send(const uint32_t *words, unsigned count, u
 extern "C" bool wuji_backlight_panel_sleep(void) {
     if (!gDsi || !gCmdMode || !gFifo) return false;
     IOLockLock(gFifo);
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+    gGate |= kGateAsleep;
+#else
     gGate = kGateAsleep;
+#endif
     IOLockUnlock(gFifo);
     return true;
 }
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+// The gate opens, and the panel has the newest level before anything newer can go out: the one kept meanwhile, never 0 after a wake; else shown, which
+// the wake has just written; else (~0, the panel's refresh rate was changed) the last one once more, as Android does 3 ms after every change of rate.
+// false: that write timed out; the gate stays closed and keeps the level for the next try, or for wuji_backlight_panel_give_up.
+extern "C" bool wuji_backlight_panel_open(uint32_t shown) {
+    if (!gFifo) return false;
+    const bool lit = shown <= kMaxLevel;
+    IOLockLock(gFifo);
+    uint32_t level = lit ? shown : gWritten ? (uint32_t)native_backlight_stats[2] & kMaxLevel : kDefaultLevel;
+    if ((gGate & kGateKept) && (!lit || (gGate & kMaxLevel))) level = gGate & kMaxLevel;
+    const bool done = level == shown || kickLevel(level);
+    noteLevel(level, done ? 0u : kGateAsleep | kGateKept | level);
+    IOLockUnlock(gFifo);
+    return done;
+}
+// Nobody tries again: brightness writes go out directly, whatever the panel makes of them.
+extern "C" void wuji_backlight_panel_give_up(void) {
+    if (!gFifo) return;
+    IOLockLock(gFifo);
+    gGate &= ~kGateAsleep;
+    IOLockUnlock(gFifo);
+}
+#else
 // The panel is awake again: brightness writes go out directly. Returns, and clears, the level kept while it slept (bit 31 set if any).
 extern "C" uint32_t wuji_backlight_panel_wake(void) {
     if (!gFifo) return 0;
     IOLockLock(gFifo);
     const uint32_t kept = gGate & (kGateKept | kMaxLevel);
-#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
-    if ((kept & kGateKept) && (kept & kMaxLevel)) native_backlight_stats[2] = (int32_t)(kept & kMaxLevel);   // the wake lights the panel with it
-#endif
     gGate = 0;
     IOLockUnlock(gFifo);
     return kept;
-}
-#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
-// The gate opens again on a panel that did not sleep (its refresh rate was changed): the level kept meanwhile, or the last one once more as
-// Android does 3 ms after every change of rate, goes out before any newer one can.
-extern "C" void wuji_backlight_panel_resume(void) {
-    if (!gFifo) return;
-    IOLockLock(gFifo);
-    const uint32_t kept = gGate, level = kept & kGateKept ? kept & kMaxLevel : (uint32_t)native_backlight_stats[2] & kMaxLevel;
-    if (((kept & kGateKept) || level) && kickLevel(level)) native_backlight_stats[2] = (int32_t)level;   // 0 and not kept: none written since boot
-    gGate = 0;
-    IOLockUnlock(gFifo);
 }
 #endif
 // The level to light a woken panel with: the one kept while it slept, else the last one written, never 0 (the standby wrote 51 00 00

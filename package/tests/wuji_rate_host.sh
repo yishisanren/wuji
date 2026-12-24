@@ -1,7 +1,7 @@
 #!/bin/bash
 # Host tests of kern.wuji_panel_hz: the scenarios of wuji_rate_host.cpp, and what the panel and INTF1 see while no rate is asked for against the commit
-# before it. MUTATE=1: each deliberate defect of wuji_rate_mutants.sh must make a scenario fail.
-# usage: [MUTATE=1] [SEEDS=n] [BASE=<commit>] package/tests/wuji_rate_host.sh
+# before it. MUTATE=1: each deliberate defect of wuji_rate_mutants.sh must make a scenario fail; PART=k/n: only every nth of them, from the kth.
+# usage: [MUTATE=1] [PART=1/4] [SEEDS=n] [BASE=<commit>] package/tests/wuji_rate_host.sh
 set -euo pipefail
 P=$(cd "$(dirname "$0")/.." && pwd); O=${OUT:-$HOME/.cache/wuji-rate-host}; mkdir -p "$O"    # used again by the next run
 BASE=${BASE:-ec5034a}; SEEDS=${SEEDS:-120}; JOBS=${JOBS:-4}; CXX=${CXX:-clang++}
@@ -43,7 +43,7 @@ build "$P" "$O/new" & a=$!; build "$B" "$O/old" -DOLD -Wno-unknown-warning-optio
 echo "no rate asked for: $(wc -l < "$O/new.trace") reads, writes and commands, the same and at the same time as $BASE"
 "$O/new/t" list | xargs -P "$JOBS" -I{} timeout 100 "$O/new/t" {} "$SEEDS"
 [ -n "${MUTATE:-}" ] || exit 0
-n=0
+n=0 PART=${PART:-1/1} ran=()
 one() {
   local n=$1 m="$O/m$1" what="${3//$'\n'/ } -> ${4:-nothing}" why
   mkdir -p "$m"; cp "$P"/{WujiDpu.c,WujiDisplayStandby.cpp,WujiDpuPresent.cpp,WujiBacklight.cpp,BootDiagExport.c} "$P"/*.h "$m"
@@ -60,12 +60,14 @@ PY
 }
 mutant() {
   n=$((n + 1))
+  (( (n - ${PART%/*}) % ${PART#*/} == 0 )) || return 0
+  ran+=("$O/result.$n")
   while [ "$(jobs -rp | wc -l)" -ge "$JOBS" ]; do wait -n || true; done
   one "$n" "$@" > "$O/result.$n" &
 }
 . "$P/tests/wuji_rate_mutants.sh"
 wait
-cat $(seq -f "$O/result.%g" "$n")
-c=$(seq -f "$O/result.%g" "$n" | xargs cat | grep -c ^caught)
-echo "$n mutants, $c caught"
-[ "$c" = "$n" ]
+cat "${ran[@]}"
+c=$(cat "${ran[@]}" | grep -c ^caught)
+echo "${#ran[@]} mutants, $c caught"
+[ "$c" = "${#ran[@]}" ]

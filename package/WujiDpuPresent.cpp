@@ -72,11 +72,26 @@ struct State {
 State g;   // zero-filled (__bss): the native __DATA has no room for initialized state
 }  // namespace
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
-// 0: no survey on this boot, 1: to come or running, 2: over. It changes and counts the transfers: WujiDisplayStandby.cpp leaves them alone till then.
-extern "C" {volatile uint32_t wuji_dpu_survey;}
+// 0: no survey on this boot, or it ended too late, 1: to come or running, 2: done, 3: still running, but it took too long and writes nothing any more,
+// 4: it writes. It changes and counts the transfers: WujiDisplayStandby.cpp leaves them alone till then, and the machine does not sleep meanwhile.
+extern "C" {
+volatile uint32_t wuji_dpu_survey;
+static uint64_t surveyUntil;   // then it has taken too long
+static bool surveyTurns(uint32_t from, uint32_t to) {return __atomic_compare_exchange_n(&wuji_dpu_survey, &from, to, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);}
+bool wuji_dpu_survey_writes(bool begin) {return begin ? surveyTurns(1u, 4u) : surveyTurns(4u, 1u);}
+bool wuji_dpu_survey_end(void) {return mach_absolute_time() >= surveyUntil && surveyTurns(1u, 3u);}   // false: it has time left, writes just now, or is over
+}
 #define SURVEY(is) __atomic_store_n(&wuji_dpu_survey, (is), __ATOMIC_RELEASE)
+#define SURVEY_BEGIN() do {nanoseconds_to_absolutetime(30u * NSEC_PER_SEC, &surveyUntil); surveyUntil += mach_absolute_time(); SURVEY(1u);} while (0)
+#define SURVEY_DONE() SURVEY(mach_absolute_time() < surveyUntil ? 2u : 0u)
+#define SURVEY_WRITES() wuji_dpu_survey_writes(true)
+#define SURVEY_WROTE() ((void)wuji_dpu_survey_writes(false))
 #else
 #define SURVEY(is) ((void)0)
+#define SURVEY_BEGIN() ((void)0)
+#define SURVEY_DONE() ((void)0)
+#define SURVEY_WRITES() true
+#define SURVEY_WROTE() ((void)0)
 #endif
 namespace {
 
@@ -237,7 +252,7 @@ void startThread(void *, wait_result_t) {
     if (!PE_current_console(&video) && video.v_baseAddr && video.v_depth == 32) {
         const uint64_t fb = video.v_baseAddr, bytes = (uint64_t)video.v_rowBytes * video.v_height;
         wuji_dpu_probe(fb);
-        if (flags & WUJI_F_DPU_SCANOUT) {
+        if ((flags & WUJI_F_DPU_SCANOUT) && SURVEY_WRITES()) {
             g.shown = g.previous = -1;
             g.flags = flags;
             g.panelW = (uint32_t)video.v_width;
@@ -251,11 +266,12 @@ void startThread(void *, wait_result_t) {
                 __atomic_store_n(&g.on, true, __ATOMIC_RELEASE);
                 WUJI_LOG("wuji dpu: zero-copy scanout on (tear effect %u Hz)\n", wuji_dpu_te_hz());
             }
+            SURVEY_WROTE();
         }
     } else {
         WUJI_LOG("wuji dpu: no 32-bit boot framebuffer: nothing done\n");
     }
-    SURVEY(2u);
+    SURVEY_DONE();
     thread_terminate(current_thread());
 }
 }  // namespace
@@ -263,7 +279,7 @@ void startThread(void *, wait_result_t) {
 extern "C" void wuji_dpu_start(void) {
     if (!(wuji_dpu_flags() & WUJI_F_DISPLAY120)) return;
     thread_t thread = nullptr;
-    SURVEY(1u);
+    SURVEY_BEGIN();
     if (kernel_thread_start(startThread, nullptr, &thread) == KERN_SUCCESS) thread_deallocate(thread);
     else SURVEY(0u);
 }
