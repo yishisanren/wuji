@@ -9,10 +9,11 @@
 //   4   reserve: once the computer's cable is out and a monitor is in, up to the controller's own test pattern for 5 s
 //   5   reserve: the same, then colour bars from both pages, then macOS' desktop; again at every plug
 //   24  reserve: once the cable is out, 2 with four lanes (it resets what USB 3 has in the PHY)
+//   46  reserve: 3840 x 2160 at 60 Hz in two halves, one picture that stands still for 30 s, no desktop; then the pictures of 4 and 5 through one pipe
 //   30  read what the display controller's own clock runs at   31  a pattern into the memory for larger pictures: refused, see WUJI_DP_WIDE_OWNED
 //   6   automatic, until 0: whatever is plugged in lights up at once with macOS' desktop, whatever is pulled goes
 //   0   end what is under way, the normal way back
-// 1 to 3, 30 and 31 answer when they are through. 4 needs 1 and 2, 5 needs 3 too. A reading tells the state, the levels passed and the first error.
+// 1 to 3, 30 and 31 answer when they are through. 4 needs 1 and 2, 5 and 46 need 3 too, and 46 an MDP clock that is fast enough as it is. A reading tells the state, the levels passed and the first error.
 //
 // A reservation arms a reset (BR_GUARD_DPOUT) before it touches anything, and keeps it until the computer is back on the serial port: the cable is
 // out meanwhile and nobody could help. If nobody comes, it ends before the hardware was touched, and the reset is taken back. If something did
@@ -76,6 +77,7 @@ enum : uint32_t {
     kSteadyMs = 300,                                               // a plug counts once it has been the same for so long
     kDropMs = 1500 + kSteadyMs,                                    // HPD away and steady again within that: macOS keeps its display
     kPatternMs = 5000, kBarsMs = 3000,
+    kStillMs = 30000, kStillS = 120,                               // of the picture in two halves; and in place of the desktop's time, for it and what follows
     kWatchMs = 100, kStuckMs = 200, kLinkMs = 1000,
     kTries = 4, kTriesNew = 2,                                     // at the mode that has held, and at one that has not
     kLater = 3, kLaterMs = 3000,                                   // everything has failed: from the beginning again, so often, after so long, each mode once
@@ -97,7 +99,10 @@ enum : uint32_t {kSplash = 0xfc800000, kHead = 0xfa0000, kTail = kSplash + kHead
 #endif
 enum : uint32_t {kWide = 0xf3800000, kWideBytes = 0x7080000};
 enum : uint32_t {kWidest = 5120};               // of a line that is painted here
-enum : uint32_t {L1 = 1, L2a = 2, L2b = 4, L3 = 8, L4 = 16, L5 = 32};
+enum : uint32_t {L1 = 1, L2a = 2, L2b = 4, L3 = 8, L4 = 16, L5 = 32, L46 = 64};
+// The picture in two halves: 64 pixels wider than one of them, which begins at its left edge, the other one 64 further on. So the red stripe is only seen at
+// the far left of the monitor and the blue one at the far right, unless the halves are changed over, and all of it fits where the two pages are.
+enum : uint32_t {kStillW = 1984, kStillAside = 64};
 
 const struct {uint32_t at, bytes;} kWindow[Wins] = {{0x00139000, 0x1000}, {0x00150000, 0x1000}, {0x00127000, 0x1000}, {0x01fd5000, 0x1000}, {0x09ba2000, 0x10000},
                                                     {0x088e8000, 0x4000}, {0x09ad2000, 0x4000}, {0x09800000, 0x190000}};
@@ -318,6 +323,16 @@ void paint(unsigned page, Picture what) {
             row[x] = what == Black ? 0xff000000 : x < 8 || y < 8 || x >= w - 8 || y >= h - 8 ? 0xffffffff : top ? bars[from * 8 / w] : 0xff000000 | grey * 0x10101;
         }
         paintRow(pageRow(page, y), row, w, gOut->out.bytes);
+    }
+    drained();
+}
+void paintStill(uint32_t h) {                    // 8 bars, white lines above and below, a stripe at each side
+    static const uint32_t bars[8] = {0xffffffff, 0xffffff00, 0xff00ffff, 0xff00ff00, 0xffff00ff, 0xff808080, 0xff404040, 0xff000000};
+    uint32_t *row = gOut->row;
+    for (uint32_t y = 0; y < h; ++y) {
+        if (!y || y == 8 || y == h - 8) for (uint32_t x = 0; x < kStillW; ++x)
+            row[x] = x < kStillAside ? 0xffff0000 : x >= kStillW - kStillAside ? 0xff0000ff : y < 8 || y >= h - 8 ? 0xffffffff : bars[(x - kStillAside) * 8 / (kStillW - 2 * kStillAside)];
+        paintRow(reinterpret_cast<volatile uint64_t *>(gOut->tail + static_cast<vm_offset_t>(y) * kStillW * 4), row, kStillW, 4);
     }
     drained();
 }
@@ -739,7 +754,7 @@ bool light(uint32_t level, struct ext_mode &lit, const struct ext_mode &good, bo
     gOut->underruns = 0;
     const bool on = o.pipeOn(pageAt(0), o.bytes);
     // What pipeOff() has flushed behind the last frame stays there, for want of another one, until this start: that much is as it should be.
-    if (o.unflushed && o.unflushed != Out::FlushAll) WUJI_LOG("wuji dp: out: CTL_1 had something else to take before this start: flush %#x\n", o.unflushed);
+    if (o.unflushed && o.unflushed != Out::FlushAll && o.unflushed != Out::FlushTwin) WUJI_LOG("wuji dp: out: CTL_1 had something else to take before this start: flush %#x\n", o.unflushed);
     if (!on) return false;
     told([&](Told &t) { t.bytes = o.bytes; });
     (void)o.underrun();                          // of the start
@@ -758,6 +773,50 @@ bool light(uint32_t level, struct ext_mode &lit, const struct ext_mode &good, bo
     }
     WUJI_LOG("wuji dp: out: level 5: good: bars from both pages, %u bytes a pixel, no underrun\n", o.bytes);
     told([](Told &t) { t.passed |= L5; });
+    return true;
+}
+// 46, as light(): from nothing to the picture in two halves, and that for a while.
+bool halves() {
+    Out &o = gOut->out;
+    gOut->doing = "46";
+    state("4K in two halves: lighting up");
+    const bool led = lead();
+    wuji_port0_give();
+    if (!led || !o.controllerOn() || !o.identify()) return false;
+    readMonitor();
+    const DpTimingMode *m = o.uhd(kDpPllRates[o.fastest()].bwCode, o.mostLanes());
+    if (!m) return o.fail("no 3840 x 2160 at 60 Hz that the link carries", static_cast<uint32_t>(o.fastest()) << 8 | o.mostLanes(), o.edid.modeCount);
+    Out::MdpClock c = {};
+    if (!o.mdpClock(c)) return false;
+    if (c.khz < Out::twinKhz(*m)) return o.fail("the MDP clock is too slow for 4K", c.khz, Out::twinKhz(*m));
+    if (static_cast<uint64_t>(kStillW) * 4 * m->vdisplay > kTailBytes) return o.fail("no room for the picture");
+    if (!o.train(pickMinRateIdxForMode(m->pclkKhz, o.fastest(), o.mostLanes()), o.fastest(), o.mostLanes())) return false;
+    if (!dpModeFitsLink(m->pclkKhz, kDpPllRates[o.rate].bwCode, o.lanes, 24)) return o.fail("the link is too slow for the mode", static_cast<uint32_t>(o.rate) << 8 | o.lanes, m->pclkKhz);
+    WUJI_LOG("wuji dp: out: next: %ux%u at %u.%03u Hz, %u kHz, in two halves over %u lanes at %u Mbit/s, TPS%u, swing %u, pre-emphasis %u, try %u; the MDP clock is %u kHz\n", m->hdisplay,
+             m->vdisplay, m->vrefreshMhz / 1000, m->vrefreshMhz % 1000, m->pclkKhz, o.lanes, kDpPllRates[o.rate].linkKhz / 100, o.tps, o.swing, o.pre, o.tries, c.khz);
+    if (!landed()) return o.fail("log");
+    if (!o.stream(*m, true)) return false;
+    told([&](Told &t) {
+        t.width = m->hdisplay; t.height = m->vdisplay; t.mhz = m->vrefreshMhz; t.mdp = c.khz; t.bytes = 4;
+        t.khz = kDpPllRates[o.rate].linkKhz; t.streamLanes = o.lanes; t.tps = o.tps; t.swing = o.swing; t.pre = o.pre;
+    });
+    o.bytes = 4;
+    paintStill(m->vdisplay);
+    if (!o.pipeOn(kTail, 4, kStillW, kStillW - m->hdisplay / 2)) return false;
+    (void)o.underrun();                          // of the start
+    state("4K in two halves: a picture that stands still");
+    const uint32_t from = rd(Mdss, Out::Intf0 + Out::IntfFrame);
+    const uint64_t began = nowMs();
+    if (!hold(kStillMs)) return false;
+    const uint32_t frames = rd(Mdss, Out::Intf0 + Out::IntfFrame) - from, ms = static_cast<uint32_t>(nowMs() - began);
+    const uint32_t left = rd(Mdss, Out::Rec0 + 0x64), right = rd(Mdss, Out::Rec0 + Out::NextPipe + 0x64);
+    WUJI_LOG("wuji dp: out: %u frames in %u ms, the pipes fetch at %#x and %#x, the monitor says %02x of the stream (1: in step)\n", frames, ms, left, right, o.status[5]);
+    if (o.underrun()) return o.fail("underrun", frames);
+    if (left != kTail || right != kTail) return o.fail("a pipe does not fetch the picture", left, right);
+    const uint32_t want = static_cast<uint32_t>(static_cast<uint64_t>(ms) * m->vrefreshMhz / 1000000);
+    if (frames + 2 + want / 500 < want || frames > want + 2 + want / 500) return o.fail("not as many frames as the mode has", frames, want);
+    WUJI_LOG("wuji dp: out: 4K in two halves: good: %u s, no underrun\n", ms / 1000);
+    told([](Told &t) { t.passed |= L46; });
     return true;
 }
 // The desktop is on. Everything that can end it. want: the mode that is on, of the `offers` macOS has been told of. drew: it has drawn for it.
@@ -1024,6 +1083,33 @@ int session(uint32_t level, bool first) {
     return error;
 }
 
+// 46, one monitor: the picture in two halves, all of it down again, and then, however that went, one pipe with the pictures and the verdicts of 4 and 5.
+int still() {
+    if (gOut->link.pins < 3) return ENOTSUP;
+    if (const int error = windows()) return error;
+    int result = 0;
+    gOut->modes = 0;
+    gOut->lost = 0;
+    told([](Told &t) { ++t.plugs; t.pins = gOut->link.pins; t.lanes = gOut->link.lanes; t.reversed = gOut->link.orientation; t.passed &= ~L46; });
+    for (unsigned turn = 0; turn < 2; ) {
+        if (gOut->cancel || gOut->sealed || timeUp() || !here()) break;
+        fresh();
+        if (const char *why = enter()) {
+            state(why);
+            IOSleep(kWatchMs);
+            continue;
+        }
+        struct ext_mode lit = {};
+        const struct ext_mode none = {};
+        const bool good = turn ? light(5, lit, none, true) : halves();
+        const End end = good ? Shown : whyNot();
+        const bool undone = down();
+        if (end == Failed || !undone) { failed(gOut->doing); result = EIO; }
+        if (end != Dark) ++turn;                 // else again, once the screen is on
+    }
+    return result;
+}
+
 // ---- reservations ----
 // The computer's cable is in and has us configured, as long as the port is the serial one at all (3) and not host of something. The controller hears nothing
 // when the cable goes, and [5] says "configured, open" until the next one: so what the port tells of its plug counts too, and a monitor in it.
@@ -1041,12 +1127,24 @@ void answer(int result) {
     IOLockWakeup(gOut->lock, &gOut->result, false);
     IOLockUnlock(gOut->lock);
 }
+int level(uint32_t what, bool reversed = false);
 int reserve(uint32_t what) {
     int error = 0;
+    if (what == 46) {                            // before anybody goes for a cable
+        if ((error = level(30))) return error;
+        IOLockLock(gOut->lock);
+        const uint32_t khz = gOut->told.mdp;
+        IOLockUnlock(gOut->lock);
+        if (khz < Out::kTwinKhz) {
+            gOut->out.fail("the MDP clock is too slow for 4K", khz, Out::kTwinKhz);
+            failed("46");
+            return ENODEV;
+        }
+    }
     for (const uint64_t until = nowMs() + kBusyMs; !gOut->cancel && (error = wuji_dp_command(1)) == EBUSY && nowMs() < until; ) IOSleep(kWatchMs);   // a round of the ports
     if (gOut->cancel) return ECANCELED;
     if (error && error != EALREADY) return error;
-    if ((error = boot_reset_guard(BR_GUARD_DPOUT, kPlugS + kLevelsS + (what == 24 ? 0 : kDeskS) + kBackS))) return error;
+    if ((error = boot_reset_guard(BR_GUARD_DPOUT, kPlugS + kLevelsS + (what == 24 ? 0 : what == 46 ? kStillS : kDeskS) + kBackS))) return error;
     gOut->reserved = true;
     WUJI_LOG("wuji dp: out: reserved up to level %u: %u s to take the computer's cable out%s; a reset is armed\n", what, kPlugS, what == 24 ? "" : " and plug the monitor in");
     state(what == 24 ? "waiting for the cable to be taken out" : "waiting for the monitor");
@@ -1089,7 +1187,7 @@ int reserve(uint32_t what) {
             if (error == EAGAIN) done.hpd = false;   // the same plug again after the dark
             if (error) continue;
         }
-        error = session(what, true);
+        error = what == 46 ? still() : session(what, true);
         done = gOut->link;
         gOut->linked = false;
         since = 0;
@@ -1120,7 +1218,7 @@ int reserve(uint32_t what) {
     return error;
 }
 // 1, 2, 3, 30, 31, and 24 without a reservation, for automatic. The machine may stop, and the serial port with it.
-int level(uint32_t what, bool reversed = false) {
+int level(uint32_t what, bool reversed) {
     if (boot_reset_guard_left(BR_GUARD_DPOUT)) return EBUSY;
     int error = boot_reset_guard(BR_GUARD_DPOUT, 60);
     if (error) return error;
@@ -1223,8 +1321,8 @@ void outThread(void *, wait_result_t) {
 }
 
 int command(uint32_t what) {
-    const uint32_t need = what == 4 ? L1 | L2a : what == 5 ? L1 | L2a | L3 : what == 24 ? L2a : 0;
-    if (what > 6 && what != 24 && what != 30 && what != 31) return EINVAL;
+    const uint32_t need = what == 4 ? L1 | L2a : what == 5 || what == 46 ? L1 | L2a | L3 : what == 24 ? L2a : 0;
+    if (what > 6 && what != 24 && what != 30 && what != 31 && what != 46) return EINVAL;
     uint64_t deadline;
     clock_interval_to_deadline(what ? 60000 : 15000, NSEC_PER_MSEC, &deadline);
     IOLockLock(gOut->lock);
@@ -1269,7 +1367,7 @@ size_t text(char *to, size_t room) {
     size_t at = 0;
     const uint32_t p = t.passed;
     auto add = [&](const char *format, auto... values) { at += static_cast<size_t>(scnprintf(to + at, room - at, format, values...)); };
-    add("state=%s passed=%s%s%s%s%s%s guard=%u\n", t.state ? t.state : "off", p & L1 ? "1 " : "", p & L2a ? "2a " : "", p & L2b ? "2b " : "", p & L3 ? "3 " : "", p & L4 ? "4 " : "", p & L5 ? "5 " : "",
+    add("state=%s passed=%s%s%s%s%s%s%s guard=%u\n", t.state ? t.state : "off", p & L1 ? "1 " : "", p & L2a ? "2a " : "", p & L2b ? "2b " : "", p & L3 ? "3 " : "", p & L4 ? "4 " : "", p & L5 ? "5 " : "", p & L46 ? "46 " : "",
         boot_reset_guard_left(BR_GUARD_DPOUT));
     if (t.error) add("error=%s (%x %x %x)\n", t.error, t.detail[0], t.detail[1], t.detail[2]);
     add("pll two=%x four=%x aux=%x not_restored=%u\n", t.pll & 15, t.pll >> 4, t.aux, t.wrong);

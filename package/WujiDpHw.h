@@ -62,6 +62,7 @@ struct Out {
     bool controller, linkClocks, pixelClock, ready;
     DpTimingMode mode;
     uint32_t lineNs;                             // of the mode
+    bool twin;                                   // the stream comes in two halves, each from a pipe and a mixer of its own, two pixels at a time
     bool pipe, statusBit;                        // statusBit: INTF_0's status word is known to tell that it runs
     uint8_t bytes;                               // a pixel
     uint32_t frame, flips;                       // the frame counter at the last flip
@@ -599,10 +600,12 @@ struct Out {
         ready = seen || is;
         return ready || fail("the video is not ready", rd(Dp, kDpOffLink + kLinkMainlinkReady));
     }
-    // Stage 4: the pixel clock, the mode's numbers, and the controller's own test pattern.
-    bool stream(const DpTimingMode &m) {
+    // Stage 4: the pixel clock, the mode's numbers, and the controller's own test pattern. two: for two halves: the clock carries two pixels, the numbers
+    // the monitor gets stay the mode's own; and no test pattern, whose blanking the controller does not halve: the first picture is pipeOn()'s.
+    bool stream(const DpTimingMode &m, bool two = false) {
+        if (two && ((m.hdisplay & 3) || (m.hsync & 1) || ((m.hfp + m.hbp) & 1))) return fail("a line that cannot be halved", m.hdisplay, m.hsync, m.hfp + m.hbp);
         const DpPllRateCfg &r = kDpPllRates[rate];
-        const Pixel0Mnd mnd = solvePixel0Mnd(m.pclkKhz, r.vcoDivKhz);
+        const Pixel0Mnd mnd = solvePixel0Mnd(two ? m.pclkKhz / 2 : m.pclkKhz, r.vcoDivKhz);
         const uint32_t cfg = 2u << 8 | (mnd.useMnd ? 0x2000u : 0);
         if (!begin()) return false;
         // The divider too (OPPO's leaves what it finds): any but 0 and 1 would halve the clock and worse.
@@ -611,9 +614,10 @@ struct Out {
             return fail("pixel clock", rd(Dispcc, kCcDptx0Pixel0Rcg), rd(Dispcc, kCcDptx0Pixel0Cbcr));
         pixelClock = true;
         mode = m;
+        twin = two;
         const DpTuResult tu = calcDpTu(m, r.bwCode, lanes);
         uint32_t mvid = 0, nvid = 0;
-        computeDpMvidNvid(mnd.m, mnd.n, r.bwCode, false, &mvid, &nvid);
+        computeDpMvidNvid(mnd.m, mnd.n, r.bwCode, two, &mvid, &nvid);
         const uint32_t ht = htotal(m), vt = vtotal(m), hss = static_cast<uint32_t>(m.hdisplay) + m.hfp, vss = static_cast<uint32_t>(m.vdisplay) + m.vfp;
         lineNs = static_cast<uint32_t>(ht * 1000000ull / m.pclkKhz);
         const uint32_t l = kDpOffLink, p = kDpOffP0;
@@ -623,7 +627,7 @@ struct Out {
         wr(Dp, l + kLinkStartHorVer, (vt - vss) << 16 | (ht - hss));
         wr(Dp, l + kLinkSyncWidthPol, (m.vsyncNeg ? 1u << 31 : 0) | static_cast<uint32_t>(m.vsync) << 16 | (m.hsyncNeg ? 1u << 15 : 0) | m.hsync);
         wr(Dp, l + kLinkActiveHorVer, static_cast<uint32_t>(m.vdisplay) << 16 | m.hdisplay);
-        wr(Dp, p + kP0IntfConfig, rd(Dp, p + kP0IntfConfig) & ~0x10u);
+        wr(Dp, p + kP0IntfConfig, (rd(Dp, p + kP0IntfConfig) & ~0x10u) | (two ? 0x10 : 0));
         wr(Dp, l + kLinkMvid, mvid);
         wr(Dp, l + kLinkNvid, nvid);
         wr(Dp, p + kP0CompressionDto, 0);
@@ -643,6 +647,7 @@ struct Out {
         wr(Dp, p + kP0DisplayVEndF0, vend);
         for (uint32_t o = 0x30; o <= 0x48; o += 4) if (o != kP0DisplayVEndF0) wr(Dp, p + o, 0);
         wr(Dp, p + kP0HsyncSkew, 0);
+        if (two) return true;
         testPattern(true);
         return video(200);
     }
@@ -685,7 +690,13 @@ struct Out {
     // ---- the second pipeline ----
     enum : uint32_t {Top = 0x1014, TopClear = 0x1018, Underrun = 1u << 24, Ctl0 = 0x20000, Ctl1 = 0x21000, Vig0 = 0x2c000, Dma0 = 0x98000, Rec0 = 0x99000,
                      Lm4 = 0x124000, Intf0 = 0x18e000, IntfFrame = 0xac, IntfLine = 0xb0, IntfStatus = 0x26c, Flush = 0x18, Address = 0x4c,
-                     FlushDma0 = 1u << 11, FlushAll = 1u << 11 | 1u << 10 | 1u << 17 | 1u << 31, Dpu = 0xd0000000};
+                     FlushDma0 = 1u << 11, FlushAll = 1u << 11 | 1u << 10 | 1u << 17 | 1u << 31, Dpu = 0xd0000000,
+                     // The right half's: DMA_1 and LM_5, the same registers so much further on; and what puts the halves side by side, 3D merge 2.
+                     NextPipe = 0x9000, NextLm = 0x8000, Merge = 0x166000, FlushTwin = FlushAll | 1u << 12 | 1u << 20 | 1u << 23, kTwinKhz = 278000};
+    uint32_t flushAll() const { return twin ? FlushTwin : FlushAll; }
+    // What the MDP clock has to be for two halves of the mode: half its pixels and 5 % more, as Android's driver has it, and never less than for the first
+    // monitor this was worked out for.
+    static uint32_t twinKhz(const DpTimingMode &m) { const uint32_t khz = static_cast<uint32_t>(m.pclkKhz * 105ull / 200); return khz > kTwinKhz ? khz : kTwinKhz; }
     // Whether the second pipeline is free. INTF_0 is not read here, its clock may be off.
     bool pipeFree() {
         const uint32_t version = rd(Mdss, 0);
@@ -693,36 +704,43 @@ struct Out {
         for (uint32_t c = 0; c < 6; ++c) {
             const uint32_t at = Ctl0 + c * 0x1000, intf = rd(Mdss, at + 0xf4), layer = rd(Mdss, at + 0x130), used = rd(Mdss, at + 0x12c) | rd(Mdss, at + 0xfc);
             if (intf == ~0u || (intf & 1) || (layer & 1u << 4) || (used & 1) || (c == 1 && (intf | layer | used))) return fail("second pipeline in use", c, intf, layer);
+            if (twin && ((layer & 1u << 5) || (used & 2) || (rd(Mdss, at + 0xe4) & 4))) return fail("the right half's pipeline in use", c, used, layer);
         }
         return true;
     }
     // RGB888 of three bytes is Linux's setup_format() worked out by hand (dpu_hw_sspp.c, field by field): not seen on this hardware.
     static uint32_t format(uint8_t n) { return n == 4 ? 0x000236ff : 0x0002243f; }
     static uint32_t unpack(uint8_t n) { return n == 4 ? 0x03020001 : 0x00020001; }
-    // Stage 5, on a running stream: from the test pattern to the picture at `address`.
-    bool pipeOn(uint32_t address, uint8_t n) {
+    // Stage 5, on a running stream: from the test pattern to the picture at `address`, of so many pixels a line; a twin's right half begins at pixel `right`.
+    // The two pipes stand in both mixers, and each at its place in the whole line: a mixer takes its own half of that. So the boot loader has the
+    // built-in display (usb-165.txt, VIG_1 at 800), Linux (dpu_plane.c, dpu_crtc.c) and Android's _sde_crtc_blend_setup, one table for a pair of mixers.
+    bool pipeOn(uint32_t address, uint8_t n, uint32_t line = 0, uint32_t right = 0) {
         const DpTimingMode &m = mode;
-        if (stages != 4 || !ready || !pipeFree() || !begin()) return fail("no stream");
+        if (stages != 4 || !(ready || twin) || !pipeFree() || !begin()) return fail("no stream");
         unflushed = rd(Mdss, Ctl1 + Flush);      // told, not refused: it may wait for frames of INTF_0, and then for the ones that come now
         if (!mark(MarkIntf)) return fail("log");
         if (rd(Mdss, Intf0) & 1) return fail("INTF_0 runs already");
-        const DpoIntfTiming t = computeDpoIntfTiming(m.hdisplay, m.hfp, m.hsync, m.hbp, m.vdisplay, m.vfp, m.vsync, m.vbp, m.hsyncNeg, m.vsyncNeg, false);
-        const uint32_t size = static_cast<uint32_t>(m.vdisplay) << 16 | m.hdisplay;
+        const DpoIntfTiming t = computeDpoIntfTiming(m.hdisplay, m.hfp, m.hsync, m.hbp, m.vdisplay, m.vfp, m.vsync, m.vbp, m.hsyncNeg, m.vsyncNeg, twin);
+        const uint32_t width = m.hdisplay >> twin, size = static_cast<uint32_t>(m.vdisplay) << 16 | width, stride = (line ? line : m.hdisplay) * n;
         bytes = n;
-        put(Mdss, Dma0 + 0x10, 0);
-        // What a pipe asks the memory with is the built-in display's, as long as that one fetches with it.
-        if (rd(Mdss, Ctl0 + 0xfc) & 1u << 16) {
-            for (uint32_t q = 0x28; q <= 0x38; q += 4) put(Mdss, Dma0 + q, rd(Mdss, Vig0 + q));
-            put(Mdss, Rec0 + 0x78, rd(Mdss, Vig0 + 0x1078));
-        }
-        const uint32_t rec[][2] = {{0x00, format(n)}, {0x04, unpack(n)}, {0x08, 0x80000000u}, {0x14, size}, {0x18, 0}, {0x1c, size}, {0x20, 0}, {0x24, 0}, {0x28, 0},
-                                   {0x40, 0}, {0x44, 0}, {Address, address}, {0x50, 0}, {0x54, 0}, {0x58, 0}, {0x5c, static_cast<uint32_t>(m.hdisplay) * n}, {0x60, 0}};
-        for (const auto &r : rec) put(Mdss, Rec0 + r[0], r[1]);
+        for (uint32_t half = 0; half <= twin; ++half) {
+            const uint32_t dma = Dma0 + half * NextPipe, first = Rec0 + half * NextPipe, lm = Lm4 + half * NextLm;
+            put(Mdss, dma + 0x10, 0);
+            // What a pipe asks the memory with is the built-in display's, as long as that one fetches with it.
+            if (rd(Mdss, Ctl0 + 0xfc) & 1u << 16) {
+                for (uint32_t q = 0x28; q <= 0x38; q += 4) put(Mdss, dma + q, rd(Mdss, Vig0 + q));
+                put(Mdss, first + 0x78, rd(Mdss, Vig0 + 0x1078));
+            }
+            const uint32_t rec[][2] = {{0x00, format(n)}, {0x04, unpack(n)}, {0x08, 0x80000000u}, {0x14, size}, {0x18, half * right}, {0x1c, size}, {0x20, half * width}, {0x24, 0}, {0x28, 0},
+                                       {0x40, 0}, {0x44, 0}, {Address, address}, {0x50, 0}, {0x54, 0}, {0x58, 0}, {0x5c, stride}, {0x60, 0}};
+            for (const auto &r : rec) put(Mdss, first + r[0], r[1]);
 
-        put(Mdss, Lm4, rd(Mdss, Lm4) & ~(1u << 31));
-        const uint32_t mixer[][2] = {{0x04, size}, {0x14, 0xc0c0}, {0x1c, 0}, {0x20, 0}, {0x40, 0x100}, {0x44, 0xc000}, {0x48, 0x03ff0000}};
-        for (const auto &r : mixer) put(Mdss, Lm4 + r[0], r[1]);
-        for (uint32_t s = 1; s <= 10; ++s) if (rd(Mdss, Lm4 + 0x44 + s * 0x30) != 0xc0c0) put(Mdss, Lm4 + 0x44 + s * 0x30, 0xc0c0);
+            put(Mdss, lm, (rd(Mdss, lm) & ~(1u << 31)) | half << 31);
+            const uint32_t mixer[][2] = {{0x04, size}, {0x14, 0xc0c0}, {0x1c, 0}, {0x20, 0}, {0x40, 0x100}, {0x44, twin ? 0x0100u : 0xc000u}, {0x48, 0x03ff0000}};
+            for (const auto &r : mixer) put(Mdss, lm + r[0], r[1]);
+            for (uint32_t s = 1; s <= 10; ++s) if (rd(Mdss, lm + 0x44 + s * 0x30) != 0xc0c0) put(Mdss, lm + 0x44 + s * 0x30, 0xc0c0);
+        }
+        if (twin) put(Mdss, Merge + 4, 3);       // side by side in every line
 
         const uint32_t timing[][2] = {{0x08, t.hsync}, {0x0c, t.vper}, {0x14, t.vpw}, {0x3c, t.dhctl}, {0x1c, t.dvs}, {0x24, t.dve}, {0x40, t.dhctl}, {0x2c, t.avs},
                                       {0x34, t.ave}, {0x44, 0}, {0x48, 0xff}, {0x4c, 0}, {0x50, t.pol}, {0xa8, 3}};
@@ -735,23 +753,28 @@ struct Out {
         put(Mdss, Intf0 + 0x68, 0);
         put(Mdss, Intf0 + 0x25c, (rd(Mdss, Intf0 + 0x25c) & ~0xfu) | 4);
 
-        const uint32_t control[][2] = {{0x14, 0xfu << 28}, {0xf4, 1}, {0xfc, 1}, {0x12c, 1}, {0x130, 1u << 4}};
+        const uint32_t pipes = twin ? 3 : 1, control[][2] = {{0x14, 0xfu << 28}, {0xf4, 1}, {0xfc, pipes}, {0x12c, pipes}, {0x130, pipes << 4}};
         for (const auto &r : control) put(Mdss, Ctl1 + r[0], r[1]);
+        if (twin) put(Mdss, Ctl1 + 0xe4, 4);
         if (full) return fail("journal");
-        wr(Mdss, Ctl1 + 0x110, 1);
-        wr(Mdss, Ctl1 + Flush, FlushAll);
+        flush();
         frame = rd(Mdss, Intf0 + IntfFrame);
         flips = 0;
         pipe = true;
         wr(Mdss, Intf0, 1);
         testPattern(false);
         if (!video(100)) return false;
-        if (!wait(Mdss, Ctl1 + Flush, FlushAll, 0, 100000, 1000)) return fail("the first frame is not taken", rd(Mdss, Ctl1 + Flush));
+        if (!wait(Mdss, Ctl1 + Flush, flushAll(), 0, 100000, 1000)) return fail("the first frame is not taken", rd(Mdss, Ctl1 + Flush));
         const uint32_t f = rd(Mdss, Intf0 + IntfFrame);
         for (uint32_t ms = 0; ms < 60 && rd(Mdss, Intf0 + IntfFrame) == f; ++ms) pause(1000);
         if (rd(Mdss, Intf0 + IntfFrame) == f) return fail("no frames", f);
         statusBit = rd(Mdss, Intf0 + IntfStatus) & 1;
         return true;
+    }
+    void flush() {
+        if (twin) wr(Mdss, Ctl1 + 0x100, 4);
+        wr(Mdss, Ctl1 + 0x110, 1);
+        wr(Mdss, Ctl1 + Flush, flushAll());
     }
     // The page the next frame is fetched from. The one before is fetched until flipped().
     void flip(uint32_t address) {
@@ -787,8 +810,7 @@ struct Out {
         }
         if (still < 40) { stuck = true; fail("INTF_0 does not stop", f, l); return; }
         undo(4);
-        wr(Mdss, Ctl1 + 0x110, 1);
-        wr(Mdss, Ctl1 + Flush, FlushAll);
+        flush();
         pause(2000);
         pipe = false;
     }
@@ -859,6 +881,16 @@ struct Out {
         if (wish < 0) wish = best;
         if (wish >= 0 && wish != fhd) out[count++] = edid.modes[wish];
         return count;
+    }
+    // For two halves: 3840 x 2160 at 60 Hz, the one with the least blanking. nullptr: it has none that so many lanes carry.
+    const DpTimingMode *uhd(uint8_t bw, uint8_t n) const {
+        const DpTimingMode *best = nullptr;
+        for (uint32_t i = 0; i < edid.modeCount; ++i) {
+            const DpTimingMode &m = edid.modes[i];
+            if (m.hdisplay == 3840 && m.vdisplay == 2160 && m.vrefreshMhz >= 59000 && m.vrefreshMhz <= 61000 && dpModeFitsAll(m, edid, bw, n, 3840, tmdsMaxKhz) &&
+                (!best || m.pclkKhz < best->pclkKhz)) best = &m;
+        }
+        return best;
     }
     int fastest() const { const int i = findDpPllRateIndex(dpcd.maxBwCode); return i < 0 ? 1 : i; }
     uint8_t mostLanes() const { return four || dpcd.maxLanes < 2 ? dpcd.maxLanes : 2; }
