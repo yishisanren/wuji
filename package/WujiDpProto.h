@@ -453,7 +453,7 @@ static inline DpcdCaps parseDpcdCaps(const uint8_t raw[16]) {
     return c;
 }
 
-constexpr uint32_t kMaxParsedModes = 32u;
+constexpr uint32_t kMaxParsedModes = 64u;   // half of it without EdidSummary::all
 
 struct DpTimingMode {
     uint32_t pclkKhz;
@@ -476,6 +476,7 @@ struct EdidSummary {
     bool     basicAudio;   // CTA-861 byte 3 bit 6
     uint16_t rangeVmin, rangeVmax, rangeHminKhz, rangeHmaxKhz;
     uint32_t rangePclkKhz;
+    bool     all;          // every timing is kept, also those of one size and rate: which of them will do is seen once the link is known (Out::chosen)
     uint32_t modeCount;
     DpTimingMode modes[kMaxParsedModes];
 };
@@ -610,8 +611,23 @@ static inline bool parseEdidDtd(const uint8_t d[18], bool preferred, DpTimingMod
     return true;
 }
 
+static inline bool sameSizeAndRate(const DpTimingMode &a, const DpTimingMode &b) {
+    return a.hdisplay == b.hdisplay && a.vdisplay == b.vdisplay && a.vrefreshMhz < b.vrefreshMhz + 500u && b.vrefreshMhz < a.vrefreshMhz + 500u;
+}
+
 static inline void appendEdidModeUnique(EdidSummary *s, const DpTimingMode &m) {
-    if (!s || m.interlaced || s->modeCount >= kMaxParsedModes) return;
+    if (!s || m.interlaced) return;
+    for (uint32_t i = 0; s->all && i < s->modeCount; ++i) {
+        DpTimingMode &e = s->modes[i];
+        if (__builtin_memcmp(&e, &m, offsetof(DpTimingMode, preferred))) continue;
+        e.preferred |= m.preferred;
+        return;
+    }
+    if (s->all) {
+        if (s->modeCount < kMaxParsedModes) s->modes[s->modeCount++] = m;
+        return;
+    }
+    if (s->modeCount >= kMaxParsedModes / 2u) return;
     for (uint32_t i = 0; i < s->modeCount; ++i) {
         const DpTimingMode &e = s->modes[i];
         const uint32_t dr = (e.vrefreshMhz > m.vrefreshMhz)
@@ -624,9 +640,10 @@ static inline void appendEdidModeUnique(EdidSummary *s, const DpTimingMode &m) {
     s->modes[s->modeCount++] = m;
 }
 
-static inline void parseEdidInto(const uint8_t *buf, uint32_t len, EdidSummary *out) {
+static inline void parseEdidInto(const uint8_t *buf, uint32_t len, EdidSummary *out, bool all = false) {
     if (!out) return;
     *out = {};
+    out->all = all;
     if (!buf || len < 128u) return;
     static constexpr uint8_t kHdr[8] = { 0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00 };
     for (int i = 0; i < 8; ++i) {
@@ -746,7 +763,7 @@ static inline bool parseDisplayIdTiming(const uint8_t d[20], uint32_t khz, DpTim
 }
 
 // An extension block with a DisplayID section: its detailed timings, type I (tag 0x03, by 10 kHz) and VII (0x22, by 1 kHz), which say what is too large for
-// those of EDID. Of two timings with the same size and rate the one with the slower clock stays. Nothing else is looked at: some of it is a serial number.
+// those of EDID. Nothing else is looked at: some of it is a serial number.
 static inline void parseDisplayIdInto(const uint8_t blk[128], EdidSummary *out) {
     const uint32_t end = 5u + blk[2];            // where the section's own checksum is
     if (blk[0] != 0x70u || end > 126u || !edidBlockChecksumOk(blk)) return;
@@ -760,16 +777,7 @@ static inline void parseDisplayIdInto(const uint8_t blk[128], EdidSummary *out) 
         if ((tag != 0x03u && tag != 0x22u) || bytes % 20u) continue;
         for (uint32_t i = at + 3u; i < next; i += 20u) {
             DpTimingMode m = {};
-            if (!parseDisplayIdTiming(blk + i, tag == 0x03u ? 10u : 1u, &m) || m.interlaced) continue;
-            bool there = false;
-            for (uint32_t k = 0; k < out->modeCount && !there; ++k) {
-                DpTimingMode &e = out->modes[k];
-                there = e.hdisplay == m.hdisplay && e.vdisplay == m.vdisplay && e.vrefreshMhz < m.vrefreshMhz + 500u && m.vrefreshMhz < e.vrefreshMhz + 500u;
-                if (!there) continue;
-                m.preferred |= e.preferred;
-                if (m.pclkKhz < e.pclkKhz) e = m; else e.preferred = m.preferred;
-            }
-            if (!there) appendEdidModeUnique(out, m);
+            if (parseDisplayIdTiming(blk + i, tag == 0x03u ? 10u : 1u, &m)) appendEdidModeUnique(out, m);
         }
     }
 }

@@ -67,6 +67,7 @@ struct Out {
     uint8_t big;                                 // the modes that only two halves show are the monitor's too. 1: up to 4K at 60 Hz, 2: what is more()
     uint32_t most;                               // kHz: more than that the MDP clock does not run at, for them; 0: that has not shown
     bool pipe, statusBit;                        // statusBit: INTF_0's status word is known to tell that it runs
+    bool counted;                                // INTF_0 has been seen to count frames since it was started
     uint8_t bytes;                               // a pixel
     uint32_t frame, flips, next;                 // the frame counter at the last flip, and the page it asked for
     bool sounds;                                 // the link carries the DSP's sound: its clock must not go while the DSP's port is open
@@ -381,7 +382,7 @@ struct Out {
         return true;
     }
     // Who is there: DPCD and EDID.
-    bool identify() {
+    bool identify(bool two = false) {            // two: for two halves, also without `big`
         dpcd = {};
         edid = {};
         edidLen = tmdsMaxKhz = 0;
@@ -403,7 +404,7 @@ struct Out {
         edidLen = 128;
         for (unsigned i = 0; edidRaw[126] && edidLen == 128 && i < (big ? 3u : 1u); ++i)   // read badly once, the larger modes would be missing until the next light
             if (edidBlock(0x80, edidRaw + 128) && edidBlockChecksumOk(edidRaw + 128)) edidLen = 256;
-        parseEdidInto(edidRaw, edidLen, &edid);
+        parseEdidInto(edidRaw, edidLen, &edid, two || big);
         if (big & 2) {                           // what is more() says so in DisplayID, often in the third block
             uint8_t third[128];
             bool read = false;
@@ -781,14 +782,19 @@ struct Out {
         flush();
         frame = rd(Mdss, Intf0 + IntfFrame);
         flips = 0;
+        counted = false;
         pipe = true;
         wr(Mdss, Intf0, 1);
         testPattern(false);
         if (!video(100)) return false;
         if (!wait(Mdss, Ctl1 + Flush, flushAll() | (unflushed & FlushTwin), 0, 100000, 1000)) return fail("the first frame is not taken", rd(Mdss, Ctl1 + Flush));
+        // Two pipes, and either may still be at an address of before: the other page is written as soon as this one is on show. Not asked of one pipe.
+        for (uint32_t ms = 0; twin && !fetches(address); ++ms, pause(1000))
+            if (ms == 100) return fail("a pipe does not begin with the picture", rd(Mdss, Rec0 + Fetched), rd(Mdss, Rec0 + NextPipe + Fetched));
         const uint32_t f = rd(Mdss, Intf0 + IntfFrame);
         for (uint32_t ms = 0; ms < 60 && rd(Mdss, Intf0 + IntfFrame) == f; ++ms) pause(1000);
         if (rd(Mdss, Intf0 + IntfFrame) == f) return fail("no frames", f);
+        counted = true;
         statusBit = rd(Mdss, Intf0 + IntfStatus) & 1;
         return true;
     }
@@ -807,9 +813,9 @@ struct Out {
         next = address;
         ++flips;
     }
+    static bool fetches(uint32_t address) { return rd(Mdss, Rec0 + Fetched) == address && rd(Mdss, Rec0 + NextPipe + Fetched) == address; }   // both pipes
     bool flipped() const {
-        return !(rd(Mdss, Ctl1 + Flush) & flushPage()) && rd(Mdss, Intf0 + IntfFrame) != frame &&
-               (!twin || (rd(Mdss, Rec0 + Fetched) == next && rd(Mdss, Rec0 + NextPipe + Fetched) == next));
+        return !(rd(Mdss, Ctl1 + Flush) & flushPage()) && rd(Mdss, Intf0 + IntfFrame) != frame && (!twin || fetches(next));
     }
     bool underrun() {
         if (!(rd(Mdss, Top) & Underrun)) return false;
@@ -818,6 +824,10 @@ struct Out {
     }
     // Until the end of a frame the display controller goes on fetching. It has stopped once neither frames nor lines are counted, for more than
     // two frames, and its status says so if it ever said the opposite. Else the memory stays its own: stuck.
+    // Of two halves the status is asked all the while, one answer may be wrong; and what has neither counted a frame nor ever said that it runs does not tell
+    // that it has stopped either. That INTF_0 has stopped is what tells of both pipes: Android's driver (this tablet's msm_drm.ko, sde_encoder_phys_vid_disable)
+    // waits for no more than one more vsync, and another one if the status still says that it runs, before it takes the mixers and pipes back. It halts a pipe at
+    // the VBIF, and waits for that, only to change over to secure pictures, for the limits of outstanding requests, and to recover from a hang.
     void pipeOff() {
         if (!pipe || stuck) return;
         if (linkRuns()) {
@@ -832,11 +842,14 @@ struct Out {
         for (uint32_t ms = 0; still < 40 && ms < 250; ++ms) {
             pause(1000);
             const uint32_t nf = rd(Mdss, Intf0 + IntfFrame), nl = rd(Mdss, Intf0 + IntfLine);
-            still = nf == f && nl == l && !(statusBit && (rd(Mdss, Intf0 + IntfStatus) & 1)) ? still + 1 : 0;
+            const bool stands = nf == f && nl == l, runs = (twin || (stands && statusBit)) && (rd(Mdss, Intf0 + IntfStatus) & 1);   // of one pipe as ever
+            statusBit = statusBit || runs;
+            still = stands && !runs ? still + 1 : 0;
             f = nf;
             l = nl;
         }
         if (still < 40) { stuck = true; fail("INTF_0 does not stop", f, l); return; }
+        if (twin && !statusBit && !counted && f == frame) { stuck = true; fail("INTF_0 does not tell whether it runs", f, l); return; }
         undo(4);
         flush();
         pause(2000);
@@ -892,9 +905,10 @@ struct Out {
     }
     static bool halved(const DpTimingMode &m) { return m.hdisplay > 2560; }   // wider than a mixer
     static bool more(const DpTimingMode &m) { return m.pclkKhz > 594000 || m.vrefreshMhz > 61000; }   // than 4K at 60 Hz: 5K at 60, 4K at 100
+    static bool halves(const DpTimingMode &m) { return !(m.hdisplay & 15) && !(m.hsync & 1) && !((m.hfp + m.hbp) & 1); }   // it can be cut in two
     bool usable(const DpTimingMode &m, uint8_t bw, uint8_t n, uint64_t room) const {
         const bool two = halved(m);
-        if (two && (!(big & (more(m) ? 2 : 1)) || (most && twinKhz(m) > most) || (m.hdisplay & 15) || (m.hsync & 1) || ((m.hfp + m.hbp) & 1))) return false;
+        if (two && (!(big & (more(m) ? 2 : 1)) || (most && twinKhz(m) > most) || !halves(m))) return false;
         if ((m.vrefreshMhz < 59000 || m.vrefreshMhz > 61000) && !(two && m.vrefreshMhz >= 99000 && m.vrefreshMhz <= 101000)) return false;   // 60 Hz; 100 too
         return !(m.hdisplay & 7) && pixelBytes(m, room) && dpModeFitsAll(m, edid, bw, n, 5120, tmdsMaxKhz, two ? room / 2 : 32ull << 20);
     }
@@ -915,17 +929,33 @@ struct Out {
         if (wish >= 0 && wish != fhd) out[count++] = edid.modes[wish];
         return count;
     }
+    // With `big` the EDID's timings are all here. Whether that one is the one to take of its size and rate: of those that can be shown the first, and for two
+    // halves the one with the slowest clock, which asks the least of the link and of the MDP clock.
+    bool chosen(uint32_t i, uint8_t bw, uint8_t n, uint64_t room) const {
+        const DpTimingMode &m = edid.modes[i];
+        if (!usable(m, bw, n, room)) return false;
+        for (uint32_t k = 0; k < edid.modeCount; ++k) {
+            const DpTimingMode &o = edid.modes[k];
+            if (k != i && sameSizeAndRate(m, o) && (halved(m) && o.pclkKhz != m.pclkKhz ? o.pclkKhz < m.pclkKhz : k < i) && usable(o, bw, n, room)) return false;
+        }
+        return true;
+    }
+    DpTimingMode wished(uint32_t i) const {      // it is preferred if any of its size and rate is, also one that cannot be shown
+        DpTimingMode m = edid.modes[i];
+        for (uint32_t k = 0; k < edid.modeCount; ++k) if (sameSizeAndRate(m, edid.modes[k])) m.preferred |= edid.modes[k].preferred;
+        return m;
+    }
     // With `big`: all it can show, the smaller ones first and none below 1920; at the end the one it prefers, or the largest at 60 Hz. out: room for `size`.
     unsigned every(DpTimingMode *out, unsigned size, uint8_t bw, uint8_t n, uint64_t room) const {
         int wish = -1;
         for (uint32_t i = 0; i < edid.modeCount; ++i)
-            if (usable(edid.modes[i], bw, n, room) && (wish < 0 || dpModeScore(edid.modes[i], false) > dpModeScore(edid.modes[wish], false))) wish = static_cast<int>(i);
+            if (chosen(i, bw, n, room) && (wish < 0 || dpModeScore(wished(i), false) > dpModeScore(wished(wish), false))) wish = static_cast<int>(i);
         if (wish < 0) return 0;
         const auto area = [](const DpTimingMode &m) { return (static_cast<uint64_t>(m.hdisplay) * m.vdisplay << 32) + m.vrefreshMhz; };
         unsigned count = 0;
         for (uint32_t i = 0; i < edid.modeCount; ++i) {
-            const DpTimingMode &m = edid.modes[i];
-            if (static_cast<int>(i) == wish || m.hdisplay < 1920 || !usable(m, bw, n, room)) continue;
+            const DpTimingMode m = wished(i);
+            if (static_cast<int>(i) == wish || m.hdisplay < 1920 || !chosen(i, bw, n, room)) continue;
             unsigned at = count;
             while (at && area(out[at - 1]) > area(m)) --at;
             if (count + 1 < size) {
@@ -936,7 +966,7 @@ struct Out {
             }
             out[at] = m;
         }
-        out[count] = edid.modes[wish];
+        out[count] = wished(wish);
         return count + 1;
     }
     // For two halves: 3840 x 2160 at 60 Hz, the one with the least blanking. nullptr: it has none that so many lanes carry.
@@ -944,15 +974,16 @@ struct Out {
         const DpTimingMode *best = nullptr;
         for (uint32_t i = 0; i < edid.modeCount; ++i) {
             const DpTimingMode &m = edid.modes[i];
-            if (m.hdisplay == 3840 && m.vdisplay == 2160 && m.vrefreshMhz >= 59000 && m.vrefreshMhz <= 61000 && dpModeFitsAll(m, edid, bw, n, 3840, tmdsMaxKhz) &&
+            if (m.hdisplay == 3840 && m.vdisplay == 2160 && m.vrefreshMhz >= 59000 && m.vrefreshMhz <= 61000 && halves(m) && dpModeFitsAll(m, edid, bw, n, 3840, tmdsMaxKhz) &&
                 (!best || m.pclkKhz < best->pclkKhz)) best = &m;
         }
         return best;
     }
     // And what is more() than that: the one with the most pixels a second.
     const DpTimingMode *top(uint8_t bw, uint8_t n, uint64_t room) const {
+        const auto pixels = [](const DpTimingMode &m) { return static_cast<uint64_t>(m.hdisplay) * m.vdisplay * m.vrefreshMhz; };
         const DpTimingMode *best = nullptr;
-        for (uint32_t i = 0; i < edid.modeCount; ++i) if (more(edid.modes[i]) && usable(edid.modes[i], bw, n, room) && (!best || edid.modes[i].pclkKhz > best->pclkKhz)) best = &edid.modes[i];
+        for (uint32_t i = 0; i < edid.modeCount; ++i) if (more(edid.modes[i]) && chosen(i, bw, n, room) && (!best || pixels(edid.modes[i]) > pixels(*best))) best = &edid.modes[i];
         return best;
     }
     int fastest() const { const int i = findDpPllRateIndex(dpcd.maxBwCode); return i < 0 ? 1 : i; }
