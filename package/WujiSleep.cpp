@@ -120,7 +120,7 @@ void wuji_gpu_hold(bool on);
 bool wuji_gpu_quiet(void), wuji_gpu_woke(void), wuji_gpu_up(void), wuji_gpu_worked(void);
 void wuji_gpu_slept(void);
 bool wuji_video_busy(void), wuji_cam_busy(void), wuji_torch_busy(void);
-bool wuji_mpss_idle(void), wuji_mpss_still(void);
+bool wuji_mpss_runs(void), wuji_mpss_idle(void), wuji_mpss_still(void);
 int wuji_mpss_sleep(uint32_t limit), wuji_mpss_woke(void);     // WujiMpss.c
 void wuji_mpss_wake(void);
 uint64_t wuji_cell_bytes(void);
@@ -623,7 +623,8 @@ void stopAll() {
     for (const uint8_t part : order) {
         if (err || (err = calledOff())) break;
         const uint64_t from = nowMs();
-        if (from + kStopMs[part] > until) {because(SC("time")); err = ETIMEDOUT; break;}   // it could not be brought to its end
+        // It could not be brought to its end. Without a modem there is nothing to bring.
+        if (from + kStopMs[part] > until && (part != Modem || wuji_mpss_runs())) {because(SC("time")); err = ETIMEDOUT; break;}
         err = stopPart(part, kStopMs[part]);
         record(s->stopped, s->stoppedMs, part, err, from);
         if (err == ENOTSUP) err = 0;                           // not on this image: nothing to stop

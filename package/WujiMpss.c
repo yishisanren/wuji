@@ -269,6 +269,7 @@ _Static_assert(4 * MP_MAX_VMS <= MP_ARG_MEM && MP_ARG_MEM + 16 <= MP_ARG_TO && M
 #define MP_CELL_SUM_MS   600000u         /* a line with the counts */
 #define MP_PARK_LET      9               /* kern.wuji_mpss: not parked any longer */
 #define MP_PARK_SLEEP    (-1)            /* for the whole tablet's sleep: nobody listens, until it is let go */
+#define MP_PARK_WAKE     (-2)            /* and that: only the sleep lets go of its own round, and of no other. kern.wuji_mpss does not take it */
 #define MP_PARK_MS       6000u           /* parked: to be taken up by the thread, and from there to be quiet */
 #define MP_PARK_WAIT_MS  15000u          /* whoever has asked waits no longer, whatever keeps the thread */
 #define MP_PARK_LOW_MS   2000u           /* from low power, */
@@ -3592,7 +3593,7 @@ static int
 watch(struct mp_run *m)
 {
 	bool told = false;                      /* =3: both questions answered */
-	while (ms_since(m->started) < MP_RUN_MS) {
+	while (park_held(m) || ms_since(m->started) < MP_RUN_MS) {      /* asleep the time is not over either */
 		if (park_held(m)) {
 			IOSleep(10);
 			continue;
@@ -4314,17 +4315,19 @@ wuji_cell_reset(void)
 
 /* kern.wuji_mpss=N, -N and 9, and the whole tablet's sleep (mp_park). 0: it is quiet, and will end by itself or when it is let go; EAGAIN: a dial or a
  * question is under way, nothing was touched; ECANCELED: let go before, or a round behind it has begun; ETIMEDOUT: not quiet in time, and on its way
- * back; EBUSY: not now, or the sleep is called off. A sleep may begin while the last round is on its way back, for that takes a minute without a network. */
+ * back; EBUSY: not now, a round that is not one's own to let go, or the sleep is called off. A sleep may begin while the last round is on its way back,
+ * for that takes a minute without a network. */
 static int
 park(int seconds, uint32_t limit)
 {
-	const bool lets = seconds == MP_PARK_LET, sleeps = seconds == MP_PARK_SLEEP;
+	const bool wakes = seconds == MP_PARK_WAKE, lets = wakes || seconds == MP_PARK_LET, sleeps = seconds == MP_PARK_SLEEP;
 	lck_mtx_lock(&mp_lock);
 	const uint32_t was = __atomic_load_n(&mp_park.state, __ATOMIC_ACQUIRE), at = was & 15, round = ((was >> 16) + 1) & 0xffff;
-	const int err = lets ? was ? 0 : EINVAL : !sleeps && wuji_sleep_holds() ? EBUSY : !__atomic_load_n(&mp_up, __ATOMIC_ACQUIRE) ||
+	const int err = lets ? !was ? EINVAL : ((int)park_seen()[ParkSeconds] == MP_PARK_SLEEP) != wakes ? EBUSY : 0 :
+	    !sleeps && wuji_sleep_holds() ? EBUSY : !__atomic_load_n(&mp_up, __ATOMIC_ACQUIRE) ||
 	    __atomic_load_n(&mp_over, __ATOMIC_ACQUIRE) || __atomic_load_n(&mp_stop, __ATOMIC_ACQUIRE) ? ENXIO : at != ParkNone && at != ParkOver &&
 	    !(sleeps && at == ParkBack && !__atomic_load_n(&mp_park.tied, __ATOMIC_ACQUIRE)) ? EBUSY : 0;
-	if (lets) {
+	if (lets && !err) {
 		__atomic_store_n(&mp_park.let, was >> 16, __ATOMIC_RELEASE);
 	} else if (!err) {
 		__atomic_store_n(&mp_park.let, UINT32_MAX, __ATOMIC_RELEASE);
@@ -4587,24 +4590,30 @@ wuji_mpss_init(void)
 /* ---- the whole tablet's sleep (WujiSleep.cpp: its worker, and the last looks before the cores stop) ---- */
 int wuji_mpss_sleep(uint32_t limit), wuji_mpss_woke(void);
 void wuji_mpss_wake(void);
-bool wuji_mpss_idle(void), wuji_mpss_still(void);
+bool wuji_mpss_runs(void), wuji_mpss_idle(void), wuji_mpss_still(void);
 uint64_t wuji_cell_bytes(void);
+
+bool
+wuji_mpss_runs(void)
+{
+	lck_mtx_lock(&mp_lock);
+	const bool runs = mp_gate.busy;
+	lck_mtx_unlock(&mp_lock);
+	return runs;
+}
 
 /* As park(): 0: the modem is quiet and its thread stands still; ENOTSUP: no modem runs; ENXIO and EAGAIN: nothing was touched. */
 int
 wuji_mpss_sleep(uint32_t limit)
 {
-	lck_mtx_lock(&mp_lock);
-	const bool runs = mp_gate.busy;
-	lck_mtx_unlock(&mp_lock);
-	return runs ? park(MP_PARK_SLEEP, limit) : ENOTSUP;
+	return wuji_mpss_runs() ? park(MP_PARK_SLEEP, limit) : ENOTSUP;
 }
 
 /* The one way back, slept or not, as often as one likes. Waits for nothing. */
 void
 wuji_mpss_wake(void)
 {
-	(void)park(MP_PARK_LET, 0);
+	(void)park(MP_PARK_WAKE, 0);
 }
 
 /* 1: its thread goes on, and sees to the network by itself; -1: the modem is gone; 0: not yet. */
