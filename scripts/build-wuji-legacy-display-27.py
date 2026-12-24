@@ -102,6 +102,11 @@ for base, (name, suffix) in abi['names'].items():
     require(discriminator(mangled) == slots[slot][1], f'Reviewed name {name} has the diversity of slot {slot}')
     renames.append(f'#define {base} {name}\n')
 leaves = ' '.join(f'LEAF({i})' for i in abi['leaves'])
+# IOMobileFramebuffer::protection_bits(): "return 7", which offers WindowServer protected surfaces that nothing here can show; both displays
+# say 0. The name's diversity above says which slot it is, but not what it returns, so what was read in this collection is pinned here.
+PROTECTION = abi['methods'].get('protectionBits')
+require(PROTECTION is None or (BUILD, PROTECTION, *slots[PROTECTION]) == ('26C5035r', 367, 0xfffffe000ac337e8, 0x3ede),
+        'protectionBits is the slot of IOMobileFramebuffer::protection_bits()')
 # The macOS family's swap request and notification fields (gen-board-abi.py); the iPadOS header has none of them.
 MACOS_CONSTANTS = ('#define NATIVE_LEGACY_MACOS 1\n'
     f"static constexpr unsigned kLegacyCurrentSwap={D['current']};\n"
@@ -125,7 +130,7 @@ static constexpr unsigned kRequestRect0={R['rect0']},kRequestRect1={R['rect1']},
 #define NATIVE_LEGACY_LEAVES(LEAF) {leaves}
 #define NATIVE_LEGACY_DEFAULT_SURFACE 1
 #define NATIVE_LEGACY_CANCEL_SWAPS 1
-{MACOS_CONSTANTS}static constexpr unsigned kLegacyDefaultSurface={D['default_surface']};
+{'#define NATIVE_LEGACY_PROTECTION_BITS 1' + chr(10) if PROTECTION else ''}{MACOS_CONSTANTS}static constexpr unsigned kLegacyDefaultSurface={D['default_surface']};
 {''.join(renames)}class IOMobileFramebufferLegacy : public IOService {{
  OSDeclareAbstractStructors(IOMobileFramebufferLegacy)
  unsigned char originalPrivate[{abi['instance_size']}-sizeof(IOService)];
@@ -259,6 +264,8 @@ for i, (name, _) in enumerate(compiled):
         require(i < BASE and slots[i][0] not in family, f'Slot {i} ({name}) is inherited unchanged by the original family')
         native.append(i)
 require(pure <= set(owned), 'Every original abstract slot is implemented by the owned backend')
+require(PROTECTION is None or PROTECTION in owned,
+        f'Slot {PROTECTION} is the built-in display\'s own protectionBits (GopFramebuffer with "protectionBits: 0")')
 undefined = {n for n, _, k in symbols if k == 1 and 'IOMobileFramebufferLegacy' in n}
 require(undefined <= set(bindings), 'Every original-class import is bound: ' + ', '.join(sorted(undefined - set(bindings))))
 
@@ -487,6 +494,7 @@ def check_ext_display(data, bindings):
             require(i not in pure and bindings.get(name) == slots[i][0] + slide, f'WujiExtDisplay slot {i} ({name}) is the original entry')
         else:
             require(i < BASE and slots[i][0] not in family, f'WujiExtDisplay slot {i} ({name}) is inherited unchanged by the original family')
+    require(PROTECTION is None or entries[PROTECTION][0].startswith('__ZN14WujiExtDisplay'), f'Slot {PROTECTION} is WujiExtDisplay\'s own protectionBits')
     missing = {n for n, _, k in found if k == 1 and 'IOMobileFramebufferLegacy' in n} - set(bindings)
     require(not missing, 'WujiExtDisplay: every original-class import is bound: ' + ', '.join(sorted(missing)))
 

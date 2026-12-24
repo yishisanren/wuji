@@ -904,6 +904,7 @@ public:
         }, this, &colorID, &timingID);
     }
     IOReturn setDisplayDevice(uint32_t) override { return kIOReturnSuccess; }
+    uint64_t protectionBits() override { return 0; }                             // no protected surfaces; the family's 7 offers them
     IOReturn setGammaTable(void *) override { return kIOReturnSuccess; }
     IOReturn setColorRemapMode(uint32_t remap) override { colorRemap = remap; return kIOReturnSuccess; }
     IOReturn getColorRemapMode(uint32_t *remap) override {
