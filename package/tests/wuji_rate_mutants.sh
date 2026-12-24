@@ -422,8 +422,8 @@ mutant $S '(!fast || (paceIs' '((paceIs'
 mutant $S '(!fast || (paceIs(p[1], kBase) && ' '(!fast || ('
 mutant $S 'p[3] && p[3] <= kPictureUs))' 'p[3] <= kPictureUs))'
 mutant $S 'p[3] && p[3] <= kPictureUs))' 'p[3]))'
-mutant $S '           !wuji_link_errors(seen, false) && wuji_link_rate() == mbps;' '           wuji_link_rate() == mbps;'
-mutant $S '           !wuji_link_errors(seen, false) && wuji_link_rate() == mbps;' '           !wuji_link_errors(seen, false);'
+mutant $S '           !wuji_link_errors(seen, false) && wuji_link_rate() == mbps &&' '           wuji_link_rate() == mbps &&'
+mutant $S '           !wuji_link_errors(seen, false) && wuji_link_rate() == mbps &&' '           !wuji_link_errors(seen, false) &&'
 mutant $S '        if (!wuji_link_runs()) return false;
 ' ''
 mutant $S 'n < 5 && fast && !why && (!p[1] || !p[3]); ++n' 'n < 1 && fast && !why; ++n'
@@ -434,8 +434,7 @@ mutant $S 'if (wuji_link_rate() != from) return wuji_link_runs() ? kLinkOdd : 0;
 mutant $S 'if (wuji_link_rate() != from) return wuji_link_runs() ? kLinkOdd : 0;' 'if (wuji_link_rate() != from) return kLinkOdd;'
 mutant $S '        if (!wuji_link_runs()) return 0;
 ' ''
-mutant $S '    (void)wuji_backlight_panel_sleep();
-    st->lost' '    st->lost'
+# not one: linkLost closes the gate itself although every way to it has it closed by now
 mutant $S '    *again = false;
 ' ''
 mutant $S 'if (linkWorks(st, to, seen)) return to;' 'return to;'
