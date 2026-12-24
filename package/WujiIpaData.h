@@ -16,6 +16,7 @@
 struct ipa_ring {
 	uint32_t next, done;            /* TREs given to the IPA; those whose event has been read */
 	bool broken;                    /* an event that cannot be: nothing of this ring is believed any more */
+	uint32_t first;                 /* a receiving one's: the event ring's write pointer before there was any event */
 };
 
 /* The next event, once the event ring's write pointer wp is past it: its slot, the length and the code (1 to 6 are

@@ -127,7 +127,7 @@ static struct {
 	uint32_t error_log;                     /* the GSI's, when it had started: what is new after that is an error */
 	struct ipa_ring rings[Channels];        /* the data's; ChOut's under ip_send_lock */
 	uint32_t received, foreign, commands, acks, malformed, unrouted;
-	bool owes;                              /* the last command that wants an answer has none */
+	bool owes;                              /* a command of this session that wants an answer has none */
 } ip;
 static struct {
 	bool open, full;                        /* full: somebody has been told ENOBUFS */
@@ -495,7 +495,7 @@ run_channel(const struct ipa_channel *c)
 	const int err = gsi_command(false, c->id, GsiStart, GsiStarted);
 	if (!err && !c->out) {
 		ipa_receive_fill((volatile uint32_t *)ip.pool, c);
-		ip.rings[c - ipa_channels] = (struct ipa_ring){c->slots - 1u, 0, false};
+		ip.rings[c - ipa_channels] = (struct ipa_ring){c->slots - 1u, 0, false, rd(WinGsi, GSI_EVENTS(c->ring) + 16)};
 		wr(WinGsi, GSI_CH_BELL(c->id), IPA_IOVA + c->ring_at + (c->slots - 1u) * IPA_ELEMENT);
 	}
 	return err;
@@ -783,8 +783,9 @@ command_frame(const struct ipa_frame *f)
 	const uint8_t head[IPA_QMAP] = {IPA_QMAP_COMMAND, f->mux, (uint8_t)(f->length >> 8), (uint8_t)f->length};
 	ip.commands++;
 	if (ipa_command_ack(f, answer)) {
-		ip.owes = send(head, answer, f->length, NULL, 0) != 0;
-		ip.acks += !ip.owes;
+		const bool sent = !send(head, answer, f->length, NULL, 0);
+		ip.acks += sent;
+		ip.owes |= !sent;
 	}
 }
 
@@ -879,14 +880,24 @@ wuji_ipa_idle(void)
 {
 	static const uint8_t receives[] IPA_CONST = {ChIn, ChLan};
 	lck_mtx_lock(&ip_send_lock);
-	bool idle = ip.ready && !ip.owes && ip.rings[ChOut].next == ip.rings[ChOut].done;
+	bool idle = ip.ready && !ip.owes && !ip.rings[ChOut].broken && ip.rings[ChOut].next == ip.rings[ChOut].done;
 	lck_mtx_unlock(&ip_send_lock);
 	for (unsigned i = 0; idle && i < IPA_COUNT(receives); i++) {
+		/* Only a pointer to where we have read is: one outside the ring or between two events says nothing of what is there. The one exception is a
+		 * ring that has not had an event yet. Nobody says what the GSI's register holds then (Linux's gsi.c counts from the ring's base, but only
+		 * looks behind the first event), so it is what it held when the channel had no buffer yet (run_channel()). */
 		const struct ipa_channel *c = &ipa_channels[receives[i]];
-		const uint32_t at = rd(WinGsi, GSI_EVENTS(c->ring) + 16) - (IPA_IOVA + c->events_at);
-		idle = at >= c->slots * IPA_ELEMENT || at / IPA_ELEMENT == ip.rings[receives[i]].done % c->slots;       /* as ipa_event() */
+		const struct ipa_ring *r = &ip.rings[receives[i]];
+		const uint32_t wp = rd(WinGsi, GSI_EVENTS(c->ring) + 16);
+		idle = !r->broken && (wp == IPA_IOVA + c->events_at + r->done % c->slots * IPA_ELEMENT || (!r->done && wp == r->first));
 	}
 	return idle;
+}
+
+uint32_t
+wuji_ipa_came(void)
+{
+	return rd(WinGsi, GSI_EVENTS(ipa_channels[ChIn].ring) + 16) * 16777619u ^ rd(WinGsi, GSI_EVENTS(ipa_channels[ChLan].ring) + 16);
 }
 
 void

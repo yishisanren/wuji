@@ -92,8 +92,8 @@ int qcom_glink_poll(QcomGlink *g);
 int qcom_glink_send(QcomGlink *g, QcomGlinkChannel *channel, const void *data, uint32_t length);
 /* The remote has not been told yet that it may use some intents again (no FIFO room): the owner polls again before long. */
 int qcom_glink_owes(const QcomGlink *g);
-/* Reads only. 0: the link is up and nothing is under way on it; 1: it is not; 2: a FIFO holds something, be it a part of a message; 3: a part of
- * a message in a buffer of ours, or a buffer that one of the two sides has not given back. */
+/* Reads only. 0: the link is up and nothing is under way on it; 1: it is not; 2: a FIFO holds something, be it a part of a message, or its
+ * pointers are none; 3: a part of a message in a buffer of ours, or a buffer that one of the two sides has not given back. */
 int qcom_glink_quiet(const QcomGlink *g);
 
 /* FIFO primitives, exposed for the tests. */
