@@ -10,6 +10,9 @@ extern "C" {
 /* All of it from the standby's thread, with the panel on. rate: every register of the PHY and its PLL is as it is at that rate, the PLL has locked and the
  * link's clocks run from it. 0: neither, and what differs is in the log. Reads only; the first one waits 1.2 s until the log has it on the disk. */
 uint32_t wuji_link_rate(void);
+/* Whether DSI0 and INTF1 have the link's clocks at all, at whatever rate: the PLL has locked, both roots and the three branches run. false: nobody may
+ * touch the two. Once wuji_link_rate has had its first look. */
+bool wuji_link_runs(void);
 /* With the transfers stopped: DSI0 has nothing on its way and the lanes stand still. */
 bool wuji_link_quiet(void);
 /* DSI0's error bits that were not there in seen; first: they are, now. */

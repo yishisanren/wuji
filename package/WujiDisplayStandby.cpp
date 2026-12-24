@@ -687,12 +687,13 @@ bool linkWorks(StandbyState *st, uint32_t mbps, uint32_t seen[5]) {
     uint32_t why = kWhyNone;
     (void)wuji_link_errors(seen, false);
     (void)wuji_link_errors(seen, true);
-    if (!wuji_backlight_panel_open(kAgain) || !wuji_dpu_rate_go()) return false;
+    if (!wuji_backlight_panel_open(kAgain)) return false;
     IOLockLock(st->lock);
     st->rate.t0 = 0;
     while (rateMeasure(st, kBase, true, &left, &why)) {
         IOLockUnlock(st->lock);
         IOSleep(left);
+        if (!wuji_link_runs()) return false;
         IOLockLock(st->lock);
     }
     for (unsigned n = 1; n < 5 && fast && !why && (!p[1] || !p[3]); ++n) ratePace(st, kBase);
@@ -700,27 +701,30 @@ bool linkWorks(StandbyState *st, uint32_t mbps, uint32_t seen[5]) {
     return !why && (!fast || (paceIs(p[1], kBase) && p[4] + 1u >= p[0] && p[4] <= p[0] + 1u && p[3] && p[3] <= kPictureUs)) &&
            !wuji_link_errors(seen, false) && wuji_link_rate() == mbps;
 }
-// The rate that it is at in the end, 0: lost. *again: it is where it was and the transfers were stopped for nothing: all of 120 Hz once more.
+// The rate that it is at in the end, 0: lost, also once its clocks are seen to stand still: then nothing asks DSI0 or INTF1 any more, not even to stop the
+// transfers. *again: it is where it was and the transfers were stopped for nothing: all of 120 Hz once more.
 uint32_t linkChange(StandbyState *st, uint32_t from, uint32_t to, bool *again) {
     uint32_t seen[5];
     *again = true;
-    if (!linkStop()) return from;
-    if (wuji_link_rate() != from) return kLinkOdd;   // not what was left there: nothing is written
+    if (!linkStop()) return wuji_link_runs() ? from : 0;
+    if (wuji_link_rate() != from) return wuji_link_runs() ? kLinkOdd : 0;   // not what was left there: nothing is written
     *again = false;
     (void)wuji_link_errors(seen, true);
     int err = wuji_link_switch(to);
     if (!err) {
         if (linkWorks(st, to, seen)) return to;
+        if (!wuji_link_runs()) return 0;
         err = linkStop() && !wuji_link_switch(from) ? EIO : EFAULT;
     }
     if (err != EIO) return 0;
     if (linkWorks(st, from, seen)) return from;
-    (void)linkStop();
+    if (wuji_link_runs()) (void)linkStop();
     return 0;
 }
 // Until the next boot, whatever anybody asks for: no transfer, no command, and whoever waits for the panel goes on.
 void linkLost(StandbyState *st) {
     Rate &r = st->rate;
+    (void)wuji_backlight_panel_sleep();
     st->lost = st->shut = true;
     st->cycle = st->check = false;
     __atomic_store_n(&st->unlit, true, __ATOMIC_RELEASE);
@@ -747,26 +751,27 @@ bool linkStep(StandbyState *st) {
     IOLockUnlock(st->lock);
     uint32_t is = from;
     bool again = false, tried = !from, went = false;
-    if (!from) is = wuji_link_rate();
-    else if (!wuji_clocks_take(kQuiesceMs)) {     // else later
+    const bool have = from && !wuji_clocks_take(kQuiesceMs);   // else later
+    if (have) {
         IOLockLock(st->lock);                     // that may have taken a while; and whoever comes to the external display later sees moving
         tried = rateLit(st) && r.linkWant == to && !wuji_dpout_busy();
         IOLockUnlock(st->lock);
-        if (tried) {
-            went = !boot_reset_guard(BR_GUARD_LINK, 60);
-            if (went) is = linkChange(st, from, to, &again);
-            else WUJI_LOG("wuji panel rate: no watchdog, so the link stays as it is\n");
-            (void)boot_reset_guard(BR_GUARD_LINK, 0);
-        }
-        wuji_clocks_give();
     }
+    if (tried) {                                  // the first look, too: a register whose clock is off hangs the machine
+        went = !boot_reset_guard(BR_GUARD_LINK, 60);
+        if (!went) WUJI_LOG("wuji panel rate: no watchdog, so the link stays as it is\n");
+        else if (from) is = linkChange(st, from, to, &again);
+        else if (!(is = wuji_link_rate())) is = kLinkOdd;
+        (void)boot_reset_guard(BR_GUARD_LINK, 0);
+    }
+    if (have) wuji_clocks_give();
     IOLockLock(st->lock);
     st->moving = st->shut = false;
     r.t0 = 0;
     if (from && !is) {linkLost(st); return true;}
-    r.link = is ? is : kLinkOdd;
-    if (went) r.good = kBase;                     // measured, or it will be
-    if (r.link == kLinkOdd || (from && tried && is != to)) r.linkWant = r.link;   // not again by itself
+    r.link = is;
+    if (went && from) r.good = kBase;             // measured, or it will be
+    if (is == kLinkOdd || (tried && is == from)) r.linkWant = is;   // not again by itself
     if (tried) WUJI_LOG("wuji panel rate: the panel's link is at %u Mbit/s\n", is);
     if (again) rateAgain(st);
     else (void)wuji_dpu_refresh(true);            // a frame that was not let in

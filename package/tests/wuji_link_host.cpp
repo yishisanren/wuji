@@ -198,12 +198,12 @@ static void odd(unsigned k) {                    // any register of a rate that 
     if (!fast) CHECK(wuji_link_switch(rnd(2) ? 1160 : 1489) == ENXIO && lk.writes == writes);
     else {
         CHECK(wuji_link_switch(1489) == ENXIO && lk.writes == writes);
-        if (k < all.size() && rnd(4) == 0) {      // the way back, which needs nothing of what it leaves behind, is tried once
+        if (!(lk.phy[0x3c / 4] & 1) || k == all.size() + 7) CHECK(wuji_link_switch(1160) == EFAULT);   // a root does not leave a PLL that stands still
+        else if (k < all.size() && rnd(4) == 0) {      // the way back, which needs nothing of what it leaves behind, is tried once
             lk.fault = kNoLock;
             lk.first = 1;
             CHECK(wuji_link_switch(1160) == EFAULT && gText.find("back to") == std::string::npos);
         } else if (k < all.size() || k == all.size() + 10) CHECK(!wuji_link_switch(1160) && wuji_link_rate() == 1160);
-        else if (k == all.size() + 7) CHECK(wuji_link_switch(1160) == EFAULT);   // a root does not leave a PLL that stands still
     }
 }
 int main(int argc, char **argv) {

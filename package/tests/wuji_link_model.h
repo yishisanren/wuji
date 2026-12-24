@@ -49,6 +49,7 @@ static struct {
     bool late = false, always = false;           // always: with the PLL running, too
     uint32_t ratio[4] = {2, 0xfe, 0xfd, 1};
     uint32_t garbled = 0x5e4;                    // kGarbled: this one does not take what is written
+    unsigned off = 0;                            // what has stopped by itself, a bit for each: the lock, the two roots, the three branches, and those three not even enabled
     unsigned ccMaps = 0, phyMaps = 0, writes = 0;
     std::vector<std::pair<uint32_t, uint32_t>> log;   // the writes; DISP_CC's with bit 31
     std::vector<uint64_t> when;
@@ -68,10 +69,12 @@ static uint32_t linkColumn() {                   // whose registers they are
     for (unsigned n = 0; n < 0x400; ++n) if (gConfig[n] && n != 0x14 / 4 && n != 0x30 / 4 && n != 0x1c / 4 && n != 0x3c / 4 && (lk.fault != kGarbled || n != lk.garbled / 4)) {slow = slow && lk.phy[n] == gBoot[n]; fast = fast && lk.phy[n] == gFast[n];}
     return fast ? 1489 : slow ? 1160 : 0;
 }
-static bool linkLocked() {return (lk.phy[0x3c / 4] & 1) && gNow >= lk.lock;}
+static bool linkOff(unsigned what) {return lk.off >> what & 1;}
+static bool (*gMayRead)() = [] {return true;};   // before anybody has seen that the clocks run
+static bool linkLocked() {return !linkOff(0) && (lk.phy[0x3c / 4] & 1) && gNow >= lk.lock;}
 static bool linkSource(const LinkRoot &r, uint32_t cfg) {return cfg != r.pllCfg || linkLocked();}   // the crystal always runs
 static bool linkRootOn(unsigned n) {
-    return !lk.sleepy || (lk.root[n].forced && !lk.root[n].dead) || (n ? lk.branch[1].on : lk.branch[0].on || lk.branch[2].on);
+    return !linkOff(1 + n) && (!lk.sleepy || (lk.root[n].forced && !lk.root[n].dead) || (n ? lk.branch[1].on : lk.branch[0].on || lk.branch[2].on));
 }
 static void linkRuns() {
     for (unsigned n = 0; n < 2; ++n) {
@@ -86,6 +89,7 @@ static void linkRuns() {
 // The clocks go to the panel's controller.
 static bool linkClocked() {
     linkRuns();
+    if (lk.off) return false;
     for (auto &r : lk.root) if (!linkSource(r, r.active) || r.active != r.pllCfg) return false;
     for (auto &b : lk.branch) if (!b.on || b.status) return false;
     return true;
@@ -94,8 +98,8 @@ static uint32_t linkMbps() {return linkClocked() ? linkColumn() : 0;}
 static uint32_t phyRead(uint32_t at) {
     place();
     linkRuns();
-    CHECK(lk.phyMaps == 1 && at < 0x1000 && !gHandsOff);
-    if (at == 0x6b0) return gSeen(at, linkLocked() ? 0x51 : 0x10);
+    CHECK(lk.phyMaps == 1 && at < 0x1000 && !gHandsOff && gMayRead());
+    if (at == 0x6b0) {const uint32_t v = gSeen(at, linkLocked() ? 0x51 : 0x10); return linkOff(0) ? 0x10 : v;}
     if (linkState(at)) return rnd(256);
     const bool there = !(lk.phy[0x3c / 4] & 1) || lk.always;
     if (at == 0x140 && lk.log.size() && lk.log.back().first == 0x24) CHECK(gNow - lk.when.back() >= 250);   // the bias has gone off
@@ -129,14 +133,14 @@ static bool linkCc(uint32_t at) {return (at >= 0x8000 && at < 0x8164) || (at >= 
 static uint32_t linkCcRead(uint32_t at) {
     place();
     linkRuns();
-    CHECK(lk.ccMaps == 1 && !gHandsOff);
+    CHECK(lk.ccMaps == 1 && !gHandsOff && gMayRead());
     if (at == 0xf000) return lk.gate;
     for (unsigned n = 0; n < 2; ++n) {
         const LinkRoot &r = lk.root[n];
         if (at == r.cmd) return (linkRootOn(n) ? 0 : 1u << 31) | (r.written != r.active ? 0x10 : 0) | r.dirty | (r.forced ? 2 : 0) | (r.updating ? 1 : 0);
         if (at == r.cmd + 4) return r.written;
     }
-    for (auto &b : lk.branch) if (at == b.at) return b.status | 0x4000 | (b.on ? 1 : 0);
+    for (unsigned n = 0; n < 3; ++n) if (at == lk.branch[n].at) return lk.branch[n].status | (linkOff(3 + n) ? 1u << 31 : 0) | 0x4000 | (lk.branch[n].on && !linkOff(6 + n) ? 1 : 0);
     switch (at) {case 0x8124: return lk.ratio[0]; case 0x8128: return lk.ratio[1]; case 0x812c: return lk.ratio[2]; case 0x81ac: return lk.ratio[3];}
     failed(__LINE__, "a register of the link's clocks nobody reads");
 }

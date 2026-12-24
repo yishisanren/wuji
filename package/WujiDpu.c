@@ -393,11 +393,15 @@ dpu_transfer_rate(void)
 	return ns ? (uint32_t)(((uint64_t)(f1 - f0) * 1000000000ull + ns / 2u) / ns) : 0u;
 }
 
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+static uint32_t dpu_sync;   /* TEAR_SYNC as it has to be when the transfers go */
+#endif
 /* dpu_hw_intf_disable_autorefresh's steps with cfg written in step 2. us: how long the poll took. false: a frame still in flight. */
 static bool
 dpu_autorefresh_set(uint32_t cfg, uint32_t vdisplay, uint32_t *us)
 {
-	const uint32_t i = DPU_INTF(1), sync = dpu_rd(i + INTF_TEAR_SYNC);
+	const uint32_t i = DPU_INTF(1);
+	uint32_t sync = dpu_rd(i + INTF_TEAR_SYNC);
 	dpu_wr(i + INTF_TEAR_SYNC, sync & ~TEAR_EXT_TE);
 	__asm__ volatile ("dsb sy" ::: "memory");
 	dpu_wr(i + INTF_AUTOREFRESH, cfg);
@@ -410,6 +414,9 @@ dpu_autorefresh_set(uint32_t cfg, uint32_t vdisplay, uint32_t *us)
 		const uint32_t line = dpu_rd(i + INTF_TEAR_LINE) & 0xffffu;
 		idle = line == 0u || line >= vdisplay;
 	}
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+	dpu_sync = sync |= TEAR_EXT_TE;   /* also if the last time that write got lost */
+#endif
 	dpu_wr(i + INTF_TEAR_SYNC, sync);
 	__asm__ volatile ("dsb sy" ::: "memory");
 	*us = waited;
@@ -1128,8 +1135,8 @@ bool wuji_dpu_sure;         /* on is read back: once the MDP clock or the panel'
  * The boot loader's autorefresh sends the frame buffer to the panel on every tear effect, also when the panel sleeps or the picture has not
  * changed (it shows its own memory). off: it stops, with dpu_autorefresh_set's steps (the DPU then reads no memory and the DSI link carries
  * only the panel's commands); one caller, WujiDisplayStandby.cpp's thread. on: as it was, one write (Linux setup_autorefresh_config), from
- * any thread; with wuji_dpu_sure four at most, and if none of them holds the next start tries again. Returns whether it changed. Only without
- * WUJI_F_DPU_SCANOUT: its flips wait for a transfer.
+ * any thread; with wuji_dpu_sure it is read back, with the tear effects that the steps have connected again, and written four times at most: if that does
+ * not hold either the next start tries again. Returns whether it changed. Only without WUJI_F_DPU_SCANOUT: its flips wait for a transfer.
  */
 bool
 wuji_dpu_refresh(bool on)
@@ -1141,12 +1148,16 @@ wuji_dpu_refresh(bool on)
 			dpu_wr(i + INTF_AUTOREFRESH, was);
 			__asm__ volatile ("dsb sy" ::: "memory");
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
-			for (unsigned n = 0; wuji_dpu_sure && !(dpu_rd(i + INTF_AUTOREFRESH) & AUTOREFRESH_EN); n++) {
+			for (unsigned n = 0; wuji_dpu_sure && (dpu_rd(i + INTF_TEAR_SYNC) != dpu_sync || dpu_rd(i + INTF_AUTOREFRESH) != was); n++) {
 				if (n == 3u) {
+					dpu_wr(i + INTF_AUTOREFRESH, 0u);   /* or the next stop takes what is there for what it was */
+					__asm__ volatile ("dsb sy" ::: "memory");
 					__atomic_store_n(&dpu_kept, was, __ATOMIC_SEQ_CST);
 					WUJI_LOG("wuji dpu: the transfers do NOT start\n");
 					break;
 				}
+				dpu_wr(i + INTF_TEAR_SYNC, dpu_sync);
+				__asm__ volatile ("dsb sy" ::: "memory");
 				dpu_wr(i + INTF_AUTOREFRESH, was);
 				__asm__ volatile ("dsb sy" ::: "memory");
 			}
@@ -1198,7 +1209,7 @@ wuji_dpu_rate_ready(void)
 {
 	const uint32_t i = DPU_INTF(1);
 	return dpu_va && dpu_intf1 && !sc.ready && (dpu_rd(i + INTF_TEAR_CHECK) & 1u) && (dpu_rd(i + INTF_TEAR_INIT) & 0xffffu) &&
-	    (dpu_rd(i + INTF_TEAR_SYNC) & (TEAR_COUNTER | TEAR_EXT_TE)) == (TEAR_COUNTER | TEAR_EXT_TE);
+	    ((dpu_rd(i + INTF_TEAR_SYNC) | (dpu_kept ? TEAR_EXT_TE : 0u)) & (TEAR_COUNTER | TEAR_EXT_TE)) == (TEAR_COUNTER | TEAR_EXT_TE);   /* the next start connects them */
 }
 
 /* The transfers go on as before they were stopped. false: they do not, and what they go on with is kept for the next start. */
@@ -1223,8 +1234,9 @@ wuji_dpu_rate_set(uint32_t count)
 	__asm__ volatile ("dsb sy" ::: "memory");
 	dpu_wr(i + INTF_TEAR_SYNC, sync);
 	__asm__ volatile ("dsb sy" ::: "memory");
+	dpu_sync = sync;
 	__atomic_store_n(&dpu_kept, AUTOREFRESH_EACH, __ATOMIC_SEQ_CST);
-	return dpu_rd(i + INTF_TEAR_SYNC) == sync;
+	return (dpu_rd(i + INTF_TEAR_SYNC) | (wuji_dpu_sure ? TEAR_EXT_TE : 0u)) == sync;      /* the start looks at those */
 }
 
 /* The count, and one transfer per tear effect: running, or what they go on with. */

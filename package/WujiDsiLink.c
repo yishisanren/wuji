@@ -135,6 +135,13 @@ link_is(const struct link_row *row, size_t n, bool fast, bool all)
 	return true;
 }
 
+bool
+wuji_link_runs(void)
+{
+	return (phy_rd(PLL_LOCK) & 1u) && !((cc_rd(BYTE_CMD) | cc_rd(PIXEL_CMD) | cc_rd(BYTE_BRANCH) | cc_rd(INTF_BRANCH) | cc_rd(PIXEL_BRANCH)) >> 31) &&
+	    (cc_rd(BYTE_BRANCH) & cc_rd(INTF_BRANCH) & cc_rd(PIXEL_BRANCH) & 1u);
+}
+
 uint32_t
 wuji_link_rate(void)
 {
@@ -152,15 +159,14 @@ wuji_link_rate(void)
 	if (!link_is(link_phy_rows, COUNT(link_phy_rows), fast, false) || !link_is(link_pll_rows, COUNT(link_pll_rows), fast, false) || !link_is(link_rest, COUNT(link_rest), fast, true)) {
 		return 0;
 	}
-	bool good = (phy_rd(PLL_LOCK) & 1u) && (phy_rd(0x140) & 1u) && (phy_rd(0x1ac) & 1u);
+	bool good = wuji_link_runs() && (phy_rd(0x140) & 1u) && (phy_rd(0x1ac) & 1u);
 	for (unsigned i = 0; i < 2; i++) {
 		const struct link_root *r = &link_roots[i];
-		good = good && !(cc_rd(r->cmd) & (1u << 31 | r->pending | 3u)) && cc_rd(r->cmd + 4u) == r->pll;
+		good = good && !(cc_rd(r->cmd) & (r->pending | 3u)) && cc_rd(r->cmd + 4u) == r->pll;
 	}
 	for (unsigned i = 0; i < COUNT(link_ratio); i++) {
 		good = good && cc_rd(link_ratio[i][0]) == link_ratio[i][1];
 	}
-	good = good && (cc_rd(BYTE_BRANCH) & (1u << 31 | 1u)) == 1u && (cc_rd(INTF_BRANCH) & (1u << 31 | 1u)) == 1u && (cc_rd(PIXEL_BRANCH) & (1u << 31 | 1u)) == 1u;
 	if (!good) {
 		LINK_LOG("not running: lock %x, PHY 140 %x, 1ac %x, byte %x %x, pixel %x %x, branches %x %x %x\n", phy_rd(PLL_LOCK), phy_rd(0x140), phy_rd(0x1ac), cc_rd(BYTE_CMD),
 		    cc_rd(BYTE_CMD + 4u), cc_rd(PIXEL_CMD), cc_rd(PIXEL_CMD + 4u), cc_rd(BYTE_BRANCH), cc_rd(INTF_BRANCH), cc_rd(PIXEL_BRANCH));

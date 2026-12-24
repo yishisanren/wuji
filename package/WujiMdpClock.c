@@ -149,15 +149,13 @@ mdp_change(struct mdp_clock *m)
 			delay(10);      /* the reads take time, too */
 			us += 10u;
 		}
-		const uint32_t is = mdp_now(m);
-		m->stuck = (mdp_rd(m, MDP_CMD) & 1u) != 0u;
-		WUJI_LOG("wuji mdp: %u -> %u kHz in %u us: %s\n", m->khz, need, us, is == field ? "done" : m->stuck ? "it does NOT end, the clock is left alone until the next boot" : "NOT done");
-		if (m->stuck) {         /* it may still come, with the transfers going: the vote stays */
+		const bool runs = (mdp_rd(m, MDP_CMD) & 1u) != 0u;      /* before the look at what it is: it may end between the two */
+		const bool done = mdp_now(m) == field;
+		m->stuck = runs && !done;
+		WUJI_LOG("wuji mdp: %u -> %u kHz in %u us: %s\n", m->khz, need, us, done ? "done" : m->stuck ? "it does NOT end, the clock is left alone until the next boot" : "NOT done");
+		if (!done) {            /* either of the two, now or, stuck, with the transfers going: no more than the lower one is there for sure, and the vote stays */
 			m->khz = need < m->khz ? need : m->khz;
-			return ETIMEDOUT;
-		}
-		if (is != field) {
-			return EIO;     /* over, and it is as it was, or not one of ours */
+			return m->stuck ? ETIMEDOUT : EIO;
 		}
 		m->khz = need;
 	}
