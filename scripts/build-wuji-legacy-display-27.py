@@ -752,7 +752,7 @@ def data_const_strings(obj):
 # wuji sensors (kits/wuji/WujiSensors*.c, WujiSns*.c, QcomQrtr.c, wuji-f 0x40): the ADSP's IPC router and FastRPC file service on
 # WujiAudio.cpp's GLINK, and the SEE client on them. Cellular, experiments 1 to 5 and 7 and the service (kits/wuji/WujiMpss.c, boot-arg wuji-mpss):
 # kern.wuji_mpss starts and stops the modem, =3 with its files served (QcomTftp.c: its configuration), =4 to =6 with the IPA beside it, =7 dials and pings, =8 stays connected. The microphones (kits/wuji/WujiMic.c,
-# wuji-mic=0 leaves them out), on WujiAudio.cpp's thread. The front camera (kits/wuji/WujiCamera.c, WujiCameraIsp.c and
+# wuji-mic=0 leaves them out), on WujiAudio.cpp's thread. The cameras (kits/wuji/WujiCamera.c, WujiCameraIsp.c and
 # WujiCameraStream.c, boot-arg wuji-cam): kern.wuji_cam and, with WujiCameraService.cpp below, the service WujiCamera.
 # QcomQrtr.c is UniXNU-sheng's with lookups, DEL_CLIENT and a control callback added. The hardware clock
 # (kits/wuji/WujiRtc.c). No jump tables, and every literal in __DATA_CONST: __TEXT is full.
@@ -1220,7 +1220,7 @@ sources = [
     ROOT / 'kits/wuji/WujiIpa.c', ROOT / 'kits/wuji/WujiIpa.h', ROOT / 'kits/wuji/WujiIpaCore.h',
     ROOT / 'kits/wuji/WujiIpaQmi.h', ROOT / 'kits/wuji/WujiIpaData.h', ROOT / 'kits/wuji/WujiCellQmi.h', ROOT / 'kits/wuji/WujiCell.h', ROOT / 'kits/wuji/WujiCellPing.h',
     ROOT / 'kits/wuji/WujiVideo.c', ROOT / 'kits/wuji/WujiVideoCore.h', ROOT / 'kits/wuji/WujiVideo.h', *video_sources, ROOT / 'kits/wuji/WujiAudioPas.c', ROOT / 'kits/wuji/WujiAudio.h',
-    ROOT / 'kits/wuji/WujiCameraIsp.c', ROOT / 'kits/wuji/WujiCameraIsp.h',
+    ROOT / 'kits/wuji/WujiCameraIsp.c', ROOT / 'kits/wuji/WujiCameraIsp.h', ROOT / 'kits/wuji/WujiCameraRear.h',
     ROOT / 'kits/wuji/WujiCameraStream.c', ROOT / 'kits/wuji/WujiCameraService.cpp', ROOT / 'kits/wuji/WujiCameraProto.h',
     ROOT / 'kits/wuji/QcomRpmh.c', ROOT / 'kits/wuji/Sm8850Platform/Sm8850Rpmh.c', ROOT / 'kits/wuji/WujiWcnPower.c',
     WIFI / 'tools/source-lock.json', *sorted(WIFI_PATCHES.glob('*.patch')),
