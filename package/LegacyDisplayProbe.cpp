@@ -365,7 +365,8 @@ bool native_legacy_gpu_offer(void *display,IOMemoryDescriptor *memory,uint64_t s
     if (!taken) native_legacy_gpu_over(frame);
     return taken;
 }
-// The family gave that frame up. True: it waited here, or at the presenter, and nobody will draw it. Else somebody has it, and its end is reported.
+// The family gave that frame up. True: it waited here, or at the presenter, and nobody will draw it. Else somebody has it: its end is
+// reported, or the display driver cuts that client off.
 bool native_legacy_gpu_revoke(uint64_t frame) {
     IOMemoryDescriptor *held=nullptr;
     if (gpuFreeze.lock) {
@@ -383,11 +384,15 @@ extern "C" bool native_legacy_freeze_init(void) {
     if (!gpuFreeze.lock) gpuFreeze.lock=IOLockAlloc();
     return gpuFreeze.lock!=nullptr;
 }
-// WujiDisplayStandby.cpp. Returns whether no copy is with the GPU: with on, none will be until the thaw.
+extern "C" void native_legacy_gpu_quit(void *display,uint64_t frame);   // GopFramebuffer
+// WujiDisplayStandby.cpp, until it says so, for three seconds. Returns whether no copy is with the GPU: with on, none will be until the thaw. One takes some
+// milliseconds: after a second its client hangs, or the report is lost, and only this makes the display driver look at it. A slow GPU has the other two.
 extern "C" bool native_legacy_freeze(void) {
     if (!gpuFreeze.lock) return false;
-    IOLockLock(gpuFreeze.lock);gpuFreeze.on=true;const bool idle=!gpuFreeze.out;IOLockUnlock(gpuFreeze.lock);
-    return idle;
+    uint64_t second=0;nanoseconds_to_absolutetime(1000000000ull,&second);
+    IOLockLock(gpuFreeze.lock);gpuFreeze.on=true;const uint64_t out=gpuFreeze.out,number=gpuFreeze.number;IOLockUnlock(gpuFreeze.lock);
+    if (out && mach_absolute_time()-out>=second) native_legacy_gpu_quit(activeLegacyDisplay,number);
+    return !out;
 }
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
 // WujiSleep.cpp: when the copy that is with the GPU was offered, 0: none is. The same answer twice is the same copy: there is one at a time.
