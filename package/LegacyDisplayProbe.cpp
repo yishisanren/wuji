@@ -402,6 +402,9 @@ extern "C" void native_legacy_redraw(void) {
     for (unsigned n=0;n<50 && gate->attemptAction(askClients,display+kLegacyNeedSwapClients)==kIOReturnCannotLock;++n) IOSleep(5);
 }
 #endif
+// WujiDisplayStandby.cpp: the panel is not to be dark any more, and a frame whose second try fell into the darkness may still wait. Does not wait itself.
+extern "C" void native_legacy_queue_push(void *display);   // GopFramebuffer
+extern "C" void native_legacy_push(void) {native_legacy_queue_push(activeLegacyDisplay);}
 extern "C" void native_legacy_thaw(void) {
     if (!gpuFreeze.lock) return;
     IOLockLock(gpuFreeze.lock);
