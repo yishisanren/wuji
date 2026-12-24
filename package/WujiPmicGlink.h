@@ -26,7 +26,7 @@ struct wuji_typec {
 int wuji_typec_state(unsigned port, struct wuji_typec *out);
 
 struct wuji_dp_link {
-    uint32_t generation;    /* another one: something of the below has changed, or an HPD interrupt came */
+    uint32_t generation;    /* another one: something of the below has changed, or an HPD interrupt came. Without the interrupts: only the former */
     uint32_t interrupts;    /* HPD interrupts seen */
     uint8_t orientation;    /* 0 normal, 1 reversed */
     uint8_t pins;           /* 0 nothing plugged, 1 to 6: pin assignment A to F */
