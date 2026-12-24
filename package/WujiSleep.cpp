@@ -139,14 +139,14 @@ enum Part {Cores, Wifi, Display, Touch, Sensors, Audio, Battery, Files, Gpu, Usb
 constexpr char kParts[Parts][8] SL_CONST = {"cores", "wifi", "display", "touch", "sensors", "audio", "battery", "files", "gpu", "usb", "disk"};
 constexpr char kStages[WslStages][12] SL_CONST = {"idle", "queued", "quieting", "quiet", "entering", "asleep", "waking", "restoring", "awake",
                                                   "done", "cancelled", "failed"};
-// How long each part may take to stop, ms: together under the 28 s asked of the root domain (it gives at most 30).
+// How long each part may take to stop, ms; and all of them, from the root domain's notice on: under the 28 s asked of it (it gives at most 30).
 constexpr uint16_t kStopMs[Parts] SL_CONST = {2000, 5000, 3000, 1000, 2500, 3000, 2500, 5000, 1000, 500, 0};
-constexpr uint32_t stopAllMs() {uint32_t all = 0; for (const uint16_t ms : kStopMs) all += ms; return all;}
+constexpr uint32_t kStopAllMs = 26000;
 // By itself (autoSleep): so long after the display went dark, for so long, and after a round that came to nothing or was refused no sooner than that.
 constexpr uint32_t kAskedMs = 5000, kDarkMs = 60000, kAutoS = 3600, kLowS = 600, kAgainMs = 300000, kThriceMs = 1800000, kRefusedMs = 10000;
 constexpr uint32_t kAckUs = 28000000, kDiskMs = 3000, kUsbRestartMs = 10000;
-static_assert(stopAllMs() + 2000 < kAckUs / 1000, "the root domain would not wait for the last part");
-static_assert(WSL_QUEUE_MS + stopAllMs() + WSL_QUIET_MS + WSL_GUARD_ENTER_S * 1000 < WSL_GUARD_S * 1000, "a round that takes all of its time would not sleep");
+static_assert(kStopAllMs + 2000 <= kAckUs / 1000, "the root domain would not wait for the last part");
+static_assert(WSL_QUEUE_MS + kStopAllMs + WSL_QUIET_MS + WSL_GUARD_ENTER_S * 1000 < WSL_GUARD_S * 1000, "a round that takes all of its time would not sleep");
 // And to work again. They start together, so they all have until the same moment, kBackMs after that: a tablet that is reset without need is worse
 // than one that stays stuck a little longer, which the power key held down ends as well. What is good, what brings the reset, what is only noted:
 //   cores     each has signalled itself and all eight     one does not                                -
@@ -590,6 +590,7 @@ void stopAll() {
     State *s = gS;
     // The Wi-Fi early: it is the likeliest to say no, and then little has to be started again.
     static const uint8_t order[] SL_CONST = {Cores, Wifi, Display, Touch, Sensors, Audio, Battery, Files, Gpu, Usb};
+    const uint64_t until = s->w.since + kStopAllMs;
     int err = 0;
     const bool own = wuji_sleep_own();
     if (!own) {because(SC("shutdown")); err = ECANCELED;}
@@ -603,7 +604,8 @@ void stopAll() {
         if (err) break;
         if (const char *what = arrived()) {because(what); err = EBUSY; break;}
         const uint64_t from = nowMs();
-        err = stopPart(part, kStopMs[part]);
+        if (from >= until) {because(SC("time")); err = ETIMEDOUT; break;}
+        err = stopPart(part, until - from < kStopMs[part] ? (uint32_t)(until - from) : kStopMs[part]);
         record(s->stopped, s->stoppedMs, part, err, from);
         if (err == ENOTSUP) err = 0;                           // not on this image: nothing to stop
         if (err) because(kParts[part]);
