@@ -57,8 +57,8 @@ void wuji_dpu_note_prepare(void);     // top of native_legacy_prepare_scanout():
 }
 class IOService;
 class IOMemoryDescriptor;
-// Top of native_legacy_gpu_offer(): true when the frame was taken (the display driver then waits for native_legacy_gpu_complete).
+// Top of native_legacy_gpu_offer(): true when the frame was taken (the display driver then waits for native_legacy_gpu_finished).
 extern "C" bool wuji_dpu_offer(IOService *presenter, void *display, IOMemoryDescriptor *memory, uint64_t stride, uint32_t width,
-                               uint32_t height, uint32_t format);
+                               uint32_t height, uint32_t format, uint64_t frame);
 #endif
 #endif
