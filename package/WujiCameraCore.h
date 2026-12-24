@@ -68,16 +68,16 @@ cam_identify(const int got[CamChips])
 	return count == 1 ? found : (unsigned)CamNone;
 }
 
-/* The rails of a camera that are on and above their limit, as enable bits. code: all seven voltage registers. */
+/* The outputs that are on and above the limit of a camera on them, as enable bits: either camera's, whichever is asked for. code: all seven voltage
+ * registers. */
 static inline uint8_t
-cam_too_high(unsigned lens, unsigned chip, uint8_t enable, const uint8_t code[CAM_LDOS])
+cam_too_high(unsigned chip, uint8_t enable, const uint8_t code[CAM_LDOS])
 {
 	uint8_t bad = 0;
-	for (unsigned r = 0; r < cam_lenses[lens].rails; r++) {
-		const struct cam_rail *rail = &cam_lenses[lens].rail[r];
-		const unsigned ldo = rail->ldo;
-		if ((enable & (1u << ldo)) && cam_mv(chip, ldo, code[ldo]) > rail->max_mv) {
-			bad |= (uint8_t)(1u << ldo);
+	for (unsigned r = 0; r < CamLenses * CamRails; r++) {
+		const struct cam_rail *rail = &cam_lenses[r / CamRails].rail[r % CamRails];
+		if (rail->max_mv && (enable & (1u << rail->ldo)) && cam_mv(chip, rail->ldo, code[rail->ldo]) > rail->max_mv) {
+			bad |= (uint8_t)(1u << rail->ldo);
 		}
 	}
 	return bad;
