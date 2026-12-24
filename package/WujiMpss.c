@@ -3585,6 +3585,9 @@ watch(struct mp_run *m)
 			crash_reason();
 			return EIO;
 		}
+		if (m->gone) {                          /* park_gone() has said why: its ipa entry is not looked at either */
+			return EIO;
+		}
 		if ((m->slave & MP_READY) && !m->ready) {
 			m->ready = true;
 			WUJI_LOG("mpss: THE MODEM IS UP after %u ms\n", ms_since(m->started));
