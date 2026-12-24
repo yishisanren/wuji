@@ -555,7 +555,8 @@ class WujiBattery : public IOPMPowerSource {
     void takeLimit() {
         const uint32_t ma = __atomic_exchange_n(&gUsbMa, 0u, __ATOMIC_ACQ_REL);
         if (!ma || !wasUp) return;
-        WUJI_LOG("wuji battery: %u mA asked of the USB port, a computer's %d, port %d\n", ma, computer(), bm.limit_port);
+        WUJI_LOG("wuji battery: %u mA asked of the USB port, a computer's %d, port %d; before this %u taken, the last answer %d\n", ma, computer(), bm.limit_port,
+                 bm.limit_sets, bm.limit_result);
         if (!computer()) return;                // a charger's limit is the firmware's
         sdpAsked = true;
         askedPort = bm.limit_port;
