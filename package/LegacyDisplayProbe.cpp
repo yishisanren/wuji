@@ -469,9 +469,9 @@ extern "C" unsigned native_legacy_properties_now(char *out,unsigned cap) {
 void native_legacy_registration_observed(IOService *display) {
     native_legacy_registration_calls=native_legacy_registration_calls+1;
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
-    // The pipes and the GPU copy show frames of the panel's size only, and a mode of another size stopped the picture for good. macOS makes
-    // such modes from these limits: no scaling here (wuji-fb-scale=N: up to N times, as the framework publishes 4).
-    unsigned scale=1;PE_parse_boot_argn("wuji-fb-scale",&scale,sizeof(scale));
+    // macOS makes modes of other sizes than the panel's from these limits. The GPU copy scales up to 2 times each way (NativeLegacyRequest.h
+    // native_legacy_gpu_scales); wuji-fb-scale=1: the panel's size only.
+    unsigned scale=2;PE_parse_boot_argn("wuji-fb-scale",&scale,sizeof(scale));
     if(OSDictionary *limits=OSDictionary::withCapacity(2)) {
         OSNumber *n=OSNumber::withNumber(scale,32);
         if(n && limits->setObject("RGBLayer_MinScaleFraction",n) && limits->setObject("RGBLayer_MaxScale",n))
