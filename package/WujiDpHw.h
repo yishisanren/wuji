@@ -23,7 +23,7 @@ namespace wuji_dp {
 using namespace wuji_dp_proto;
 
 enum Win : uint8_t {GccUsb, GccPhy, GccDisp, Tcsr, Dispcc, Qmp, Dp, Mdss, Wins};
-enum Mark : uint8_t {MarkPhy, MarkDp, MarkPll, MarkIntf, MarkSound, Marks};   // the first of its kind in a run, and each could stop the machine
+enum Mark : uint8_t {MarkPhy, MarkDp, MarkPll, MarkIntf, MarkSound, MarkClock, Marks};   // the first of its kind in a run, and each could stop the machine
 // The includer's.
 uint32_t rd(Win w, uint32_t off);
 void wr(Win w, uint32_t off, uint32_t value);
@@ -64,7 +64,7 @@ struct Out {
     uint32_t lineNs;                             // of the mode
     bool twin;                                   // the stream comes in two halves, each from a pipe and a mixer of its own, two pixels at a time
     bool after;                                  // one pipe, just after two halves were tried (46)
-    uint8_t big;                                 // the modes that only two halves show are the monitor's too. 1: up to 4K at 60 Hz
+    uint8_t big;                                 // the modes that only two halves show are the monitor's too. 1: up to 4K at 60 Hz, 2: what is more()
     uint32_t most;                               // kHz: more than that the MDP clock does not run at, for them; 0: that has not shown
     bool pipe, statusBit;                        // statusBit: INTF_0's status word is known to tell that it runs
     uint8_t bytes;                               // a pixel
@@ -374,6 +374,12 @@ struct Out {
         for (uint32_t i = 0; good && i < 8; ++i) good = !aux(false, true, i < 7, 0x50, to + i * 16, 16, 8);
         return good;
     }
+    // The first block of the second pair. This controller may end the transfer after any read, and with it the segment is 0 again: each read has its own.
+    bool edidThird(uint8_t *to) {
+        for (uint8_t at = 0, segment = 1; at < 128; at = static_cast<uint8_t>(at + 16))
+            if (aux(false, false, true, 0x30, &segment, 1, 8) || aux(false, false, true, 0x50, &at, 1, 8) || aux(false, true, false, 0x50, to + at, 16, 8)) return false;
+        return true;
+    }
     // Who is there: DPCD and EDID.
     bool identify() {
         dpcd = {};
@@ -397,6 +403,11 @@ struct Out {
         edidLen = 128;
         if (edidRaw[126] && edidBlock(0x80, edidRaw + 128) && edidBlockChecksumOk(edidRaw + 128)) edidLen = 256;
         parseEdidInto(edidRaw, edidLen, &edid);
+        if (big & 2) {                           // what is more() says so in DisplayID, often in the third block
+            uint8_t third[128];
+            if (edidLen == 256) parseDisplayIdInto(edidRaw + 128, &edid);
+            if (edidRaw[126] > 1 && edidThird(third)) parseDisplayIdInto(third, &edid);
+        }
         const uint8_t unread = static_cast<uint8_t>(edidRaw[126] + 1 - edidLen / 128);   // macOS is given what was read, and told of no more
         edidRaw[126] = static_cast<uint8_t>(edidRaw[126] - unread);
         edidRaw[127] = static_cast<uint8_t>(edidRaw[127] + unread);
@@ -871,18 +882,21 @@ struct Out {
     }
 
     // ---- modes ----
-    // The first is where the display begins: 1080p60, then what the monitor prefers, or the largest it has if that is too much for us, as 5K is, and
-    // 4K without `big`. 60 Hz only in this version.
-    // out: room for two. room: of both pages together.
+    // room: of both pages together.
     static uint8_t pixelBytes(const DpTimingMode &m, uint64_t room) {
         for (uint8_t n = 4; n >= 3; --n) if (2 * ((static_cast<uint64_t>(m.hdisplay) * m.vdisplay * n + 4095) & ~4095ull) <= room) return n;
         return 0;
     }
     static bool halved(const DpTimingMode &m) { return m.hdisplay > 2560; }   // wider than a mixer
+    static bool more(const DpTimingMode &m) { return m.pclkKhz > 594000 || m.vrefreshMhz > 61000; }   // than 4K at 60 Hz: 5K at 60, 4K at 100
     bool usable(const DpTimingMode &m, uint8_t bw, uint8_t n, uint64_t room) const {
-        if (halved(m) && (!big || (most && twinKhz(m) > most) || (m.hdisplay & 15) || (m.hsync & 1) || ((m.hfp + m.hbp) & 1))) return false;
-        return m.vrefreshMhz >= 59000 && m.vrefreshMhz <= 61000 && !(m.hdisplay & 7) && pixelBytes(m, room) && dpModeFitsAll(m, edid, bw, n, 3840, tmdsMaxKhz);
+        const bool two = halved(m);
+        if (two && (!(big & (more(m) ? 2 : 1)) || (most && twinKhz(m) > most) || (m.hdisplay & 15) || (m.hsync & 1) || ((m.hfp + m.hbp) & 1))) return false;
+        if ((m.vrefreshMhz < 59000 || m.vrefreshMhz > 61000) && !(two && m.vrefreshMhz >= 99000 && m.vrefreshMhz <= 101000)) return false;   // 60 Hz; 100 too
+        return !(m.hdisplay & 7) && pixelBytes(m, room) && dpModeFitsAll(m, edid, bw, n, 5120, tmdsMaxKhz, two ? room / 2 : 32ull << 20);
     }
+    // The first is where the display begins: 1080p60, then what the monitor prefers, or the largest it has if that is too much for us, as 4K and 5K are.
+    // out: room for two.
     unsigned modes(DpTimingMode *out, uint8_t bw, uint8_t n, uint64_t room) const {
         int fhd = -1, wish = -1, best = -1;
         for (uint32_t i = 0; i < edid.modeCount; ++i) {
@@ -898,6 +912,30 @@ struct Out {
         if (wish >= 0 && wish != fhd) out[count++] = edid.modes[wish];
         return count;
     }
+    // With `big`: all it can show, the smaller ones first and none below 1920; at the end the one it prefers, or the largest at 60 Hz. out: room for `size`.
+    unsigned every(DpTimingMode *out, unsigned size, uint8_t bw, uint8_t n, uint64_t room) const {
+        int wish = -1;
+        for (uint32_t i = 0; i < edid.modeCount; ++i)
+            if (usable(edid.modes[i], bw, n, room) && (wish < 0 || dpModeScore(edid.modes[i], false) > dpModeScore(edid.modes[wish], false))) wish = static_cast<int>(i);
+        if (wish < 0) return 0;
+        const auto area = [](const DpTimingMode &m) { return (static_cast<uint64_t>(m.hdisplay) * m.vdisplay << 32) + m.vrefreshMhz; };
+        unsigned count = 0;
+        for (uint32_t i = 0; i < edid.modeCount; ++i) {
+            const DpTimingMode &m = edid.modes[i];
+            if (static_cast<int>(i) == wish || m.hdisplay < 1920 || !usable(m, bw, n, room)) continue;
+            unsigned at = count;
+            while (at && area(out[at - 1]) > area(m)) --at;
+            if (count + 1 < size) {
+                memmove(out + at + 1, out + at, (count++ - at) * sizeof *out);
+            } else {                             // the smallest one goes
+                if (!at--) continue;
+                memmove(out, out + 1, at * sizeof *out);
+            }
+            out[at] = m;
+        }
+        out[count] = edid.modes[wish];
+        return count + 1;
+    }
     // For two halves: 3840 x 2160 at 60 Hz, the one with the least blanking. nullptr: it has none that so many lanes carry.
     const DpTimingMode *uhd(uint8_t bw, uint8_t n) const {
         const DpTimingMode *best = nullptr;
@@ -906,6 +944,12 @@ struct Out {
             if (m.hdisplay == 3840 && m.vdisplay == 2160 && m.vrefreshMhz >= 59000 && m.vrefreshMhz <= 61000 && dpModeFitsAll(m, edid, bw, n, 3840, tmdsMaxKhz) &&
                 (!best || m.pclkKhz < best->pclkKhz)) best = &m;
         }
+        return best;
+    }
+    // And what is more() than that: the one with the most pixels a second.
+    const DpTimingMode *top(uint8_t bw, uint8_t n, uint64_t room) const {
+        const DpTimingMode *best = nullptr;
+        for (uint32_t i = 0; i < edid.modeCount; ++i) if (more(edid.modes[i]) && usable(edid.modes[i], bw, n, room) && (!best || edid.modes[i].pclkKhz > best->pclkKhz)) best = &edid.modes[i];
         return best;
     }
     int fastest() const { const int i = findDpPllRateIndex(dpcd.maxBwCode); return i < 0 ? 1 : i; }
