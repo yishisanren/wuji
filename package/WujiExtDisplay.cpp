@@ -681,7 +681,7 @@ public:
         // The original user clients wait for the powered word, as NativeLegacyDisplay::announcePoweredByFirmware explains.
         OriginalLegacyStateRequest on = { 1, 0, 0, 1, 1, {} };
         applyStateRequest(&on, false);
-        colorRemap = 6;
+        colorRemap = 0;                          // normal colours, as the built-in display says: WindowServer copies no mirrored picture to a display with another value
         static IOPMPowerState states[2] = {};
         states[0].version = states[1].version = 1;
         states[1].capabilityFlags = kIOPMDeviceUsable;
@@ -904,6 +904,7 @@ public:
         }, this, &colorID, &timingID);
     }
     IOReturn setDisplayDevice(uint32_t) override { return kIOReturnSuccess; }
+    uint64_t protectionBits() override { return 0; }                             // no protected surfaces; the family's 7 offers them
     IOReturn setGammaTable(void *) override { return kIOReturnSuccess; }
     IOReturn setColorRemapMode(uint32_t remap) override { colorRemap = remap; return kIOReturnSuccess; }
     IOReturn getColorRemapMode(uint32_t *remap) override {
