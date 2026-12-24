@@ -11,10 +11,11 @@
  *   =10 to =13  clocks, versions, color bars, one frame; each only after the one before      reads back 100 times itself
  *   =0  stops a run or a stream, tries again whatever an earlier way back could not put back reads back 0
  * Those are the front camera's. 100 more is the rear one's: =101 (also refuses if an output is on, and looks at the CSIPHY's supplies),
- * =102, =103 (0x38ee), =110, =111, =112, =113. Each camera has its own steps; =0 is for whichever was on.
+ * =102, =103 (0x38ee), =110, =111, =112, =113; the last two only with WUJI_CAM_L3I_SUBTYPE. Each camera has its own steps, and only the front
+ * one's =13 does without =12; =0 is for whichever was on.
  * While a program streams (step 3, WujiCameraStream.c), all but =0 give EBUSY, 16.
  * chip: 1 WL2868C, 2 ET5907, 3 FAN53870. A failure reads back as -errno; -1000 - errno: something would not go back, only =0 is accepted;
- * -2000 - errno: the regulator is held off, until a restart. Every run ends with everything as it was found, read back.
+ * -2000 - errno: the regulator is held off, until a restart, and =0 reads back so too. Every run ends with everything as it was found, read back.
  * Steps and log lines: docs/2026-12-23-camera-step1.md, -step2.md and 2026-12-24-rear-camera-step1.md of the port's workspace.
  *
  * Sources: wuji's Android devicetree; the sensor modules' power sequences and this tablet's regulator ranges (out/android-facts-4,
@@ -97,8 +98,8 @@ static struct {
 	bool ldo_saved, clock_on;
 	bool cut;                          /* its enable pin was pulled low to get the power off: only a restart brings it back */
 	unsigned chip;                     /* the one =1 found, for the rest of this boot */
-	/* the highest step that passed with every one below it: 1 to 3, then 4 to 7 for =10 to =13. =13 does without =12: the test
-	 * generator sends no packet on the tablet, nor on another SM8850, where the sensor alone then worked. */
+	/* the highest step that passed with every one below it: 1 to 3, then 4 to 7 for =10 to =13. The front one's =13 does without =12: the
+	 * test generator sends no packet on the tablet, nor on another SM8850, where the sensor alone then worked. */
 	int passed[CamLenses];
 	bool stream;                       /* the run is a stream: no pause for the log, and more reasons to end */
 	uint32_t ons[CamRails + 1], offs[CamRails + 1];     /* the rails and the sensor's clock, since the boot */
@@ -489,17 +490,46 @@ ldo_write(uint8_t reg, uint8_t value)
 	return 0;
 }
 
+/* The next of this camera's outputs. Right before and right after, the chip has to be as we left it: one that has reset itself since its
+ * voltages were written has others by now, and its master enable on all the same; and nobody else may have come. */
+static int
+rail_on(unsigned rail)
+{
+	const struct cam_chip *c = &cam_chips[cam.chip];
+	const struct cam_rail *r = cam_lenses[cam.lens].rail;
+	uint8_t want = cam.enable, now, code;
+	for (unsigned i = 0; i < rail; i++) {
+		want |= (uint8_t)(1u << r[i].ldo);
+	}
+	for (unsigned after = 0; after < 2; after++) {
+		if (after) {
+			want |= (uint8_t)(1u << r[rail].ldo);
+			if (ldo_write(c->enable, want)) {
+				return EIO;
+			}
+		}
+		if (ldo_read(cam.chip, c->enable, &now) || ldo_read(cam.chip, (uint8_t)(c->volt + r[rail].ldo), &code)) {
+			return EIO;
+		}
+		if (now != want || code != r[rail].code[cam.chip]) {
+			WUJI_LOG("wuji cam: THE REGULATOR HAS CHANGED: enables %#x, not %#x; ldo_%u %#x, not %#x\n", now, want, r[rail].ldo + 1, code,
+			    r[rail].code[cam.chip]);
+			return EIO;
+		}
+	}
+	return 0;
+}
+
 /* One of this camera's outputs; the other bits stay as they are. */
 static int
-rail_switch(unsigned rail, bool on)
+rail_off(unsigned rail)
 {
 	const uint8_t reg = cam_chips[cam.chip].enable, bit = (uint8_t)(1u << cam_lenses[cam.lens].rail[rail].ldo);
 	uint8_t now;
 	if (ldo_read(cam.chip, reg, &now)) {
 		return EIO;
 	}
-	const uint8_t want = on ? now | bit : now & (uint8_t)~bit;
-	return want == now ? 0 : ldo_write(reg, want);
+	return now & bit ? ldo_write(reg, now & (uint8_t)~bit) : 0;
 }
 
 /* The only place that sets a voltage of our own. */
@@ -563,12 +593,17 @@ power_is_off(void)
 	}
 }
 
-/* The whole chip as it was before us: every voltage, then the enables. */
+/* The whole chip as it was before us: every voltage, then the enables. others: a voltage or an output that is not this camera's has changed. */
 static int
-ldo_same(void)
+ldo_same(bool *others)
 {
 	const struct cam_chip *c = &cam_chips[cam.chip];
+	const struct cam_lens *lens = &cam_lenses[cam.lens];
+	uint8_t ours = 0;
 	int bad = 0;
+	for (unsigned rail = 0; rail < lens->rails; rail++) {
+		ours |= (uint8_t)(1u << lens->rail[rail].ldo);
+	}
 	for (unsigned i = 0; i <= CAM_LDOS; i++) {
 		const uint8_t reg = i < CAM_LDOS ? (uint8_t)(c->volt + i) : c->enable, was = i < CAM_LDOS ? cam.volt[i] : cam.enable;
 		uint8_t now = 0;
@@ -578,6 +613,7 @@ ldo_same(void)
 		}
 		if (err || now != was) {
 			WUJI_LOG("wuji cam: regulator %#x reads %#x, was %#x, %d\n", reg, now, was, err);
+			*others |= !err && (i < CAM_LDOS ? !(ours >> i & 1) : ((now ^ was) & (uint8_t)~ours) != 0);
 			bad = EIO;
 		}
 	}
@@ -589,12 +625,13 @@ ldo_restore(void)
 {
 	const struct cam_chip *c = &cam_chips[cam.chip];
 	const struct cam_lens *lens = &cam_lenses[cam.lens];
+	bool others = false;
 	int err = 0;
 	(void)i2c_open(LdoSda);
 	for (unsigned rail = lens->rails; rail-- > 0;) {     /* all of them, whatever fails */
 		int e = EIO;
 		for (unsigned t = 0; e && t < 3; t++) {
-			e = rail_switch(rail, false);
+			e = rail_off(rail);
 		}
 		err = err ? err : e;
 		IOSleep(1);
@@ -609,14 +646,16 @@ ldo_restore(void)
 			err = ldo_write((uint8_t)(c->volt + ldo), cam.volt[ldo]);
 		}
 	}
-	if (!err) {
-		err = ldo_same();     /* now, while the chip can still be read; its enable pin comes after this */
-	}
+	const int same = ldo_same(&others);     /* now, while the chip can still be read; its enable pin comes after this */
+	err = err ? err : same;
 	if (err) {
-		WUJI_LOG("wuji cam: REGULATOR NOT RESTORED: %d; its enable pin goes low\n", err);
-		/* No output but ours was on. Not raised again: the FAN53870 keeps its enables while the pin is low, the other two forget them.
-		 * If the pin cannot be pulled low either, everything stays marked: =0 comes back here, and nothing else is accepted. */
-		if (!pmic_output(PmLdoEnable, SOURCE_LOW)) {
+		/* The last way, the chip's enable pin, takes everybody's outputs along: only where we have raised it ourselves (saved), with all of
+		 * them off, and nobody has come since. Else the chip stays as it is, and marked: =0 comes back here, and nothing else is accepted. */
+		const bool alone = cam.pmic[PmLdoEnable].saved && !others;
+		WUJI_LOG("wuji cam: REGULATOR NOT RESTORED: %d; its enable pin %s\n", err, alone ? "goes low" : others ?
+		    "stays: SOMEBODY ELSE USES IT" : "stays: it was high before us");
+		/* Not raised again: the FAN53870 keeps its enables while the pin is low, the other two forget them. */
+		if (alone && !pmic_output(PmLdoEnable, SOURCE_LOW)) {
 			power_is_off();
 			cam.pmic[PmLdoEnable].saved = cam.ldo_saved = false;
 			cam.cut = true;
@@ -647,10 +686,15 @@ way_back(void)
 	}
 	KEEP(pmic_restore(s->mclk));     /* before the power goes, in case the clock did not stop */
 	if (cam.ldo_saved) {
-		if (cam.pmic[s->reset].saved && !pmic_read(s->reset, reg) && pmic_drives_high(reg)) {
-			KEEP(pmic_output(s->reset, SOURCE_LOW));
-			IOSleep(1);
+		int low = cam.pmic[s->reset].saved ? EIO : 0;
+		for (unsigned t = 0; low && t < 3; t++) {     /* low, and seen to be, before the power goes; which it does all the same */
+			low = pmic_read(s->reset, reg);
+			if (!low && pmic_drives_high(reg)) {
+				low = pmic_output(s->reset, SOURCE_LOW);
+				IOSleep(1);
+			}
 		}
+		KEEP(low);
 		KEEP(ldo_restore());
 	}
 	if (!cam.ldo_saved) {     /* else =0 needs the bus */
@@ -658,7 +702,9 @@ way_back(void)
 		KEEP(pin_restore(LdoSda));
 		KEEP(pin_restore(LdoScl));
 	}
-	KEEP(pmic_restore(s->reset));
+	if (!cam.power_at) {     /* else the sensor may still have power: its reset stays low until =0 has got that off */
+		KEEP(pmic_restore(s->reset));
+	}
 	KEEP(wuji_cam_isp_down());
 #undef KEEP
 	return first;
@@ -693,15 +739,19 @@ sensor_power_and_id(void)
 	cam.power_at = mach_absolute_time();
 	for (unsigned rail = 0; rail < cam_lenses[cam.lens].rails; rail++) {
 		cam.ons[rail] += cam.ons[rail] == cam.offs[rail];
-		TRY(rail_switch(rail, true));
+		TRY(rail_on(rail));
 		IOSleep(1);
 	}
 	TRY(pmic_output(s->reset, SOURCE_HIGH));
 	IOSleep(s->reset_ms);
 	CAM_NEXT("clock C11A_E0 on");
+	TRY(0);                                     /* canceled: before the clock counts as ours */
 	cam.ons[CamRails]++;
 	cam.clock_on = true;                        /* before the call: one that timed out may still have gone through */
-	TRY(wuji_rpmh_vrm_enable(kMclk, 1));
+	const int clock = wuji_rpmh_vrm_enable(kMclk, 1);
+	if (clock) {
+		return clock;
+	}
 	IOSleep(s->clock_ms);
 	TRY(i2c_open(s->sda));
 	CAM_NEXT("sensor %#x: read %#x and %#x", s->addr, s->id_reg, s->id_reg + 1);
@@ -821,13 +871,17 @@ run(int asked)
 	if (value < 0 || value > 13 || (value > 3 && value < 10) || (lens && !value)) {
 		return EINVAL;
 	}
+	if (lens && value > 11 && !WUJI_CAM_L3I_SUBTYPE) {
+		WUJI_LOG("wuji cam: =%d refused: how L3I reads has to be seen in Android first\n", asked);
+		return ENOTSUP;
+	}
 	if (!value) {
 		__atomic_add_fetch(&cam_stop, 1, __ATOMIC_ACQ_REL);
 		lck_mtx_lock(&cam_lock);          /* a run looks at cam_stop between its steps, and every step has an end */
 		__atomic_sub_fetch(&cam_stop, 1, __ATOMIC_ACQ_REL);
 	} else if (!lck_mtx_try_lock(&cam_lock)) {
 		return EBUSY;
-	} else if (cam.cut || step > cam.passed[lens] + 1 + (value == 13) || !all_back()) {
+	} else if (cam.cut || step > cam.passed[lens] + 1 + (asked == 13) || !all_back()) {
 		err = cam.cut || !all_back() ? EPERM : EAGAIN;
 		WUJI_LOG("wuji cam: =%d refused: %d (steps passed so far: %d)%s\n", asked, err, cam.passed[lens], cam.cut ? ": RESTART FIRST" : "");
 		lck_mtx_unlock(&cam_lock);
@@ -841,6 +895,7 @@ run(int asked)
 		cam.lens = lens;          /* =0 takes back what the last one left, with its own pins and rails */
 	}
 	err = one_level(value);
+	err = !err && cam.cut ? EPERM : err;     /* all put back, but for the regulator: that =0 cannot do */
 	cam.result = !err ? value >= 10 ? asked * 100 : value == 3 ? side[lens].id : value ? asked * 10 + (int)cam.chip : 0 :
 	    -err - (!all_back() ? 1000 : cam.cut ? 2000 : 0);
 	if (!value && all_back()) {

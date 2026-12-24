@@ -28,6 +28,11 @@ int wuji_cam_sensor_read(uint16_t reg, uint8_t *value);
 /* WujiCameraIsp.c; with cam_lock held */
 #define WUJI_CAM_RING 14                                /* wuji_cam_isp_up() for the stream, not a level of kern.wuji_cam */
 int wuji_cam_isp_up(bool rear, int value);              /* 10 to 13 */
+/* What L3I's subtype register reads as in this tablet's Android (work/t239/tool/android-l3i.sh). 0: not seen yet, and =112 and =113, which may
+ * have to vote for that supply, the storage's and USB's too, are refused. */
+#ifndef WUJI_CAM_L3I_SUBTYPE
+#define WUJI_CAM_L3I_SUBTYPE 0
+#endif
 int wuji_cam_isp_supplies(bool *l3i);                   /* CSIPHY3's, read only: 0 if they are known; is L3I on? */
 int wuji_cam_isp_ring_up(void *memory);
 int wuji_cam_isp_stop(void);                            /* sensor stream, write master, receiver, PHY; before the sensor's power goes */
