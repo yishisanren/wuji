@@ -78,7 +78,7 @@ template <class Done> bool parkUntil(unsigned ms, Done done) {
     }
 }
 // What was stopped still is, by what can be read without waking it: the link first, without which nothing else is asked, the bus masters, the interrupts
-// and what msiIrq has taken of them, the memory's faults, the chip's own word. Any thread. Seen wrong once, it is not brought back.
+// and what msiIrq has taken of them, the memory's faults, and the chip's own word if its registers are there to be read. Any thread. Seen wrong once, it is not brought back.
 struct ParkSeen {uint32_t link, command, msi, mask, fsr;};
 bool parkStill(ParkSeen *s) {
     char line[200];
@@ -87,7 +87,7 @@ bool parkStill(ParkSeen *s) {
     s->link = gDbi[0x80 / 4]; s->mask = gDbi[kMsiMask0 / 4];
     s->msi = gDbi[kMsiStatus0 / 4] | __atomic_load_n(&gMsiPending, __ATOMIC_ACQUIRE);
     (void)wuji_wifi_board_fault(f); s->fsr = f[2];
-    const bool still = !(s->command & 4) && !s->msi && !~s->mask && !(s->fsr & 0xc00001feu) && !nw_wifi_park_still(line, sizeof line);
+    const bool still = !(s->command & 4) && !s->msi && !~s->mask && !(s->fsr & 0xc00001feu) && wuji_wifi_board_decodes() && !nw_wifi_park_still(line, sizeof line);
     if (!still) __atomic_store_n(&gParkOdd, 1u, __ATOMIC_RELEASE);
     return still;
 }
@@ -115,11 +115,16 @@ unsigned parkWatch(unsigned seconds) {
              gArena.bytes >> 20, from - start, odd, s.link, s.command, s.msi, s.fsr, rings);
     return odd | __atomic_load_n(&gParkOdd, __ATOMIC_ACQUIRE);   // the sleep's own looks too
 }
-// The radio as the user has it by now.
-int parkRadio() {
+// The radio as the user has it by now: from here on the switch works by itself again. It returns once that is so.
+void parkRadio(const char *how, uint64_t from) {
     int on;
     do {on = sheng_wifi_net_power(); nw_wifi_power(on);} while (on != sheng_wifi_net_power());
-    return on;
+    if (!parkUntil(10000, [] {
+        nw_wifi_status now{}; nw_wifi_status_get(&now);
+        return !nw_wifi_teardown_pending() && (now.state != NW_STA_OFF || !sheng_wifi_net_power());
+    })) parkIsolate(K("the radio"), ETIMEDOUT);
+    sheng_wifi_net_park(0);
+    parkNote(K("result %s; radio %s %llu ms after"), how, on ? K("on") : K("off, as the user has it"), pNow() - from);
 }
 // Out of the loop of every other day. It returns with the Wi-Fi as it was. 0 s: the machine's sleep.
 __attribute__((noinline)) void park(unsigned seconds, bool l1) {
@@ -133,11 +138,14 @@ __attribute__((noinline)) void park(unsigned seconds, bool l1) {
     }
     __atomic_store_n(&wuji_wifi_parked, 1u, __ATOMIC_SEQ_CST);   // no scan and no join from here on (WifiNet.cpp)
     // Both ways down forget the frames of the management that the firmware still has: they are waited for before.
-    // Which may take seconds: whether the machine is still to sleep is asked once more before the network goes.
-    if (!parkUntil(5000, [] {return parkLet() || !nw_wifi_park_mgmt();}) || parkLet() || (!seconds && wuji_sleep_called_off())) {
+    // Which may take seconds: whether the machine is still to sleep is asked all the while, for that is what counts the bytes too, and last before the network goes.
+    bool off;
+    if (!parkUntil(5000, [&] {return (off = parkLet() || (!seconds && wuji_sleep_called_off())) || !nw_wifi_park_mgmt();}) || off) {
         __atomic_store_n(&wuji_wifi_parked, 0u, __ATOMIC_SEQ_CST);
-        if (!sheng_wifi_net_power()) {sheng_wifi_net_park(1); (void)parkRadio();}   // the switch was only noted meanwhile
-        parkNote(K("result refused: busy, and the network was left alone"));
+        nw_wifi_status now{}; nw_wifi_status_get(&now);
+        if ((now.state != NW_STA_OFF) == (sheng_wifi_net_power() != 0)) {parkNote(K("result refused: busy, and the network was left alone")); return;}
+        sheng_wifi_net_park(1);                        // the switch was only noted meanwhile
+        parkRadio(K("refused: busy"), from);
         return;
     }
     sheng_wifi_net_park(1);
@@ -180,13 +188,7 @@ __attribute__((noinline)) void park(unsigned seconds, bool l1) {
     }
     gHealthAt = 0;
     __atomic_store_n(&wuji_wifi_parked, 0u, __ATOMIC_SEQ_CST);
-    const int on = parkRadio();                        // from here on the switch works by itself again
-    if (!parkUntil(10000, [] {
-        nw_wifi_status now{}; nw_wifi_status_get(&now);
-        return !nw_wifi_teardown_pending() && (now.state != NW_STA_OFF || !sheng_wifi_net_power());
-    })) parkIsolate(K("the radio"), ETIMEDOUT);
-    sheng_wifi_net_park(0);
-    parkNote(K("result %s; radio %s %llu ms after"), refused ? K("refused: busy") : K("ok"), on ? K("on") : K("off, as the user has it"), pNow() - from);
+    parkRadio(refused ? K("refused: busy") : K("ok"), from);
 }
 // The WiFi thread, between two steps: 0, or a request and then all of it.
 bool parkIfAsked(bool l1) {

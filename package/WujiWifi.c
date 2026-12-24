@@ -1224,6 +1224,19 @@ wuji_wifi_board_command(void)
 	return dbi && parf && wifi_va[W_CFG] && wifi_link_there(parf[0x1b0 / 4], dbi[0xf28 / 4], dbi[0x80 / 4]) ? ((volatile uint32_t *)wifi_va[W_CFG])[1] : ~0u;
 }
 
+/* Whether a read of BAR0 would be answered, by wifi_bar_gate's own conditions. Raw reads and nothing else: any thread, past the fault latch. */
+int
+wuji_wifi_board_decodes(void)
+{
+	volatile uint32_t *const dbi = (volatile uint32_t *)wifi_va[W_DBI], *const cfg = (volatile uint32_t *)wifi_va[W_CFG];
+	volatile uint32_t *const atu = (volatile uint32_t *)wifi_va[W_ATU];
+	const uint32_t cmd = wuji_wifi_board_command(), window = cmd != ~0u ? dbi[0x20 / 4] : 0;
+	return cmd != ~0u && (cmd & 2) && atu && cfg[0] == 0x110e17cbu && (cfg[4] & ~15u) == 0x40400000u && !cfg[5] &&
+	    !(wifi_pm_cap && (cfg[wifi_pm_cap / 4 + 1] & 3)) && !(atu[0x400 / 4] & 31) && (atu[0x404 / 4] & 1u << 31) && atu[0x408 / 4] == 0x40300000u &&
+	    atu[0x410 / 4] == 0x43ffffffu && atu[0x414 / 4] == 0x40300000u && (dbi[1] & 2) && ((window & 0xfff0) << 16) <= 0x40400000u &&
+	    ((window & 0xfff00000u) | 0xfffff) >= 0x405fffffu;
+}
+
 /* For good: the fault latch closes, and the endpoint is kept off the memory, with raw accesses that need no latch. The root port first, which is there
  * without a link: it forwards no memory request from below once its Bus Master Enable is off (PCIe 7.5.1.1.3). 0: either end reads back off. */
 int
