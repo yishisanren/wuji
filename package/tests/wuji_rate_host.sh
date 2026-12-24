@@ -1,7 +1,7 @@
 #!/bin/bash
 # Host tests of kern.wuji_panel_hz: the scenarios of wuji_rate_host.cpp, and what the panel, INTF1 and DSI0 see against two older commits: the one before it
-# while no rate is asked for, and the one before the link and the clock (WujiMdpClock.c) while neither is asked for. MUTATE=1: each deliberate defect of wuji_rate_mutants.sh must make a scenario fail; PART=k/n: only every nth of them, from the kth.
-# usage: [MUTATE=1] [MUTANTS=<file>] [PART=1/4] [SEEDS=n] [BASE=<commit>] [LINK=<commit>] package/tests/wuji_rate_host.sh
+# while no rate is asked for, and the one before the link and the clock (WujiMdpClock.c) while neither is asked for. MUTATE=1: each deliberate defect of wuji_rate_mutants.sh must make a scenario fail; MUTATE=only: that alone; PART=k/n: only every nth of them, from the kth.
+# usage: [MUTATE=1|only] [MUTANTS=<file>] [PART=1/4] [SEEDS=n] [BASE=<commit>] [LINK=<commit>] package/tests/wuji_rate_host.sh
 set -euo pipefail
 P=$(cd "$(dirname "$0")/.." && pwd); O=${OUT:-$HOME/.cache/wuji-rate-host}; mkdir -p "$O"    # used again by the next run
 BASE=${BASE:-ec5034a}; LINK=${LINK:-4bac6b9}; SEEDS=${SEEDS:-120}; JOBS=${JOBS:-4}; CXX=${CXX:-clang++}
@@ -44,6 +44,7 @@ if 'OLD' not in sys.argv[3]:
 PY
   $CXX $FLAGS "$@" -I"$out" -I"$d" -o "$out/t" "$P/tests/wuji_rate_host.cpp"
 }
+if [ "${MUTATE:-}" != only ]; then
 for c in "$BASE" "$LINK"; do mkdir -p "$O/base-$c"; git -C "$P" archive "$c" . | tar -x -C "$O/base-$c"; done
 build "$P" "$O/new" & a=$!; W="-Wno-unknown-warning-option -Wno-unused-but-set-global"
 build "$O/base-$BASE" "$O/old" -DOLD=1 $W & b=$!; build "$O/base-$LINK" "$O/link" -DOLD=2 $W & c=$!; wait $a; wait $b; wait $c
@@ -52,6 +53,7 @@ echo "no rate asked for: $(wc -l < "$O/new.trace") reads, writes and commands, t
 for r in 0 9 41; do "$O/link/t" trace $r > "$O/link.trace"; "$O/new/t" trace $r > "$O/new.trace"; cmp "$O/link.trace" "$O/new.trace"
   echo "wuji-rates=$r: $(wc -l < "$O/new.trace") reads, writes, commands and answers, the same and at the same time as $LINK"; done
 "$O/new/t" list | xargs -P "$JOBS" -I{} timeout 100 "$O/new/t" {} "$SEEDS"
+fi
 [ -n "${MUTATE:-}" ] || exit 0
 n=0 PART=${PART:-1/1} FIRST= ran=()   # FIRST: the scenarios that catch it, as a rule
 one() {

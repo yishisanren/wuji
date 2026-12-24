@@ -318,3 +318,19 @@ mutant $M '		if (over) {
 mutant $M '		err = done ? m->answer : EAGAIN;' '		err = m->answer;'
 mutant $M '		need = m->want[u] > need ? m->want[u] : need;' '		need = m->want[u];'
 mutant $M '		return more ? err : 0;' '		return err;'
+# How the transfers go: periods, not tear effects, and nothing timed that was not seen at both ends.
+FIRST=pace
+mutant $D '(last - first) / apart : 0u' '(last - first) / p[0] : 0u'
+mutant $D '(last - first) / apart : 0u' '(last - last) + PACE_US / p[0] : 0u'
+mutant $D '				if (sharp && !first) {' '				if (!first) {'
+mutant $D '				} else if (sharp) {' '				} else {'
+mutant $D '					before = p[0];' ''
+mutant $D '				p[2] += sharp;
+				sum += sharp ? at - begun : 0u;' '				p[2]++;
+				sum += at - begun;'
+mutant $D '				pair = sharp;' '				pair = true;'
+mutant $D '			if (pair && (!busy1 || sent1 < sent)) {' '			if (pair && !busy1) {'
+mutant $D '!end || gap >= 5000u' '!end'
+mutant $D 'gap = pace_us(t0) - was;' 'gap = at - was;'
+mutant $D '3u * PACE_US' 'at + PACE_US'
+mutant $D '			p[4] = wuji_dpu_transfers();' ''

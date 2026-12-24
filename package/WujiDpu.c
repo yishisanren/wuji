@@ -1227,4 +1227,68 @@ wuji_dpu_tear_effects(void)
 {
 	return dpu_rd(DPU_INTF(1) + INTF_TEAR_EVENTS) >> 16;
 }
+
+/*
+ * How the transfers go, from INTF1's two tear counters some 40 us apart for 60 ms: the read pointer's line falls back with each tear effect, the write
+ * pointer's leaves the edge when a transfer begins and is there again when it has ended. p: tear effects, us from one to the next, transfers seen from
+ * beginning to end, us of one, transfers begun. 0 us: could not be told. What fell between two looks that were further apart than usual is counted and not
+ * timed; after 5 ms without a look, in which more than one may have come, it begins anew. Only while the panel is on; the transfers go on.
+ */
+#define PACE_US  60000u
+static uint32_t
+pace_us(uint64_t since)
+{
+	uint64_t ns = 0;
+	absolutetime_to_nanoseconds(mach_absolute_time() - since, &ns);
+	return (uint32_t)(ns / 1000u);
+}
+void wuji_dpu_pace(uint32_t p[5]);
+void
+wuji_dpu_pace(uint32_t p[5])
+{
+	const uint32_t i = DPU_INTF(1), full = dpu_rd(i + INTF_TEAR_INIT) & 0xffffu;
+	uint32_t line = 0, sent = 0, first = 0, before = 0, last = 0, apart = 0, begun = 0, sum = 0, at = 0;
+	bool pair = false;
+	const uint64_t t0 = mach_absolute_time();
+	for (uint32_t end = 0; at < end || !end;) {
+		if (end) {
+			delay(40);
+		}
+		const uint32_t was = at;
+		at = pace_us(t0);
+		const uint32_t line1 = dpu_rd(i + INTF_TEAR_EVENTS) & 0xffffu, sent1 = dpu_rd(i + INTF_TEAR_LINE) & 0xffffu, gap = pace_us(t0) - was;
+		const bool busy = sent != 0u && sent < full, busy1 = sent1 != 0u && sent1 < full, sharp = gap <= 300u;
+		if (!end || gap >= 5000u) {
+			end = !end || at < 2u * PACE_US ? at + PACE_US : 3u * PACE_US;
+			p[0] = p[2] = first = apart = sum = 0;
+			pair = false;
+			p[4] = wuji_dpu_transfers();
+		} else {
+			if (line1 < line) {
+				p[0]++;
+				if (sharp && !first) {
+					first = at;
+					before = p[0];
+				} else if (sharp) {
+					last = at;
+					apart = p[0] - before;
+				}
+			}
+			if (pair && (!busy1 || sent1 < sent)) {
+				p[2] += sharp;
+				sum += sharp ? at - begun : 0u;
+				pair = false;
+			}
+			if (busy1 && (!busy || sent1 < sent)) {
+				begun = at;
+				pair = sharp;
+			}
+		}
+		line = line1;
+		sent = sent1;
+	}
+	p[1] = apart > 1u ? (last - first) / apart : 0u;
+	p[3] = p[2] ? sum / p[2] : 0u;
+	p[4] = wuji_dpu_transfers() - p[4];
+}
 #endif

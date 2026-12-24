@@ -13,6 +13,7 @@
 #include <sys/wait.h>
 #include <ucontext.h>
 #include <unistd.h>
+#include <algorithm>
 #include <functional>
 #include <string>
 #include <vector>
@@ -155,7 +156,7 @@ static struct {
     uint32_t ar = 0x80000002, sync = 0x18003c, frames = 5000, tes = 0xff00;
     uint32_t hz = 120, level = 0x400;
     bool on = true, lit = true;
-    uint64_t next = 0, ends = 0;
+    uint64_t next = 0, ends = 0, last = 0;    // the next tear effect, the end of the transfer, the last tear effect
     uint32_t skipped = 0;
     std::string seq;                          // the last switch commands
     std::string rates;                        // every rate the panel has been on
@@ -183,6 +184,7 @@ static void advance() {
     for (; hw.next <= gNow; hw.next += period()) {
         if (!hw.on || hw.mute == hw.hz) continue;
         ++hw.tes;
+        hw.last = hw.next;
         if (hw.half && (hw.tes & 1)) continue;
         if (!(hw.ar >> 31) || !(hw.sync & 1u << 20) || hw.ends > hw.next || hw.stuck > hw.next || ++hw.skipped < (hw.ar & 0xffffu)) continue;
         hw.skipped = 0;
@@ -197,17 +199,20 @@ static void advance() {
 static bool moving() {advance(); return gNow < hw.ends || gNow < hw.stuck;}
 constexpr uint32_t kIntf1 = 0x1000 + 0x18d000 + 0x1000;
 static bool gNoReads;
+static bool (*gReplay)(uint32_t off, uint32_t *v);
 static uint32_t hwRead(uint32_t off) {
     if (gNoReads) failed(__LINE__, "a look at INTF1");
     place();
     advance();
     uint32_t v = 0;
+    if (gReplay && gReplay(off - kIntf1, &v)) return v;
     switch (off - kIntf1) {
     case 0xac: v = hw.frames; break;
     case 0x284: v = 1; break;
     case 0x288: v = hw.sync; break;
     case 0x294: v = 2560; break;
-    case 0x298: v = (hw.blind ? hw.frames / 7 : hw.tes) << 16 | 0x123; break;
+    case 0x298: v = (hw.blind ? hw.frames / 7 : hw.tes) << 16 |
+                    (uint32_t)std::min<uint64_t>(0xffff, 2560 + (gNow - hw.last) * 192 / 10000 / (hw.sync & 0x7ffffu)); break;
     case 0x2b0: v = gNow < hw.stuck ? 100 : gNow < hw.ends ? 2560 - (uint32_t)((hw.ends - gNow) * 192 / 10000 / (hw.sync & 0x7ffffu)) : 2560; break;
     case 0x2b4: v = hw.ar; break;
     default: failed(__LINE__, "a register nobody reads");
@@ -1703,6 +1708,78 @@ static void offFailures() {                   // the panel does not go off, thre
     frame();
     CHECK(near(transfers(200), 24));
 }
+// wuji_dpu_pace: work/t344/ours-1160.txt, 144 Hz over the boot loader's link: 8 tear effects are 7 periods, a transfer is longer than one, so every other is lost.
+extern "C" void wuji_dpu_pace(uint32_t p[5]);
+static void paceReplay() {
+    static uint64_t t0, gapAt[3];
+    static bool gaps, close;
+    static const uint32_t kT[] = {5134, 12072, 18965, 25911, 32829, 39759, 46705, 53622}, kS[] = {5134, 19010, 32829, 46705}, kE[] = {12207, 26091, 39937, 53800};
+    gaps = gSwitch, close = rnd(2);           // close: 165 Hz, and a transfer begins 20 us after the one before
+    gSwitch = 0;
+    dpu_va = 1;
+    dpu_intf1 = true;
+    t0 = gNow;
+    for (auto &g : gapAt) g = gaps ? t0 + rnd(60000000) : ~0ull;   // nobody looks for a while: before one of the two counters, or before the clock
+    gReplay = [](uint32_t off, uint32_t *v) {
+        const bool after = off == 0x2b0 && rnd(2);
+        const auto wait = [] {for (auto &g : gapAt) if (gNow >= g) {g = ~0ull; spend(400000 + rnd(4400000));}};
+        if (!after && off != 0xac) wait();
+        const uint32_t us = (uint32_t)((gNow - t0) / 1000);
+        uint32_t t = 0, n = 0, line = 2560;
+        if (close) {
+            t = us / 6060 * 6060;
+            n = us / 6060 + 1;
+            if (us - t < 6040) line = 1 + (us - t) * 2558 / 6040;
+        } else {
+            for (const uint32_t x : kT) if (x <= us) t = x;
+            for (unsigned k = 0; k < 4; ++k) if (kS[k] <= us) {++n; if (us < kE[k]) line = 1 + (us - kS[k]) * 2558 / (kE[k] - kS[k]);}
+        }
+        if (after) wait();
+        if (off == 0x298) *v = t || close ? 2560 + (us - t) * 384 / 1000 : 3240 + us * 384 / 1000;
+        else if (off == 0x2b0) *v = line;
+        else if (off == 0xac) *v = n;
+        else return false;
+        return true;
+    };
+    uint32_t p[5];
+    wuji_dpu_pace(p);
+    if (gaps) CHECK((!p[1] || (p[1] + 25 >= (close ? 6060 : 6926) && p[1] <= (close ? 6085 : 6951))) && (!p[3] || (p[3] + 60 >= (close ? 6040 : 7090) && p[3] <= (close ? 6100 : 7150))));
+    else if (close) CHECK(p[0] == 9 && p[1] >= 6050 && p[1] <= 6070 && p[2] == 8 && p[3] >= 6000 && p[3] <= 6080 && p[4] == 9);
+    else CHECK(p[0] == 8 && p[1] >= 6920 && p[1] <= 6934 && p[2] == 4 && p[3] >= 7060 && p[3] <= 7120 && p[4] == 4);
+    if (!gaps) CHECK(gNow - t0 < 61000000);
+}
+static void pace() {                          // whatever comes between two looks: what is said is right
+    booted();
+    const uint32_t hz = kTimings[rnd(4)].hz;
+    if (hz != 120) held(hz);
+    WAIT(idle() || rate().step == kRateHeld, 9000);
+    gAnimate = true;
+    start([] {while (!gQuit) {frame(); spend(4000000);}});
+    spend(300000000);
+    uint32_t p[5];
+    const uint32_t send = 2560000 * countOf(hz) / 19200;
+    const uint64_t from = gNow;
+    wuji_dpu_pace(p);
+    CHECK(gNow - from < 200000000 && (gSwitch || p[1]));
+    if (p[1]) CHECK(p[1] >= 990000 / hz && p[1] <= 1010000 / hz && p[0] >= 3 && p[4] + 1 >= p[0] && p[4] <= p[0] + 1);   // 1 %
+    if (p[2]) CHECK(p[3] + 250 >= send && p[3] <= send + 250);
+    if (!gSwitch) CHECK(p[0] >= 60 * hz / 1000 && p[0] <= 60 * hz / 1000 + 1 && p[2] + 2 >= p[0] && p[2] <= p[0] && p[3] + 45 >= send && p[3] <= send + 45);
+    gQuit = true;
+    if (hz != 120) return;
+    hw.half = true;                           // a transfer with every other of them, or with none, or no tear effect
+    spend(20000000);
+    (void)wuji_dpu_refresh(true);
+    wuji_dpu_pace(p);
+    CHECK(p[4] <= p[0] / 2 + 1 && p[2] <= p[4]);
+    hw.half = false;
+    (void)wuji_dpu_refresh(false);
+    wuji_dpu_pace(p);
+    if (!gSwitch) CHECK(p[0] >= 7 && !p[2] && !p[3] && !p[4]);
+    hw.mute = 120;
+    wuji_dpu_pace(p);
+    CHECK(!p[0] && !p[1] && !p[2] && !p[4]);
+    wuji_display_frame();
+}
 // The MDP clock (WujiMdpClock.h). WujiDp.cpp's way: busy first, then whether the panel is on; for more with its stream stopped, for less after it.
 static bool plug() {gBusy = true; if (wuji_display_on()) return true; gBusy = false; return false;}
 static void mdpNever() {                      // whoever is content with what there is changes nothing, and nothing is looked at
@@ -2026,7 +2103,7 @@ static const struct {const char *name; void (*run)();} kScenarios[] = {
     S(lostResume), S(badWakeCycle), S(badWakeDark), S(badCount), S(latePlug), S(earlyOff), S(levelRace), S(lightTimeout), S(surveySleep), S(surveyTimeout), S(manual120),
     S(failBack), S(absentFlag), S(lifetime), S(half), S(badWakeIdle), S(passiveLost), S(surveyLate), S(zeroCached), S(toler), S(offFailures), S(offers), S(chosen), S(chosenEarly), S(chosenUnsurveyed), S(chosenBriefly), S(chosenBack),
     S(chosenDark), S(chosenSleep), S(chosenFails), S(chosenTrial), S(chosenRaces), S(chosenPlugged), S(chosenDeaf), S(chosenDead), S(chosenMany), S(switchPending),
-    S(surveyWrites), S(noIntf1), S(blind), S(lateLevel), S(lostAsleep), S(torch), S(chaos), S(mdpNever), S(mdpExternal), S(mdpFails), S(mdpNotNow), S(mdpFrame), S(mdpAgain), S(mdpShut), S(mdpPanel), S(mdpMany),
+    S(surveyWrites), S(noIntf1), S(blind), S(lateLevel), S(lostAsleep), S(torch), S(chaos), S(paceReplay), S(pace), S(mdpNever), S(mdpExternal), S(mdpFails), S(mdpNotNow), S(mdpFrame), S(mdpAgain), S(mdpShut), S(mdpPanel), S(mdpMany),
     S(wrongNumber), S(deafOnce), S(deafForGood), S(cannotGoOff), S(doors), S(plugged), S(texts), S(many),
 };
 #else
