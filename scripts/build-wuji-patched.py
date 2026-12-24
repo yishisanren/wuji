@@ -3,7 +3,8 @@
 
 build-arm-driver.py compiles drivers/COMPONENT of the resolved tree, a link to UniXNU's checkout that the tree resolution keeps, and records the
 command in compile-command.json next to its archive. Listed after component:COMPONENT in board.toml, this step compiles a patched copy with that same
-command and replaces the archive, so UniXNU's checkout stays untouched.
+command and replaces the archive, so UniXNU's checkout stays untouched. AppleKeyStoreState is not in that list: build-wuji-legacy-display-27.py
+compiles and links it, and calls this in between.
 """
 import json
 import shutil
