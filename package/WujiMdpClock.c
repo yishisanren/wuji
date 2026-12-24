@@ -20,6 +20,7 @@ bool wuji_dpout_busy(void);   /* WujiDp.cpp */
 #define MDP_CMD      0x8164u   /* bit 0: update, 1: root on whatever hangs on it, 4: written and not updated, 31: the root is off */
 #define MDP_CFG      0x8168u   /* 12:8 of it the source, 1: PLL0; 4:0: twice the divider, less one */
 #define MDP_BUSY     (1u << 31 | 1u << 4 | 1u)
+#define MDP_ENDS_US  20000u    /* for an update, at most: the panel's transfers stand still, three frames */
 #define MDP_WAIT_MS  1000u     /* for the standby's thread: it waits up to 0.5 s for one thing at a time, or 4 s for the external display itself */
 
 struct mdp_clock {
@@ -27,11 +28,17 @@ struct mdp_clock {
 	volatile uint32_t *cc;
 	uint32_t want[MdpUsers];
 	uint32_t ask;          /* MdpExternal's, while it waits for the standby's thread */
-	uint32_t khz;          /* read back last */
+	uint32_t served;       /* the ask that answer is for */
+	uint32_t khz;          /* read back last; stuck: at least */
 	int answer, error;     /* to the one that waits; of the last change, 0 or an errno */
 	bool voted, sure;      /* the voltage may be up; it is */
+	bool open;             /* it was changed for the external display, and the panel's transfers have not been seen to go on since */
+	bool stuck;            /* an update has not ended: nothing is changed any more until the next boot. Both clocks were enough for whoever had one */
 };
 static struct mdp_clock *mdp;
+
+/* The kernel's __TEXT_EXEC is nearly full, and none of this is in a hurry. */
+#pragma clang attribute push (__attribute__((minsize)), apply_to = function)
 
 static struct mdp_clock *
 mdp_get(void)
@@ -110,6 +117,9 @@ static int
 mdp_change(struct mdp_clock *m)
 {
 	const uint32_t need = mdp_need(m), field = mdp_field(need);
+	if (m->stuck) {
+		return ETIMEDOUT;
+	}
 	if (!m->cc) {
 		WUJI_LOG("wuji mdp: next: DISP_CC %#x: the MDP clock\n", MDP_CC_PA);
 		m->cc = (volatile uint32_t *)ml_io_map(MDP_CC_PA, 0x9000);
@@ -135,14 +145,17 @@ mdp_change(struct mdp_clock *m)
 		mdp_wr(m, MDP_CFG, 0x100100u | field);
 		mdp_wr(m, MDP_CMD, mdp_rd(m, MDP_CMD) | 1u);
 		unsigned us = 0;
-		while ((mdp_rd(m, MDP_CMD) & 1u) && us < 500u) {
-			delay(1);
-			us++;
+		while ((mdp_rd(m, MDP_CMD) & 1u) && us < MDP_ENDS_US) {
+			delay(10);      /* the reads take time, too */
+			us += 10u;
 		}
-		const uint32_t is = mdp_now(m);
-		WUJI_LOG("wuji mdp: %u -> %u kHz in %u us: %s\n", m->khz, need, us, is == field ? "done" : "NOT done");
-		if (is != field) {
-			return ETIMEDOUT;   /* it may still come: khz stays the lower or the higher of the two as before, and the vote */
+		const bool runs = (mdp_rd(m, MDP_CMD) & 1u) != 0u;      /* before the look at what it is: it may end between the two */
+		const bool done = mdp_now(m) == field;
+		m->stuck = runs && !done;
+		WUJI_LOG("wuji mdp: %u -> %u kHz in %u us: %s\n", m->khz, need, us, done ? "done" : m->stuck ? "it does NOT end, the clock is left alone until the next boot" : "NOT done");
+		if (!done) {            /* either of the two, now or, stuck, with the transfers going: no more than the lower one is there for sure, and the vote stays */
+			m->khz = need < m->khz ? need : m->khz;
+			return m->stuck ? ETIMEDOUT : EIO;
 		}
 		m->khz = need;
 	}
@@ -184,14 +197,31 @@ wuji_mdp_change(bool still)
 		err = m->error = mdp_change(m);
 	}
 	if (m->ask) {
-		if (!err) {
-			m->want[MdpExternal] = m->ask;
-		}
-		m->ask = 0;
+		m->served = m->ask;
 		m->answer = err;
+		m->open = m->open || still;
 	}
 	IOLockUnlock(m->lock);
 	return err;
+}
+
+void
+wuji_mdp_told(bool going)
+{
+	struct mdp_clock *m = __atomic_load_n(&mdp, __ATOMIC_ACQUIRE);
+	if (!m) {
+		return;
+	}
+	IOLockLock(m->lock);
+	if (m->ask && m->ask == m->served) {   /* else it has given up, or asks for something else by now */
+		if (!m->answer) {
+			m->want[MdpExternal] = m->ask;
+		}
+		m->ask = 0;
+	}
+	m->served = 0;
+	m->open = m->open && !going;
+	IOLockUnlock(m->lock);
 }
 
 int
@@ -212,7 +242,11 @@ wuji_mdp_clock(enum wuji_mdp_user who, uint32_t kHz)
 	}
 	IOLockLock(m->lock);
 	const uint32_t was = m->want[who];
-	const bool more = mdp_khz(mdp_field(kHz)) > m->khz || (kHz > 337000u && (!m->sure || m->error));
+	const bool more = mdp_khz(mdp_field(kHz)) > m->khz || (kHz > 337000u && (!m->sure || m->error || m->open));
+	if (who == MdpExternal && more && m->stuck) {
+		IOLockUnlock(m->lock);
+		return ETIMEDOUT;          /* nothing to stop the panel for */
+	}
 	if (who == MdpPanel || !more) {
 		m->want[who] = kHz;
 	} else {
@@ -260,3 +294,4 @@ wuji_mdp_state(void)
 	IOLockUnlock(m->lock);
 	return s;
 }
+#pragma clang attribute pop

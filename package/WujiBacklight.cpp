@@ -477,8 +477,11 @@ extern "C" uint32_t wuji_backlight_wake_level(void) {
     return last ? last : kDefaultLevel;
 }
 // Read-only DSI0 register for the standby's audit rows: only the registers this file already uses (CTRL 0x4, COMMAND_MODE_DMA_CTRL 0x3c,
-// INT_CTRL 0x110, 0x390). ~0 when DSI0 is not mapped or the register is not one of them.
+// INT_CTRL 0x110, 0x390), and for WujiDsiLink.c the status and error words. ~0 when DSI0 is not mapped or the register is not one of them.
 extern "C" uint32_t wuji_backlight_dsi0_read(uint32_t reg) {
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+    if (gDsi && (reg == 0x8u || reg == 0xcu || reg == 0x68u || reg == 0xb4u || reg == 0xbcu || reg == 0xc0u || reg == 0xccu)) return rd(reg);
+#endif
     if (!gDsi || (reg != 0x4u && reg != 0x3cu && reg != 0x110u && reg != 0x390u)) return ~0u;
     return rd(reg);
 }

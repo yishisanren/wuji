@@ -45,6 +45,8 @@
 #include "WujiPmicGlink.h"
 #include "WujiDp.h"
 #include "WujiMdpClock.h"
+#include "WujiDsiLink.h"
+#include "BootResetCore.h"
 #endif
 
 extern "C" {
@@ -68,6 +70,9 @@ bool wuji_dpu_rate_go(void);
 bool wuji_dpu_rate_set(uint32_t count);
 bool wuji_dpu_rate_is(uint32_t count);
 uint32_t wuji_dpu_tear_effects(void);
+void wuji_dpu_pace(uint32_t p[5]);
+extern bool wuji_dpu_sure;
+int boot_reset_guard(unsigned which, uint32_t seconds);   // BootReset.c
 #endif
 bool native_legacy_freeze(void);   // LegacyDisplayProbe.cpp
 void native_legacy_thaw(void);
@@ -197,7 +202,7 @@ struct Audit {
 };
 
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
-struct RateRow {uint32_t hz, bit, count; uint8_t timing;};   // bit: of wuji-rates
+struct RateRow {uint32_t hz, bit, count, khz; uint8_t timing;};   // bit: of wuji-rates; khz: the MDP clock that sends a picture in time, 0: the boot loader's
 struct Rate {
     uint32_t allowed;       // wuji-rates
     uint32_t want, id;      // the last request, and its number; 0: only keep has changed
@@ -212,6 +217,8 @@ struct Rate {
     uint32_t lights;        // how often the panel had been lit when 120 Hz was tried last
     uint64_t until, t0;     // the end of the trial, or of the wait for the panel's off and on; the start of a measurement, 0: none runs
     uint32_t f0, te0, at, frames, te, ms;
+    uint32_t link, linkWant;   // Mbit/s of the panel's link (WujiDsiLink.h), 0: not looked at yet, kLinkOdd: at neither rate; and what it is to be, 0: as it is
+    uint32_t pace[5];       // wuji_dpu_pace after the last measurement
 };
 #endif
 
@@ -239,7 +246,10 @@ struct StandbyState {
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
     bool shut;                      // the panel's rate is being changed, or is not known: nothing starts the transfers, not a frame, not a wake
     bool cycle;                     // off and on once, whatever macOS wants
-    bool moving;                    // a clock that both displays run from is being changed: no external display begins, and the machine does not sleep
+    bool moving;                    // a clock that both displays run from, or the panel's link, is being changed: no external display begins, and the machine does not sleep
+    bool check;                     // the machine has slept: the transfers wait until the link is seen to be as it was
+    bool lost;                      // the link works at neither rate, for good: nothing touches DSI0 or INTF1, nobody waits for the panel
+    uint32_t transfers;             // wuji_display_transfers
     uint32_t looks;                 // wuji_display_look
     Rate rate;
 #endif
@@ -284,12 +294,20 @@ uint32_t blankFrames() {return &native_legacy_swapstat ? native_legacy_swapstat[
 
 bool dsiReady() {return native_backlight_stats[0] >= 3 && ((uint32_t)native_backlight_stats[3] & 5u) == 5u;}
 
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+// The link's clocks run: whoever is not this file's thread may look at DSI0 and INTF1. Not while they are changed, if they are lost, or before they were looked
+// at after the machine's sleep. With st->lock held.
+bool linkKnown(const StandbyState *st) {return !st->moving && !st->lost && !st->check;}
+#else
+bool linkKnown(const StandbyState *) {return true;}
+#endif
+
 void sampleAuditLocked(StandbyState *st) {
     Audit &a = st->audit;
     a.active_mode = st->mode;
     a.fsm_state = st->state;
     a.mmio_ready = dsiReady() ? 1u : 0u;
-    if (a.mmio_ready) {
+    if (a.mmio_ready && linkKnown(st)) {
         a.dsi_ctrl = wuji_backlight_dsi0_read(0x4u);
         a.dsi_dma_ctrl = wuji_backlight_dsi0_read(0x3cu);
         a.dsi_intr = wuji_backlight_dsi0_read(0x110u);
@@ -434,9 +452,12 @@ bool executeEnterStandby(StandbyState *st) {
 
 // The switch of each timing in the panel's devicetree (LP): 39 fe 00 | 05 38 | 39 fe 00 | 39 2f NN. count: 19.2 MHz / (total lines x rate).
 const RateRow kRates[] __attribute__((section("__DATA_CONST,__const"))) = {
-    {120, 1, 60, 0x07}, {144, 2, 50, 0x05}, {165, 4, 44, 0x00}, {60, 8, 60, 0x06},
+    {120, 1, 60, 0, 0x07}, {144, 2, 50, 0, 0x05}, {165, 4, 44, 404000, 0x00}, {60, 8, 60, 0, 0x06},
 };
-constexpr uint32_t kOffered = 32;   // of wuji-rates: the others of it are modes of the display, so System Settings lists them (16 was meant for 30 Hz)
+constexpr uint32_t kOffered = 32,   // of wuji-rates: the others of it are modes of the display, so System Settings lists them (16 was meant for 30 Hz)
+                   kLink = 64;      // the panel's link goes to the vendor's rate; without it there is nothing above 120 Hz, where a picture takes too long
+constexpr uint32_t kLinkSlow = 1160, kLinkFast = 1489, kLinkOdd = 1;
+constexpr uint32_t kPictureUs = 6500;   // at kLinkFast: about 6080 with the boot loader's MDP clock, 5530 with 404 MHz; 7100 at kLinkSlow
 const RateRow *rateRow(uint32_t hz) {
     for (const RateRow &row : kRates) if (row.hz == hz) return &row;
     return nullptr;
@@ -446,7 +467,7 @@ constexpr unsigned kTrialMs = 20000, kFirstMs = 500, kLongMs = 5000, kSettleMs =
 constexpr uint32_t kBase = 120, kAgain = ~0u;   // kAgain: wuji_backlight_panel_open
 enum RateStep : uint32_t {kRateIdle, kRateBase, kRateFirst, kRateLong, kRateHeld, kRateBack, kRateFault};
 enum RateWhy : uint32_t {kWhyNone, kWhyDark, kWhyBusy, kWhyState, kWhyMoving, kWhyCommand, kWhyCount, kWhyFrames, kWhyNumber, kWhyLate,
-                         kWhyResume, kWhyTear, kWhyUnlit, kWhySurvey, kWhyNewer};
+                         kWhyResume, kWhyTear, kWhyUnlit, kWhySurvey, kWhyNewer, kWhyLink, kWhyClock};
 
 const char *rateStepText(uint32_t step) {
     return step == kRateIdle ? DC("idle") : step == kRateBase ? DC("base") : step == kRateFirst ? DC("first") : step == kRateLong ? DC("long") :
@@ -457,7 +478,7 @@ const char *rateWhyText(uint32_t why) {
            why == kWhyState ? DC("not-set-up") : why == kWhyMoving ? DC("not-still") : why == kWhyCommand ? DC("command") :
            why == kWhyCount ? DC("count") : why == kWhyFrames ? DC("no-frames") : why == kWhyNumber ? DC("wrong-number") :
            why == kWhyLate ? DC("too-late") : why == kWhyResume ? DC("no-resume") : why == kWhyTear ? DC("tear-effects") :
-           why == kWhyUnlit ? DC("not-lit") : why == kWhySurvey ? DC("survey") : DC("replaced");
+           why == kWhyUnlit ? DC("not-lit") : why == kWhySurvey ? DC("survey") : why == kWhyLink ? DC("link") : why == kWhyClock ? DC("mdp-clock") : DC("replaced");
 }
 
 // The state says AWAKE after a wake that failed, too.
@@ -474,6 +495,15 @@ uint32_t rateDropped(const StandbyState *st) {
     return !rateLit(st) ? kWhyDark : r.id != r.doing ? kWhyNewer : r.hz != kBase && r.hz != r.keep && wuji_dpout_busy() ? kWhyBusy : kWhyNone;
 }
 
+bool linkFast(const Rate &r) {return r.link == kLinkFast && r.linkWant == kLinkFast;}   // and it stays
+// Why the panel is not to be at macOS's own rate for now: the link is too slow for it, or an external display runs from the clock that would have to go up.
+// Not before the survey is over, and if it never is there is another reason.
+uint32_t rateBlocked(const Rate &r) {
+    const RateRow &row = *rateRow(r.keep);
+    return __atomic_load_n(&wuji_dpu_survey, __ATOMIC_ACQUIRE) != 2u ? kWhyNone : row.hz > kBase && !linkFast(r) ? kWhyLink :
+           row.khz && r.set != row.hz && (wuji_mdp_state() & 0xffffu) < row.khz / 1000u && wuji_dpout_busy() ? kWhyBusy : kWhyNone;
+}
+
 // Puts the panel and the count on one rate. Holds st->lock on entry and on return, not in between. kWhyNone: all of it was sent, has read back, and the
 // transfers go on. Else what went wrong: if anything was sent, rate.set is 0 and st->shut stays. order: somebody's request, which is dropped if it is not
 // wanted any more by the time the first command would go, and if nothing was sent all is as it was before; the way back is not dropped.
@@ -481,6 +511,7 @@ uint32_t rateSend(StandbyState *st, uint32_t hz, bool order) {
     const RateRow &row = *rateRow(hz);
     Rate &r = st->rate;
     st->shut = true;   // no frame starts the transfers from here on, and none is about to: wuji_display_frame looks and writes under the lock
+    st->moving = r.allowed & kLink;   // the MDP clock may change: no external display begins to use it
     IOLockUnlock(st->lock);
     uint32_t why = rateReady(st) ? kWhyNone : kWhyState;
     if (!why) {
@@ -492,6 +523,10 @@ uint32_t rateSend(StandbyState *st, uint32_t hz, bool order) {
         why = rateDropped(st);
         IOLockUnlock(st->lock);
     }
+    if (!why && row.khz && st->moving) {
+        const int err = wuji_mdp_clock(MdpPanel, row.khz);
+        why = !err ? kWhyNone : err == EAGAIN ? kWhyBusy : kWhyClock;
+    }
     const bool sent = !why;
     if (sent) {
         (void)wuji_backlight_panel_sleep();   // a level asked for from here on is kept
@@ -499,8 +534,10 @@ uint32_t rateSend(StandbyState *st, uint32_t hz, bool order) {
             !dcsLong2(st, 0x2f, row.timing, true)) why = kWhyCommand;
         else if (!wuji_dpu_rate_set(row.count)) why = kWhyCount;
         else if (!wuji_backlight_panel_open(kAgain)) why = kWhyCommand;
+        else if (!row.khz && st->moving) (void)wuji_mdp_clock(MdpPanel, 0);
     }
     IOLockLock(st->lock);
+    st->moving = false;
     if (sent ? !why : order) {
         st->shut = !wuji_dpu_rate_go() && sent;   // nothing was sent: the next frame starts them
         if (st->shut) why = kWhyResume;
@@ -513,7 +550,19 @@ uint32_t rateSend(StandbyState *st, uint32_t hz, bool order) {
     return why;
 }
 
-// The transfers over at least kFirstMs, or kLongMs, against the clock, and the registers after them. true: not long enough yet, *left is the rest.
+// How they go by INTF1's own counters. Holds st->lock on entry and on return, not in between: the transfers go on, and only this thread stops them.
+void ratePace(StandbyState *st, uint32_t hz) {
+    uint32_t p[5];
+    IOLockUnlock(st->lock);
+    wuji_dpu_pace(p);
+    IOLockLock(st->lock);
+    memcpy(st->rate.pace, p, sizeof p);
+    WUJI_LOG("wuji panel rate: %u Hz: a tear effect each %u us, a picture takes %u us, %u of them at %u\n", hz, p[1], p[3], p[4], p[0]);
+}
+// 3 % either way.
+bool paceIs(uint32_t us, uint32_t hz) {return us * hz >= 970000u && us * hz <= 1030000u;}
+
+// The transfers over at least kFirstMs, or kLongMs, against the clock, and the registers after them, with st->lock let go for the last of it. true: not long enough yet, *left is the rest.
 bool rateMeasure(StandbyState *st, uint32_t hz, bool first, unsigned *left, uint32_t *why) {
     Rate &r = st->rate;
     const unsigned ms = first ? kFirstMs : kLongMs;
@@ -550,6 +599,10 @@ bool rateMeasure(StandbyState *st, uint32_t hz, bool first, unsigned *left, uint
     else if (tear && hz != kBase && r.tes) r.tes = 2;
     else if (!tear && hz != kBase && r.tes && !*why) *why = kWhyTear;
     r.panel = tear && r.tes == 2 && !*why ? hz : 0;
+    if (r.allowed & kLink) {
+        ratePace(st, hz);
+        if (!*why && hz != kBase && r.pace[1] && !paceIs(r.pace[1], hz)) {*why = kWhyTear; r.panel = 0;}
+    }
     WUJI_LOG("wuji panel rate: %u Hz: %u transfers, %u tear effects in %u ms: %s, the panel's own rate %s\n", hz, r.frames, r.te, r.ms, rateWhyText(*why),
              r.panel ? DC("agrees") : DC("not confirmed"));
     return false;
@@ -557,7 +610,7 @@ bool rateMeasure(StandbyState *st, uint32_t hz, bool first, unsigned *left, uint
 
 void rateNote(Rate &r, uint32_t why) {
     if (why) r.good = r.panel = 0;
-    if (why && why != kWhyDark && why != kWhyNewer && r.hz == r.keep) r.keep = kBase;   // not again by itself: macOS goes on as if it were there
+    if (why && why != kWhyDark && why != kWhyNewer && why != kWhyBusy && r.hz == r.keep) r.keep = kBase;   // not again by itself: macOS goes on as if it were there
     if (!r.why) r.why = why;
     if (r.id == r.doing) r.want = kBase;   // nobody has asked for another one since
 }
@@ -602,9 +655,139 @@ void rateWorse(StandbyState *st, uint32_t why) {
     WUJI_LOG("wuji panel rate: 120 Hz: %s: the panel goes off and on once\n", rateWhyText(why));
 }
 
+// The transfers stand still, or are not known to go: all of 120 Hz once more, and then on as before.
+void rateAgain(StandbyState *st) {
+    st->shut = true;
+    st->rate.cycled = false;
+    st->rate.step = kRateBack;
+}
+
 // 120 Hz did not come back as the screen went off, and the panel has been off for it: lit again to send and measure 120, whatever macOS wants, and dark
 // after that. Else the machine would not sleep until somebody lights it.
 bool rateMends(const Rate &r) {return (r.allowed & kOffered) && r.step == kRateBack && r.cycled;}
+
+// ---- the panel's link (WujiDsiLink.h) ----
+#pragma clang attribute push (__attribute__((minsize)), apply_to = function)   // the kernel's __TEXT_EXEC is nearly full
+// It goes to linkWant once, before anything above 120 Hz: at 120, with the panel lit, no transfer, no command and no external display, and then 120 has to be
+// right again. If not, it goes back, once. If that does not do either, or its clocks do not come back, it is lost: linkLost.
+
+// Neither a transfer nor a command, and none begins: a level is kept.
+bool linkStop(void) {
+    (void)wuji_dpu_refresh(false);
+    const bool kept = wuji_backlight_panel_sleep();
+    return kept && wuji_dpu_still() && wuji_link_quiet();
+}
+// The transfers go on, at 120 Hz: as many as there should be, one for each tear effect, over the new link none that takes longer than kPictureUs, no new error
+// in DSI0 since they do (what the change itself has left there is only said). A look at the pace that was held up (0 us) says nothing; five such say no to the
+// new link. The old one has done without, and no to that is the end of the picture: the number of transfers is enough.
+bool linkWorks(StandbyState *st, uint32_t mbps, uint32_t seen[5]) {
+    const uint32_t *p = st->rate.pace;            // of this thread
+    const bool fast = mbps == kLinkFast;
+    unsigned left = 0;
+    uint32_t why = kWhyNone;
+    (void)wuji_link_errors(seen, false);
+    (void)wuji_link_errors(seen, true);
+    if (!wuji_backlight_panel_open(kAgain)) return false;
+    IOLockLock(st->lock);
+    st->rate.t0 = 0;
+    while (rateMeasure(st, kBase, true, &left, &why)) {
+        IOLockUnlock(st->lock);
+        IOSleep(left);
+        if (!wuji_link_runs()) return false;
+        IOLockLock(st->lock);
+    }
+    for (unsigned n = 1; n < 5 && fast && !why && (!p[1] || !p[3]); ++n) ratePace(st, kBase);
+    IOLockUnlock(st->lock);
+    return !why && (!fast || (paceIs(p[1], kBase) && p[4] + 1u >= p[0] && p[4] <= p[0] + 1u && p[3] && p[3] <= kPictureUs)) &&
+           !wuji_link_errors(seen, false) && wuji_link_rate() == mbps;
+}
+// The rate that it is at in the end, 0: lost, also once its clocks are seen to stand still: then nothing asks DSI0 or INTF1 any more, not even to stop the
+// transfers. *again: it is where it was and the transfers were stopped for nothing: all of 120 Hz once more.
+uint32_t linkChange(StandbyState *st, uint32_t from, uint32_t to, bool *again) {
+    uint32_t seen[5];
+    *again = true;
+    if (!linkStop()) return wuji_link_runs() ? from : 0;
+    if (wuji_link_rate() != from) return wuji_link_runs() ? kLinkOdd : 0;   // not what was left there: nothing is written
+    *again = false;
+    (void)wuji_link_errors(seen, true);
+    int err = wuji_link_switch(to);
+    if (!err) {
+        if (linkWorks(st, to, seen)) return to;
+        if (!wuji_link_runs()) return 0;
+        err = linkStop() && !wuji_link_switch(from) ? EIO : EFAULT;
+    }
+    if (err != EIO) return 0;
+    if (linkWorks(st, from, seen)) return from;
+    if (wuji_link_runs()) (void)linkStop();
+    return 0;
+}
+// Until the next boot, whatever anybody asks for: no transfer, no command, and whoever waits for the panel goes on.
+void linkLost(StandbyState *st) {
+    Rate &r = st->rate;
+    (void)wuji_backlight_panel_sleep();
+    st->lost = st->shut = true;
+    st->cycle = st->check = false;
+    __atomic_store_n(&st->unlit, true, __ATOMIC_RELEASE);
+    st->state = SHENG_DISP_STATE_FAULTED;
+    __atomic_store_n(&st->waitNeeded, 0u, __ATOMIC_RELEASE);
+    thread_wakeup(reinterpret_cast<event_t>(&st->awakeEvent));
+    r.step = kRateFault;
+    r.why = kWhyLink;
+    r.want = r.keep = kBase;
+    r.set = r.good = r.panel = 0;
+    r.t0 = 0;
+    r.doing = r.id;
+    WUJI_LOG("wuji panel rate: the panel's link is LOST: no picture, no command and no machine sleep until the next boot\n");
+}
+// With nothing else going on. true: look again at everything, the lock has been let go.
+bool linkStep(StandbyState *st) {
+    Rate &r = st->rate;
+    const uint32_t from = r.link, to = r.linkWant;
+    if (from == to || r.set != kBase || st->mode < SHENG_DISP_MODE_SOFT || st->held || st->frozen || !rateLit(st) || !rateReady(st) ||
+        !wuji_dpu_rate_ready() || wuji_dpout_busy()) return false;
+    if (from && !wuji_dpu_rate_is(kRates[0].count)) {rateAgain(st); return true;}   // the boot's change to one transfer per tear effect did not hold: 120 Hz first
+    st->moving = true;
+    st->shut = from != 0;                         // 0: only a look
+    IOLockUnlock(st->lock);
+    uint32_t is = from;
+    bool again = false, tried = !from, went = false;
+    const bool have = from && !wuji_clocks_take(kQuiesceMs);   // else later
+    if (have) {
+        IOLockLock(st->lock);                     // that may have taken a while; and whoever comes to the external display later sees moving
+        tried = rateLit(st) && r.linkWant == to && !wuji_dpout_busy();
+        IOLockUnlock(st->lock);
+    }
+    if (tried) {                                  // the first look, too: a register whose clock is off hangs the machine
+        went = !boot_reset_guard(BR_GUARD_LINK, 60);
+        if (!went) WUJI_LOG("wuji panel rate: no watchdog, so the link stays as it is\n");
+        else if (from) is = linkChange(st, from, to, &again);
+        else if (!(is = wuji_link_rate())) is = kLinkOdd;
+        (void)boot_reset_guard(BR_GUARD_LINK, 0);
+    }
+    if (have) wuji_clocks_give();
+    IOLockLock(st->lock);
+    st->moving = st->shut = false;
+    r.t0 = 0;
+    if (from && !is) {linkLost(st); return true;}
+    r.link = is;
+    if (went && from) r.good = kBase;             // measured, or it will be
+    if (is == kLinkOdd || (tried && is == from)) r.linkWant = is;   // not again by itself
+    if (tried) WUJI_LOG("wuji panel rate: the panel's link is at %u Mbit/s\n", is);
+    if (again) rateAgain(st);
+    else (void)wuji_dpu_refresh(true);            // a frame that was not let in
+    return true;
+}
+// After the machine's sleep, before the first command and the first transfer.
+void linkCheck(StandbyState *st) {
+    IOLockUnlock(st->lock);
+    const bool same = wuji_link_rate() == st->rate.link;
+    IOLockLock(st->lock);
+    if (st->held) return;                         // it sleeps again: the next wake looks
+    st->check = false;
+    if (!same) linkLost(st);
+    else if (!st->shut) (void)wuji_dpu_refresh(true);
+}
+#pragma clang attribute pop
 
 // One look, by the worker with st->lock held, before it plans anything else: 0: look again at once (the lock may have been let go), else for how
 // long at most nothing is due. *run: the transfers must not stop for a still picture.
@@ -622,10 +805,11 @@ unsigned rateStep(StandbyState *st, bool *run) {
     uint32_t why = kWhyNone;
     switch (r.step) {
     case kRateIdle:
+        if (linkStep(st)) return 0;
         if (r.id == r.doing || !r.want) {   // no trial: the one that stays, which macOS sets before the survey begins; 120 till then, and before the panel goes off
             if (!r.want) r.why = kWhyNone;     // of the choice before
             r.doing = r.id;
-            r.want = lit && (survey || msSince(0) > kSurveyBeginsMs) ? r.keep : kBase;
+            r.want = lit && (survey || msSince(0) > kSurveyBeginsMs) && !rateBlocked(r) ? r.keep : kBase;
             if (r.set == r.want) return kIdleMs;   // sent stays: the 120 of before the darkness has not been measured yet
         } else r.sent = false;
         r.doing = r.id;
@@ -699,10 +883,13 @@ unsigned rateStep(StandbyState *st, bool *run) {
 }
 
 // WujiMdpClock.c changes the clock here, with the panel's transfers stopped for about a frame. The external display asks for it with its stream stopped;
-// if it is off it cannot begin meanwhile: either wuji_dpout_busy or wuji_display_on says so. true: done, look again at everything.
+// if it is off it cannot begin meanwhile: either wuji_dpout_busy or wuji_display_on says so. It hears of it when the transfers go again; those that were to
+// stand still anyway do so. true: done, look again at everything.
 bool mdpStep(StandbyState *st) {
     if (!wuji_mdp_due()) return false;
-    if (!rateReady(st)) {(void)wuji_mdp_change(false); return false;}
+    if (!rateReady(st)) {(void)wuji_mdp_change(false); wuji_mdp_told(false); return false;}
+    if (st->shut && st->rate.step == kRateBack) return false;   // the transfers first
+    wuji_dpu_sure = true;
     const bool shut = st->shut;
     st->shut = st->moving = true;
     IOLockUnlock(st->lock);
@@ -712,8 +899,12 @@ bool mdpStep(StandbyState *st) {
     IOLockLock(st->lock);
     st->moving = false;
     st->shut = shut;
-    if (!shut) (void)wuji_dpu_refresh(true);
     st->rate.t0 = 0;                            // a measurement begins again
+    if (shut || st->held || wuji_dpu_rate_go()) wuji_mdp_told(true);
+    else {
+        WUJI_LOG("wuji panel rate: the transfers do not go on after the MDP clock: 120 Hz once more\n");
+        rateAgain(st);
+    }
     return still;
 }
 #endif
@@ -733,6 +924,9 @@ void standbyWorkerThread(void *arg, wait_result_t) {
         uint32_t action = SHENG_DISP_ACTION_NONE;
 
         for (;;) {
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+            if (st->check && !st->held) {linkCheck(st); continue;}
+#endif
             // Before anything else: macOS may want it dark again by now, and that stays asked for.
             if (st->frozen && !st->held && (st->state == SHENG_DISP_STATE_AWAKE || st->state == SHENG_DISP_STATE_FAULTED)) {
                 IOLockUnlock(st->lock);
@@ -961,6 +1155,7 @@ extern "C" void sheng_display_standby_probe(void) {
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
     (void)PE_parse_boot_argn(DC("wuji-rates"), &st->rate.allowed, sizeof st->rate.allowed);
     st->rate.want = st->rate.keep = st->rate.set = kBase;   // the boot loader's, not measured yet
+    if (st->rate.allowed & kLink) {st->rate.linkWant = kLinkFast; wuji_dpu_sure = true;}
 #endif
     st->lock = IOLockAlloc();
     if (!st->lock) {
@@ -1014,9 +1209,19 @@ extern "C" bool wuji_display_on(void) {
     if (!st || !st->lock) return false;
     IOLockLock(st->lock);
     // FAULTED: the panel stays on whatever is wanted, until somebody writes to the switch, and then it is AWAKE first.
-    const bool on = dsiReady() && !st->moving && (st->state == SHENG_DISP_STATE_FAULTED || (st->state == SHENG_DISP_STATE_AWAKE && !st->wantOff && !st->inSystemSleep));
+    const bool on = dsiReady() && linkKnown(st) && (st->state == SHENG_DISP_STATE_FAULTED || (st->state == SHENG_DISP_STATE_AWAKE && !st->wantOff && !st->inSystemSleep));
     IOLockUnlock(st->lock);
     return on;
+}
+// WujiDpu.c's count of the pictures sent, for whoever reads it from another thread: while INTF1 is not to be touched, what it was before.
+extern "C" uint32_t wuji_display_transfers(void) {
+    StandbyState *st = __atomic_load_n(&gState, __ATOMIC_ACQUIRE);
+    if (!st || !st->lock) return wuji_dpu_transfers();
+    IOLockLock(st->lock);
+    if (linkKnown(st)) st->transfers = wuji_dpu_transfers();
+    const uint32_t n = st->transfers;
+    IOLockUnlock(st->lock);
+    return n;
 }
 extern "C" void wuji_display_look(void) {
     StandbyState *st = __atomic_load_n(&gState, __ATOMIC_ACQUIRE);
@@ -1041,6 +1246,9 @@ extern "C" int sheng_display_standby_control(int set, int value) {
     if (value < 0 || value > static_cast<int>(kModeMax)) return -2;
     if (value >= static_cast<int>(SHENG_DISP_MODE_SOFT) && (!st->workerStarted || !dsiReady())) return -3;
     IOLockLock(st->lock);
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+    if (st->lost) {IOLockUnlock(st->lock); return -3;}
+#endif
     st->mode = static_cast<uint32_t>(value);
     if (value < static_cast<int>(SHENG_DISP_MODE_SOFT)) {
         st->wantOff = false;
@@ -1125,7 +1333,7 @@ extern "C" void wuji_display_frame(void) {
     StandbyState *st = __atomic_load_n(&gState, __ATOMIC_ACQUIRE);
     if (st && st->lock) {
         IOLockLock(st->lock);   // the look and the write in one piece: whoever shuts this door stops the transfers after that
-        if (!st->held && !st->shut) (void)wuji_dpu_refresh(true);
+        if (!st->held && !st->shut && !st->check) (void)wuji_dpu_refresh(true);
         IOLockUnlock(st->lock);
         return;
     }
@@ -1231,7 +1439,7 @@ extern "C" unsigned sheng_display_standby_diag_row(unsigned index, char *row, un
 // Three steps: no picture goes to the GPU and the last one is done, the panel off, the transfers to it off. limit: a panel that is just
 // waking takes about 500 ms, then 130 ms to go off. The scanout without copies (WujiDpuPresent.cpp) is not stopped here: it must be off.
 // 0; ENXIO: no panel sleep on this boot; EIO: the panel has failed, or 120 Hz did not come back on the way; ETIMEDOUT. wuji_display_wake undoes it, after an error too.
-// macOS: EAGAIN: nothing was touched; the boot's survey still uses the display's registers, or a rate is tried, or 120 Hz did not come back once, or a clock is being changed.
+// macOS: EAGAIN: nothing was touched; the boot's survey still uses the display's registers, or a rate is tried, or 120 Hz did not come back once, or a clock or the link is being changed, or the link is lost.
 extern "C" int wuji_display_sleep(uint32_t limit) {
     StandbyState *st = __atomic_load_n(&gState, __ATOMIC_ACQUIRE);
     if (!st || !st->lock || !st->workerStarted) return ENXIO;
@@ -1248,6 +1456,9 @@ extern "C" int wuji_display_sleep(uint32_t limit) {
 #endif
     st->frozen = true;
     st->still = false;
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+    st->check = st->rate.link > kLinkOdd;
+#endif
     __atomic_store_n(&st->held, true, __ATOMIC_SEQ_CST);
     turnLocked(st);
     IOLockUnlock(st->lock);
@@ -1302,13 +1513,18 @@ extern "C" bool wuji_display_shown(void) {
 // kern.wuji_panel_hz. Tries a rate, or measures 120 Hz; the answer comes in the text. 0; EINVAL: not one of the panel's; ENOTSUP: wuji-rates does
 // not allow it; ENXIO: no panel to switch on this boot, or its survey did not end; EIO: the panel has failed; EAGAIN: it is off or going off; EBUSY: an external display is on.
 // The same rate again while it is tried changes nothing, its end least of all. 120 also ends the one that System Settings has chosen.
+// 1160 or 1489, with 64 in wuji-rates: the panel's link goes there, and 120 Hz is measured. ENXIO: it is at neither. Above 120 Hz: EAGAIN: it is not at 1489 yet;
+// ENOTSUP: nor will it be by itself.
 extern "C" int wuji_panel_rate(uint32_t hz) {
+    const bool link = hz == kLinkSlow || hz == kLinkFast;
+    const uint32_t mbps = hz;
+    if (link) hz = kBase;
     const RateRow *row = rateRow(hz);
     if (!row) return EINVAL;
     StandbyState *st = __atomic_load_n(&gState, __ATOMIC_ACQUIRE);
     if (!st || !st->lock || !st->workerStarted) return ENXIO;
-    if (row != kRates && !(st->rate.allowed & row->bit)) return ENOTSUP;
-    if (row != kRates && wuji_dpout_busy()) return EBUSY;
+    if ((row != kRates && !(st->rate.allowed & row->bit)) || (link && !(st->rate.allowed & kLink))) return ENOTSUP;
+    if ((link || row != kRates) && wuji_dpout_busy()) return EBUSY;
     int err = 0;
     IOLockLock(st->lock);
     Rate &r = st->rate;
@@ -1316,8 +1532,11 @@ extern "C" int wuji_panel_rate(uint32_t hz) {
     if (r.dead || st->state == SHENG_DISP_STATE_FAULTED || __atomic_load_n(&st->unlit, __ATOMIC_ACQUIRE)) err = EIO;
     else if (st->mode < SHENG_DISP_MODE_SOFT || !dsiReady() || !survey || survey == 3u) err = ENXIO;
     else if (st->state != SHENG_DISP_STATE_AWAKE || st->wantOff || st->inSystemSleep || st->held) err = EAGAIN;
+    else if (link && r.link == kLinkOdd) err = ENXIO;
+    else if (hz > kBase && !linkFast(r)) err = r.linkWant == kLinkFast ? EAGAIN : ENOTSUP;
     else {
-        if (hz == kBase) r.keep = kBase;
+        if (link) r.linkWant = mbps;
+        else if (hz == kBase) r.keep = kBase;
         if (r.want != hz || (r.step == kRateIdle && r.id == r.doing)) {
             r.want = hz;
             ++r.id;
@@ -1331,7 +1550,7 @@ extern "C" int wuji_panel_rate(uint32_t hz) {
 extern "C" unsigned native_legacy_panel_rate(unsigned index) {
     uint32_t allowed = 0;
     (void)PE_parse_boot_argn(DC("wuji-rates"), &allowed, sizeof allowed);
-    return index < sizeof kRates / sizeof *kRates && (allowed & kOffered) && (allowed & kRates[index].bit) ? kRates[index].hz : 0;
+    return index < sizeof kRates / sizeof *kRates && (allowed & kOffered) && (allowed & kRates[index].bit) && (kRates[index].hz <= kBase || (allowed & kLink)) ? kRates[index].hz : 0;
 }
 // GopFramebuffer, inside the display's gate: macOS's mode has this rate from now on. The panel follows on this file's thread, once it is lit and the survey
 // is over. Nobody waits for the gate with st->lock held (every frame takes the two in this order as well).
@@ -1351,13 +1570,17 @@ extern "C" size_t wuji_panel_rate_text(char *text, size_t size) {
     if (!st || !st->lock) return 0;
     IOLockLock(st->lock);
     const Rate r = st->rate;
-    const bool cycle = st->cycle;
+    const bool cycle = st->cycle, lost = st->lost;
+    const uint32_t why = r.why ? r.why : rateBlocked(r);
     IOLockUnlock(st->lock);
     const uint32_t fps = r.ms ? (uint32_t)((uint64_t)r.frames * 10000u / r.ms) : 0u;
     const bool ends = r.step == kRateFirst || r.step == kRateLong || r.step == kRateHeld;
     int n = snprintf(text, size, DC("want=%u sent=%u good=%u panel=%u step=%s try=%u why=%s at=%u fps=%u.%u frames=%u te=%u ms=%u left=%u id=%u/%u lost=%u rates=%u"),
-                           r.want ? r.want : r.keep, r.set, r.good, r.panel, cycle ? DC("cycle") : rateStepText(r.step), r.hz, rateWhyText(r.why), r.at, fps / 10u, fps % 10u, r.frames, r.te, r.ms,
+                           r.want ? r.want : r.keep, r.set, r.good, r.panel, cycle ? DC("cycle") : rateStepText(r.step), r.hz, rateWhyText(why), r.at, fps / 10u, fps % 10u, r.frames, r.te, r.ms,
                            ends && r.hz != kBase ? msUntil(r.until) / 1000u : 0u, r.doing, r.id, r.lost, r.allowed | 1u);
+    if ((r.allowed & kLink) && n > 0 && (size_t)n < size)
+        n += snprintf(text + n, size - (size_t)n, DC(" link=%s send=%u period=%u"), lost ? DC("lost") : r.link == kLinkFast ? DC("1489") : r.link == kLinkSlow ? DC("1160") :
+                      r.link ? DC("none") : DC("unread"), r.pace[3], r.pace[1]);
     const uint32_t mdp = wuji_mdp_state();      // MHz, a vote for the voltage, the last error
     if (mdp && n > 0 && (size_t)n < size) n += snprintf(text + n, size - (size_t)n, DC(" mdp=%u/%u/%u"), mdp & 0xffffu, mdp >> 16 & 1u, mdp >> 24);
     return n > 0 && (size_t)n < size ? (size_t)n + 1u : 0;

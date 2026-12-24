@@ -393,11 +393,15 @@ dpu_transfer_rate(void)
 	return ns ? (uint32_t)(((uint64_t)(f1 - f0) * 1000000000ull + ns / 2u) / ns) : 0u;
 }
 
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+static uint32_t dpu_sync;   /* TEAR_SYNC as it has to be when the transfers go */
+#endif
 /* dpu_hw_intf_disable_autorefresh's steps with cfg written in step 2. us: how long the poll took. false: a frame still in flight. */
 static bool
 dpu_autorefresh_set(uint32_t cfg, uint32_t vdisplay, uint32_t *us)
 {
-	const uint32_t i = DPU_INTF(1), sync = dpu_rd(i + INTF_TEAR_SYNC);
+	const uint32_t i = DPU_INTF(1);
+	uint32_t sync = dpu_rd(i + INTF_TEAR_SYNC);
 	dpu_wr(i + INTF_TEAR_SYNC, sync & ~TEAR_EXT_TE);
 	__asm__ volatile ("dsb sy" ::: "memory");
 	dpu_wr(i + INTF_AUTOREFRESH, cfg);
@@ -410,6 +414,9 @@ dpu_autorefresh_set(uint32_t cfg, uint32_t vdisplay, uint32_t *us)
 		const uint32_t line = dpu_rd(i + INTF_TEAR_LINE) & 0xffffu;
 		idle = line == 0u || line >= vdisplay;
 	}
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+	dpu_sync = sync |= TEAR_EXT_TE;   /* also if the last time that write got lost */
+#endif
 	dpu_wr(i + INTF_TEAR_SYNC, sync);
 	__asm__ volatile ("dsb sy" ::: "memory");
 	*us = waited;
@@ -1121,11 +1128,15 @@ wuji_dpu_transfers(void)
 }
 
 static uint32_t dpu_kept;   /* the autorefresh configuration while wuji_dpu_refresh has it off, else 0 */
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+bool wuji_dpu_sure;         /* on is read back: once the MDP clock or the panel's link is changed (WujiDisplayStandby.cpp) */
+#endif
 /*
  * The boot loader's autorefresh sends the frame buffer to the panel on every tear effect, also when the panel sleeps or the picture has not
  * changed (it shows its own memory). off: it stops, with dpu_autorefresh_set's steps (the DPU then reads no memory and the DSI link carries
  * only the panel's commands); one caller, WujiDisplayStandby.cpp's thread. on: as it was, one write (Linux setup_autorefresh_config), from
- * any thread. Returns whether it changed. Only without WUJI_F_DPU_SCANOUT: its flips wait for a transfer.
+ * any thread; with wuji_dpu_sure it is read back, with the tear effects that the steps have connected again, and written four times at most: if that does
+ * not hold either the next start tries again. Returns whether it changed. Only without WUJI_F_DPU_SCANOUT: its flips wait for a transfer.
  */
 bool
 wuji_dpu_refresh(bool on)
@@ -1136,6 +1147,21 @@ wuji_dpu_refresh(bool on)
 		if (was) {
 			dpu_wr(i + INTF_AUTOREFRESH, was);
 			__asm__ volatile ("dsb sy" ::: "memory");
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+			for (unsigned n = 0; wuji_dpu_sure && (dpu_rd(i + INTF_TEAR_SYNC) != dpu_sync || dpu_rd(i + INTF_AUTOREFRESH) != was); n++) {
+				if (n == 3u) {
+					dpu_wr(i + INTF_AUTOREFRESH, 0u);   /* or the next stop takes what is there for what it was */
+					__asm__ volatile ("dsb sy" ::: "memory");
+					__atomic_store_n(&dpu_kept, was, __ATOMIC_SEQ_CST);
+					WUJI_LOG("wuji dpu: the transfers do NOT start\n");
+					break;
+				}
+				dpu_wr(i + INTF_TEAR_SYNC, dpu_sync);
+				__asm__ volatile ("dsb sy" ::: "memory");
+				dpu_wr(i + INTF_AUTOREFRESH, was);
+				__asm__ volatile ("dsb sy" ::: "memory");
+			}
+#endif
 		}
 		return was != 0u;
 	}
@@ -1183,7 +1209,7 @@ wuji_dpu_rate_ready(void)
 {
 	const uint32_t i = DPU_INTF(1);
 	return dpu_va && dpu_intf1 && !sc.ready && (dpu_rd(i + INTF_TEAR_CHECK) & 1u) && (dpu_rd(i + INTF_TEAR_INIT) & 0xffffu) &&
-	    (dpu_rd(i + INTF_TEAR_SYNC) & (TEAR_COUNTER | TEAR_EXT_TE)) == (TEAR_COUNTER | TEAR_EXT_TE);
+	    ((dpu_rd(i + INTF_TEAR_SYNC) | (dpu_kept ? TEAR_EXT_TE : 0u)) & (TEAR_COUNTER | TEAR_EXT_TE)) == (TEAR_COUNTER | TEAR_EXT_TE);   /* the next start connects them */
 }
 
 /* The transfers go on as before they were stopped. false: they do not, and what they go on with is kept for the next start. */
@@ -1208,8 +1234,9 @@ wuji_dpu_rate_set(uint32_t count)
 	__asm__ volatile ("dsb sy" ::: "memory");
 	dpu_wr(i + INTF_TEAR_SYNC, sync);
 	__asm__ volatile ("dsb sy" ::: "memory");
+	dpu_sync = sync;
 	__atomic_store_n(&dpu_kept, AUTOREFRESH_EACH, __ATOMIC_SEQ_CST);
-	return dpu_rd(i + INTF_TEAR_SYNC) == sync;
+	return (dpu_rd(i + INTF_TEAR_SYNC) | (wuji_dpu_sure ? TEAR_EXT_TE : 0u)) == sync;      /* the start looks at those */
 }
 
 /* The count, and one transfer per tear effect: running, or what they go on with. */
@@ -1226,5 +1253,69 @@ uint32_t
 wuji_dpu_tear_effects(void)
 {
 	return dpu_rd(DPU_INTF(1) + INTF_TEAR_EVENTS) >> 16;
+}
+
+/*
+ * How the transfers go, from INTF1's two tear counters some 40 us apart for 60 ms: the read pointer's line falls back with each tear effect, the write
+ * pointer's leaves the edge when a transfer begins and is there again when it has ended. p: tear effects, us from one to the next, transfers seen from
+ * beginning to end, us of one, transfers begun. 0 us: could not be told. What fell between two looks that were further apart than usual is counted and not
+ * timed; after 5 ms without a look, in which more than one may have come, it begins anew. Only while the panel is on; the transfers go on.
+ */
+#define PACE_US  60000u
+static uint32_t
+pace_us(uint64_t since)
+{
+	uint64_t ns = 0;
+	absolutetime_to_nanoseconds(mach_absolute_time() - since, &ns);
+	return (uint32_t)(ns / 1000u);
+}
+void wuji_dpu_pace(uint32_t p[5]) __attribute__((minsize));   /* the kernel's __TEXT_EXEC is nearly full */
+void
+wuji_dpu_pace(uint32_t p[5])
+{
+	const uint32_t i = DPU_INTF(1), full = dpu_rd(i + INTF_TEAR_INIT) & 0xffffu;
+	uint32_t line = 0, sent = 0, first = 0, before = 0, last = 0, apart = 0, begun = 0, sum = 0, at = 0;
+	bool pair = false;
+	const uint64_t t0 = mach_absolute_time();
+	for (uint32_t end = 0; at < end || !end;) {
+		if (end) {
+			delay(40);
+		}
+		const uint32_t was = at;
+		at = pace_us(t0);
+		const uint32_t line1 = dpu_rd(i + INTF_TEAR_EVENTS) & 0xffffu, sent1 = dpu_rd(i + INTF_TEAR_LINE) & 0xffffu, gap = pace_us(t0) - was;
+		const bool busy = sent != 0u && sent < full, busy1 = sent1 != 0u && sent1 < full, sharp = gap <= 300u;
+		if (!end || gap >= 5000u) {
+			end = !end || at < 2u * PACE_US ? at + PACE_US : 3u * PACE_US;
+			p[0] = p[2] = first = apart = sum = 0;
+			pair = false;
+			p[4] = wuji_dpu_transfers();
+		} else {
+			if (line1 < line) {
+				p[0]++;
+				if (sharp && !first) {
+					first = at;
+					before = p[0];
+				} else if (sharp) {
+					last = at;
+					apart = p[0] - before;
+				}
+			}
+			if (pair && (!busy1 || sent1 < sent)) {
+				p[2] += sharp;
+				sum += sharp ? at - begun : 0u;
+				pair = false;
+			}
+			if (busy1 && (!busy || sent1 < sent)) {
+				begun = at;
+				pair = sharp;
+			}
+		}
+		line = line1;
+		sent = sent1;
+	}
+	p[1] = apart > 1u ? (last - first) / apart : 0u;
+	p[3] = p[2] ? sum / p[2] : 0u;
+	p[4] = wuji_dpu_transfers() - p[4];
 }
 #endif
