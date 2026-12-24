@@ -1,24 +1,22 @@
 # For wuji_rate_host.sh MUTATE=1: one defect each, all to be caught. mutant <file> <old> <new>
 D=WujiDpu.c S=WujiDisplayStandby.cpp P0=WujiDpuPresent.cpp B0=BootDiagExport.c L=WujiBacklight.cpp
 # Nothing is on its way when the panel is switched.
-mutant $D '	if (!wuji_dpu_still()) {
-		return false;
-	}
-	(void)__atomic' '	(void)__atomic'
+mutant $S '        if (!wuji_dpu_still()) why = kWhyMoving;' ''
 mutant $S 'if (!st->held && !st->shut) (void)wuji_dpu_refresh(true);' 'if (!st->held) (void)wuji_dpu_refresh(true);'
 mutant $S 'if (!st->held && !st->shut) (void)wuji_dpu_refresh(true);' 'const bool go = !st->held && !st->shut; IOLockUnlock(st->lock); if (go) (void)wuji_dpu_refresh(true); IOLockLock(st->lock);'
-mutant $S '    else if (!wuji_dpu_rate_stop()) why = kWhyMoving;' '    else if (!wuji_dpu_rate_stop()) {}
-    if (why) {}'
-mutant $S '        else st->shut = false;' ''
-mutant $S '        if (!st->held) (void)wuji_dpu_refresh(true);
-        if (sent' '        if (sent'
+mutant $S '        (void)wuji_dpu_refresh(false);
+        if (!wuji_dpu_still())' '        if (!wuji_dpu_still())'
+mutant $S '        st->shut = !wuji_dpu_rate_go() && sent;' '        (void)wuji_dpu_rate_go();'
+mutant $S '        st->shut = !wuji_dpu_rate_go() && sent;' '        st->shut = false;'
 # 120 Hz first, and the boot's survey before it.
 mutant $S '!wuji_dpu_survey_end()) {*run = true; return kSurveyMs;}' '!wuji_dpu_survey_end()) return kSurveyMs;'
 mutant $S '    if (survey == 1u || survey == 4u) {   //' '    if ((survey == 1u || survey == 4u) && r.id == r.doing) {   //'
 mutant $S '    if (survey == 1u || survey == 4u) {   //' '    if (survey == 1u) {   //'
-mutant $P0 'if (!surveyTurns(1u, 2u)) SURVEY(0u);' ''
-mutant $P0 'if (!surveyTurns(1u, 2u)) SURVEY(0u);' 'SURVEY(2u);'
-mutant $P0 '    SURVEY(1u);' ''
+mutant $P0 '    SURVEY_DONE();' ''
+mutant $P0 'SURVEY(mach_absolute_time() < surveyUntil ? 2u : 0u)' 'SURVEY(2u)'
+mutant $P0 'SURVEY(mach_absolute_time() < surveyUntil ? 2u : 0u)' 'do {if (!surveyTurns(1u, 2u)) SURVEY(0u);} while (0)'
+mutant $P0 'return mach_absolute_time() >= surveyUntil && ' 'return '
+mutant $P0 '    SURVEY_BEGIN();' ''
 mutant $D '((ar & AUTOREFRESH_EN) ? ar : __atomic_load_n(&dpu_kept, __ATOMIC_SEQ_CST)) == AUTOREFRESH_EACH' 'true'
 mutant $D '((ar & AUTOREFRESH_EN) ? ar : __atomic_load_n(&dpu_kept, __ATOMIC_SEQ_CST)) == AUTOREFRESH_EACH' 'ar == AUTOREFRESH_EACH'
 mutant $D '	__atomic_store_n(&dpu_kept, AUTOREFRESH_EACH, __ATOMIC_SEQ_CST);' ''
@@ -30,25 +28,40 @@ mutant $S 'if ((r.allowed & ~kRates[0].bit) && ' 'if ('
 mutant $S 'if ((r.allowed & ~kRates[0].bit) && ' 'if (r.allowed && '
 mutant $S ' : r.hz != kBase && wuji_dpout_busy() ? kWhyBusy : kWhyNone;' ' : kWhyNone;'
 mutant $S ' : r.hz != kBase && wuji_dpout_busy() ? kWhyBusy : kWhyNone;' ' : wuji_dpout_busy() ? kWhyBusy : kWhyNone;'
-mutant $D '&dpu_intf1, __ATOMIC_ACQUIRE) && !sc.ready && ' '&dpu_intf1, __ATOMIC_ACQUIRE) && '
-mutant $D 'return dpu_va && __atomic_load_n(&dpu_intf1, __ATOMIC_ACQUIRE) &&' 'return dpu_va &&'
+mutant $D 'return dpu_va && dpu_intf1 && !sc.ready && ' 'return dpu_va && dpu_intf1 && '
+mutant $D 'return dpu_va && dpu_intf1 && !sc' 'return dpu_va && !sc'
+mutant $D 'return dpu_va && dpu_intf1 ? ' 'return dpu_va ? '
+mutant $D '	if (!dpu_va || !dpu_intf1 || sc.ready) {
+		return false;
+	}
+	const uint32_t ar' '	if (!dpu_va || sc.ready) {
+		return false;
+	}
+	const uint32_t ar'
+mutant $D '	if (!dpu_va || !dpu_intf1 || sc.ready) {
+		return false;
+	}
+	const uint32_t vd' '	if (!dpu_va || sc.ready) {
+		return false;
+	}
+	const uint32_t vd'
 # T288 1: a start that gets lost.
-mutant $D '	(void)__atomic_compare_exchange_n(&dpu_kept, &none, AUTOREFRESH_EACH, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
-	return true;' '	return __atomic_load_n(&dpu_kept, __ATOMIC_SEQ_CST) != none;'
-mutant $S 'if (sent && !st->held && !wuji_dpu_rate_is(row.count)) {why = kWhyResume; r.set = 0;}
-        else st' 'st'
+mutant $D '	if (!on) {' '	if (false) {'
+mutant $D '&dpu_kept, was, __ATOMIC' '&dpu_kept, AUTOREFRESH_EACH, __ATOMIC'
+mutant $D '	const bool on = (dpu_rd(DPU_INTF(1) + INTF_AUTOREFRESH) & AUTOREFRESH_EN) != 0u;' '	const bool on = true;'
+mutant $S '        st->shut = !wuji_dpu_rate_go() && sent;' '        (void)wuji_dpu_rate_go(); st->shut = false;'
+mutant $S '        st->shut = !wuji_dpu_rate_go() && sent;' '        st->shut = !wuji_dpu_rate_go();'
+mutant $S '!wuji_dpu_rate_go() ? kWhyResume : kWhyNone;' '(wuji_dpu_rate_go(), kWhyNone);'
 # 2: shut until all of 120 has been sent and has read back.
-mutant $S '    if (sent ? !why : known) {' '    if (true) {'
-mutant $S '    if (sent ? !why : known) {' '    if (!sent || !why) {'
+mutant $S '    if (sent ? !why : order) {' '    if (true) {'
+mutant $S '    if (sent ? !why : order) {' '    if (!sent || !why) {'
+mutant $S '    if (sent ? !why : order) {' '    if (!why) {'
 mutant $S '            if (st->shut) run = true;                   //' '            //'
-mutant $S '!st->still && st->state == SHENG_DISP_STATE_ASLEEP) {' '!st->still && !st->shut && st->state == SHENG_DISP_STATE_ASLEEP) {'
-mutant $S ' || (st->still && st->shut) ? EIO' ' ? EIO'
-mutant $S '!st->held && !st->frozen && !st->shut && ' '!st->held && !st->frozen && '
 mutant $S '        if (st->shut || r.set != kBase) {' '        if (r.set != kBase && r.set) {'
 mutant $S '    r.step = st->shut || r.set != kBase ? kRateBack : kRateIdle;' '    r.step = r.set && r.set != kBase ? kRateBack : kRateIdle;'
 mutant $S '    ++r.lost;
     st->shut = true;' '    ++r.lost;'
-mutant $S '    (void)wuji_dpu_rate_stop();   //' '    //'
+mutant $S '    (void)wuji_dpu_refresh(false);   // also' '    // also'
 mutant $S '    ++r.lost;' ''
 # 3: a panel that is not lit is none.
 mutant $S 'return st->state == SHENG_DISP_STATE_AWAKE && !__atomic_load_n(&st->unlit, __ATOMIC_ACQUIRE);}
@@ -59,13 +72,18 @@ mutant $S 'if (st->state == SHENG_DISP_STATE_FAULTED || __atomic_load_n(&st->unl
 mutant $S 'if (r.dead || st->state == SHENG_DISP_STATE_FAULTED || ' 'if (st->state == SHENG_DISP_STATE_FAULTED || '
 mutant $S '    if (why) r.why = why;
     st->cycle' '    st->cycle'
+mutant $S '    st->shut = true;   // what' '    // what'
+mutant $S '    if (__atomic_load_n(&st->unlit, __ATOMIC_ACQUIRE)) r.good = r.panel = 0;' ''
+mutant $S '    if (__atomic_load_n(&st->unlit, __ATOMIC_ACQUIRE)) r.good = r.panel = 0;' '    if (__atomic_load_n(&st->unlit, __ATOMIC_ACQUIRE)) r.good = 0;'
 mutant $S '        if (!st->shut || !rateOn(st) || r.lights == st->audit.wakes) return kIdleMs;' '        return kIdleMs;'
 mutant $S '        if (!st->shut || !rateOn(st) || r.lights == st->audit.wakes) return kIdleMs;' '        if (!st->shut || !rateOn(st)) return kIdleMs;'
 mutant $S '        r.step = r.dead ? kRateFault : kRateIdle;' '        r.step = kRateIdle;'
 # 4: the survey and the machine's sleep.
 mutant $S '    if (survey && survey != 2u) return EAGAIN;' '    if (survey == 1u) return EAGAIN;'
 mutant $S '    if (survey && survey != 2u) return EAGAIN;' ''
-mutant $S 'if (mach_absolute_time() < r.survey || ' 'if (true || '
+mutant $S '    if (st->rate.step != kRateIdle || st->rate.id != st->rate.doing) {IOLock' '    if (st->rate.step != kRateIdle) {IOLock'
+mutant $S '    if (st->rate.step != kRateIdle || st->rate.id != st->rate.doing) {IOLock' '    if (st->rate.id != st->rate.doing) {IOLock'
+mutant $S '    if (st->rate.step != kRateIdle || st->rate.id != st->rate.doing) {IOLock' '    if ((st->rate.step != kRateIdle && !st->rate.dead) || st->rate.id != st->rate.doing) {IOLock'
 mutant $D '	if (!SURVEY_WRITES()) {
 		return;
 	}
@@ -78,21 +96,20 @@ mutant $D '		if (!SURVEY_WRITES()) {
 		const bool idle2'
 mutant $D '	const bool idle = dpu_autorefresh_set(AUTOREFRESH_EN | 1u, vdisplay, &us);
 	SURVEY_WROTE();' '	const bool idle = dpu_autorefresh_set(AUTOREFRESH_EN | 1u, vdisplay, &us);'
-mutant $S '        r.doing = r.id;
-        r.hz = r.want;
-        rateBack(st, kWhySurvey);' '        rateBack(st, kWhySurvey);'
+mutant $S 'survey != 2u ? kWhySurvey : kWhyState' 'kWhyState'
 mutant $S '!dsiReady() || !survey || survey == 3u) err = ENXIO;' '!dsiReady() || !survey) err = ENXIO;'
 mutant $S '!dsiReady() || !survey || survey == 3u) err = ENXIO;' '!dsiReady() || survey == 3u) err = ENXIO;'
 # 5: not one look before it is known that there is something to look at.
 mutant $S ' (wuji_backlight_dsi0_read(0x4u) & 5u) == 5u;' ' true;'
 mutant $S 'if (!lit || !rateReady(st) || !wuji_dpu_rate_ready()) {' 'if (!lit) {'
-mutant $S '        if (!rateReady(st)) {r.good = 0; *why = kWhyState; return false;}' '        if (st->unlit) return false;'
+mutant $S '        *why = !rateReady(st) ? kWhyState : ' '        *why = '
+mutant $S '    uint32_t why = rateReady(st) ? kWhyNone : kWhyState;' '    uint32_t why = kWhyNone;'
 # 6: nobody wants it any more.
-mutant $S '            dropped = rateDropped(st);' ''
+mutant $S '        why = rateDropped(st);' ''
+mutant $S ' && !st->wantOff && !st->inSystemSleep && !st->cycle;}' ' && !st->wantOff && !st->cycle;}'
 mutant $S 'return !rateLit(st) ? kWhyDark : r.id != r.doing ?' 'return r.id != r.doing ?'
 mutant $S 'return !rateLit(st) ? kWhyDark : r.id != r.doing ? kWhyNewer :' 'return !rateLit(st) ? kWhyDark :'
 mutant $S '            if ((why = rateSend(st, kBase, false))) rateWorse(st, why);' '            if ((why = rateSend(st, kBase, true))) rateWorse(st, why);'
-mutant $S '            if (!wuji_backlight_panel_open(kAgain)) wuji_backlight_panel_give_up();' ''
 # 7: the level.
 mutant $L '    noteLevel(level, done ? 0u : kGateKept | level);
     IOLockUnlock(gFifo);' '    IOLockUnlock(gFifo);
@@ -108,9 +125,9 @@ mutant $L '    gGate &= ~kGateAsleep;' ''
 mutant $S '        else if (!wuji_backlight_panel_open(kAgain)) why = kWhyCommand;' '        else (void)wuji_backlight_panel_open(kAgain);'
 mutant $S '    if (!wuji_backlight_panel_open(level)) return false;' '    (void)wuji_backlight_panel_open(level);'
 mutant $S '    if (!ok) wuji_backlight_panel_give_up();' ''
-mutant $S '    else if (!wuji_backlight_panel_sleep()) why = kWhyCommand;' ''
+mutant $S '        (void)wuji_backlight_panel_sleep();   //' '        //'
 mutant $S '    wuji_backlight_panel_give_up();
-    WUJI_LOG' '    WUJI_LOG'
+    st->shut' '    st->shut'
 # 8: what the panel runs at.
 mutant $S '    else if (!tear && hz != kBase && r.tes && !*why) *why = kWhyTear;' ''
 mutant $S '    else if (!tear && hz != kBase && r.tes && !*why) *why = kWhyTear;' '    else if (!tear && hz != kBase && !*why) *why = kWhyTear;'
@@ -161,9 +178,9 @@ mutant $S '    if (r.cycled) {rateFault(st, kWhyNone); return;}' '    if (true) 
 mutant $S 'const bool wantOff = st->wantOff || st->cycle;' 'const bool wantOff = st->wantOff;'
 mutant $S '            st->cycle = false;          //' '            //'
 mutant $S '            if (!over) return kStillMs;' '            return kStillMs;'
-mutant $S '    r.good = r.panel = 0;
-    r.want' '    r.good = kBase;
-    r.want'
+mutant $S 'r.sent = true; r.good = r.panel = 0; r.set' 'r.sent = true; r.set'
+mutant $S '    if (why) r.good = r.panel = 0;' ''
+mutant $S '    if (why) r.good = r.panel = 0;' '    if (why) r.good = 0;'
 # Who is let in.
 mutant $S 'if (row != kRates && !(st->rate.allowed & row->bit)) return ENOTSUP;' ''
 mutant $S 'if (row != kRates && !(st->rate.allowed & row->bit)) return ENOTSUP;' 'if (row != kRates && !st->rate.allowed) return ENOTSUP;'

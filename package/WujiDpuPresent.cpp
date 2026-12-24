@@ -74,16 +74,19 @@ State g;   // zero-filled (__bss): the native __DATA has no room for initialized
 // 4: it writes. It changes and counts the transfers: WujiDisplayStandby.cpp leaves them alone till then, and the machine does not sleep meanwhile.
 extern "C" {
 volatile uint32_t wuji_dpu_survey;
+static uint64_t surveyUntil;   // then it has taken too long
 static bool surveyTurns(uint32_t from, uint32_t to) {return __atomic_compare_exchange_n(&wuji_dpu_survey, &from, to, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);}
 bool wuji_dpu_survey_writes(bool begin) {return begin ? surveyTurns(1u, 4u) : surveyTurns(4u, 1u);}
-bool wuji_dpu_survey_end(void) {return surveyTurns(1u, 3u);}   // false: it writes just now, or is over
+bool wuji_dpu_survey_end(void) {return mach_absolute_time() >= surveyUntil && surveyTurns(1u, 3u);}   // false: it has time left, writes just now, or is over
 }
 #define SURVEY(is) __atomic_store_n(&wuji_dpu_survey, (is), __ATOMIC_RELEASE)
-#define SURVEY_DONE() do {if (!surveyTurns(1u, 2u)) SURVEY(0u);} while (0)
+#define SURVEY_BEGIN() do {nanoseconds_to_absolutetime(30u * NSEC_PER_SEC, &surveyUntil); surveyUntil += mach_absolute_time(); SURVEY(1u);} while (0)
+#define SURVEY_DONE() SURVEY(mach_absolute_time() < surveyUntil ? 2u : 0u)
 #define SURVEY_WRITES() wuji_dpu_survey_writes(true)
 #define SURVEY_WROTE() ((void)wuji_dpu_survey_writes(false))
 #else
 #define SURVEY(is) ((void)0)
+#define SURVEY_BEGIN() ((void)0)
 #define SURVEY_DONE() ((void)0)
 #define SURVEY_WRITES() true
 #define SURVEY_WROTE() ((void)0)
@@ -274,7 +277,7 @@ void startThread(void *, wait_result_t) {
 extern "C" void wuji_dpu_start(void) {
     if (!(wuji_dpu_flags() & WUJI_F_DISPLAY120)) return;
     thread_t thread = nullptr;
-    SURVEY(1u);
+    SURVEY_BEGIN();
     if (kernel_thread_start(startThread, nullptr, &thread) == KERN_SUCCESS) thread_deallocate(thread);
     else SURVEY(0u);
 }

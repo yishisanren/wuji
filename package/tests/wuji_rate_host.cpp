@@ -231,8 +231,9 @@ static void hwWrite(uint32_t off, uint32_t v) {
 #define dpu_rd hwRead
 #define dpu_wr hwWrite
 
+static uint32_t gCtrl = 5;                    // DSI0 is on, in command mode
 static void panel(uint8_t c, uint8_t v, unsigned length, bool lowPower) {
-    if (c == 0x38 || c == 0x2f) CHECK(!moving() && !(hw.ar >> 31) && lowPower);
+    if (c == 0x38 || c == 0x2f) CHECK((gCtrl & 5) == 5 && !moving() && !(hw.ar >> 31) && lowPower);
     char t[16];
     snprintf(t, sizeof t, length == 1 ? "%02x " : "%02x%02x ", c, v);
     hw.seq += t;
@@ -270,8 +271,7 @@ static bool gDsi = true, gCmdMode = true, gStalled;
 static IOLock *gFifo = new IOLock;
 static uint32_t gGate;
 [[maybe_unused]] static bool gWritten = true; // as if 0x400 had been
-static unsigned gCommands;
-static uint32_t gCtrl = 5;                    // DSI0 is on, in command mode
+static unsigned gCommands, gLevelWrites;
 static uint32_t rd(uint32_t) {return gCtrl;}
 static bool fifoKick(const uint32_t *w, unsigned count, uint32_t, bool lowPower) {
     CHECK(count == 2 && gFifo->by == me);
@@ -281,7 +281,7 @@ static bool fifoKick(const uint32_t *w, unsigned count, uint32_t, bool lowPower)
     bool done = true;
     if (c == 0x38 || c == 0x2f || (c == 0xfe && lowPower && hw.refuse)) {++gCommands; done = !(hw.refuse & 1); hw.refuse >>= 1; if (!done && (c != 0xfe || (hw.seq.size() > 2 && !hw.seq.compare(hw.seq.size() - 3, 3, "38 ")))) {advance(); hw.torn = true;}}   // the wake sends fe00, too
     for (auto [what, left] : {std::pair{0x51, &hw.dimmed}, {0x28, &hw.offs}, {0x29, &hw.ons}}) if (c == what && *left) {--*left; spend(50000000); return false;}
-    if (c == 0x51) hw.level = (w[1] >> 8 & 0xff) << 8 | (w[1] >> 16 & 0xff);
+    if (c == 0x51) ++gLevelWrites, hw.level = (w[1] >> 8 & 0xff) << 8 | (w[1] >> 16 & 0xff);
     else if (done) panel(c, shortOne ? 0 : w[1] >> 8 & 0xff, shortOne ? 1 : 2, lowPower);
     spend(100000);
     return done;
@@ -381,8 +381,8 @@ static void note(const char *what) {          // NOTE=1: how it stands
 static void settle() {                        // nothing is going on any more: all as it was before
     gAnimate = false;
     WAIT(idle(), 24000);
-    if (!rate().good) {                       // ended before anything was sent
-        CHECK(hw.rates.empty() && rate().why);
+    if (!rate().good) {                       // ended before anything was sent for it
+        CHECK(rate().why);
         CHECK(!wuji_panel_rate(120));
         WAIT(idle(), 7000);
     }
@@ -398,6 +398,8 @@ static void settle() {                        // nothing is going on any more: a
 static uint32_t pick() {return kTimings[1 + rnd(3)].hz;}
 static void held(uint32_t hz) {
     CHECK(!wuji_panel_rate(hz));
+    WAIT(rate().set == hz, 3000);
+    CHECK(!rate().good);                      // that of 120 is over
     WAIT(rate().step == kRateHeld && rate().good == hz, 9000);
     CHECK(rate().why == kWhyNone && rate().at == hz && near(rate().frames, hz * rate().ms / 1000) && near(rate().te, rate().frames) && rate().panel == hz);
 }
@@ -435,14 +437,17 @@ static void baseline() {                      // two tear effects a transfer: al
     CHECK(gCommands == 2 && hw.rates.empty() && rate().ms >= 5000 && near(rate().frames, 600) && !rate().panel);   // nothing to compare the tear effects with yet
     settle();
 }
-static void noBaseline() {                    // a 120 that is not there: no other rate is tried
+static void noBaseline() {                    // a 120 that is not there, or not for long: no other rate is tried
     booted();
-    const uint32_t hz = pick();
-    (rnd(2) ? hw.mute : hw.off) = 120;
-    CHECK(!wuji_panel_rate(hz));
-    WAIT(idle(), 3000);
-    CHECK(gCommands == 0 && rate().good == 0 && rate().want == 120 && rate().why == (hw.mute ? kWhyFrames : kWhyNumber));
+    const unsigned what = rnd(3);
+    if (what) {CHECK(!wuji_panel_rate(120)); WAIT(rate().step == (what == 1 ? kRateLong : kRateBase) && rate().t0, 2000);}
+    if (what == 2) gCtrl = 0;                 // seen before the long one begins
+    else (rnd(2) ? hw.mute : hw.off) = 120;
+    if (!what) CHECK(!wuji_panel_rate(pick()));
+    WAIT(idle(), 6000);
+    CHECK(gCommands == 0 && rate().good == 0 && rate().want == 120 && rate().why == (what == 2 ? kWhyState : rate().frames ? kWhyNumber : kWhyFrames));
     hw.mute = hw.off = 0;
+    gCtrl = 5;
     CHECK(!wuji_panel_rate(120));
     WAIT(idle() && rate().good == 120, 9000);
     settle();
@@ -542,19 +547,44 @@ static void numbers() {                       // 3 %, either way, and one frame 
     CHECK(rateMeasure(gState, 120, true, &left, &got) && left == 1 && got == 99);
     IOLockUnlock(gState->lock);
 }
-static void sleeps() {                        // the machine's sleep in the middle, within its time
+// The machine is to sleep. EAGAIN: a trial or the way back is under way, and nothing was touched.
+static int sleepOnce() {
+    const bool dead = rate().dead, before = idle(), frozen = gState->frozen;   // the last wake may not be over yet
+    const int e = wuji_display_sleep(1500);
+    if (e == EAGAIN) {
+        CHECK((dead || !before) && !gState->held && (frozen || !gState->frozen) && !gState->inSystemSleep);
+        return e;
+    }
+    CHECK(!dead);
+    if (!e) CHECK(home() && !hw.on && !(hw.ar >> 31) && !moving() && !hw.torn && idle());
+    spend(rnd(500) * 1000000ull);
+    wuji_display_wake();
+    return e;
+}
+static void sleeps() {                        // the machine does not sleep in the middle, and does before and after
     booted();
-    CHECK(!wuji_panel_rate(pick()));
-    spend(rnd(rnd(2) ? 2000 : 24000) * 1000000ull);
+    if (rnd(2)) CHECK(!sleepOnce());
+    WAIT(!wuji_panel_rate(pick()), 1000);
+    CHECK(sleepOnce() == EAGAIN);             // it has only been asked for
+    spend(rnd(rnd(2) ? 2000 : 19000) * 1000000ull);
+    CHECK(sleepOnce() == EAGAIN);
+    if (rnd(2)) {                             // the platform's own way asks nobody: the panel goes off with 120
+        gAnimate = false;
+        spend(20000000);
+        sheng_display_standby_sleep_quiesce();
+        WAIT(!hw.on, 1000);
+        CHECK(home());
+        sheng_display_standby_wake_async();
+        WAIT(gState->state == SHENG_DISP_STATE_AWAKE && hw.lit, 2500);
+    }
+    settle();
     CHECK(wuji_display_sleep(1500) == 0);
-    CHECK(home() && !hw.on && !(hw.ar >> 31) && !moving());
     const uint32_t f = hw.frames;
     spend(rnd(9000) * 1000000ull);
     advance();
-    CHECK(hw.frames == f && home());
+    CHECK(hw.frames == f && home() && !hw.on);
     wuji_display_wake();
     WAIT(hw.lit && wuji_display_shown(), 2500);
-    settle();
 }
 static void relights() {                      // a level asked for in the dark is the panel's after the wake, and still after a change of rate
     booted();
@@ -628,9 +658,12 @@ static void neverStill() {                    // a transfer that does not end: n
     gAnimate = false;
     advance();
     hw.stuck = gNow + 200000000;
+    const bool lost = rnd(2);                 // and the start after it gets lost: the next frame has what to start them with
+    hw.lost = lost;
     spend(20000000 + rnd(100000000));
     frame();                                  // the last one for a while: it is shown all the same
     WAIT(gNow > hw.stuck && idle(), 3000);
+    if (lost) {hw.lost = 0; frame();}
     CHECK(transfers(100) > 4);
     CHECK(rate().why == kWhyMoving || rate().why == kWhyNumber);   // the last: seen by the measurement before it
     CHECK(gCommands == 0 && rate().good == 0 && rate().set == 120 && gState->audit.sleeps == 0);
@@ -695,7 +728,7 @@ static void dsiOff() {                        // DSI0 is not what it was, in the
         gCtrl = 4;
     }
     WAIT(gState->audit.sleeps == 1, 3000);
-    CHECK(rate().why == (half ? kWhyCommand : kWhyState) && !rate().good && rate().lost == 1);
+    CHECK(rate().why == (half ? kWhyCommand : kWhyState) && !rate().good && !rate().panel && rate().lost == 1);
     gCtrl = 5;
     WAIT(idle(), 3000);
     CHECK(rate().good == 120 && home() && rate().lost == 1);
@@ -718,7 +751,12 @@ static void deafOnce() {                      // 120 does not come back before t
     held(pick());
     hw.deaf = 1;
     hw.wrong = true;
-    WAIT(idle(), 30000);
+    WAIT(rate().lost, 30000);
+    spend(20000000);
+    advance();
+    const uint32_t f = hw.frames;
+    while (gState->cycle) {wuji_display_frame(); spend(8333333); advance(); CHECK(hw.frames == f || !gState->cycle);}   // nor while it is on its way off
+    WAIT(idle(), 3000);
     CHECK(home() && rate().good == 120 && gState->audit.sleeps == 1 && gState->audit.wakes == 1 && hw.lit);
     CHECK(rate().why == kWhyNumber);
     hw.wrong = false;
@@ -739,7 +777,7 @@ static void deafForGood() {                   // nor then: that is said, the pic
     __atomic_store_n(&wuji_idle, rnd(2) ? 6 : 0, __ATOMIC_RELAXED);
     spend(3000000000);
     frame();
-    CHECK(!transfers(100) && gCommands == n && !wuji_display_shown());
+    CHECK(!transfers(100) && gCommands == n && wuji_display_sleep(1500) == EAGAIN && !gState->frozen);
     gAnimate = false;
     for (unsigned more = 1; more < 4; ++more) {
         sheng_display_standby_notify(true);
@@ -784,7 +822,7 @@ static void doors() {                         // who is not let in
     sc.ready = true;                          // the pipes read the programs' surfaces themselves
     CHECK(!wuji_panel_rate(120));
     WAIT(idle(), 1000);
-    CHECK(rate().why == kWhyState && gCommands == 0);
+    CHECK(rate().why == kWhyState && gCommands == 0 && !rate().good);
 }
 static void plugged() {                       // an external display comes during the first measurement
     booted();
@@ -792,7 +830,7 @@ static void plugged() {                       // an external display comes durin
     spend(rnd(400) * 1000000ull);
     gBusy = true;
     WAIT(idle(), 2000);
-    CHECK(rate().why == kWhyBusy && gCommands == 0 && rate().good == 120);
+    CHECK(rate().why == kWhyBusy && gCommands == 0 && rate().set == 120);
     settle();
 }
 static void texts() {                         // kern.wuji_panel_hz
@@ -819,7 +857,7 @@ static void many() {                          // whatever comes, in whatever ord
         const unsigned what = rnd(8);
         if (what < 5) {const int e = wuji_panel_rate(kTimings[rnd(4)].hz); CHECK(!e || e == EAGAIN || e == EBUSY);}
         else if (what == 5) {gAnimate = false; spend(10000000); sheng_display_standby_notify(true); spend(rnd(2500) * 1000000ull); lights();}
-        else if (what == 6) {CHECK(!wuji_display_sleep(1500)); spend(rnd(500) * 1000000ull); wuji_display_wake();}
+        else if (what == 6) (void)sleepOnce();
         else {gBusy = true; spend(rnd(900) * 1000000ull); gBusy = false;}
         spend(rnd(rnd(3) ? 700 : 9000) * 1000000ull);
     }
@@ -858,10 +896,11 @@ static void lostResume() {                    // the start of the transfers gets
     if (n < 3) {settle(); return;}
     frame();
     CHECK(!transfers(200) && gState->shut && !(hw.ar >> 31));
-    const bool machine = rnd(2);
-    if (machine) CHECK(wuji_display_sleep(1500) == EIO); else {sheng_display_standby_notify(true); WAIT(!hw.on, 2500);}
+    CHECK(wuji_display_sleep(1500) == EAGAIN);
+    sheng_display_standby_notify(true);
+    WAIT(!hw.on, 2500);
     hw.lost = 0;
-    if (machine) {wuji_display_wake(); CHECK(!wuji_display_shown());} else frame();
+    frame();
     WAIT(rate().good == 120 && wuji_display_shown(), 2500);
     frame();
     CHECK(home() && near(transfers(200), 24) && rate().step == kRateFault);
@@ -872,9 +911,9 @@ static void badWakeCycle() {                  // the panel's own off and on for 
     hw.deaf = 1; hw.wrong = true; hw.ons = 3;
     WAIT(idle() || rate().step == kRateFault, 25000);
     note("badWakeCycle");
-    CHECK(!hw.lit && rate().step == kRateFault && !rate().good && rate().why == kWhyUnlit && wuji_panel_rate(144) == EIO && gState->shut && !wuji_display_shown());
+    CHECK(!hw.lit && rate().step == kRateFault && !rate().good && rate().why == kWhyUnlit && wuji_panel_rate(144) == EIO && gState->shut);
 }
-static void badWakeDark() {                   // nor does macOS's
+static void badWakeDark() {                   // nor does macOS's: all of 120 once more with the next light, measured, whether the panel had taken it or not
     if (!getenv("NOTE") && rnd(2)) {          // and what was asked for before it is not looked at
         gText = sysctlRead;
         const bool asked = rnd(2);
@@ -896,6 +935,7 @@ static void badWakeDark() {                   // nor does macOS's
     booted();
     held(pick());
     hw.ons = 3;
+    if (!getenv("NOTE") && rnd(2)) {hw.deaf = 1; hw.wrong = true;}
     gAnimate = false;
     spend(20000000);
     sheng_display_standby_notify(true);
@@ -906,10 +946,26 @@ static void badWakeDark() {                   // nor does macOS's
     CHECK(!hw.lit && rate().step == kRateFault && !rate().good && rate().why == kWhyUnlit && wuji_panel_rate(144) == EIO);
     sheng_display_standby_notify(true);
     WAIT(gState->state == SHENG_DISP_STATE_ASLEEP, 2500);
+    const unsigned n = gCommands;
     frame();
-    WAIT(hw.lit, 2500);
+    WAIT(rate().good == 120, 2500);
+    hw.wrong = false;
     frame();
-    CHECK(near(transfers(200), 24) && home() && wuji_display_shown());
+    CHECK(near(transfers(200), 24) && home() && wuji_display_shown() && gCommands == n + 2 && rate().step == kRateFault && !gState->shut);
+    CHECK(wuji_panel_rate(144) == EIO && wuji_display_sleep(1500) == EAGAIN);
+}
+static void badWakeIdle() {                   // the same long after a trial: nothing was measured on a panel that is dark
+    booted();
+    gAnimate = false;
+    held(pick());
+    WAIT(idle(), 23000);
+    CHECK(rate().good == 120 && rate().panel == 120);
+    hw.ons = 3;
+    sheng_display_standby_notify(true);
+    WAIT(gState->state == SHENG_DISP_STATE_ASLEEP, 2500);
+    sheng_display_standby_notify(false);
+    WAIT(gState->unlit && !rate().good && !rate().panel, 3500);
+    CHECK(idle() && wuji_panel_rate(144) == EIO);
 }
 static void badCount() {                      // the count reads back as another one, and whoever sees that stands still for a while: no transfer (advance)
     quiet();
@@ -935,21 +991,23 @@ static void earlyOff() {                      // it is to go dark after the tran
     booted();
     CHECK(!wuji_panel_rate(pick()));
     if (!stopping()) return;
-    const unsigned what = getenv("NOTE") ? 0 : rnd(3);
-    if (what == 0) {gAnimate = false; sheng_display_standby_notify(true); goOn(); WAIT(gState->state == SHENG_DISP_STATE_ASLEEP, 3000);}
-    else if (what == 1) {CHECK(!wuji_display_sleep(1500)); wuji_display_wake();}
-    else {
-        gLevels = false;
-        gBusy = true;
-        hw.dimmed = 1;                        // the level does not get out: nothing keeps the next one
-        goOn();
-        WAIT(idle(), 3000);
-        setLevel(gLevel = 1 + rnd(0xfff));
-        CHECK(hw.level == gLevel);
-    }
+    const bool off = getenv("NOTE") || rnd(2);
+    const uint32_t had = dpu_kept;
+    gAnimate = gLevels = false;
+    if (!getenv("NOTE")) hw.lost = rnd(2);    // and the start after that gets lost: what they go on with is not
+    const bool lost = hw.lost;
+    const unsigned writes = gLevelWrites;
+    if (off) sheng_display_standby_notify(true); else gBusy = true;
+    goOn();
+    WAIT(idle(), 3000);
+    CHECK(gLevelWrites == writes || off);     // the panel has its level
+    if (off) WAIT(gState->state == SHENG_DISP_STATE_ASLEEP, 3000);
     note("earlyOff");
-    CHECK(hw.rates.empty() && !gCommands && rate().why == (what == 2 ? kWhyBusy : kWhyDark) && rate().good == 120 && idle());
-    if (what == 0) lights();
+    CHECK(hw.rates.empty() && !gCommands && rate().why == (off ? kWhyDark : kWhyBusy) && rate().set == 120 && !hw.lost);
+    if (off) {sheng_display_standby_notify(false); WAIT(hw.lit && wuji_display_shown(), 2500);}
+    frame();
+    CHECK(near(transfers(200), 24) && hw.ar == 0x80000001);
+    if (lost) gBusy = false;
     settle();
 }
 static void switchPending() {                 // another rate is asked for at that moment: the first one is not switched to
@@ -1071,21 +1129,41 @@ static void surveyWrites() {                  // its time runs out while it writ
     gAnimate = gLevels = false;
     boot();
     WAIT(wuji_dpu_survey == 4, 20000);
-    gState->rate.survey = gNow;
+    surveyUntil = gNow;
     hw.mute = 120;                            // no transfer: it would put the old one back
     WAIT(wuji_dpu_survey == 3, 2000);
     WAIT(!wuji_dpu_survey, 5000);
     CHECK((hw.sync & 0x1fffff) == 0x18003c && (hw.ar | dpu_kept) == 0x80000001);
 }
-static void noIntf1() {                       // the survey has not seen INTF1 in use: not one look at it
+static void surveyLate() {                    // it ends when its time has just run out, and nobody has looked since: it did not end in time
+    gSwitch = 0;
+    gAnimate = gLevels = false;
     gText = sysctlRead;
-    gNoIntf1 = true;
-    gLevels = gAnimate = false;
+    gSurveyHangs = 20500000000 + rnd(1000000000);
     boot();
-    start([] {while (!gQuit) {frame(); spend(8333333);}});
+    spend(rnd(250) * 1000000ull);
+    const bool asked = rnd(4);                // which moves the looks of the standby's thread away from the end of the time
+    if (asked) CHECK(!wuji_panel_rate(165));
+    while (wuji_dpu_survey == 1 || wuji_dpu_survey == 4) spend(500000);
+    CHECK(wuji_dpu_survey != 2 || gNow < surveyUntil + 500000);
+    if (wuji_dpu_survey == 2) return;
+    WAIT(!wuji_dpu_survey, 2500);
+    CHECK(wuji_panel_rate(165) == ENXIO);
+    WAIT(idle(), 300);
+    CHECK(!gCommands && rate().why == (asked ? kWhySurvey : kWhyNone));
+}
+static void noIntf1() {                       // the survey has not seen INTF1 in use: not one look at it, for a still picture neither
+    gText = sysctlRead;
+    gNoIntf1 = gNoReads = true;
+    gLevels = false;
+    gAnimate = rnd(2);
+    boot();
     WAIT(wuji_dpu_survey == 2, 20000);
-    gNoReads = true;
-    CHECK(!wuji_panel_rate(rnd(2) ? 120 : 165));
+    spend(4000000000);
+    CHECK(wuji_display_sleep(1500) == ETIMEDOUT);   // nothing can say that the transfers are over
+    wuji_display_wake();
+    WAIT(hw.lit && wuji_display_shown(), 2500);
+    CHECK(!wuji_dpu_transfers() && !wuji_panel_rate(rnd(2) ? 120 : 165));
     WAIT(idle(), 1000);
     CHECK(rate().why == kWhyState && !gCommands && !rate().good);
     gQuit = true;
@@ -1121,6 +1199,22 @@ static void absentFlag() {                    // without wuji-rates 120 is measu
     WAIT((hw.ar | dpu_kept) == 0x80000002, 100);   // neither for a moment, while they are being stopped
     CHECK(!gCommands && rate().why == kWhyNumber && !rate().good && !gState->audit.sleeps);
 }
+static void passiveLost() {                   // nor does it get another configuration when a start gets lost
+    gNoRates = true;
+    hw.ar = 0x80000002;
+    gText = sysctlRead;
+    gAnimate = gLevels = false;
+    surveyed();
+    spend(3000000000);
+    CHECK(!(hw.ar >> 31) && dpu_kept == 0x80000002);
+    gUnknown = [] {return true;};
+    hw.lost = 1;
+    CHECK(!wuji_panel_rate(120));
+    WAIT(idle(), 8000);
+    CHECK(rate().why == kWhyResume && !hw.lost && !hw.ar && dpu_kept == 0x80000002 && !gCommands);
+    frame();
+    CHECK(hw.ar == 0x80000002 && near(transfers(200), 12));
+}
 static void lifetime() {                      // nothing at all comes from the panel any more, and it stays dark
     quiet();
     held(165);
@@ -1152,23 +1246,7 @@ static void blind() {                         // that counter counts something e
     settle();
     CHECK(!rate().panel && !gState->audit.sleeps && !rate().lost);
 }
-static void lateWake() {                      // the machine is to sleep and 120 does not get out: no sleep, and nothing at 165 from the wake on (advance)
-    booted();
-    const uint32_t hz = getenv("NOTE") ? 165 : pick();
-    held(hz);
-    hw.refuse = getenv("NOTE") ? 8 : 1u << rnd(4);
-    CHECK(wuji_display_sleep(1500) == EIO);
-    note("lateWakeAck");
-    CHECK(hw.hz == hz && !hw.on && !(hw.ar >> 31) && gState->shut);
-    wuji_display_wake();
-    WAIT(wuji_display_shown(), 2500);
-    CHECK(home() && hw.lit);
-    WAIT(idle(), 2500);
-    note("lateWakeFinal");
-    CHECK(rate().good == 120 && rate().lost == 1);
-    settle();
-}
-static void lostAsleep() {                    // the same with the screen going off, which macOS gets, and 120 comes with the next light
+static void lostAsleep() {                    // the screen goes off and 120 does not get out: macOS has it dark, and 120 comes with the next light
     booted();
     held(pick());
     hw.garble = rnd(2);
@@ -1239,11 +1317,8 @@ static void chaos() {                         // anything may fail at any time: 
         if (what < 4) {const int e = wuji_panel_rate(kTimings[rnd(4)].hz); CHECK(!e || e == EAGAIN || e == EIO);}
         else if (what < 6) {gAnimate = false; spend(10000000); sheng_display_standby_notify(true); spend(rnd(2500) * 1000000ull); lights();}
         else {
-            const int e = wuji_display_sleep(1500);
-            CHECK(!e || e == EIO || e == ETIMEDOUT);
-            if (!e) CHECK(home() && !hw.on && !(hw.ar >> 31) && !hw.torn);
-            spend(rnd(500) * 1000000ull);
-            wuji_display_wake();
+            const int e = sleepOnce();
+            CHECK(!e || e == EIO || e == ETIMEDOUT || e == EAGAIN);
         }
         spend(rnd(rnd(3) ? 700 : 9000) * 1000000ull);
     }
@@ -1271,7 +1346,7 @@ static const struct {const char *name; void (*run)();} kScenarios[] = {
 #define S(f) {#f, f}
     S(trial), S(survey), S(baseline), S(noBaseline), S(badBaseline), S(darkens), S(levels), S(prompt), S(races), S(numbers), S(sleeps), S(relights), S(changes), S(stops), S(refused), S(refusedTwice), S(neverStill), S(garbled), S(garbledForGood), S(dsiOff), S(lateFrame), S(drifts),
     S(lostResume), S(badWakeCycle), S(badWakeDark), S(badCount), S(latePlug), S(earlyOff), S(levelRace), S(lightTimeout), S(surveySleep), S(surveyTimeout), S(manual120),
-    S(failBack), S(absentFlag), S(lifetime), S(half), S(lateWake), S(zeroCached), S(toler), S(offFailures), S(switchPending),
+    S(failBack), S(absentFlag), S(lifetime), S(half), S(badWakeIdle), S(passiveLost), S(surveyLate), S(zeroCached), S(toler), S(offFailures), S(switchPending),
     S(surveyWrites), S(noIntf1), S(blind), S(lateLevel), S(lostAsleep), S(torch), S(chaos),
     S(wrongNumber), S(deafOnce), S(deafForGood), S(cannotGoOff), S(doors), S(plugged), S(texts), S(many),
 };

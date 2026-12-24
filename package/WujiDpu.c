@@ -421,8 +421,9 @@ dpu_autorefresh_set(uint32_t cfg, uint32_t vdisplay, uint32_t *us)
 bool wuji_dpu_survey_writes(bool begin);
 #define SURVEY_WRITES() wuji_dpu_survey_writes(true)
 #define SURVEY_WROTE()  ((void)wuji_dpu_survey_writes(false))
-static bool dpu_intf1;   /* the survey has seen a CTL drive INTF1 */
+static volatile bool dpu_intf1;   /* the survey has seen a CTL drive INTF1: else nobody looks at it */
 #else
+#define dpu_intf1 true
 #define SURVEY_WRITES() true
 #define SURVEY_WROTE()  ((void)0)
 #endif
@@ -494,7 +495,7 @@ wuji_dpu_probe(uint64_t fb)
 		    dpu_rd(c + 0xe4u), dpu_rd(c + 0xe8u));
 	}
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
-	__atomic_store_n(&dpu_intf1, (intf_used & (1u << 1)) != 0u, __ATOMIC_RELEASE);
+	dpu_intf1 = (intf_used & (1u << 1)) != 0u;
 #endif
 	uint32_t pipes = 0;
 	uint64_t fetch = 0;
@@ -1116,7 +1117,7 @@ wuji_dpu_counts(uint64_t out[8])
 uint32_t
 wuji_dpu_transfers(void)
 {
-	return dpu_va ? dpu_rd(DPU_INTF(1) + INTF_FRAME_COUNT) : 0u;
+	return dpu_va && dpu_intf1 ? dpu_rd(DPU_INTF(1) + INTF_FRAME_COUNT) : 0u;
 }
 
 static uint32_t dpu_kept;   /* the autorefresh configuration while wuji_dpu_refresh has it off, else 0 */
@@ -1138,7 +1139,7 @@ wuji_dpu_refresh(bool on)
 		}
 		return was != 0u;
 	}
-	if (!dpu_va || sc.ready) {
+	if (!dpu_va || !dpu_intf1 || sc.ready) {
 		return false;
 	}
 	const uint32_t ar = dpu_rd(i + INTF_AUTOREFRESH), vdisplay = dpu_rd(i + INTF_TEAR_INIT) & 0xffffu;
@@ -1159,7 +1160,7 @@ bool
 wuji_dpu_still(void)
 {
 	const uint32_t i = DPU_INTF(1);
-	if (!dpu_va || sc.ready) {
+	if (!dpu_va || !dpu_intf1 || sc.ready) {
 		return false;
 	}
 	const uint32_t vdisplay = dpu_rd(i + INTF_TEAR_INIT) & 0xffffu, line = dpu_rd(i + INTF_TEAR_LINE) & 0xffffu;
@@ -1181,24 +1182,24 @@ bool
 wuji_dpu_rate_ready(void)
 {
 	const uint32_t i = DPU_INTF(1);
-	return dpu_va && __atomic_load_n(&dpu_intf1, __ATOMIC_ACQUIRE) && !sc.ready && (dpu_rd(i + INTF_TEAR_CHECK) & 1u) && (dpu_rd(i + INTF_TEAR_INIT) & 0xffffu) &&
+	return dpu_va && dpu_intf1 && !sc.ready && (dpu_rd(i + INTF_TEAR_CHECK) & 1u) && (dpu_rd(i + INTF_TEAR_INIT) & 0xffffu) &&
 	    (dpu_rd(i + INTF_TEAR_SYNC) & (TEAR_COUNTER | TEAR_EXT_TE)) == (TEAR_COUNTER | TEAR_EXT_TE);
 }
 
-/* No transfer runs or will start, and there is a configuration to go on with: also after a start that got lost and took the kept one with it. */
+/* The transfers go on as before they were stopped. false: they do not, and what they go on with is kept for the next start. */
 bool
-wuji_dpu_rate_stop(void)
+wuji_dpu_rate_go(void)
 {
-	uint32_t none = 0u;
-	(void)wuji_dpu_refresh(false);
-	if (!wuji_dpu_still()) {
-		return false;
+	const uint32_t was = dpu_kept;
+	(void)wuji_dpu_refresh(true);
+	const bool on = (dpu_rd(DPU_INTF(1) + INTF_AUTOREFRESH) & AUTOREFRESH_EN) != 0u;
+	if (!on) {
+		__atomic_store_n(&dpu_kept, was, __ATOMIC_SEQ_CST);
 	}
-	(void)__atomic_compare_exchange_n(&dpu_kept, &none, AUTOREFRESH_EACH, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
-	return true;
+	return on;
 }
 
-/* Only after wuji_dpu_rate_stop. The transfers go on with one per tear effect. false: the count reads back as something else. */
+/* Only while they are stopped. The transfers go on with one per tear effect. false: the count reads back as something else. */
 bool
 wuji_dpu_rate_set(uint32_t count)
 {
@@ -1211,7 +1212,7 @@ wuji_dpu_rate_set(uint32_t count)
 	return dpu_rd(i + INTF_TEAR_SYNC) == sync;
 }
 
-/* The count, and one transfer per tear effect: running, or what they go on with. Neither after a start that got lost. */
+/* The count, and one transfer per tear effect: running, or what they go on with. */
 bool
 wuji_dpu_rate_is(uint32_t count)
 {
@@ -1225,12 +1226,5 @@ uint32_t
 wuji_dpu_tear_effects(void)
 {
 	return dpu_rd(DPU_INTF(1) + INTF_TEAR_EVENTS) >> 16;
-}
-
-/* How long a transfer takes at this rate, for the log: up to 200 ms. */
-void
-wuji_dpu_rate_log(void)
-{
-	(void)dpu_measure_te();
 }
 #endif
