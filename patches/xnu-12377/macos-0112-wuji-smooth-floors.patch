@@ -1,71 +1,108 @@
-wuji: the touch boost's CPU floors for steady drawing too (kern.wuji_smooth, boot-arg wuji-smooth, default 0)
+wuji: the touch boost's CPU floors while pictures follow one another too (kern.wuji_smooth, boot-arg wuji-smooth, default 0)
 
 The compositor's main thread takes longer than a 120 Hz frame in the heavier desktop scenes while the governor, which looks every 16 ms
-and doubles a clock only for a core over 90 % busy, holds the clocks at the activity floors (levels 11 and 8). With bit 0 set, new GPU
-submissions in 3 of the last 4 windows count as a touch does: levels 17 and 14, until the pictures stop. The temperature and body caps and
-the firmware's sustained levels stay above every floor, as for a touch. A still screen and up to 30 pictures a second do not get them; a
-film of 60 pictures a second does. The governor's line says in how many windows it was used. Tested by scripts/check-cpu-governor-host.py.
+and doubles a clock only for a core over 90 % busy, holds the clocks at the activity floors (levels 11 and 8). With bit 0 set, new pictures
+on the built-in screen at more than 45 a second count as a touch does: levels 17 and 14, until they stop. Not the GPU's submissions, which
+go on behind a still or dark screen. 30 pictures a second do not get them, a film of 60 does. The temperature and body caps and the
+firmware's sustained levels stay above every floor, as for a touch, and the older floors are as they were. Every change of the switch logs
+how many windows had pictures and a touch since the last one. Tested by scripts/check-cpu-governor-host.py.
 
 diff --git a/bsd/dev/wuji_cpu.c b/bsd/dev/wuji_cpu.c
-index 9234912..ba2a21a 100644
+index 9234912..5692a0d 100644
 --- a/bsd/dev/wuji_cpu.c
 +++ b/bsd/dev/wuji_cpu.c
-@@ -734,12 +734,16 @@ pandora_gpu_issued(void)
+@@ -734,6 +734,64 @@ pandora_gpu_issued(void)
  	return 0;
  }
  static const uint32_t cpu_boost_level[2] = { 17, 14 };
-+/* kern.wuji_smooth (package/BootDiagExport.c), at boot wuji-smooth=1, default 0. Bit 0: while pictures follow one another, new GPU
-+ * submissions in 3 of the last 4 windows, the touch boost's floors without a touch, under the same caps. A still screen and an
-+ * animation of 30 pictures a second do not get them; a film of 60 does. */
++/* kern.wuji_smooth (package/BootDiagExport.c), at boot wuji-smooth=1, default 0. Bit 0: while new pictures reach the built-in screen
++ * faster than 45 a second, the touch boost's floors without a touch, under the same caps. Every change of the value ends a count and
++ * logs it; the other bits do nothing else, so 0, 2, 0 counts a stretch with the floors left alone. */
 +int32_t wuji_smooth;
++/* Weak, as above: package/LegacyDisplayProbe.cpp counts a picture when its copy has arrived, package/WujiDisplayStandby.cpp knows a dark screen. */
++__attribute__((weak)) volatile uint32_t native_legacy_transfer_good;
++__attribute__((weak)) bool wuji_display_dark(void);
++__attribute__((weak)) bool
++wuji_display_dark(void)
++{
++	return false;
++}
++static struct {
++	struct { uint64_t at; uint32_t shown; } look[8];
++	uint32_t looks;                   /* since the history began */
++	uint64_t picture, gap;            /* 1/45 s; 100 ms without a look */
++	int32_t smooth;                   /* the value being counted, */
++	uint64_t since;                   /* from when, */
++	uint32_t windows, steady, touch;  /* and in how many windows what held */
++} cpu_pic;
++
++/* Once per window: do pictures follow one another? Over the last six waits, about 0.1 s, and by the clock: a wait is 16 to 20 ms, and
++ * 30 pictures a second, a few ms early or late, must stay out at any of them. At 120 a second five have come after 42 ms. */
++static bool
++cpu_steady(uint64_t now)
++{
++	const uint32_t shown = native_legacy_transfer_good;
++	if (cpu_pic.looks && (wuji_display_dark() || now - cpu_pic.look[(cpu_pic.looks - 1) % 8].at > cpu_pic.gap)) {
++		cpu_pic.looks = 0;
++	}
++	const uint32_t i = cpu_pic.looks++, first = (i > 6 ? i - 6 : 0) % 8;
++	cpu_pic.look[i % 8].at = now;
++	cpu_pic.look[i % 8].shown = shown;
++	const uint32_t n = shown - cpu_pic.look[first].shown;
++	return n >= 5 && n * cpu_pic.picture > now - cpu_pic.look[first].at;
++}
++
++/* Counts the window for the switch's value; whether bit 0 asks for the higher floors in it. */
++static bool
++cpu_smooth(uint64_t now, bool touch)
++{
++	const bool steady = cpu_steady(now);
++	const int32_t smooth = __atomic_load_n(&wuji_smooth, __ATOMIC_RELAXED);
++	if (smooth != cpu_pic.smooth) {
++		uint64_t from, to;
++		absolutetime_to_nanoseconds(cpu_pic.since, &from);
++		absolutetime_to_nanoseconds(now, &to);
++		CPU_LOG("PANDORA CPU: smooth %d from %llu to %llu ms: pictures ran on in %u of %u windows, a touch boost in %u\n", cpu_pic.smooth,
++		    from / NSEC_PER_MSEC, to / NSEC_PER_MSEC, cpu_pic.steady, cpu_pic.windows, cpu_pic.touch);
++		cpu_pic.windows = cpu_pic.steady = cpu_pic.touch = 0;
++		cpu_pic.smooth = smooth;
++		cpu_pic.since = now;
++	}
++	cpu_pic.windows++;
++	cpu_pic.steady += steady;
++	cpu_pic.touch += touch;
++	return steady && (smooth & 1);
++}
  static struct {
  	bool on, boosting, flooring;
  	int32_t touch_seen;
- 	uint32_t gpu_seen, gpu_windows;   /* the last fence seen; bit N: new submissions N windows ago */
- 	uint64_t touch_at, frame_at, keep, boost;
--	uint32_t boosts, floors, boost_windows, floor_windows, free_windows;
-+	uint32_t boosts, floors, boost_windows, steady_windows, floor_windows, free_windows;
- } cpu_act;
- 
- /* Once per window: 2 touch boost, 1 the floors (always with the static floors), 0 no floor. */
-@@ -758,10 +762,13 @@ cpu_activity(uint64_t now)
- 	const uint32_t gpu = pandora_gpu_issued(), w = (cpu_act.gpu_windows << 1 | (gpu != cpu_act.gpu_seen)) & 0xfu;
- 	cpu_act.gpu_seen = gpu;
- 	cpu_act.gpu_windows = w;
--	if ((w & 1) + (w >> 1 & 1) + (w >> 2 & 1) + (w >> 3 & 1) >= 2) {
-+	const uint32_t drawn = (w & 1) + (w >> 1 & 1) + (w >> 2 & 1) + (w >> 3 & 1);
-+	if (drawn >= 2) {
- 		cpu_act.frame_at = now;
+@@ -775,7 +833,7 @@ cpu_activity(uint64_t now)
+ 	} else {
+ 		cpu_act.free_windows++;
  	}
--	const bool boost = cpu_act.touch_at && now - cpu_act.touch_at < cpu_act.boost;
-+	const bool steady = drawn >= 3 && (__atomic_load_n(&wuji_smooth, __ATOMIC_RELAXED) & 1);
-+	const bool boost = steady || (cpu_act.touch_at && now - cpu_act.touch_at < cpu_act.boost);
-+	cpu_act.steady_windows += steady;
- 	const bool floor = boost || (cpu_act.touch_at && now - cpu_act.touch_at < cpu_act.keep) ||
- 	    (cpu_act.frame_at && now - cpu_act.frame_at < cpu_act.keep);
- 	cpu_act.boosts += boost && !cpu_act.boosting;
-@@ -784,6 +791,8 @@ cpu_activity_start(void)
+-	return boost ? 2 : floor ? 1 : 0;
++	return cpu_smooth(now, boost) || boost ? 2 : floor ? 1 : 0;
+ }
+ 
+ static void
+@@ -784,6 +842,12 @@ cpu_activity_start(void)
  	uint32_t f = 0;
  	(void)PE_parse_boot_argn("wuji-f", &f, sizeof(f));
  	cpu_act.on = !(f & WUJI_F_CPU_STATIC_FLOOR);
 +	static const char smooth[] __attribute__((section("__DATA_CONST,__const"))) = "wuji-smooth";   /* as CPU_LOG */
 +	(void)PE_parse_boot_argn(smooth, &wuji_smooth, sizeof(wuji_smooth));
++	cpu_pic.smooth = wuji_smooth;
++	cpu_pic.since = mach_absolute_time();
++	nanoseconds_to_absolutetime(NSEC_PER_SEC / 45, &cpu_pic.picture);
++	nanoseconds_to_absolutetime(100 * NSEC_PER_MSEC, &cpu_pic.gap);
  	nanoseconds_to_absolutetime(300 * NSEC_PER_MSEC, &cpu_act.keep);
  	nanoseconds_to_absolutetime(600 * NSEC_PER_MSEC, &cpu_act.boost);
  	cpu_act.touch_seen = wuji_touch_frames[5];
-@@ -1003,12 +1012,12 @@ cpu_governor(void)
- 				const uint64_t n = cpu_act.boost_windows + cpu_act.floor_windows + cpu_act.free_windows;
- 				const uint64_t m = n ? n : 1;
- 				CPU_LOG("PANDORA CPU: governor: %s: %u touch boosts (%llu%% of windows), %u floor starts (%llu%% at the floor), "
--				    "%llu%% no floor; thermal %u cap changes\n", cpu_act.on ? "activity floors" : "static floors",
-+				    "%llu%% no floor; thermal %u cap changes; smooth %d: %llu%% of windows\n", cpu_act.on ? "activity floors" : "static floors",
- 				    cpu_act.boosts, cpu_act.boost_windows * 100ull / m, cpu_act.floors, cpu_act.floor_windows * 100ull / m,
--				    cpu_act.free_windows * 100ull / m, cpu_t_changes);
-+				    cpu_act.free_windows * 100ull / m, cpu_t_changes, wuji_smooth, cpu_act.steady_windows * 100ull / m);
- 				pandora_idle_log();
- 			}
--			cpu_act.boosts = cpu_act.floors = cpu_act.boost_windows = cpu_act.floor_windows = cpu_act.free_windows = 0;
-+			cpu_act.boosts = cpu_act.floors = cpu_act.boost_windows = cpu_act.steady_windows = cpu_act.floor_windows = cpu_act.free_windows = 0;
- 			cpu_t_changes = 0;
+@@ -868,6 +932,7 @@ cpu_governor(void)
+ 			cpu_busy_sum[c] += busy_pm[c];
  		}
- 		if (now - last_pctl >= ten) {
+ 		if (__atomic_exchange_n(&wuji_cpu_slept, 0, __ATOMIC_RELAXED)) {
++			cpu_pic.looks = 0;   /* the clock stood still: the pictures before it would look new */
+ 			continue;
+ 		}
+ 		if (round % 6 == 0) {
