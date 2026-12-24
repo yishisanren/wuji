@@ -820,7 +820,7 @@ int session(uint32_t level, bool first) {
             IOSleep(kWatchMs);
             continue;
         }
-        if (!stay()) {                           // another plug while the port was waited for: it is not ours to turn to this one any more
+        if (!stay() || timeUp()) {               // while the port was waited for: another plug, and it is not ours to turn to this one any more; or it is over
             wuji_port0_give();
             letGo();
             (void)shield(false);
