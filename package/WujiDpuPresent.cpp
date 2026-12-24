@@ -8,7 +8,7 @@
 //   2. the GPU fence issued when the swap was offered (pudding milestone 7, data-a-live 0192: pandora_gpu_wait(pandora_gpu_issued()) before
 //      the flip; without it the pipes scan the top of a frame the GPU has not finished: "top of screen flickers while moving");
 //   3. flip (SRC0_ADDR + stride on every rectangle, CTL flush) and wait for the latch at the next tear effect;
-//   4. native_legacy_gpu_complete(display, 0), as the GPU client's completeSwap does (NativeGOPPresenter.cpp completeSwap).
+//   4. native_legacy_gpu_finished(display, frame, 0), as the GPU client's completeSwap does (NativeGOPPresenter.cpp completeSwap).
 // Anything the pipes cannot take (half float, a failed map, scanout off after a fault) goes back to the panel memory first and then to the
 // GPU hand-off presenter, unchanged. A frame drawn into the panel memory without an offer (blank frames, the CPU copy) is noticed through
 // native_legacy_prepare_scanout: when no offer follows within 4 ms, the pipes go back to the panel memory.
@@ -26,8 +26,9 @@
 #include "WujiDpu.h"
 
 extern "C" {
-bool native_gop_gpu_offer(IOService *, void *display, IOMemoryDescriptor *, uint64_t stride, uint32_t width, uint32_t height, uint32_t format);
-void native_legacy_gpu_complete(void *display, int status);
+bool native_gop_gpu_offer(IOService *, void *display, IOMemoryDescriptor *, uint64_t stride, uint32_t width, uint32_t height, uint32_t format,
+                          uint64_t frame);
+void native_legacy_gpu_finished(void *display, uint64_t frame, int status);
 uint32_t pandora_gpu_issued(void);                          // WujiGpu.c: the last fence issued to the ring, 0 before the GPU is up
 int pandora_gpu_wait(uint64_t fence, uint64_t timeout_ns);  // WujiGpu.c: 0, ETIMEDOUT, EINVAL
 }
@@ -47,6 +48,7 @@ struct Frame {
     IOMemoryDescriptor *memory;   // retained by the offer, released when the frame is done
     uint64_t stride;
     uint32_t width, height, format, fence;
+    uint64_t number;              // the display driver's, for its native_legacy_gpu_finished
 };
 struct Slot {
     IOMemoryDescriptor *memory;   // retained and prepared while mapped
@@ -135,12 +137,12 @@ void releaseAll() {
 // one CPU-copied frame (NativeLegacyDisplay.cpp finishGpuSwap, gpuBypass for one kick).
 void fallback(const Frame &f) {
     toPanel();
-    if (f.presenter && native_gop_gpu_offer(f.presenter, f.display, f.memory, f.stride, f.width, f.height, f.format)) {
+    if (f.presenter && native_gop_gpu_offer(f.presenter, f.display, f.memory, f.stride, f.width, f.height, f.format, f.number)) {
         g.stats[2]++;
         return;
     }
     g.stats[3]++;
-    native_legacy_gpu_complete(f.display, kIOReturnUnsupported);
+    native_legacy_gpu_finished(f.display, f.number, kIOReturnUnsupported);
 }
 
 void present(const Frame &f) {
@@ -171,7 +173,7 @@ void present(const Frame &f) {
     g.previous = latched ? -1 : g.shown;
     g.shown = slot;
     g.stats[1]++;
-    native_legacy_gpu_complete(f.display, 0);
+    native_legacy_gpu_finished(f.display, f.number, 0);
     if (g.stats[1] <= 3 || (g.stats[1] & 1023) == 0) {
         uint64_t c[8];
         wuji_dpu_counts(c);
@@ -264,7 +266,7 @@ extern "C" void wuji_dpu_note_prepare(void) {
 }
 
 extern "C" bool wuji_dpu_offer(IOService *presenter, void *display, IOMemoryDescriptor *memory, uint64_t stride, uint32_t width,
-                               uint32_t height, uint32_t format) {
+                               uint32_t height, uint32_t format, uint64_t frame) {
     if (!__atomic_load_n(&g.on, __ATOMIC_ACQUIRE) || !display || !memory) return false;
     // A frame the pipes cannot take while they show the panel memory: the hand-off as before, nothing to restore.
     if ((format != kBgrx8888 || width != g.panelW || height != g.panelH || !wuji_dpu_ready()) && wuji_dpu_on_panel()) {
@@ -274,11 +276,11 @@ extern "C" bool wuji_dpu_offer(IOService *presenter, void *display, IOMemoryDesc
         return false;
     }
     IOLockLock(g.lock);
-    // The display driver offers one frame at a time (transferred stays set until native_legacy_gpu_complete).
+    // The display driver offers one frame at a time (transferred stays set until native_legacy_gpu_finished).
     const bool taken = !g.pending;
     if (taken) {
         memory->retain();
-        g.frame = {display, presenter, memory, stride, width, height, format, pandora_gpu_issued()};
+        g.frame = {display, presenter, memory, stride, width, height, format, pandora_gpu_issued(), frame};
         g.pending = true;
         g.offeredSeq = g.prepareSeq;
         g.stats[0]++;

@@ -64,7 +64,8 @@ void native_adreno_note_property_read(const char *key);
 #define WUJI_HANDOFF_LAST       0x7003u
 #define WUJI_SCANOUT_TYPE       0x5343u
 #define WUJI_HANDOFF_OPEN_TYPE  0x4148u
-extern "C" IOReturn native_gop_handoff_call(uint32_t op, task_t task, const void *in, size_t inSize, void *out, size_t outSize);
+extern "C" IOReturn native_gop_handoff_call(uint32_t op, const void *who, task_t task, const void *in, size_t inSize, void *out, size_t outSize);
+extern "C" void native_gop_handoff_close(const void *who);
 extern "C" IOMemoryDescriptor *native_gop_handoff_memory(void);
 extern "C" unsigned int ml_phys_read_word(vm_offset_t paddr);
 extern "C" void flush_dcache64(addr64_t addr, unsigned count, int phys);
@@ -285,6 +286,7 @@ AGXDeviceUserClient::free(void)
 IOReturn
 AGXDeviceUserClient::clientClose(void)
 {
+	native_gop_handoff_close(this);             /* a frame this connection was given, and still has, is drawn by the CPU */
 	if (client_ >= 0) {
 		pandora_gpu_close(client_);
 		client_ = -1;
@@ -696,7 +698,7 @@ AGXDeviceUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments
 	/* The display hand-off, as the official runTimed: methods 0x7000 + the presenter's NGP_METHOD numbers go to
 	 * native_gop_handoff_call unchanged, without the GPU lock (a wait sleeps). */
 	if (m >= WUJI_HANDOFF_BASE && m <= WUJI_HANDOFF_LAST) {
-		const IOReturn hr = native_gop_handoff_call(m - WUJI_HANDOFF_BASE, current_task(), in, in_len, args->structureOutput,
+		const IOReturn hr = native_gop_handoff_call(m - WUJI_HANDOFF_BASE, this, current_task(), in, in_len, args->structureOutput,
 		    args->structureOutputSize);
 		if (m == WUJI_HANDOFF_BASE + 2u && hr == kIOReturnSuccess && args->structureOutputSize >= 48u) {
 			memcpy(&wuji_last_swap, args->structureOutput, 48);
