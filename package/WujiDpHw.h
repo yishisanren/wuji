@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // The DisplayPort output's registers without the kernel: clocks, the combo PHY's DP half, AUX, EDID, link training, the video stream, and the
-// display controller's second pipeline (CTL_1, DMA_0, LM_4, PP_4, INTF_0). WujiDp.cpp and work/t126/host include it as it is, each with
-// its own registers underneath.
+// display controller's second pipeline (CTL_1, DMA_0, LM_4, PP_4, INTF_0; for a picture in two halves DMA_1, LM_5, PP_5 and 3D merge 2 too).
+// WujiDp.cpp and work/t126/host include it as it is, each with its own registers underneath.
 //
 // Port of Opd2515Dp.cpp and of the DPO part of Opd2515DpuProbe.cpp (OPPO-Pad-Mini-macOS-Release, board/opd2515, BSD-2-Clause-Patent).
 // Order, times and values are theirs. What is not (work/t126/progress.md says why): everything is undone from a journal, back to what was
@@ -63,6 +63,7 @@ struct Out {
     DpTimingMode mode;
     uint32_t lineNs;                             // of the mode
     bool twin;                                   // the stream comes in two halves, each from a pipe and a mixer of its own, two pixels at a time
+    bool after;                                  // one pipe, just after two halves were tried (46)
     bool pipe, statusBit;                        // statusBit: INTF_0's status word is known to tell that it runs
     uint8_t bytes;                               // a pixel
     uint32_t frame, flips;                       // the frame counter at the last flip
@@ -719,8 +720,9 @@ struct Out {
         const DpTimingMode &m = mode;
         if (stages != 4 || !(ready || twin) || !pipeFree() || !begin()) return fail("no stream");
         unflushed = rd(Mdss, Ctl1 + Flush);      // told, not refused: it may wait for frames of INTF_0, and then for the ones that come now
-        // The right half's are only there after a picture in two halves: then nothing may join two any more, and the first frame takes these too (below).
-        if (!twin && (unflushed & FlushTwin & ~FlushAll) && rd(Mdss, Ctl1 + 0xe4)) return fail("the right half's pipeline in use", 1, unflushed);
+        // One pipe: nothing may join two halves any more. It is asked after two were tried, and when something of the right half's still waits, which the first
+        // frame is to take too (below); that two halves have left it there has not been seen on this hardware. On any other day nothing more is read than ever.
+        if (!twin && (after || (unflushed & FlushTwin & ~FlushAll)) && rd(Mdss, Ctl1 + 0xe4)) return fail("the right half's pipeline in use", 1, unflushed);
         if (!mark(MarkIntf)) return fail("log");
         if (rd(Mdss, Intf0) & 1) return fail("INTF_0 runs already");
         const DpoIntfTiming t = computeDpoIntfTiming(m.hdisplay, m.hfp, m.hsync, m.hbp, m.vdisplay, m.vfp, m.vsync, m.vbp, m.hsyncNeg, m.vsyncNeg, twin);
@@ -801,7 +803,7 @@ struct Out {
             (void)intr2(kDpIntr2IdleSent, 30);
         }
         const uint32_t was = rd(Mdss, Intf0 + IntfFrame);
-        statusBit = statusBit || (rd(Mdss, Intf0 + IntfStatus) & 1);   // a start that failed has not asked
+        statusBit = statusBit || (rd(Mdss, Intf0 + IntfStatus) & 1);   // a start that failed has not asked, or it was 0 then
         wr(Mdss, Intf0, 0);
         for (uint32_t i = 0; i < 60 && rd(Mdss, Intf0 + IntfFrame) == was; ++i) pause(1000);
         uint32_t still = 0, f = rd(Mdss, Intf0 + IntfFrame), l = rd(Mdss, Intf0 + IntfLine);
