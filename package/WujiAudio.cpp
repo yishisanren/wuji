@@ -39,7 +39,7 @@
 // shared control page and rings are made and ShengAudio is published early (wuji_audio_publish, ~52 s, no hardware), so audiomxd's
 // plug-in connects at Initialize as on sheng; a start asked for before serving is remembered (publishEarly, sheng_audio_request).
 // Sheng's logic (setupShared, framesNow, syncPlayback, submit from the
-// ring with every taken frame cleared, kKeepMs, the request / memory / diag entry points, publishService, the lock-sound press) in
+// ring with every taken frame cleared, kKeepMs, the request / memory / diag entry points, publishService) in
 // wuji's idiom: WUJI_LOG / WA_STR, everything in the run-time State, gPending bit 2 for a request, the polled link. wuji-specific: the
 // AW88480 ladder at each start (zeros proven back, ON, 60 ms of zeros with a return, 8 slots of zeros queued, UNMUTE; down: 80 ms of
 // zeros, DOWN, then the graph stops) and the b6 safety rules; without wuji-f 0x400 or 0x1000000 (or with the battery under 30 %, a
@@ -109,7 +109,6 @@ int sheng_audio_request(uint32_t selector);
 extern volatile int32_t native_audio_service[8];
 void native_audio_service_static_init(void) __asm__("__GLOBAL__sub_I_ShengAudioService.cpp");
 void sheng_audio_service_start(void);
-bool sheng_buttons_press(uint32_t mask, uint32_t ms);   // ButtonProbe.cpp, always linked (a weak call would need __DATA,__auth_ptr)
 }
 extern kmod_info_t g_kernel_kmod_info;
 
@@ -171,10 +170,9 @@ constexpr uint32_t kTonePeriods = 100, kTailMs = 120, kBatteryMin = 30, kWriteMs
 // The service (sheng AudioProbe.cpp kRingFrames, kLeadFrames, kKeepMs; ShengAudioAbi.h): the least lead the plug-in is given (300 ms;
 // syncPlayback raises it to what the DSP's queue needs, at most 24000 frames), the path kept up 5 s after a stop. wuji: amplifier status
 // (or the dry check point) every kCheckMs, 200 ms without a returned buffer aborts, at most kMaxStalls DSP stalls a boot with the
-// speakers (then dry), the dry ladder's stand-ins for the amplifier calls (apfs-123: ON about 6 ms an amplifier, UNMUTE about 22 ms),
-// the dry boot's lock-sound press (after offline-hid-auto-home=200 and apfs-123's ~125 s service start).
+// speakers (then dry), the dry ladder's stand-ins for the amplifier calls (apfs-123: ON about 6 ms an amplifier, UNMUTE about 22 ms).
 constexpr uint32_t kRingFrames = SHENG_AUDIO_RING_FRAMES, kLeadFrames = 30 * kPeriodFrames, kKeepMs = 5000;
-constexpr uint32_t kCheckMs = 50, kStallMs = 200, kMaxStalls = 3, kDryOnMs = 12, kDryUnmuteMs = 44, kLockPressS = 260, kLockHoldMs = 300;
+constexpr uint32_t kCheckMs = 50, kStallMs = 200, kMaxStalls = 3, kDryOnMs = 12, kDryUnmuteMs = 44;
 constexpr int64_t kDriftLimit = 3 * kPeriodFrames;
 static_assert(kPeriodFrames == SHENG_AUDIO_PERIOD_FRAMES && kRate == SHENG_AUDIO_RATE && kChannels == SHENG_AUDIO_OUT_CHANNELS, "ABI");
 static_assert((kRingFrames & (kRingFrames - 1)) == 0, "the ring index wraps with a mask");
@@ -1293,20 +1291,6 @@ bool publishEarly() {
     return true;
 }
 
-// sheng lockSoundThread (no wuji-f bit; dry and b10 speaker boots, not with the boot tone): at kLockPressS of uptime one synthetic power
-// press locks the screen and SpringBoard plays its lock sound through the audio server, the plug-in and this service. b10: held
-// kLockHoldMs, not sheng's 150 ms: iOS's IOHIDKeyboardFilter (processLockKeyDelay, kLockKeyDelayMS 150) holds Consumer Power from a
-// keyboard-conforming service back for 150 ms and drops the press if the release comes first, as apfs-131's 149 ms press was dropped
-// (no 0xC/0x30 event in backboardd in any boot). ButtonProbe.cpp's sheng_buttons_press enforces the same minimum.
-void lockSoundThread(void *, wait_result_t) {
-    uint64_t up = 0;
-    absolutetime_to_nanoseconds(mach_absolute_time(), &up);
-    const uint64_t at = (uint64_t)kLockPressS * 1000000000ULL;
-    if (up < at) IOSleep((uint32_t)((at - up) / 1000000ULL));
-    native_audio_service[6] = sheng_buttons_press(1u << 1, kLockHoldMs) ? 1 : -1;
-    WUJI_LOG("audio: lock-sound press: %d\n", native_audio_service[6]);
-}
-
 // The path up, then serving (published early by wuji_audio_publish; here only if that step never ran). A start the plug-in asked for
 // before this (published, not serving) is still in want: serve() runs it through startOutput's whole ladder, which zeroes the ring first.
 void serviceUp() {
@@ -1328,10 +1312,6 @@ void serviceUp() {
     WUJI_LOG("audio: service serving (%d, %s) after %d ms, %d requests before, want %#x\n", native_audio_service[0],
              speakersAsked() ? kSpeakers : kDry, (int32_t)msSince(g->threadAt), native_audio_service[3],
              __atomic_load_n(&g->want, __ATOMIC_ACQUIRE));
-    if (!(g->flags & WUJI_F_AUDIO_TONE)) {
-        thread_t thread = nullptr;
-        if (kernel_thread_start(lockSoundThread, nullptr, &thread) == KERN_SUCCESS) thread_deallocate(thread);
-    }
     serve();
 }
 

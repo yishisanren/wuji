@@ -117,7 +117,7 @@ void changed(unsigned ports) {forget(ports); g.round.changed |= (uint8_t)ports;}
 void unlink() {
     if (!g.linked) return;
     g.linked = false;
-    g.link = {g.link.generation + 1, g.link.interrupts, 0, 0, 0, 0, false};
+    g.link = {g.link.generation + 1, g.link.interrupts, 0, 0, 0, 0, false, g.link.connection + 1};
 }
 // PAN_EN not again by itself on a later connection, nor on this one while it is still in the queue. In the FIFO at this very moment: `sent` is
 // about to say so.
@@ -167,7 +167,7 @@ void display(const Pan &p) {
     if (p.port != 0) return;
     if (!panDisplay(p) || g.suspect) {unlink(); return;}
     const uint8_t pins = p.state & 0x3f;
-    struct wuji_dp_link l = {g.link.generation, g.link.interrupts, p.orientation, pins, panLanes(pins), p.mux, (p.state & 0x40) != 0};
+    struct wuji_dp_link l = {g.link.generation, g.link.interrupts, p.orientation, pins, panLanes(pins), p.mux, (p.state & 0x40) != 0, g.link.connection};
     if (p.state & 0x80) l.interrupts++;
     if (!g.linked || l.interrupts != g.link.interrupts || l.orientation != g.link.orientation || l.pins != g.link.pins || l.hpd != g.link.hpd)
         l.generation++;

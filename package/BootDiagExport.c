@@ -278,6 +278,18 @@ SNS_TEXT(d_typec, "USB-C ports; write 1 read the UCSI buffer, 2 ask for both por
 SYSCTL_PROC(_kern, OID_AUTO, wuji_typec, CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, wuji_port, "A", d_typec);
 SNS_TEXT(d_dp, "Display plug; write 1 listen, 2 to 4 census of clock registers");
 SYSCTL_PROC(_kern, OID_AUTO, wuji_dp, CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 1, wuji_port, "A", d_dp);
+// kern.wuji_usb_ma: the input current limit, mA, as last read (WujiBattery.cpp); written: another one for the computer's port that is plugged in.
+extern int wuji_battery_usb_limit(uint32_t) __attribute__((weak_import));
+extern volatile int32_t native_charger_stats[16] __attribute__((weak_import));
+static int wuji_usb_ma SYSCTL_HANDLER_ARGS {
+#pragma unused(arg1, arg2)
+  if (!&wuji_battery_usb_limit) return ENOTSUP;
+  int value = native_charger_stats[4];
+  const int result = sysctl_handle_int(oidp, &value, 0, req);
+  return result || !req->newptr ? result : wuji_battery_usb_limit((uint32_t)value);
+}
+SNS_TEXT(d_usb_ma, "Input current limit of the USB port, mA; write 500 to 2000 for a computer's port");
+SYSCTL_PROC(_kern, OID_AUTO, wuji_usb_ma, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, wuji_usb_ma, "I", d_usb_ma);
 #endif
 
 #include "WujiSleep.h"

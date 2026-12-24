@@ -32,7 +32,7 @@ def main():
         shutil.rmtree(work)
     shutil.copytree((tree / 'drivers' / name).resolve(), work / 'src', ignore=shutil.ignore_patterns('.git'))
     for patch in patches:
-        subprocess.run(['patch', '-p1', '--forward', '--quiet', '-i', str(patch)], cwd=work / 'src', check=True)
+        subprocess.run(['patch', '-p1', '--forward', '--quiet', '-F', '0', '-i', str(patch)], cwd=work / 'src', check=True)
     obj = Path(command[command.index('-o') + 1])
     command = [str(work / 'src' / source) if a == original else a for a in command]
     record = json.loads((tree / 'build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/iokit/DEVELOPMENT/IOPlatformExpert.cpo.json')
