@@ -30,6 +30,7 @@ static IOService *activeGOPPresenter,*activeGOPNub;
 static IOService *gpuHandoffPresenter;
 extern "C" void native_legacy_gpu_finished(void *display,uint64_t frame,int status);
 extern "C" bool native_gop_gpu_offer(IOService *,void *display,IOMemoryDescriptor *,uint64_t stride,uint32_t width,uint32_t height,uint32_t format,uint64_t frame);
+extern "C" bool native_gop_gpu_revoke(uint64_t frame);
 // display120 (WujiDpu.c, WujiDpuPresent.cpp; wuji-f bit 0x8): weak, they are linked with the GPU objects only.
 extern "C" bool wuji_dpu_offer(IOService *,void *,IOMemoryDescriptor *,uint64_t,uint32_t,uint32_t,uint32_t,uint64_t) __attribute__((weak_import));
 extern "C" void wuji_dpu_note_prepare(void) __attribute__((weak_import));
@@ -312,21 +313,19 @@ void native_legacy_copy_timing_observed(uint64_t ticks,uint64_t bytes) {
 }
 // The whole machine's sleep (WujiDisplayStandby.cpp) stops the pictures here. The display's work loop offers one copy at a time to the GPU and
 // hears of its end below. While frozen the copy it offers waits here, the one before it has ended, and none is made on a dark panel; the
-// thaw hands it on. Without a sleep there is no lock and nothing changes. out: when the copy that is with the GPU was offered, 0: none.
-static struct {IOLock *lock;bool on;uint64_t out;void *display;IOMemoryDescriptor *memory;uint64_t stride;uint32_t width,height,format;uint64_t frame;} gpuFreeze;
+// thaw hands it on. Without a sleep there is no lock and nothing changes. out: when the copy that is with the GPU was offered, 0: none; number: whose.
+static struct {IOLock *lock;bool on;uint64_t out,number;void *display;IOMemoryDescriptor *memory;uint64_t stride;uint32_t width,height,format;uint64_t frame;} gpuFreeze;
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
 // For the reader of kern.wuji_sleep only, since the last thaw. [0]: a picture begun after it has arrived, by the swaps' numbers; [1]: one was asked for,
 // [2]: with somebody listening. The number is taken as the copy is offered: the request may be gone by the time it ends (early-retire).
 extern "C" {volatile uint32_t native_legacy_picture[3];}
 static uint32_t gCopyId,gThawId;
 #endif
-static void gpuCopyOver(bool arrived=false) {
+// The display driver, once for each frame it offered: its copy has ended, or is not made. Whether it was shown, or given up long ago, is nothing to this.
+void native_legacy_gpu_over(uint64_t frame) {
     if(!gpuFreeze.lock)return;
     IOLockLock(gpuFreeze.lock);
-    gpuFreeze.out=0;
-#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
-    if(arrived && (int32_t)(gCopyId-gThawId)>0)native_legacy_picture[0]=1;
-#endif
+    if(gpuFreeze.number==frame)gpuFreeze.out=0;
     IOLockUnlock(gpuFreeze.lock);
 }
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
@@ -337,7 +336,13 @@ static void copyOffered(void *display) {
 #endif
 __attribute__((noinline)) void native_legacy_transfer_observed(IOReturn status,const void *request,uint64_t bytes) {
     native_legacy_transfer_calls=native_legacy_transfer_calls+1;
-    gpuCopyOver(status==kIOReturnSuccess);
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+    if(status==kIOReturnSuccess && gpuFreeze.lock) {
+        IOLockLock(gpuFreeze.lock);
+        if((int32_t)(gCopyId-gThawId)>0)native_legacy_picture[0]=1;
+        IOLockUnlock(gpuFreeze.lock);
+    }
+#endif
     if(status==kIOReturnSuccess)native_legacy_transfer_good=native_legacy_transfer_good+1;
     if(status==kIOReturnSuccess)native_legacy_swap_stage(2);
     if(status==kIOReturnSuccess && !wuji_display_dark())wuji_display_frame();   // the copy is done (a GPU swap retires before): the panel gets it, however late
@@ -361,12 +366,25 @@ bool native_legacy_gpu_offer(void *display,IOMemoryDescriptor *memory,uint64_t s
         memory->retain();
         if (gpuFreeze.memory) gpuFreeze.memory->release();
         gpuFreeze.display=display;gpuFreeze.memory=memory;gpuFreeze.stride=stride;gpuFreeze.width=width;gpuFreeze.height=height;gpuFreeze.format=format;gpuFreeze.frame=frame;
-    } else gpuFreeze.out=mach_absolute_time();
+    } else {gpuFreeze.out=mach_absolute_time();gpuFreeze.number=frame;}
     IOLockUnlock(gpuFreeze.lock);
     if (waits) return true;
     const bool taken=native_gop_gpu_offer(gpuHandoffPresenter,display,memory,stride,width,height,format,frame);
-    if (!taken) gpuCopyOver();
+    if (!taken) native_legacy_gpu_over(frame);
     return taken;
+}
+// The family gave that frame up. True: it waited here, or at the presenter, and nobody will draw it. Else somebody has it, and its end is reported.
+bool native_legacy_gpu_revoke(uint64_t frame) {
+    IOMemoryDescriptor *held=nullptr;
+    if (gpuFreeze.lock) {
+        IOLockLock(gpuFreeze.lock);
+        if (gpuFreeze.frame==frame) {held=gpuFreeze.memory;gpuFreeze.memory=nullptr;}
+        IOLockUnlock(gpuFreeze.lock);
+    }
+    if (held) held->release();
+    else if (!native_gop_gpu_revoke(frame)) return false;
+    native_legacy_gpu_over(frame);
+    return true;
 }
 // WujiSleep.cpp, once, before any of the next three.
 extern "C" bool native_legacy_freeze_init(void) {
@@ -410,7 +428,7 @@ extern "C" void native_legacy_thaw(void) {
     IOLockLock(gpuFreeze.lock);
     auto held=gpuFreeze;
     gpuFreeze.on=false;gpuFreeze.memory=nullptr;
-    if (held.memory) gpuFreeze.out=mach_absolute_time();
+    if (held.memory) {gpuFreeze.out=mach_absolute_time();gpuFreeze.number=held.frame;}
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
     if (native_legacy_object) gThawId=__atomic_load_n(reinterpret_cast<const uint32_t *>(native_legacy_object+kLegacyLastSwapID),__ATOMIC_ACQUIRE);
     for (auto &n : native_legacy_picture) n=0;
@@ -423,7 +441,6 @@ extern "C" void native_legacy_thaw(void) {
     held.memory->release();
 }
 void native_legacy_gpu_fallback_observed(int status) {
-    gpuCopyOver();
     native_legacy_gpu_last_status=(uint32_t)status;native_legacy_gpu_fallbacks=native_legacy_gpu_fallbacks+1;
 }
 __attribute__((noinline)) void native_legacy_retirement_observed(IOService *display) {

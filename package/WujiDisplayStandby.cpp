@@ -521,7 +521,8 @@ void standbyWaitAwakeSlow(StandbyState *st) {
     const uint64_t deadline = deadlineIn(kWaitAwakeMs);
     bool timedOut = false;
     IOLockLock(st->lock);
-    if (st->held) {IOLockUnlock(st->lock); return;}
+    // Nor does a frame light a panel that macOS wants dark by now: a new picture ends that wish as it is queued, so this is an older one.
+    if (st->held || st->hints == 3u) {IOLockUnlock(st->lock); return;}
     ++st->audit.wait_slow;
     st->wantOff = false;
     st->inSystemSleep = false;
@@ -693,7 +694,7 @@ extern "C" void wuji_display_standby_hint(uint32_t hint, bool on) {
     IOLockLock(st->lock);
     const bool was = st->hints == 3u;
     __atomic_store_n(&st->hints, on ? st->hints | hint : st->hints & ~hint, __ATOMIC_RELAXED);
-    // Both again although they held already: an older frame's flip woke the panel meanwhile (wait_awake), so it is asked once more.
+    // Both again although they held already: power state 1, or the machine's wake, has lit the panel meanwhile, so it is asked once more.
     const bool off = st->hints == 3u, changed = (off || was) && wantLocked(st, off);
     IOLockUnlock(st->lock);
     if (changed && !off) native_legacy_push();
@@ -714,10 +715,13 @@ extern "C" void wuji_display_frame(void) {
 }
 
 // GopFramebuffer, before it presents a frame: returns at once unless the panel is (going) asleep; then wakes it and waits for it,
-// bounded at 1.5 s.
+// bounded at 1.5 s. One that macOS wants dark stays so, and gets no transfers: its next wake starts them.
 extern "C" void sheng_display_standby_wait_awake(void) {
     StandbyState *st = __atomic_load_n(&gState, __ATOMIC_ACQUIRE);
-    if (__builtin_expect(st && __atomic_load_n(&st->waitNeeded, __ATOMIC_ACQUIRE) != 0u, 0)) standbyWaitAwakeSlow(st);
+    if (__builtin_expect(st && __atomic_load_n(&st->waitNeeded, __ATOMIC_ACQUIRE) != 0u, 0)) {
+        standbyWaitAwakeSlow(st);
+        if (wuji_display_dark()) return;
+    }
     wuji_display_frame();
 }
 
