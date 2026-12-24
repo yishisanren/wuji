@@ -141,6 +141,7 @@ MP_STR(kWantOidName, "wuji_cell_want");
 MP_STR(kDataOidName, "wuji_cell_data");
 MP_STR(kStateOidName, "wuji_cell");
 MP_STR(kStateFmt, "stage=%s why=%s radio=%u audio=%d slot1=%s slot2=%s use=%u net=%s");
+MP_STR(kParkFmt, " park=%s round=%u err=%u unmet=%s quiet_ms=%u came=%u first_ms=%u answer_ms=%u reg_ms=%u session_ms=%u trip_ms=%u step=%u");
 MP_STR(kNoCard, "none");
 MP_STR(kCard, "card");
 MP_STR(kEsim, "esim");
@@ -152,6 +153,7 @@ MP_STR(kNotData, ": NOT DATA");
 MP_STR(kNetworkEnd, "the network has ended it");
 MP_STR(kServiceGone, "a service has gone");
 MP_STR(kOtherCard, "the card is not the wanted one any more, or not ready");
+MP_STR(kNoWay, "nothing comes back since the modem was parked");
 MP_STR(kRoaming, "roaming");
 MP_STR(kAnswered, "answered");
 MP_STR(kTftpOk, "ok");
@@ -264,6 +266,11 @@ _Static_assert(4 * MP_MAX_VMS <= MP_ARG_MEM && MP_ARG_MEM + 16 <= MP_ARG_TO && M
 #define MP_CELL_DIAL_S   90u             /* the network is asked up to five times, 16 s each (3GPP 24.501, T3580): the modem gives up first */
 #define MP_CELL_PINGS_MS 15000u          /* the pings are given up */
 #define MP_CELL_SUM_MS   600000u         /* a line with the counts */
+#define MP_PARK_LET      9               /* kern.wuji_mpss: not parked any longer */
+#define MP_PARK_MS       6000u           /* parked: to be taken up by the thread, and from there to be quiet */
+#define MP_PARK_LOW_MS   2000u           /* from low power, */
+#define MP_PARK_STILL_MS 1500u           /* and so long without a word from the modem */
+#define MP_PARK_BACK_MS  60000u          /* what has come back until then is told */
 #define MP_BUSY_MS       100u            /* after a packet: a look every 1 ms */
 #define MP_CALM_MS       5000u           /* then every 10 ms, and after this every 50 */
 #define MP_RESET_MS      10000u          /* a restart waits so long for the modem's stop */
@@ -498,6 +505,38 @@ enum { WhyNone, WhyNoCard, WhySlot, WhyLocked, WhyNoSignal, WhyDenied, WhyRoamin
 static const char kStages[][9] __attribute__((section("__DATA_CONST,__const"))) = {"off", "starting", "waiting", "online", "stopping", "failed"};
 static const char kWhys[][9] __attribute__((section("__DATA_CONST,__const"))) = {"none", "nocard", "slot", "locked", "nosignal", "denied", "roaming",
 	"nodial", "apn"};
+/* The modem parked: the session hung up, low power, nothing under way; and later back to a session, on the same start. kern.wuji_mpss=N: for N s, its
+ * wants still answered; -N: nobody listens; 9: enough. `state`, atomic: the round << 16, why it has failed << 8, where it is. Whoever asks makes it
+ * ParkAsked under mp_lock and may take that back; from ParkTaken on it is the thread's alone. The times are in ms; 0: it has not come to that. */
+enum { ParkNone, ParkAsked, ParkTaken, ParkQuiet, ParkBack, ParkOver };
+enum { ParkMet, ParkDial, ParkBusy, ParkHangUp, ParkLow, ParkLink, ParkFifo, ParkOwed, ParkFiles, ParkIpa, ParkWord };
+static const char kParks[][6] __attribute__((section("__DATA_CONST,__const"))) = {"none", "asked", "taken", "quiet", "back", "over"};
+static const char kUnmet[][9] __attribute__((section("__DATA_CONST,__const"))) = {"none", "dial", "busy", "hangup", "lowpower", "link", "fifo", "owed",
+	"files", "ipa", "word"};
+static struct {
+	uint32_t state, let;                    /* let: the round that is to end */
+	int seconds;
+	uint32_t from, low_at, still, let_at;   /* ms from the modem's start */
+	uint32_t word, unmet, asked, step;
+	uint32_t quiet, came, first, answer, reg, session, trip;
+	bool redone;
+} mp_park;
+
+static bool
+park_to(uint32_t at, uint32_t to, uint32_t err)
+{
+	uint32_t was = __atomic_load_n(&mp_park.state, __ATOMIC_ACQUIRE);
+	return (was & 0xff) == at && __atomic_compare_exchange_n(&mp_park.state, &was, (was & ~0xffffu) | (err ? err << 8 : was & 0xff00) | to, false,
+	    __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+}
+
+static bool
+park_on(void)
+{
+	const uint32_t at = __atomic_load_n(&mp_park.state, __ATOMIC_ACQUIRE) & 0xff;
+	return at >= ParkTaken && at <= ParkBack;
+}
+
 static const char kPlaces[][9] __attribute__((section("__DATA_CONST,__const"))) = {"none", "home", "domestic", "abroad", "roaming"};
 static uint32_t mp_state;
 
@@ -523,6 +562,15 @@ ms_since(uint64_t t)
 	uint64_t ns;
 	absolutetime_to_nanoseconds(mach_absolute_time() - t, &ns);
 	return (uint32_t)(ns / 1000000);
+}
+
+/* How long after the modem was let go again it has come to this, the first time. */
+static void
+park_mark(const struct mp_run *m, uint32_t *ms)
+{
+	if (mp_park.let_at && !*ms) {
+		*ms = MAX(ms_since(m->started) - mp_park.let_at, 1u);
+	}
 }
 
 static bool
@@ -1523,6 +1571,7 @@ question_answered(struct mp_run *m, uint32_t node, uint32_t port, const uint8_t 
 		return;
 	}
 	m->question[i].answered = true;
+	park_mark(m, &mp_park.answer);
 	const uint8_t *value = qcom_qmi_tlv(&msg, 2, &size);
 	if (value && size == 4) {
 		memcpy(result, value, 4);
@@ -1782,12 +1831,12 @@ ipa_turn(struct mp_run *m)
 			return err;
 		}
 	}
-	if (!mp_quiet) {
+	if (!mp_quiet && !m->cell.leaving) {
 		questions_due(m);
 	}
 	if (m->ipa.ready) {
 		err = m->value == 4 ? 0 : m->cell.err ? m->cell.err : ipa_handshake(m);
-		return err || m->value < 7 || !m->ipa.complete ? err : cell_trouble(m, cell_turn(m));
+		return err || m->value < 7 || !m->ipa.complete || m->cell.leaving ? err : cell_trouble(m, cell_turn(m));
 	}
 	if (m->qrtr.hello_received && now - m->ipa.stepped >= 10) {
 		m->ipa.stepped = now;
@@ -2006,7 +2055,7 @@ cell_redial(struct mp_run *m)
 	const uint32_t lasted = cell_over(m);
 
 	mp_quiet = true;
-	m->cell.pinged = m->cell.settled;
+	m->cell.pinged = m->cell.settled && m->cell.lost != kNoWay;
 	m->cell.why = m->cell.lost == kOtherCard ? m->cell.why : m->cell.lost == kRoaming ? WhyRoaming : m->cell.step >= CellPort ? WhyNoDial :
 	    m->cell.step > CellProvision ? WhyNoSignal : m->cell.step == CellCard ? WhyNoCard : WhySlot;
 	m->cell.tries = lasted >= MP_CELL_LONG_MS ? 0 : m->cell.tries;
@@ -2032,11 +2081,11 @@ cell_redial(struct mp_run *m)
 }
 
 /* What an earlier step has agreed on is gone: back to it, and nothing behind the registration counts any more. With a session there is no way
- * back, nor in =8 after its first one: then only ipa_forget() comes here. */
+ * back, nor in =8 after its first one, but while it is parked: then only ipa_forget() comes here. */
 static void
 cell_back(struct mp_run *m, unsigned step)
 {
-	if (m->cell.settled || m->cell.handle) {
+	if ((m->cell.settled || m->cell.handle) && !(m->cell.leaving && park_on())) {
 		m->cell.err = ENETDOWN;
 	} else if (step == CellCard) {
 		cell_changed(m, true);
@@ -2464,6 +2513,7 @@ cell_serving_told(struct mp_run *m, const QcomQmiMessage *msg)
 	const uint32_t now = ms_since(m->started);
 	m->cell.missing = s.registration == 1 || denied ? 0 : m->cell.missing ? m->cell.missing : now;
 	if (s.attached == 1 && ours) {
+		park_mark(m, &mp_park.reg);
 		if (m->cell.why >= WhyNoSignal && m->cell.why <= WhyRoaming) {
 			m->cell.why = WhyNone;
 			m->cell.tries = 0;
@@ -2747,9 +2797,11 @@ cell_answered(struct mp_run *m, uint32_t node, uint32_t port, const uint8_t *dat
 	}
 	m->cell.waiting = false;
 	if (m->cell.leaving) {
+		m->cell.refusal = error;                /* for park_ask() */
 		TELL("cell: %s: error %d (0: done), after %u ms", cell_asks[ask].name, error, ms_since(m->started) - m->cell.asked_at);
 		return;
 	}
+	park_mark(m, &mp_park.answer);
 	if (ask == CellStop) {
 		if (!error || error == (int)CELL_NO_EFFECT || error == (int)CELL_BAD_HANDLE) {
 			m->cell.handle = 0;
@@ -2800,6 +2852,7 @@ cell_packet(void *ctx, const uint8_t *packet, uint32_t length)
 		return;
 	}
 	m->cell.back |= 1u << n;
+	park_mark(m, &mp_park.trip);
 	const uint32_t took = ms_since(m->cell.sent_at[n]);
 	if (n == (int)CELL_NAME) {
 		TELL("cell: THE DNS SERVER HAS ANSWERED after %u ms", took);
@@ -2834,6 +2887,7 @@ cell_up(struct mp_run *m)
 	m->cell.settled = true;
 	m->cell.apn_worked = m->cell.with_apn;
 	m->cell.why = WhyNone;
+	park_mark(m, &mp_park.session);
 	NET(wuji_cell_session, &s);
 	(void)s;
 }
@@ -2911,6 +2965,14 @@ cell_ping(struct mp_run *m)
 	if (!m->cell.pings) {
 		TELL("cell: NOT ONE PING WAS ANSWERED");
 	}
+	if (mp_park.let_at && !mp_park.redone && !m->cell.back) {       /* once: its port, format or binding may be gone without a word */
+		mp_park.redone = true;
+		m->cell.sent = 0;
+		m->cell.resume = CellPort;
+		m->cell.lost = kNoWay;
+		return 0;
+	}
+
 	if (m->value == 8) {                    /* only told of */
 		mp_quiet = m->cell.pinged = true;
 		return 0;
@@ -2991,7 +3053,7 @@ cell_turn(struct mp_run *m)
 		cell_redial(m);
 		return 0;
 	}
-	if (m->cell.open || m->cell.settled) {
+	if (m->cell.open || m->cell.settled || mp_park.let_at) {
 		cell_poll(m);
 	}
 	if (m->cell.step == CellStop && !m->cell.handle && !m->cell.waiting) {  /* the network was faster */
@@ -3065,6 +3127,167 @@ cell_turn(struct mp_run *m)
 		cell_step(m, CellRegister, 0);
 	}
 	return cell_ask(m, m->cell.step);
+}
+
+/* ---- =8: the modem parked (mp_park) ---- */
+
+/* What the modem has written last, only read: another number once there is more. *slave: its slave-kernel. */
+static uint32_t
+park_word(const struct mp_run *m, uint32_t *slave)
+{
+	const int kernel = qcom_smp2p_find_in(&m->p2p, kSlaveKernel), ipa = qcom_smp2p_find_in(&m->p2p, kIpa);
+	*slave = kernel < 0 ? 0 : qcom_smp2p_in_value(&m->p2p, kernel);
+	return (*m->glink.rx.head * 31 + *slave) * 31 + (ipa < 0 ? 0 : qcom_smp2p_in_value(&m->p2p, ipa));
+}
+
+/* 0: the modem has done it, or there was nothing to do; EINPROGRESS: it has not answered yet. */
+static int
+park_ask(struct mp_run *m, unsigned ask)
+{
+	if (!m->cell.at[cell_asks[ask].service].port) {
+		return ENOTCONN;
+	}
+	if (mp_park.asked != ask || m->cell.unsent) {
+		mp_park.asked = ask;
+		m->cell.said = false;
+		m->cell.refusal = -EINPROGRESS;         /* no answer of the modem's: its service may go first */
+		return cell_ask(m, ask) ? EIO : EINPROGRESS;
+	}
+	return m->cell.waiting ? EINPROGRESS : !m->cell.refusal || m->cell.refusal == (int)CELL_NO_EFFECT ||
+	    (ask == CellStop && m->cell.refusal == (int)CELL_BAD_HANDLE) ? 0 : EIO;
+}
+
+/* What keeps it from being quiet; ParkMet: nothing any more. *err: and never will let it. */
+static uint32_t
+park_unmet(struct mp_run *m, uint32_t now, int *err)
+{
+	uint32_t slave;
+	if (m->cell.handle && (*err = park_ask(m, CellStop))) {
+		return ParkHangUp;
+	}
+	m->cell.handle = 0;
+	if (!mp_park.low_at && (*err = park_ask(m, CellLow))) {
+		return ParkLow;
+	}
+	mp_park.low_at = mp_park.low_at ? mp_park.low_at : now;
+	const uint32_t word = park_word(m, &slave);
+	mp_park.still = word != mp_park.word ? now : mp_park.still;
+	mp_park.word = word;
+	const int link = qcom_glink_quiet(&m->glink);
+	for (unsigned i = 0; i < QCOM_TFTP_TRANSFERS; i++) {
+		if (m->tftp.transfer[i].used) {
+			return ParkFiles;
+		}
+	}
+	return link == 1 ? ParkLink : link == 2 ? ParkFifo : link || m->q_count ? ParkOwed : !m->ipa.complete || !wuji_ipa_idle() ? ParkIpa :
+	    now - mp_park.low_at < MP_PARK_LOW_MS || now - mp_park.still < MP_PARK_STILL_MS ? ParkWord : ParkMet;
+}
+
+/* On the way to a session as after a start, but for what is done once a boot, the card that was chosen and why there was no session. A handle that is
+ * still there is hung up first. */
+static void
+park_back(struct mp_run *m)
+{
+	if (m->cell.open || m->cell.settled) {          /* cell_down() would not know of it any more */
+		wuji_ipa_data(false);
+	}
+	m->cell.leaving = m->cell.settled = m->cell.open = m->cell.pinged = m->cell.look_open = false;
+	m->cell.sent = m->cell.back = m->cell.pings = m->cell.others = 0;
+	m->cell.told = m->cell.missing = m->cell.online_at = m->cell.pause = 0;
+	m->cell.radio = m->cell.place = 0;
+	m->cell.country = 0;
+	m->cell.refusal = 0;
+	m->cell.end = (struct cell_end){0, 0, 0};
+	m->cell.lost = NULL;
+	memset(m->cell.extra_asked, 0, sizeof(m->cell.extra_asked));
+	m->cell.card_from = ms_since(m->started);
+	cell_changed(m, false);
+	cell_aloud();
+	if (m->cell.handle) {
+		cell_step(m, CellStop, 0);
+	} else {
+		cell_again(m, 0);
+	}
+}
+
+/* Before each look at what the modem has written. true: nobody looks. Once it is time, or the modem is in trouble, the doorbells come first. */
+static bool
+park_waits(struct mp_run *m)
+{
+	const uint32_t state = __atomic_load_n(&mp_park.state, __ATOMIC_ACQUIRE), now = ms_since(m->started);
+	uint32_t slave;
+	if ((state & 0xff) != ParkQuiet) {
+		return false;
+	}
+	const uint32_t word = park_word(m, &slave);
+	if (word != mp_park.word || (!mp_park.first && !wuji_ipa_idle())) {
+		mp_park.word = word;
+		mp_park.came++;
+		mp_park.first = mp_park.first ? mp_park.first : MAX(now - mp_park.still, 1u);
+	}
+	if ((slave & (MP_READY | MP_FATAL)) == MP_READY && __atomic_load_n(&mp_park.let, __ATOMIC_ACQUIRE) != state >> 16 &&
+	    now - mp_park.still < (uint32_t)MAX(mp_park.seconds, -mp_park.seconds) * 1000u) {
+		return mp_park.seconds < 0;
+	}
+	wr32(mp_ipcc, QCOM_IPCC_RECV_ENABLE, qcom_ipcc_id(MP_IPCC_CLIENT, QCOM_IPCC_SIGNAL_SMP2P));
+	wr32(mp_ipcc, QCOM_IPCC_RECV_ENABLE, qcom_ipcc_id(MP_IPCC_CLIENT, QCOM_IPCC_SIGNAL_GLINK_QMP));
+	mp_park.let_at = now;
+	(void)park_to(ParkQuiet, ParkBack, 0);
+	return false;
+}
+
+/* Every turn of =8, behind the steps to a session, which wait while cell.leaving. */
+static void
+park_turn(struct mp_run *m)
+{
+	const uint32_t state = __atomic_load_n(&mp_park.state, __ATOMIC_ACQUIRE), at = state & 0xff, now = ms_since(m->started);
+	const bool let = __atomic_load_n(&mp_park.let, __ATOMIC_ACQUIRE) == state >> 16;
+	int err = 0;
+
+	if (at == ParkAsked) {
+		const bool dial = m->cell.dial.out || m->cell.dial.handle;      /* it may have a session yet that nobody could hang up */
+		mp_park.unmet = dial ? ParkDial : ParkBusy;
+		if (dial || let) {
+			(void)park_to(ParkAsked, ParkOver, let ? ECANCELED : EAGAIN);
+		} else if (m->ipa.complete && !m->cell.waiting && park_to(ParkAsked, ParkTaken, 0)) {
+			bzero(&mp_park.from, sizeof(mp_park) - offsetof(typeof(mp_park), from));
+			mp_park.from = now;
+			(void)cell_over(m);
+			m->cell.leaving = true;
+		}
+		return;
+	}
+	if (!park_on()) {
+		return;
+	}
+	if (m->cell.leaving) {
+		cell_poll(m);
+	}
+	if (at == ParkTaken) {
+		mp_park.unmet = let ? mp_park.unmet : park_unmet(m, now, &err);
+		err = let ? ECANCELED : err && err != EINPROGRESS ? err : mp_park.unmet && now - mp_park.from >= MP_PARK_MS ? ETIMEDOUT : 0;
+		if (err) {
+			mp_park.let_at = now;
+			TELL("park: NOT QUIET: error %d, kept by \"%s\"", err, kUnmet[mp_park.unmet]);
+			(void)park_to(ParkTaken, ParkBack, (uint32_t)err);
+		} else if (!mp_park.unmet) {
+			mp_park.quiet = now - mp_park.from;
+			mp_park.still = now;
+			TELL("park: QUIET after %u ms, for %d s (below 0: nobody listens)", mp_park.quiet, mp_park.seconds);
+			(void)park_to(ParkTaken, ParkQuiet, 0);
+		}
+	} else if (at == ParkBack) {
+		if (m->cell.leaving && (qcom_glink_quiet(&m->glink) < 2 || now - mp_park.let_at >= MP_SEND_MS)) {
+			park_back(m);
+		}
+		mp_park.step = m->cell.step;
+		if (mp_park.trip || now - mp_park.let_at >= MP_PARK_BACK_MS) {
+			TELL("park: the modem came %u times meanwhile, first after %u ms; back: an answer after %u ms, registered %u, a session %u, a round trip "
+			    "%u (0: not yet), at \"%s\"", mp_park.came, mp_park.first, mp_park.answer, mp_park.reg, mp_park.session, mp_park.trip,
+			    cell_asks[m->cell.step].name);
+			(void)park_to(ParkBack, ParkOver, 0);
+		}
+	}
 }
 
 /* Data for a port of ours that is no service. */
@@ -3203,16 +3426,20 @@ service(struct mp_run *m)
 		}
 	}
 	if (m->p2p.in) {
-		const uint32_t was = m->slave;
+		const uint32_t was = m->slave, begun = m->p2p.ssr_acked;
 		if (qcom_smp2p_service(&m->p2p, kSlaveKernel, &m->slave, &changed)) {
 			ring(QCOM_IPCC_SIGNAL_SMP2P);
 		}
 		if (m->slave != was) {
 			WUJI_LOG("mpss: slave-kernel %#x after %u ms\n", m->slave, ms_since(m->started));
 		}
+		if (park_on() && m->p2p.ssr_acked != begun) {
+			WUJI_LOG("mpss: park: THE MODEM HAS BEGUN ANEW\n");
+			m->cell.err = EIO;
+		}
 	}
-	if (!m->linked) {
-		return;
+	if (!m->linked || (park_on() && (m->cell.err || (m->slave & (MP_READY | MP_FATAL)) != MP_READY))) {
+		return;                         /* what a modem in trouble has left is not read */
 	}
 	if (!m->glink.rx.data) {
 		volatile uint8_t *rx = item(MP_ITEM_RX, &size);
@@ -3270,6 +3497,10 @@ watch(struct mp_run *m)
 			return m->cell.stays ? 0 : ECANCELED;
 		}
 		stage(m, m->cell.up_at ? StageOnline : m->cell.stays ? StageWaiting : StageStarting);
+		if (park_waits(m)) {
+			IOSleep(10);
+			continue;
+		}
 		service(m);
 		told = m->question[MP_DMS].answered && m->question[MP_UIM].answered;
 		if ((m->slave & MP_HANDOVER) && (m->held & 1u << StBus) && m->bus_tries < MP_BUS_TRIES) {
@@ -3317,6 +3548,7 @@ watch(struct mp_run *m)
 			}
 		}
 		if (m->cell.stays) {
+			park_turn(m);
 			doze(m, cell_pace(m));
 		} else {
 			IOSleep(m->value >= 3 ? 1 : 5);
@@ -3410,6 +3642,9 @@ static int
 modem_stop(struct mp_run *m)
 {
 	int err = 0;
+	for (uint32_t at = ParkAsked; at < ParkOver; at++) {
+		(void)park_to(at, ParkOver, told_to_stop(m) ? ECANCELED : EIO);
+	}
 	if (m->value >= 7) {
 		cell_down(m);
 	}
@@ -3950,6 +4185,36 @@ wuji_cell_reset(void)
 	}
 }
 
+/* kern.wuji_mpss=N, -N and 9 (mp_park). 0: it is quiet, and will end by itself; EAGAIN: a dial or a question is under way, nothing was touched. */
+static int
+park(int seconds)
+{
+	const bool lets = seconds == MP_PARK_LET;
+	lck_mtx_lock(&mp_lock);
+	const uint32_t was = __atomic_load_n(&mp_park.state, __ATOMIC_ACQUIRE), at = was & 0xff;
+	const int err = lets ? was ? 0 : EINVAL : wuji_sleep_holds() ? EBUSY : !__atomic_load_n(&mp_up, __ATOMIC_ACQUIRE) || __atomic_load_n(&mp_over, __ATOMIC_ACQUIRE) ||
+	    __atomic_load_n(&mp_stop, __ATOMIC_ACQUIRE) ? ENXIO : at != ParkNone && at != ParkOver ? EBUSY : 0;
+	if (lets) {
+		__atomic_store_n(&mp_park.let, was >> 16, __ATOMIC_RELEASE);
+	} else if (!err) {
+		mp_park.seconds = seconds;
+		__atomic_store_n(&mp_park.state, ((was >> 16) + 1) << 16 | ParkAsked, __ATOMIC_RELEASE);
+	}
+	lck_mtx_unlock(&mp_lock);
+	if (lets || err) {
+		return err;
+	}
+	const uint64_t t = mach_absolute_time();
+	uint32_t is;
+	while (((is = __atomic_load_n(&mp_park.state, __ATOMIC_ACQUIRE)) & 0xff) <= ParkTaken) {
+		if (ms_since(t) >= MP_PARK_MS) {
+			(void)park_to(ParkAsked, ParkOver, EAGAIN);
+		}
+		IOSleep(10);
+	}
+	return is >> 8 & 0xff;
+}
+
 static int
 mpss_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
 {
@@ -3958,7 +4223,8 @@ mpss_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int 
 		return EPERM;
 	}
 	const int err = SYSCTL_IN(req, &value, sizeof(value));
-	return err ? err : value == 0 ? live_stop(UINT32_MAX) : value == 8 ? live_start() : run(value);
+	return err ? err : value == 0 ? live_stop(UINT32_MAX) : value == 8 ? live_start() : value == MP_PARK_LET ||
+	    (value >= 10 && value <= 3600) || (value >= -3600 && value <= -10) ? park(value) : run(value);
 }
 
 /* kern.wuji_cell_apn: what =7 and =8 dial with should the network refuse the modem's own profile, for its APN or in =7 for whatever reason.
@@ -4034,17 +4300,23 @@ data_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int 
  *   radio  5 UMTS, 8 LTE, 12 NR, 0 none or another; audio  1: the sound is up, has given up or is switched off
  *   slot1  none, card: the tray's; slot2  none, esim; use  the slot whose card is used, 0 not chosen yet
  *   net    where it was registered at the last look: none, home, domestic (another network of the card's own country), abroad, roaming (the modem
- *          says so, and a country is not told); the last two are not dialled in */
+ *          says so, and a country is not told); the last two are not dialled in
+ * and once it has been parked (mp_park) how the last time went: `unmet` is what kept it from being quiet last, `step` of WujiCellQmi.h's order */
 static int
 state_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
 {
 	const uint32_t s = __atomic_load_n(&mp_state, __ATOMIC_RELAXED);
-	char text[128];
+	const uint32_t park = __atomic_load_n(&mp_park.state, __ATOMIC_ACQUIRE);
+	char text[384];
 	if (req->newptr) {
 		return EPERM;
 	}
-	snprintf(text, sizeof(text), kStateFmt, kStages[s & 15], kWhys[s >> 4 & 15], s >> 8 & 15, wuji_audio_settled(), s >> 12 & 1 ? kCard : kNoCard,
+	int n = snprintf(text, sizeof(text), kStateFmt, kStages[s & 15], kWhys[s >> 4 & 15], s >> 8 & 15, wuji_audio_settled(), s >> 12 & 1 ? kCard : kNoCard,
 	    s >> 13 & 1 ? kEsim : kNoCard, s >> 14 & 3, kPlaces[s >> 16 & 7]);
+	if (park) {
+		snprintf(text + n, sizeof(text) - (size_t)n, kParkFmt, kParks[park & 0xff], park >> 16, park >> 8 & 0xff, kUnmet[mp_park.unmet], mp_park.quiet,
+		    mp_park.came, mp_park.first, mp_park.answer, mp_park.reg, mp_park.session, mp_park.trip, mp_park.step);
+	}
 	return SYSCTL_OUT(req, text, strlen(text) + 1);
 }
 

@@ -41,6 +41,8 @@ int wuji_ipa_transmit_in(const uint8_t *packet, size_t length, const uint32_t *t
  * it returns. By one caller, every millisecond or so. true: there is room again after an ENOBUFS. */
 typedef void wuji_ipa_packet(void *ctx, const uint8_t *packet, uint32_t length);
 bool wuji_ipa_poll(wuji_ipa_packet *packet, void *ctx);
+/* Reads only: the IPA has taken all that was sent, all that has come in is read, and no command among it is without its answer. By the same caller. */
+bool wuji_ipa_idle(void);
 /* The modem is off: its channels of the GSI, 0 to 8, stopped, all within limit_ms. 0, or the error of the first that did not. */
 int wuji_ipa_stop_modem(uint32_t limit_ms);
 

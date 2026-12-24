@@ -209,6 +209,20 @@ int qcom_glink_owes(const QcomGlink *g)
     return 0;
 }
 
+int qcom_glink_quiet(const QcomGlink *g)
+{
+    if (g->broken || !g->version_agreed || !g->rx.data) return 1;
+    for (unsigned i = 0; i < QCOM_GLINK_MAX_CHANNELS; ++i) if (g->channel[i].used && !g->channel[i].up) return 1;
+    if (*g->tx.head != *g->tx.tail || *g->rx.head != *g->rx.tail) return 2;
+    if (qcom_glink_owes(g)) return 3;
+    for (unsigned i = 0; i < QCOM_GLINK_MAX_CHANNELS; ++i) {
+        const QcomGlinkChannel *c = &g->channel[i];
+        for (unsigned k = 0; c->used && k < c->intent_count; ++k) if (c->local[k].fill) return 3;
+        for (unsigned k = 0; c->used && k < QCOM_GLINK_MAX_REMOTE_INTENTS; ++k) if (c->remote[k].valid && c->remote[k].busy) return 3;
+    }
+    return 0;
+}
+
 /* Our receive buffer holds nothing any more. */
 static void forget(QcomGlinkChannel *c, unsigned index)
 {
