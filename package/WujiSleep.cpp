@@ -121,7 +121,7 @@ void wuji_gpu_slept(void);
 bool wuji_video_busy(void), wuji_cam_busy(void), wuji_mpss_busy(void), wuji_torch_busy(void);
 int wuji_battery_sleep(uint32_t limit);
 void wuji_battery_wake(void), wuji_soccp_look(void);
-bool wuji_usb_idle(void);
+bool wuji_usb_idle(void), wuji_usb_settled(void);
 int wuji_usb_restart(uint32_t limit);
 extern volatile uint32_t wuji_usb_stats[8];
 extern volatile uint32_t native_legacy_picture[3];             // LegacyDisplayProbe.cpp
@@ -658,7 +658,7 @@ bool needSensors() {return !stopped(Sensors) && !wuji_sns_still();}
 bool needUsbHost() {return !wuji_usb_idle();}
 // Stopped, the registers have to say so still: nobody else looks after the chip by now.
 bool needWifi() {return stopped(Wifi) == -1 ? !wuji_wifi_idle() : !stopped(Wifi) && !wuji_wifi_still();}
-bool needTypec() {return !wuji_pmic_idle();}
+bool needTypec() {return !wuji_pmic_idle() || !wuji_usb_settled();}
 struct Need {char name[8]; bool (*on)();};
 constexpr Need kNeeds[] SL_CONST = {{"modem", wuji_mpss_busy}, {"camera", wuji_cam_busy}, {"video", wuji_video_busy}, {"audio", needAudio},
                                     {"usbhost", needUsbHost}, {"screen2", wuji_ext_busy}, {"dpout", wuji_dpout_busy}, {"wifi", needWifi},

@@ -1380,6 +1380,16 @@ extern "C" bool wuji_usb_idle(void) {
     IOLockUnlock(gHostLock);
     return idle;
 }
+// With "auto": both ports are known, so nothing was plugged or pulled since they were read (WujiPmicGlink.h; the sleep holds the next reading up), and no device
+// in one is still to be taken.
+extern "C" bool wuji_usb_settled(void) {
+    if (!(__atomic_load_n(&gPosted, __ATOMIC_RELAXED) & kPostedAuto)) return true;
+    for (unsigned i = 0; i < 2; i++) {
+        const int there = deviceAt(i);
+        if (there < 0 || (there && !__atomic_load_n(&gPlugs.port[i].failed, __ATOMIC_RELAXED))) return false;
+    }
+    return true;
+}
 extern "C" int wuji_usb_restart(uint32_t limit) {
     if (!wuji_usb_idle()) return EBUSY;     // and stays so: the sleep holds
     __atomic_store_n(&gRestart, (uint32_t)RestartAsked, __ATOMIC_RELEASE);
