@@ -599,12 +599,16 @@ chip_too_high(unsigned chip, uint8_t on)
 		if (on & (1u << i)) {
 			const int code = ldo_steady(chip, (uint8_t)(cam_chips[chip].volt + i));
 			volt[i] = (uint8_t)MAX(code, 0);
-			WUJI_LOG("wuji cam: still on: ldo_%u %#x = %d mV\n", i + 1, code, cam_mv(chip, i, volt[i]));
+			if (code < 0) {
+				WUJI_LOG("wuji cam: still on: ldo_%u, ITS VOLTAGE DOES NOT READ\n", i + 1);
+			} else {
+				WUJI_LOG("wuji cam: still on: ldo_%u %#x = %d mV\n", i + 1, code, cam_mv(chip, i, volt[i]));
+			}
 		}
 	}
 	const int now = ldo_steady(chip, cam_chips[chip].enable);
 	const uint8_t bad = now < 0 ? 0 : cam_too_high(chip, (uint8_t)now & on, volt);
-	WUJI_LOG("wuji cam: enables %#x%s\n", now, bad ? ", ABOVE THE LIMIT" : "");
+	WUJI_LOG("wuji cam: enables %#x%s\n", now, bad ? ", ABOVE THE LIMIT" : now < 0 ? ": THEY DO NOT READ" : "");
 	return bad;
 }
 
