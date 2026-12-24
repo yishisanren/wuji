@@ -1386,13 +1386,12 @@ extern "C" bool wuji_usb_idle(void) {
     IOLockUnlock(gHostLock);
     return idle;
 }
-// With "auto": both ports are known, so nothing was plugged or pulled since they were read (WujiPmicGlink.h; the sleep holds the next reading up), and no device
-// in one is still to be taken.
+// Both ports are known, so nothing was plugged or pulled since they were read (WujiPmicGlink.h; the sleep holds the next reading up), and so is what is in
+// them: nothing, a charger or a computer. With "auto" or without.
 extern "C" bool wuji_usb_settled(void) {
-    if (!(__atomic_load_n(&gPosted, __ATOMIC_RELAXED) & kPostedAuto)) return true;
     for (unsigned i = 0; i < 2; i++) {
-        const int there = deviceAt(i);
-        if (there < 0 || (there && !__atomic_load_n(&gPlugs.port[i].failed, __ATOMIC_RELAXED))) return false;
+        struct wuji_typec t;
+        if (wuji_typec_state(i, &t) || (t.connected && (!t.role_known || usbRoleDevice(true, t.partner)))) return false;
     }
     return true;
 }
