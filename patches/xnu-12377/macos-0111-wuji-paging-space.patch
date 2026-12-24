@@ -12,9 +12,9 @@ seconds (launchd starts them again at once), and tablet 137, without that kill, 
   short now and since when. The first memorystatus thread looks every 250 ms while anything is short, asks it and does it. First, and every
   minute, the kernel's caches are purged and loginwindow asks the user. If that was not enough, the process with the largest footprint ends, at
   most one a second: at once when the pool is full, after a second of too few pages, after a second of a nearly full pool (then an application is
-  left to the user), and when the pageout scan that said it starved is not over a second later and somebody is waiting for a page. Only the end
-  of that scan, with enough free pages and nobody waiting, ends the starvation: how often it is reported does not matter. Each cause has its own
-  clock, which starts anew once the cause was gone. What is short is looked at once more right before the exit.
+  left to the user), and when the pageout scan that said it starved is not over a second later and somebody has been waiting for a page for that
+  long. Only the end of that scan, with enough free pages and nobody waiting, ends the starvation: how often it is reported does not matter. Each
+  cause has its own clock, which starts anew once the cause was gone. What is short is looked at once more right before the exit.
 - Left out: launchd, loginwindow and WindowServer by their band, processes whose exit panics (POSIX_SPAWN_PANIC_ON_*), those in exec(), still being
   made by posix_spawn(), on their way out or stopped for a debugger. exit_with_reason() checks the last and the panic again when nothing else can
   begin, and fails instead of waiting for the debugger without end. One that cannot be ended is passed over, the next one is taken at once. The
@@ -22,8 +22,7 @@ seconds (launchd starts them again at once), and tablet 137, without that kill, 
 - Nobody with 1 % of the memory: the largest of the small ones, still one a second. If four in a row left no more room than there was (available and
   free pages less those compressed) and all that may be ended have less than half of the memory together, one a minute, after the next purge.
   launchd starts its services again, so that would go on for ever. There is no kill in priority order for these causes.
-- The kills for want of vnodes and zones stay in priority order, but leave out the same processes. The one zalloc names by its map entries is not
-  ended either if it is one of those: that order decides then, or nobody would end and zalloc panics.
+- The kills for want of vnodes and zones stay in priority order, but leave out the same processes. So does the one zalloc names by its map entries.
 - Ten minutes of memory pressure are no reason: that kill went through all bands, WindowServer included.
 - The pages left are counted as on macOS (AVAILABLE_NON_COMPRESSED_MEMORY, as the pressure levels are already): what programs use can be compressed.
   By the count for jetsam, free pages and file cache, tablet 139 ended 94 small processes, one a second, with the pool almost empty. The freezer
@@ -53,10 +52,10 @@ index d461514..3fdcd4d 100644
  		/*
  		 * If proc_transstart() returns EDEADLK, then another thread
 diff --git a/bsd/kern/kern_memorystatus.c b/bsd/kern/kern_memorystatus.c
-index 036855a..1431dbe 100644
+index 036855a..cb14c16 100644
 --- a/bsd/kern/kern_memorystatus.c
 +++ b/bsd/kern/kern_memorystatus.c
-@@ -1163,6 +1163,27 @@ TUNABLE(bool, jetsam_kill_on_low_swap, "jetsam_kill_on_low_swap", false);
+@@ -1163,6 +1163,28 @@ TUNABLE(bool, jetsam_kill_on_low_swap, "jetsam_kill_on_low_swap", false);
   */
  TUNABLE_WRITEABLE(bool, fast_jetsam_enabled, "fast_jetsam_enabled", true);
  
@@ -74,8 +73,9 @@ index 036855a..1431dbe 100644
 +	memstat_shortage_step_t step;
 +	uint32_t useless;               /* processes ended in a row that left no more room than there was */
 +	int64_t room;                   /* the most there was, in pages */
-+	uint64_t pages_since, low_since;
++	uint64_t pages_since, low_since, waited_since;
 +	uint64_t purged, ended;         /* the last time; ended also if nobody could be */
++	uint64_t look_at;               /* the next look, as absolute time */
 +} memstat_shortage;
 +static _Atomic uint64_t memstat_starved_since; /* when the pageout scan that is on now said so first, as absolute time; 0 for not */
 +static thread_call_t memstat_shortage_call;
@@ -84,7 +84,7 @@ index 036855a..1431dbe 100644
  #else /* !CONFIG_JETSAM */
  
  /*
-@@ -2021,6 +2042,9 @@ memorystatus_init(void)
+@@ -2021,6 +2043,9 @@ memorystatus_init(void)
  		memstat_bucket[i].relaunch_high_count = 0;
  	}
  	memorystatus_idle_demotion_call = thread_call_allocate((thread_call_func_t)memorystatus_perform_idle_demotion, NULL);
@@ -94,7 +94,7 @@ index 036855a..1431dbe 100644
  
  	nanoseconds_to_absolutetime(memstat_idle_deferral_time_s * NSEC_PER_SEC, &memorystatus_sysprocs_idle_delay_time);
  	nanoseconds_to_absolutetime(memstat_idle_deferral_time_s * NSEC_PER_SEC, &memorystatus_apps_idle_delay_time);
-@@ -4396,8 +4420,10 @@ memstat_evaluate_page_shortage(
+@@ -4396,8 +4421,10 @@ memstat_evaluate_page_shortage(
  		 * Only wake the jetsam thread if there are hwm violators to
  		 * kill
  		 */
@@ -105,7 +105,7 @@ index 036855a..1431dbe 100644
  		if (should_enforce_memlimits) {
  			*should_enforce_memlimits = true;
  		}
-@@ -4442,6 +4468,12 @@ memstat_evaluate_page_shortage(
+@@ -4442,6 +4469,12 @@ memstat_evaluate_page_shortage(
  			}
  		}
  	}
@@ -118,7 +118,7 @@ index 036855a..1431dbe 100644
  	if (available_page_count < memorystatus_get_idle_exit_page_shortage_threshold()) {
  		/*
  		 * Only wake the jetsam thread if there are idle processes that
-@@ -4454,6 +4486,7 @@ memstat_evaluate_page_shortage(
+@@ -4454,6 +4487,7 @@ memstat_evaluate_page_shortage(
  			*should_idle_exit = true;
  		}
  	}
@@ -126,7 +126,7 @@ index 036855a..1431dbe 100644
  	if (available_page_count < memorystatus_get_critical_page_shortage_threshold()) {
  		if (should_jetsam) {
  			*should_jetsam = true;
-@@ -4903,6 +4936,180 @@ memstat_do_priority_kill(jetsam_state_t state,
+@@ -4903,6 +4937,187 @@ memstat_do_priority_kill(jetsam_state_t state,
  	return killed;
  }
  
@@ -136,7 +136,8 @@ index 036855a..1431dbe 100644
 + * and every minute, what costs nobody anything. If that was not enough, one process a second is ended:
 + *   - The pool is full: at once.
 + *   - Few pages (all but 4 % wired or in the compressor), room in the pool: once every look for a second has found that.
-+ *   - The pageout thread starved: if the scan that said so is not over a second later, and somebody is waiting for a page.
++ *   - The pageout thread starved: if the scan that said so is not over a second later, and every look for a second has found
++ *     somebody waiting for a page.
 + *   - The pool is nearly full (low): after a second, a large process. If that is an application, it is the user's to quit.
 + * Each cause has a clock of its own, which starts anew once the cause was gone.
 + */
@@ -145,6 +146,7 @@ index 036855a..1431dbe 100644
 +{
 +	s->low_since = low || full ? s->low_since ?: now : 0;
 +	s->pages_since = pages ? s->pages_since ?: now : 0;
++	s->waited_since = starved_since && waiting ? s->waited_since ?: now : 0;
 +
 +	s->useless = now >= s->ended + 10 * NSEC_PER_SEC ? 0 : s->useless; /* one that was gone for a moment is still the same shortage */
 +	if (!s->low_since && !s->pages_since && !starved_since) {
@@ -157,18 +159,21 @@ index 036855a..1431dbe 100644
 +		return MEMSTAT_SHORTAGE_WAIT;
 +	}
 +	if (full || (s->pages_since && now >= s->pages_since + NSEC_PER_SEC) ||
-+	    (starved_since && waiting && now >= starved_since + NSEC_PER_SEC)) {
++	    (s->waited_since && now >= MAX(s->waited_since, starved_since) + NSEC_PER_SEC)) {
 +		return MEMSTAT_SHORTAGE_END_ANY;
 +	}
 +	return s->low_since && now >= s->low_since + NSEC_PER_SEC ? MEMSTAT_SHORTAGE_END_LARGE : MEMSTAT_SHORTAGE_WAIT;
 +}
 +
-+/* Look at what is short, and again in 250 ms while anything is. True if there is something to do. */
++/*
++ * Look at what is short, and every 250 ms while anything is. True if there is something to do. Every new lack of pages wakes this
++ * thread as well: if that put the next look off, those would be the only looks, and it would never see that there are enough in between.
++ */
 +bool
 +memstat_shortage_look(memorystatus_kill_cause_t *cause)
 +{
 +	struct memstat_shortage *s = &memstat_shortage;
-+	uint64_t now, next, starved_since;
++	uint64_t now, starved_since;
 +
 +	absolutetime_to_nanoseconds(os_atomic_load(&memstat_starved_since, relaxed), &starved_since);
 +	absolutetime_to_nanoseconds(mach_absolute_time(), &now);
@@ -176,8 +181,10 @@ index 036855a..1431dbe 100644
 +	    memorystatus_get_available_page_count() < memorystatus_get_critical_page_shortage_threshold(),
 +	    starved_since, vm_page_free_wanted || vm_page_free_wanted_privileged);
 +	if (s->step != MEMSTAT_SHORTAGE_NONE) {
-+		clock_interval_to_deadline(250, NSEC_PER_MSEC, &next);
-+		thread_call_enter_delayed(memstat_shortage_call, next);
++		if (mach_absolute_time() >= s->look_at) {
++			clock_interval_to_deadline(250, NSEC_PER_MSEC, &s->look_at);
++		}
++		thread_call_enter_delayed(memstat_shortage_call, s->look_at);
 +	}
 +	*cause = s->pages_since ? kMemorystatusKilledVMPageShortage : starved_since ? kMemorystatusKilledVMPageoutStarvation :
 +	    kMemorystatusKilledVMCompressorSpaceShortage;
@@ -307,7 +314,7 @@ index 036855a..1431dbe 100644
  static bool
  memstat_perform_no_paging_space_action(memorystatus_kill_cause_t cause)
  {
-@@ -4926,6 +5133,7 @@ memstat_perform_no_paging_space_action(memorystatus_kill_cause_t cause)
+@@ -4926,6 +5141,7 @@ memstat_perform_no_paging_space_action(memorystatus_kill_cause_t cause)
  	panic("No-Paging-Space Action unsupported on this platform");
  #endif /* !CONFIG_JETSAM */
  }
@@ -315,7 +322,7 @@ index 036855a..1431dbe 100644
  
  static bool
  memorystatus_do_action(jetsam_state_t state, memorystatus_action_t action, memorystatus_kill_cause_t kill_cause)
-@@ -4971,7 +5179,11 @@ memorystatus_do_action(jetsam_state_t state, memorystatus_action_t action, memor
+@@ -4971,7 +5187,11 @@ memorystatus_do_action(jetsam_state_t state, memorystatus_action_t action, memor
  		killed = memstat_do_priority_kill(state, kill_cause, JETSAM_PRIORITY_IDLE, MEMSTAT_ONLY_LONG_IDLE);
  		break;
  	case MEMORYSTATUS_NO_PAGING_SPACE:
@@ -327,7 +334,7 @@ index 036855a..1431dbe 100644
  		break;
  	case MEMORYSTATUS_PURGE_CACHES:
  		memstat_purge_caches(state);
-@@ -5484,7 +5696,11 @@ memorystatus_kill_specific_process(pid_t victim_pid, uint32_t cause, os_reason_t
+@@ -5484,7 +5704,11 @@ memorystatus_kill_specific_process(pid_t victim_pid, uint32_t cause, os_reason_t
  
  	proc_list_lock();
  
@@ -340,7 +347,7 @@ index 036855a..1431dbe 100644
  		/*
  		 * Someone beat us to this kill.
  		 * Nothing to do here.
-@@ -6722,6 +6938,11 @@ memstat_kill_top_process(uint32_t cause, os_reason_t jetsam_reason,
+@@ -6722,6 +6946,11 @@ memstat_kill_top_process(uint32_t cause, os_reason_t jetsam_reason,
  		if (p->p_memstat_state & (P_MEMSTAT_ERROR | P_MEMSTAT_TERMINATED | P_MEMSTAT_SKIP)) {
  			continue;   /* with lock held */
  		}
@@ -352,7 +359,7 @@ index 036855a..1431dbe 100644
  
  		if (cause == kMemorystatusKilledVnodes) {
  			/*
-@@ -7576,7 +7797,11 @@ memorystatus_kill_on_VM_compressor_space_shortage(bool async)
+@@ -7576,7 +7805,11 @@ memorystatus_kill_on_VM_compressor_space_shortage(bool async)
  void
  memorystatus_kill_on_vps_starvation(void)
  {
@@ -364,20 +371,7 @@ index 036855a..1431dbe 100644
  	memorystatus_thread_wake();
  }
  
-@@ -7624,14 +7849,22 @@ memorystatus_kill_on_zone_map_exhaustion(pid_t pid)
- 		if (jetsam_reason == OS_REASON_NULL) {
- 			memorystatus_log_error("memorystatus_kill_on_zone_map_exhaustion: failed to allocate jetsam reason\n");
- 		}
-+#if CONFIG_JETSAM && XNU_TARGET_OS_OSX
-+		/* Not that one: whoever may be ended, in priority order. */
-+		return memstat_kill_process_sync(pid, kMemorystatusKilledZoneMapExhaustion, jetsam_reason) ||
-+		       memorystatus_kill_on_zone_map_exhaustion(-1);
-+#else /* CONFIG_JETSAM && XNU_TARGET_OS_OSX */
- 		return memstat_kill_process_sync(pid, kMemorystatusKilledZoneMapExhaustion, jetsam_reason);
-+#endif /* CONFIG_JETSAM && XNU_TARGET_OS_OSX */
- 	}
- }
- 
+@@ -7631,7 +7864,9 @@ memorystatus_kill_on_zone_map_exhaustion(pid_t pid)
  void
  memorystatus_on_pageout_scan_end(void)
  {

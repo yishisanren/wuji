@@ -45,7 +45,8 @@
 // zeros, DOWN, then the graph stops) and the b6 safety rules; without wuji-f 0x400 or 0x1000000 (or with the battery under 30 %, a
 // latched amplifier fault, three DSP stalls, or after wuji_audio_quiesce) the same ladder runs "dry": the same timing, the amplifiers
 // never called. b10: 0x1000000 (WUJI_F_AUDIO_SPEAKERS) is the service with the speakers and no boot tone (loadForService).
-// The microphones (WujiMic.c) run on this thread too, a step at a time and never waiting, unless wuji-mic=0 (g->mic).
+// The microphones (WujiMic.c) run on this thread too, a step at a time and never waiting, unless wuji-mic=0 (g->mic). So does the sound through
+// the external display (WujiDpAudio.c, macOS only: nothing at all on iPadOS), on a GPR port of its own.
 #include <IOKit/IOLib.h>
 #include "WujiLog.h"
 #include <IOKit/IOMemoryDescriptor.h>
@@ -67,6 +68,7 @@ extern "C" {
 #include "WujiSensors.h"
 #include "WujiSns.h"
 #include "WujiMic.h"
+#include "WujiDpAudio.h"
 #include "ShengAudioAbi.h"
 }
 #include "AppsSmmuLock.h"
@@ -435,9 +437,15 @@ void serviceMic() {
         wuji_mic_turn((wanted() & ShengAudioInputRunning) != 0, __atomic_load_n(&g->micGen, __ATOMIC_ACQUIRE),
                       g->warm || g->commanding, (g->slave & kFatal) || g->glink.broken);
 }
+// The external display's, too.
+void serviceDp() {
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+    if (g->serving && !g->sending) wuji_dpaudio_turn(g->warm || g->commanding, (g->slave & kFatal) || g->glink.broken);
+#endif
+}
 uint32_t idleMs() {
     const uint32_t ms = g->sns ? wuji_sns_idle_ms() : 250;
-    return g->mic ? wuji_mic_idle_ms(ms) : ms;
+    return wuji_dpaudio_idle_ms(g->mic ? wuji_mic_idle_ms(ms) : ms);
 }
 
 // Runs the link until done() holds or ms pass, looking every step ms (or at once when the doorbell hook rings).
@@ -449,6 +457,7 @@ template <typename F> bool waitUntil(uint32_t ms, uint32_t step, F done) {
         if (nowMs() >= end) return false;
         serviceSns();
         serviceMic();
+        serviceDp();
         (void)waitEvents(step);
     }
 }
@@ -457,6 +466,7 @@ template <typename F> bool waitUntil(uint32_t ms, uint32_t step, F done) {
 void receive(void *, QcomGlinkChannel *, const uint8_t *data, uint32_t length) {
     WarAnswer a;
     if (wuji_ar_parse(data, length, &a) == WarBad) return;
+    if (wuji_dpaudio_answer(&a)) return;         // by its port
     if (g->mic && wuji_mic_answer(&a)) return;   // before the ring: whoever waits on it (command, play, pump, serve) sees only the speaker's
     native_audio_stats[2] = native_audio_stats[2] + 1;
     native_audio_stats[12] = (int32_t)a.opcode;
@@ -1241,12 +1251,13 @@ void serve() {
             service();
             serviceSns();
             serviceMic();
+            serviceDp();
             WarAnswer a;
             while (pop(a)) {}
             // Nothing plays and nothing records, the graphs have said so and the amplifiers too (or they are held in reset).
             uint32_t asked = AsStop;
             if (__atomic_load_n(&gAsleep, __ATOMIC_ACQUIRE) == AsStop && !g->unstopped && !g->inFlight && (!g->mic || wuji_mic_idle()) &&
-                (g->quiesced || !wuji_audio_amps_up()))
+                wuji_dpaudio_idle() && (g->quiesced || !wuji_audio_amps_up()))
                 (void)__atomic_compare_exchange_n(&gAsleep, &asked, AsStill, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
         }
     }
@@ -1308,6 +1319,8 @@ void serviceUp() {
         const WujiMicLink link = {g->buffer.va, g->dspAddr, g->handle, static_cast<int16_t *>(g->inRing->getBytesNoCopy()), g->ctl};
         wuji_mic_attach(&link);
     }
+    const WujiDpAudioLink link = {g->buffer.va, g->dspAddr, g->handle};
+    wuji_dpaudio_attach(&link);
     __atomic_store_n(&g->serving, 1u, __ATOMIC_RELEASE);
     __atomic_or_fetch(&g->ctl->state, ShengAudioOutputReady, __ATOMIC_ACQ_REL);
     native_audio_serve[0] = speakersAsked() ? 0 : 1;
@@ -1444,6 +1457,7 @@ State *makeState(uint32_t flags) {
     s->failedGen = ~0u;
     s->masterEntry = -1;
     s->mic = wuji_mic_init() != 0;
+    wuji_dpaudio_init();
     g = s;
     return s;
 }
@@ -1503,10 +1517,28 @@ extern "C" const ShengAudioDiag *sheng_audio_diag(void) {
     return g && g->ctl ? reinterpret_cast<const ShengAudioDiag *>(reinterpret_cast<const uint8_t *>(g->ctl) + SHENG_AUDIO_DIAG_OFFSET) : nullptr;
 }
 
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+// The external display's page and ring, made once a plug-in that knows of them asks. Without the memory there is no such device.
+static IOBufferMemoryDescriptor *displayMemory(unsigned which) {
+    void *have = wuji_dpaudio_memory(which, nullptr, nullptr);
+    if (have) return static_cast<IOBufferMemoryDescriptor *>(have);
+    const IOOptionBits shared = static_cast<IOOptionBits>(kIODirectionInOut) | static_cast<IOOptionBits>(kIOMemoryKernelUserShared);
+    const uint32_t bytes = which ? kRingFrames * SHENG_AUDIO_OUT_CHANNELS * 2 : 4096;
+    IOBufferMemoryDescriptor *made = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, shared, bytes, 4096);
+    if (!made) return nullptr;
+    memset(made->getBytesNoCopy(), 0, bytes);
+    have = wuji_dpaudio_memory(which, made, made->getBytesNoCopy());
+    if (have != made) made->release();   // another caller was faster
+    return static_cast<IOBufferMemoryDescriptor *>(have);
+}
+#endif
 extern "C" IOBufferMemoryDescriptor *sheng_audio_memory(uint32_t type) {
     if (!g || !__atomic_load_n(&g->published, __ATOMIC_ACQUIRE)) return nullptr;
     IOBufferMemoryDescriptor *m = type == ShengAudioMemoryControl ? g->control : type == ShengAudioMemoryOutput ? g->outRing :
                                   type == ShengAudioMemoryInput ? g->inRing : nullptr;
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+    if (type == ShengAudioMemoryDisplay || type == ShengAudioMemoryDisplayRing) m = displayMemory(type == ShengAudioMemoryDisplayRing);
+#endif
     if (m) m->retain();
     return m;
 }
@@ -1535,6 +1567,10 @@ extern "C" int sheng_audio_request(uint32_t selector) {
         __atomic_or_fetch(&g->want, ShengAudioInputRunning, __ATOMIC_ACQ_REL);
         break;
     case ShengAudioStopInput: __atomic_and_fetch(&g->want, ~(uint32_t)ShengAudioInputRunning, __ATOMIC_ACQ_REL); break;
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+    case ShengAudioStartDisplay: return wuji_dpaudio_request(true);
+    case ShengAudioStopDisplay: return wuji_dpaudio_request(false);
+#endif
     default: return -1;
     }
     __atomic_fetch_or(&gPending, 2u, __ATOMIC_RELEASE);
@@ -1570,7 +1606,7 @@ extern "C" void wuji_audio_quiesce(void) {
 // A program plays or records, a test of the microphone is on, or the sound is still on its way up.
 extern "C" bool wuji_audio_busy(void) {
     if (!g || __atomic_load_n(&g->dead, __ATOMIC_ACQUIRE)) return false;
-    return !__atomic_load_n(&g->serving, __ATOMIC_ACQUIRE) || (g->mic && !wuji_mic_idle()) ||
+    return !__atomic_load_n(&g->serving, __ATOMIC_ACQUIRE) || (g->mic && !wuji_mic_idle()) || !wuji_dpaudio_idle() ||
            (__atomic_load_n(&g->want, __ATOMIC_ACQUIRE) & (ShengAudioOutputRunning | ShengAudioInputRunning));
 }
 // For kern.wuji_cell (WujiMpss.c).

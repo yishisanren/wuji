@@ -431,10 +431,12 @@ extern "C" const unsigned native_legacy_request_layout[6] = {
 #endif
 ''')
 compile_cpp(support, OUT / 'LegacyDisplaySupport27.o')
-# The keystore state service (AppleKeyStoreState) and its probe, unchanged from iPadOS 17.
+# The keystore state service (AppleKeyStoreState) and its probe.
 keystore_source = ROOT / 'kits/wuji/KeyStoreProbe.cpp'
 compile_cpp(keystore_source, OUT / 'KeyStoreProbe.o')
 print(run(['python3', ROOT / 'scripts/build-arm-driver.py', 'NativeKeyStoreEvents'], text=True), end='')
+# compiled again with patches/AppleKeyStoreState: here, as this is the object that is linked
+print(run([sys.executable, (ROOT / 'kits/wuji').resolve().parent / 'scripts/build-wuji-patched.py', 'AppleKeyStoreState'], text=True, cwd=ROOT), end='')
 keyevents = ROOT / 'build/apple-key-store-state'
 keyevents_late = keyevents / 'NativeKeyStoreEvents.late.o'
 run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func', '--globalize-symbol=__GLOBAL__sub_I_NativeKeyStoreEvents.cpp',
@@ -761,7 +763,8 @@ for stem, recipe in (('WujiSensorsCore', 'osfmk/DEVELOPMENT/startup.o.json'), ('
                      ('WujiIpa', 'bsd/DEVELOPMENT/wuji_ufs.o.json'),     # kern.wuji_ipa: the modem's packet engine; kern.wuji_mpss=4 and up drive it too
                      ('WujiVideo', 'bsd/DEVELOPMENT/wuji_ufs.o.json'),   # kern.wuji_video: the video core's firmware; WUJI_VIDEO=1: test clips decoded
                      ('WujiMic', 'bsd/DEVELOPMENT/wuji_ufs.o.json'), ('WujiRtc', 'osfmk/DEVELOPMENT/startup.o.json'),
-                     *([('WujiTorch', 'bsd/DEVELOPMENT/wuji_ufs.o.json')] if MACOS else [])):     # kern.wuji_torch: the rear flash LED
+                     *([('WujiTorch', 'bsd/DEVELOPMENT/wuji_ufs.o.json'),        # kern.wuji_torch: the rear flash LED
+                        ('WujiDpAudio', 'bsd/DEVELOPMENT/wuji_ufs.o.json')] if MACOS else [])):     # kern.wuji_dpaudio: sound through the external display
     compile_c(ROOT / f'kits/wuji/{stem}.c', OUT / f'{stem}.o', recipe,
               ['-fno-jump-tables', *(['-DWUJI_VIDEO=1', *VIDEO_FAST] if VIDEO and stem == 'WujiVideo' else [])])
     data_const_strings(OUT / f'{stem}.o')
@@ -1203,7 +1206,7 @@ sources = [
     ROOT / 'kits/wuji/ShengAudioService.cpp', ROOT / 'kits/wuji/ShengAudioAbi.h', ROOT / 'kits/wuji/WujiAudio.cpp', ROOT / 'kits/wuji/WujiCarve.h',
     ROOT / 'kits/wuji/WujiThermalLevel.cpp', ROOT / 'kits/wuji/WujiThermalLevel.h',
     ROOT / 'kits/wuji/WujiMpss.c', ROOT / 'kits/wuji/WujiMpssCore.h', ROOT / 'kits/wuji/QcomTftp.c', ROOT / 'kits/wuji/QcomTftp.h',
-    ROOT / 'kits/wuji/WujiMic.c', ROOT / 'kits/wuji/WujiMic.h',
+    ROOT / 'kits/wuji/WujiMic.c', ROOT / 'kits/wuji/WujiMic.h', ROOT / 'kits/wuji/WujiDpAudio.h',
     ROOT / 'kits/wuji/WujiRtc.c', ROOT / 'kits/wuji/WujiRtcCore.h',
     ROOT / 'kits/wuji/WujiCamera.c', ROOT / 'kits/wuji/WujiCameraCore.h',
     ROOT / 'kits/wuji/WujiIpa.c', ROOT / 'kits/wuji/WujiIpa.h', ROOT / 'kits/wuji/WujiIpaCore.h',
@@ -1216,7 +1219,7 @@ sources = [
 ]
 if MACOS:
     sources += [ROOT / f'kits/wuji/{name}' for name in ('WujiPmicGlink.cpp', 'WujiPmicGlink.h', 'WujiPmicGlinkCore.h', 'WujiDp.cpp', 'WujiDp.h', 'WujiDpHw.h', 'WujiDpProto.h')]
-    sources += [*(ROOT / f'kits/wuji/{name}' for name in ('WujiSleep.cpp', 'WujiSleep.h', 'WujiSleepCore.h', 'WujiPark.h', 'WujiTorch.c')),
+    sources += [*(ROOT / f'kits/wuji/{name}' for name in ('WujiSleep.cpp', 'WujiSleep.h', 'WujiSleepCore.h', 'WujiPark.h', 'WujiTorch.c', 'WujiDpAudio.c')),
                 ROOT / 'kits/wuji/ShengEthernet.cpp', ROOT / 'kits/wuji/WifiAwdlIoucRing.h',
                 ROOT / 'kits/wuji/WifiAwdl.cpp', ROOT / 'kits/wuji/WifiAwdl.h', ROOT / 'kits/wuji/WifiAwdlCore.h', ROOT / 'kits/wuji/WifiAwdlDiag.h',
                 ROOT / 'kits/wuji/WujiCell.cpp', ROOT / 'kits/wuji/WujiCellNet.h',

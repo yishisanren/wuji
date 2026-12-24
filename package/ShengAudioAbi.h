@@ -85,4 +85,29 @@ typedef struct {
     volatile uint32_t entry[SHENG_AUDIO_TRACE_SLOTS][2];
 } ShengAudioTrace;
 
+/* The external display's sound, macOS only: one more playback device, there while a monitor with sound is on. Two more memory types and two more
+ * requests; everything above is as it was, and either side does without the other: a service that does not know the types refuses them, a plug-in
+ * that does not know them never asks. Type 3 is this page, 4 a ring like the playback ring, on the same timeline and with its anchor. */
+enum {ShengAudioMemoryDisplay = 3, ShengAudioMemoryDisplayRing = 4};
+enum {ShengAudioStartDisplay = 5, ShengAudioStopDisplay = 6};
+#define SHENG_AUDIO_DISPLAY_MAGIC 0x53484144u   /* 'SHAD' */
+#define SHENG_AUDIO_DISPLAY_VERSION 1u
+#define SHENG_AUDIO_DISPLAY_LEAD (30u * SHENG_AUDIO_PERIOD_FRAMES)
+typedef struct {
+    uint32_t magic, version;
+    uint32_t ring_frames, lead_frames;
+    volatile uint32_t seq;                   /* odd while the next three are written */
+    volatile uint32_t plug;                  /* which plug of a monitor this is, counted from 1; 0: there is no device */
+    volatile uint32_t uid;                   /* maker and product; never the serial number */
+    volatile char name[16];                  /* printable ASCII, ends with a 0 */
+    volatile uint32_t start;                 /* the plug-in: the plug that its next ShengAudioStartDisplay is for */
+    volatile uint32_t late;                  /* the service: periods taken that the plug-in had not written yet */
+    volatile uint32_t writes;                /* the plug-in */
+    volatile uint64_t written, written_host; /* the plug-in: as out_written and out_written_host */
+    volatile uint32_t ring;                  /* the service: whether it takes from the ring now, below */
+} ShengAudioDisplay;
+/* Shut: nothing that is written now would be heard, and nobody clears it; the plug-in leaves the ring alone. It is empty when it opens.
+ * 0 is a service that does not say: the plug-in always writes, and a plug-in that does not look does so too, to no harm but old sound at the start. */
+enum {ShengAudioRingShut = 1, ShengAudioRingOpen = 2};
+
 #endif

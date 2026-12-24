@@ -4,6 +4,7 @@
 // WujiAudioReach.c from before the microphones (OLD_AUDIO) and compares the two traces.
 //   wuji_mic_host trace <wuji-f>    what the speaker does without wuji-mic: every packet, every wait, every log line, with its time
 //   wuji_mic_host                   the scenarios
+// With DP_AUDIO it is a part of wuji_dpaudio_host.cpp, which has the external display's port (GPR 0x2004) at the DSP and a main of its own.
 #include <errno.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -55,9 +56,15 @@ extern "C" void hostLog(const char *f, ...) {
     vsnprintf(b, sizeof b, f, ap);
     va_end(ap);
     gLog += b;
+    if (gLog.size() > 4 << 20) {gLog.erase(4000); failed(__LINE__, "a log without an end");}
     if (gTrace) printf("%llu log %s", (unsigned long long)gNow, b);
     if (gVerbose) printf("%8llu %s", (unsigned long long)gNow, b);
 }
+#ifdef DP_AUDIO
+static void dpBoot(), dpMs();
+static int dpSend(const uint8_t *p, uint32_t n);
+static uint64_t gSpeakerWaits;                                    // the link takes nothing of the speaker's until then
+#endif
 static void tickMs() {
     assert(!gInMic && "the microphone's step waited");
     ++gNow;
@@ -69,7 +76,7 @@ static void tickMs() {
 static void serveFor(uint64_t ms) {gLeaveAt = gNow + ms; gOnAudio = true; swapcontext(&gTest, &gAudio);}
 extern "C" uint64_t mach_absolute_time(void) {return gNow * 19200;}      // the tablet's 19.2 MHz
 extern "C" void absolutetime_to_nanoseconds(uint64_t t, uint64_t *ns) {*ns = (uint64_t)((__uint128_t)t * 1000000 / 19200);}
-void nanoseconds_to_absolutetime(uint64_t ns, uint64_t *t) {*t = ns * 192 / 10000;}
+extern "C" void nanoseconds_to_absolutetime(uint64_t ns, uint64_t *t) {*t = ns * 192 / 10000;}
 void clock_timebase_info(mach_timebase_info_data_t *t) {t->numer = 625; t->denom = 12;}
 static int gInAsker;                                             // a request in another thread: its sleeps are not the audio thread's
 extern "C" void IOSleep(unsigned ms) {
@@ -258,6 +265,9 @@ static void dspMs() {
         }
     }
     if (!dsp.graph[1].open) dsp.reads.clear();
+#ifdef DP_AUDIO
+    dpMs();
+#endif
     if (!dsp.out.empty() && dsp.out.front().at <= gNow) gWoken = true;
 }
 
@@ -282,6 +292,10 @@ int qcom_glink_poll(QcomGlink *g) {
 }
 int qcom_glink_send(QcomGlink *, QcomGlinkChannel *, const void *data, uint32_t n) {
     const uint8_t *p = static_cast<const uint8_t *>(data);
+#ifdef DP_AUDIO
+    if (le(p + 8) == 0x2004) return dpSend(p, n);
+    if (!gInMic && gNow < gSpeakerWaits) return QcomGlinkAgain;
+#endif
     if (gInMic && gNow < dsp.noRoomUntil) return QcomGlinkAgain;
     if (gTrace) {
         printf("%llu packet", (unsigned long long)gNow);
@@ -352,8 +366,16 @@ void wuji_sns_serving(void) {}
 bool sm8850_apps_smmu_lock(void) {return true;}
 void sm8850_apps_smmu_unlock(void) {}
 }
-static sysctl_oid *gOid;
-extern "C" void sysctl_register_oid(sysctl_oid *o) {gOid = o;}
+static sysctl_oid *gOid, *gDpOid;
+extern "C" void sysctl_register_oid(sysctl_oid *o) {(strcmp(o->oid_name, "wuji_dpaudio") ? gOid : gDpOid) = o;}
+bool hostRoot = true;
+extern "C" int scnprintf(char *to, size_t room, const char *f, ...) {
+    va_list ap;
+    va_start(ap, f);
+    const int n = vsnprintf(to, room, f, ap);
+    va_end(ap);
+    return (size_t)n < room ? n : (int)room - 1;
+}
 
 #include AUDIO_CPP
 extern "C" {volatile int32_t native_battery_stats[16] = {4, 80}, wuji_soccp_stats[16];}
@@ -388,6 +410,9 @@ static void boot(uint32_t flags, uint32_t mic) {
     for (volatile int32_t &v : native_audio_serve) v = 0;
     gPending = 0;
     g = nullptr;
+#ifdef DP_AUDIO
+    dpBoot();
+#endif
 #ifndef OLD_AUDIO
     gAsleep = AsOn;
 #endif
@@ -437,7 +462,7 @@ static unsigned count(const char *text) {
     return n;
 }
 static int control(int value) {                                    // sysctl kern.wuji_mic=value, from its own thread
-    sysctl_req r = {&value, true};
+    sysctl_req r = {&value, true, sizeof value, nullptr};
     return gOid->oid_handler(gOid, nullptr, 0, &r);
 }
 static bool upAgain() {                                          // nothing of the microphone's left at the DSP, only the speaker's
@@ -810,7 +835,7 @@ static void scenarios() {
     serveFor(500);
     CHECK(recording() && control(16) == EBUSY && recording());
     CHECK((*(uint32_t *)(gRegs[1] + 0x100) & 0xff) == 0x20);
-    sysctl_req r = {nullptr, false};
+    sysctl_req r = {nullptr, false, 0, nullptr};
     CHECK(gOid->oid_handler(gOid, nullptr, 0, &r) == EPERM && !(gOid->oid_kind & CTLFLAG_ANYBODY) && !(gOid->oid_kind & CTLFLAG_RD));
 
     begin("the supplies refuse: no recording, no register, and the next request tries again");
@@ -922,6 +947,7 @@ static void scenarios() {
 }
 #endif
 
+#ifndef DP_AUDIO
 int main(int argc, char **argv) {
     gVerbose = getenv("VERBOSE") != nullptr;
     if (argc == 3 && !strcmp(argv[1], "trace")) return trace((uint32_t)strtoul(argv[2], nullptr, 0));
@@ -931,3 +957,4 @@ int main(int argc, char **argv) {
 #endif
     return 0;
 }
+#endif

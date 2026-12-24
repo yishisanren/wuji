@@ -29,6 +29,9 @@
 // USB may use the same port at the same time, as host of what else is on a dock. Only while the PHY and the AUX switch are turned over is the port
 // ours alone (wuji_port0_take).
 //
+// The monitor's sound is WujiDpAudio.c's, and the DSP's. Its registers are switched here, on a picture that is on (sound), and its permission to use the
+// link's clock is given and taken here. Before that clock stops, the DSP has said that it is through with it, or it does not stop (hush).
+//
 // One thread owns the hardware (gOut.out). `flip` is for the few registers of the running scanout the display's workloop uses: they are only there
 // while `scanning`. `lock` is for everything asked and told. Neither is held while the other is taken, nor while anything is waited for.
 #include <IOKit/IOLib.h>
@@ -45,6 +48,7 @@
 #include "BootResetCore.h"
 #include "WujiAudio.h"
 #include "WujiDp.h"
+#include "WujiDpAudio.h"
 #include "WujiDpHw.h"
 #include "WujiExtDisplayCore.h"
 #include "WujiPmicGlink.h"
@@ -80,6 +84,7 @@ enum : uint32_t {
     kPlugs = 12,                                                   // macOS' display in and out, for one plug of the cable
     kIdleMs = 500, kSwitchS = 60, kAskMs = 5000, kAskMostMs = 60000,   // automatic: how often it looks; the reset; between two tries at PAN_EN
     kBusyAskMs = 1000, kBusyMs = 15000,                            // while the ports are being read: a few seconds
+    kHushMs = 1000, kDeafMs = 5000,                                // the DSP does not let go of the link: into the log; only a restart may help
 };
 // The boot loader's splash memory, 0xfc800000 to 0xff300000 in the device tree: the built-in display's picture, then nothing.
 enum : uint32_t {kSplash = 0xfc800000, kHead = 0xfa0000, kTail = kSplash + kHead, kTailBytes = 0xff300000 - kTail};
@@ -102,6 +107,8 @@ struct Told {                                    // for the reader
     uint32_t modes, pll, wrong;                  // pll: rates locked, two lanes in bits 0-3, four in 4-7
     uint32_t width, height, mhz, bytes, khz, streamLanes, tps, swing, pre;
     uint32_t underruns, relights, plugs;
+    bool sounds;
+    uint32_t sound[6];                           // read back: the engine, its status, the rate, the packets, the levels, the display controller's source
 };
 struct Flag {                                    // changed under the lock, read without it too
     bool is;
@@ -206,7 +213,8 @@ __attribute__((noinline)) void wr(Win w, uint32_t off, uint32_t v) {
 void pause(uint32_t us) { if (us >= 1000) IOSleep((us + 999) / 1000); else IODelay(us); }
 bool stay(void) { return !gOut->cancel && !gOut->quiet && here(); }
 bool mark(Mark m) {
-    static const char *const next[Marks] = {"the PHY at 0x88e8000", "the DP controller at 0x9ad2000", "the link clock's source to the PLL", "INTF_0 at 0x998e000"};
+    static const char *const next[Marks] = {"the PHY at 0x88e8000", "the DP controller at 0x9ad2000", "the link clock's source to the PLL", "INTF_0 at 0x998e000",
+                                             "the link's sound at 0x9ad3200"};
     if (gOut->marks >> m & 1) return true;
     WUJI_LOG("wuji dp: out: next: %s, the first time in this run\n", next[m]);
     if (!landed()) return false;
@@ -354,10 +362,85 @@ uint32_t aux(uint32_t *level = nullptr) {        // the AUX switch's pin
     return is;
 }
 
+// ---- the sound ----
+// Every round while the picture is on: the controller's half goes on when it is asked for, then the DSP may; and the other way round, also for another
+// source. What fails here is the sound's only. false: something could not be taken back.
+bool sound() {
+    Out &o = gOut->out;
+    const bool select = wuji_dpaudio_select(), asked = wuji_dpaudio_asked() && (!o.sounds || o.selects == select);
+    if (asked && !o.sounds) {
+        o.why = nullptr;
+        const bool on = shield(true) ? o.fail("no reset can be armed") : o.soundOn(select);
+        uint32_t is[6] = {};
+        if (on) {                                // under the reset too: nobody has read the status here before
+            is[0] = rd(Dp, kDpOffLink + kLinkAudioCfg);
+            is[1] = rd(Dp, kDpOffLink + kLinkAudioStatus);
+            is[2] = rd(Dp, kDpOffLink + kLinkAudioAcr);
+            is[3] = rd(Dp, kDpOffLink + kLinkAudioSdp);
+            is[4] = rd(Dp, kDpOffLink + kLinkMainlinkLevels);
+            is[5] = select ? rd(Mdss, kMdssAudioSelect) : ~0u;
+        }
+        (void)shield(false);
+        if (on) {
+            WUJI_LOG("wuji dp: out: sound on: %u lanes at %u Mbit/s: engine %x status %x rate %x packets %x levels %x source %x\n", o.lanes, kDpPllRates[o.rate].linkKhz / 100,
+                     is[0], is[1], is[2], is[3], is[4], is[5]);
+            told([&](Told &t) { t.sounds = true; memcpy(t.sound, is, sizeof t.sound); });
+        } else {
+            if (stay()) {                        // else gone or dark meanwhile: no verdict
+                WUJI_LOG("wuji dp: out: no sound: %s (%x %x %x)\n", o.why, o.detail[0], o.detail[1], o.detail[2]);
+                wuji_dpaudio_failed();
+            }
+            if (!o.stuck) o.why = nullptr;       // the picture has no error
+        }
+    }
+    if (asked && o.sounds) {
+        wuji_dpaudio_grant();
+    } else if (o.sounds) {
+        wuji_dpaudio_revoke();
+        if (wuji_dpaudio_released()) {
+            (void)shield(true);
+            o.soundOff();
+            (void)shield(false);
+            told([](Told &t) { t.sounds = false; });
+            WUJI_LOG("wuji dp: out: sound off\n");
+        }
+    }
+    return !o.stuck;
+}
+// The way down begins here. The DSP's port reads registers behind this link's clock, and nothing can restart the DSP: however long it takes, the clock stays
+// until the DSP has let go. Meanwhile we are `busy`, so the built-in screen stays on, and the desktop with it. No lock is held, and automatic has no reset
+// armed. offers: the session's, when macOS keeps its display for what comes next; without the monitor nothing does, so it goes now, and is 0.
+void hush(unsigned *offers) {
+    Out &o = gOut->out;
+    if (!o.sounds) return;
+    wuji_dpaudio_revoke();
+    unsigned said = 0;
+    for (const uint64_t from = nowMs(); !wuji_dpaudio_released(); IOSleep(5)) {
+        const uint64_t ms = nowMs() - from;
+        if (!said && ms >= kHushMs) {
+            WUJI_LOG("wuji dp: out: the DSP has not let go of the link after %u ms: its clock stays on\n", kHushMs);
+            ++said;
+        } else if (said == 1 && ms >= kDeafMs) {
+            state("STUCK: the sound does not end, the link stays on: restart the tablet");
+            ++said;
+        }
+        if (offers && *offers && (gOut->cancel || !here())) {
+            wuji_dpaudio_absent();
+            (void)wuji_extdisp_unplug();
+            *offers = 0;
+        }
+    }
+    if (said) WUJI_LOG("wuji dp: out: the DSP has let go of the link\n");
+    (void)shield(true);
+    o.soundOff();
+    told([](Told &t) { t.sounds = false; });
+}
+
 // ---- the levels ----
 // The hardware back as it was. false: not all of it is.
-bool down() {
+bool down(unsigned *offers = nullptr) {
     Out &o = gOut->out;
+    hush(offers);
     (void)shield(true);                          // without one it goes off all the same
     o.quietOff();
     if ((o.stages || gOut->turned) && !o.stuck) {
@@ -622,6 +705,7 @@ End watch(unsigned want, unsigned offers, bool &drew) {
         if (pending || now - moved > kStuckMs) { o.why = nullptr; o.fail(pending ? "a flip is not taken" : "no frames", f, flush, age); return Failed; }
         if (under && ++gOut->underruns <= 3) WUJI_LOG("wuji dp: out: underrun %u\n", gOut->underruns);
         if (under) told([](Told &t) { ++t.underruns; });
+        if (!sound()) return Failed;
 
         struct wuji_dp_link l;
         if (wuji_dp_link(&l) || (l.interrupts == heard && now - asked < kLinkMs)) continue;   // unplugged: the next round says so
@@ -734,7 +818,11 @@ int session(uint32_t level, bool first) {
                 gOut->doing = "5, later";
             }
             if (offers) told([](Told &t) { t.state = "desktop"; if (gOut->always) t.error = nullptr; });   // what it took to get here is in the log
-            if (offers) end = watch(want, offers, drew);
+            if (offers) {
+                const uint8_t *id = gOut->out.edidRaw + 8;   // the maker and the product; what follows is the serial number, which stays here
+                wuji_dpaudio_present(gOut->out.edid.name, static_cast<uint32_t>(id[0]) << 24 | id[1] << 16 | id[3] << 8 | id[2], gOut->out.edid.basicAudio);
+                end = watch(want, offers, drew);
+            }
         }
         const bool held = drew && nowMs() - from > kHeldMs;
         if (held || (drew && !good.w)) good = lit;
@@ -747,8 +835,8 @@ int session(uint32_t level, bool first) {
         const bool over = bad && !stale && (++failures >= (!offers && rounds ? 1 : same(lit, good) ? kTries : kTriesNew) || out || end == Refused);
         // No picture any more, macOS told if it is to know, then the display controller stopped and everything under it.
         scan(false);
-        if (offers && end != Dark && end != Mode && (!bad || over)) { (void)wuji_extdisp_unplug(); offers = 0; }
-        const bool undone = down();
+        if (offers && end != Dark && end != Mode && (!bad || over)) { wuji_dpaudio_absent(); (void)wuji_extdisp_unplug(); offers = 0; }
+        const bool undone = down(&offers);
         if (bad || !undone) failed(gOut->doing);
         error = bad || !undone ? EIO : 0;
         if (gOut->sealed) break;
@@ -795,6 +883,7 @@ int session(uint32_t level, bool first) {
         if (end == TimeUp) WUJI_LOG("wuji dp: out: the reservation's time is up: off\n");
         break;
     }
+    wuji_dpaudio_absent();
     if (offers) (void)wuji_extdisp_unplug();     // from the dark
     return error;
 }
@@ -1057,6 +1146,7 @@ size_t text(char *to, size_t room) {
     if (t.plugs) add("plug=%u pins=%c lanes=%u %s\nmonitor=%s %04x '%s' modes=%u\n", t.plugs, t.pins + 'A' - 1, t.lanes, t.reversed ? "reversed" : "normal", t.maker, t.product, t.name, t.modes);
     if (t.khz) add("stream=%ux%u@%u.%03u lanes=%u mbps=%u tps=%u swing=%u pre=%u bytes=%u underruns=%u relights=%u copy_us=%u\n", t.width, t.height, t.mhz / 1000, t.mhz % 1000, t.streamLanes, t.khz / 100, t.tps, t.swing,
                    t.pre, t.bytes, t.underruns, t.relights, __atomic_load_n(&gOut->copyUs, __ATOMIC_RELAXED));
+    if (t.sounds) add("sound engine=%x status=%x rate=%x packets=%x levels=%x source=%x\n", t.sound[0], t.sound[1], t.sound[2], t.sound[3], t.sound[4], t.sound[5]);
     return at + 1;
 }
 int handler(struct sysctl_oid *, void *, int, struct sysctl_req *req) {

@@ -44,6 +44,9 @@ extern "C" {
 #define WAR_SG_SPEAKER 0x4005u
 #define WAR_SG_CAPTURE 0x4003u
 #define WAR_SG_MIC 0x4007u
+#define WAR_SG_DP_STREAM 0x400Bu
+#define WAR_SG_DP_DEVICE 0x4010u
+#define WAR_IID_DP_SHMEM 0x60A0u                 /* where the stream's buffers come from */
 
 /* LPASS clock ids of the PRM (AudioReach lpass_clk_id / Linux q6prm.h) and hardware votes. */
 #define WAR_CLK_PRI_MI2S_IBIT 0x100u
@@ -92,6 +95,13 @@ uint32_t wuji_ar_map(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t to
 uint32_t wuji_ar_write(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token, uint64_t address, uint32_t handle, uint32_t bytes);
 /* One empty buffer for the capture graph; the answer is WAR_OP_READ_DONE. */
 uint32_t wuji_ar_read(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token, uint64_t address, uint32_t handle, uint32_t bytes);
+/* DisplayPort: the hardware port and the stream in front of it, as the speaker's two. */
+uint32_t wuji_ar_open_dp_device(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token);
+uint32_t wuji_ar_config_dp_device(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token, const WarFormat *f);
+uint32_t wuji_ar_open_dp_stream(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token);
+uint32_t wuji_ar_config_dp_stream(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token, const WarFormat *in, const WarFormat *dev);
+uint32_t wuji_ar_config_dp_shmem(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token, const WarFormat *f);
+uint32_t wuji_ar_dp_write(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token, uint64_t address, uint32_t handle, uint32_t bytes);
 uint32_t wuji_ar_prm_clock(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token, uint32_t clock_id, uint32_t hz, uint32_t attribute);
 uint32_t wuji_ar_prm_vote(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token, uint32_t block, int enable);
 

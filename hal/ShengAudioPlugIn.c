@@ -2,6 +2,8 @@
 // The sheng built-in audio device for the iOS audio server: one device with a stereo output stream (the six speakers) and a mono input
 // stream (the microphones). Samples move through rings shared with the kernel service ShengAudio (package/ShengAudioAbi.h); the service
 // feeds the audio DSP. Objects: the plug-in (1), the device (2), the output stream (3), the input stream (4), the output volume (5).
+// While an external display that takes sound is on, there is a second device with a stereo output stream and a volume of its own (Display,
+// below); a service that knows nothing of it leaves everything else as it is.
 #include <CoreAudio/AudioServerPlugIn.h>
 #include <TargetConditionals.h>
 #include <CoreFoundation/CoreFoundation.h>
@@ -52,12 +54,14 @@ static const Float64 kInputIdle = 2.0;   // seconds
 static Float32 gVolume = 1.0f;   // the volume control's scalar (slider position)
 static Float64 gHostTicksPerFrame;
 static void setHostClock(void);
+static void connectDisplay(void);
 
 // ---- Kernel service ------------------------------------------------------------------------------------------------------------
-static int mapType(uint32_t type, void **out) {
+static int mapType(uint32_t type, size_t bytes, void **out) {
     mach_vm_address_t address = 0;
     mach_vm_size_t size = 0;
     if (IOConnectMapMemory64(gConnect, type, mach_task_self(), &address, &size, kIOMapAnywhere) != kIOReturnSuccess) return -1;
+    if (size < bytes) {IOConnectUnmapMemory64(gConnect, type, mach_task_self(), address); return -1;}
     *out = (void *)(uintptr_t)address;
     return 0;
 }
@@ -69,7 +73,9 @@ static int connectService(void) {
     IOObjectRelease(service);
     if (kr != KERN_SUCCESS) return -1;
     void *control = NULL, *out = NULL, *in = NULL;
-    if (mapType(ShengAudioMemoryControl, &control) || mapType(ShengAudioMemoryOutput, &out) || mapType(ShengAudioMemoryInput, &in)) {
+    if (mapType(ShengAudioMemoryControl, SHENG_AUDIO_TRACE_OFFSET + sizeof(ShengAudioTrace), &control) ||
+        mapType(ShengAudioMemoryOutput, SHENG_AUDIO_RING_FRAMES * SHENG_AUDIO_OUT_CHANNELS * sizeof *gOut, &out) ||
+        mapType(ShengAudioMemoryInput, SHENG_AUDIO_RING_FRAMES * SHENG_AUDIO_IN_CHANNELS * sizeof *gIn, &in)) {   // what is mapped goes with the connection
         IOServiceClose(gConnect); gConnect = 0; return -1;
     }
     ShengAudioControl *c = control;
@@ -77,6 +83,7 @@ static int connectService(void) {
     gOut = out; gIn = in; gControl = c;
     gHostTicksPerFrame = (Float64)c->ticks_per_frame_q32 / 4294967296.0;
     setHostClock();
+    connectDisplay();
     return 0;
 }
 static kern_return_t call(uint32_t selector) {return gConnect ? IOConnectCallScalarMethod(gConnect, selector, NULL, 0, NULL, NULL) : KERN_FAILURE;}
@@ -132,6 +139,86 @@ static AudioStreamBasicDescription format(UInt32 channels) {
 // The input's own delay (asked for with the input scope): the period being filled, and 40 ms in which the service has it ready.
 static const UInt32 kInLatency = SHENG_AUDIO_PERIOD_FRAMES, kInSafety = 4 * SHENG_AUDIO_PERIOD_FRAMES;
 static UInt32 latencyFrames(void) {return gControl ? gControl->lead_frames : 2 * SHENG_AUDIO_PERIOD_FRAMES;}
+
+// ---- The external display --------------------------------------------------------------------------------------------------------
+// The service numbers the monitors as they come; each number is a device of its own here, with new object IDs, so that nothing the audio
+// server still holds of the one before reaches the next one. It is looked for twice a second: first the old device goes, the next time
+// the new one comes. It shares the timeline with the built-in device, and nothing else.
+enum {kDisplayFirst = 16, kDisplayIds = 4, kDisplayPlugs = 56};   // device, stream, volume; the last ID is below 256, as trace() wants it
+static const ShengAudioDisplay *volatile gDisplay;   // NULL: the service has none; written once, after gDisplayRing
+static uint32_t *gDisplayRing;                       // a frame: left in the low half
+static _Atomic UInt32 gDisplayPlug;                  // the device there is, by the service's number; 0 none. This and the rest: gLock's
+static CFStringRef gDisplayName, gDisplayUID;
+static UInt32 gDisplayUsers;
+static uint64_t gDisplayOrigin, gDisplaySeed;        // as gZeroOrigin and gZeroSeed
+static _Atomic Float32 gDisplayVolume = 0.5f;        // kept from one monitor to the next; the IO thread reads it without gLock
+
+static Boolean ofDisplay(AudioObjectID o) {return o >= kDisplayFirst;}
+static AudioObjectID displayDevice(void) {
+    const UInt32 plug = atomic_load(&gDisplayPlug);
+    return plug ? kDisplayFirst + kDisplayIds * (plug % kDisplayPlugs) : kAudioObjectUnknown;
+}
+static Boolean isDisplay(AudioObjectID device) {return ofDisplay(device) && device == displayDevice();}
+// The built-in object that a display's one is like; every other ID stays as it is.
+static AudioObjectID twin(AudioObjectID o) {
+    static const AudioObjectID of[kDisplayIds] = {kDevice, kOutStream, kVolume, kAudioObjectUnknown};
+    return ofDisplay(o) ? of[o % kDisplayIds] : o;
+}
+// For the trace and the diagnosis: 6, 7 and 8, whichever monitor it was.
+static UInt32 slot(AudioObjectID o) {return ofDisplay(o) ? 6 + o % kDisplayIds : o;}
+
+static void checkDisplay(void *context) {
+    (void)context;
+    const volatile _Atomic uint32_t *const count = (const volatile _Atomic uint32_t *)&gDisplay->seq;   // odd while the service writes
+    ShengAudioDisplay is;
+    uint32_t seq;
+    unsigned tries = 0;
+    do {
+        if (++tries > 100) return;                   // half written for that long: the next time
+        seq = atomic_load_explicit(count, memory_order_acquire);
+        is.plug = gDisplay->plug;
+        is.uid = gDisplay->uid;
+        for (unsigned i = 0; i < sizeof is.name; ++i) is.name[i] = gDisplay->name[i];
+        atomic_thread_fence(memory_order_acquire);
+    } while ((seq & 1) || seq != atomic_load_explicit(count, memory_order_relaxed));
+    pthread_mutex_lock(&gLock);
+    const UInt32 was = gDisplayPlug;
+    if (is.plug != was) {
+        if (!was) {
+            // shortcut: never released, some 100 bytes a monitor; the audio server releases what it is given, but not what it only asked the size of
+            char text[sizeof is.name + 1] = {0};
+            for (unsigned i = 0; i < sizeof is.name; ++i) text[i] = is.name[i];
+            gDisplayName = CFStringCreateWithCString(NULL, text, kCFStringEncodingASCII);
+            gDisplayUID = CFStringCreateWithFormat(NULL, NULL, CFSTR("ShengAudioDisplay-%08x"), is.uid);
+        }
+        gDisplayUsers = 0;
+        gDisplayPlug = was || !gDisplayName || !gDisplayUID ? 0 : is.plug;
+    }
+    const Boolean changed = was != gDisplayPlug;
+    pthread_mutex_unlock(&gLock);
+    static const AudioObjectPropertyAddress lists[] = {{kAudioPlugInPropertyDeviceList, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain},
+                                                       {kAudioObjectPropertyOwnedObjects, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain}};
+    if (changed) gHost->PropertiesChanged(gHost, kPlugIn, 2, lists);   // the audio server may ask for the lists before this returns
+}
+// Under gLock, once connected. A service from before the display's sound refuses both memories.
+static void connectDisplay(void) {
+    void *page = NULL, *ring = NULL;
+    if (gDisplay || mapType(ShengAudioMemoryDisplay, sizeof(ShengAudioDisplay), &page)) return;
+    const ShengAudioDisplay *p = page;
+    const Boolean good = !mapType(ShengAudioMemoryDisplayRing, SHENG_AUDIO_RING_FRAMES * sizeof *gDisplayRing, &ring) && p->magic == SHENG_AUDIO_DISPLAY_MAGIC &&
+        p->version == SHENG_AUDIO_DISPLAY_VERSION && p->ring_frames == SHENG_AUDIO_RING_FRAMES;
+    const dispatch_source_t timer = good ? dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, NULL) : NULL;
+    if (!timer) {                                    // the connection stays, for the built-in device
+        if (ring) IOConnectUnmapMemory64(gConnect, ShengAudioMemoryDisplayRing, mach_task_self(), (uintptr_t)ring);
+        IOConnectUnmapMemory64(gConnect, ShengAudioMemoryDisplay, mach_task_self(), (uintptr_t)page);
+        return;
+    }
+    gDisplayRing = ring;
+    gDisplay = p;
+    dispatch_source_set_event_handler_f(timer, checkDisplay);
+    dispatch_source_set_timer(timer, DISPATCH_TIME_NOW, 500 * NSEC_PER_MSEC, 50 * NSEC_PER_MSEC);
+    dispatch_resume(timer);
+}
 
 // ---- IUnknown --------------------------------------------------------------------------------------------------------------------
 static HRESULT QueryInterface(void *self, REFIID uuid, LPVOID *out);
@@ -203,12 +290,13 @@ static void trace(AudioObjectID o, const AudioObjectPropertyAddress *a, UInt32 k
 }
 
 static OSStatus IsPropertySettable(AudioServerPlugInDriverRef d, AudioObjectID o, pid_t pid, const AudioObjectPropertyAddress *a, Boolean *out) {
-    (void)d; (void)pid;
+    const AudioObjectID asked = o;
+    o = twin(o);
     *out = (o == kVolume && (a->mSelector == kAudioLevelControlPropertyScalarValue || a->mSelector == kAudioLevelControlPropertyDecibelValue)) ||
            ((o == kOutStream || o == kInStream) && (a->mSelector == kAudioStreamPropertyVirtualFormat || a->mSelector == kAudioStreamPropertyPhysicalFormat ||
                                                      a->mSelector == kAudioStreamPropertyIsActive)) ||
            (o == kDevice && a->mSelector == kAudioDevicePropertyNominalSampleRate);
-    return HasProperty(d, o, pid, a) ? 0 : kAudioHardwareUnknownPropertyError;
+    return HasProperty(d, asked, pid, a) ? 0 : kAudioHardwareUnknownPropertyError;
 }
 
 // The output volume spans kMinDb..0 dB on a squared curve over the scalar (loud in the middle, fine steps near the bottom); scalar 0
@@ -217,22 +305,26 @@ static OSStatus IsPropertySettable(AudioServerPlugInDriverRef d, AudioObjectID o
 static const Float32 kMinDb = -36.0f;
 static Float32 toDb(Float32 scalar) {const Float32 r = 1.0f - (scalar < 0 ? 0 : scalar > 1 ? 1 : scalar); return kMinDb * r * r;}
 static Float32 toScalar(Float32 db) {return db <= kMinDb ? 0.0f : db >= 0 ? 1.0f : 1.0f - sqrtf(db / kMinDb);}
-static Float32 gain(void) {return gVolume <= 0.0f ? 0.0f : powf(10.0f, toDb(gVolume) / 20.0f);}
+static Float32 gain(Float32 volume) {return volume <= 0.0f ? 0.0f : powf(10.0f, toDb(volume) / 20.0f);}
 
-static OSStatus setProperty(AudioObjectID o, const AudioObjectPropertyAddress *a, UInt32 size, const void *data) {
+static OSStatus setProperty(AudioObjectID asked, const AudioObjectPropertyAddress *a, UInt32 size, const void *data) {
+    const AudioObjectID o = twin(asked);
+    if (ofDisplay(asked) && asked / kDisplayIds * kDisplayIds != displayDevice()) return kAudioHardwareBadObjectError;
     if (o == kVolume && size >= sizeof(Float32)) {
         Float32 v = *(const Float32 *)data;
         if (a->mSelector == kAudioLevelControlPropertyDecibelValue) v = toScalar(v);
         else if (a->mSelector != kAudioLevelControlPropertyScalarValue) return kAudioHardwareUnknownPropertyError;
-        gVolume = v < 0 ? 0 : v > 1 ? 1 : v;
-        if (gControl) {
+        v = v < 0 ? 0 : v > 1 ? 1 : v;
+        if (ofDisplay(asked)) gDisplayVolume = v;
+        else gVolume = v;
+        if (gControl && !ofDisplay(asked)) {
             ShengAudioDiag *diag = (ShengAudioDiag *)((uint8_t *)gControl + SHENG_AUDIO_DIAG_OFFSET);
             diag->volume_milli = (UInt32)(gVolume * 1000.0f);
             diag->volume_sets += 1;
         }
         AudioObjectPropertyAddress changed[2] = {{kAudioLevelControlPropertyScalarValue, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain},
                                                  {kAudioLevelControlPropertyDecibelValue, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain}};
-        gHost->PropertiesChanged(gHost, kVolume, 2, changed);
+        gHost->PropertiesChanged(gHost, asked, 2, changed);
         return 0;
     }
     if ((o == kOutStream || o == kInStream) && (a->mSelector == kAudioStreamPropertyVirtualFormat || a->mSelector == kAudioStreamPropertyPhysicalFormat)) {
@@ -250,7 +342,7 @@ static OSStatus SetPropertyData(AudioServerPlugInDriverRef d, AudioObjectID o, p
                                 const void *q, UInt32 size, const void *data) {
     (void)d; (void)pid; (void)qs; (void)q;
     const OSStatus r = setProperty(o, a, size, data);
-    trace(o, a, 1, r);
+    trace(slot(o), a, 1, r);
     return r;
 }
 
@@ -279,9 +371,58 @@ static UInt32 objects(AudioObjectID o, AudioObjectPropertyScope scope, AudioObje
     return n;
 }
 
+static AudioObjectID translateDisplay(CFStringRef uid) {
+    pthread_mutex_lock(&gLock);
+    const AudioObjectID device = displayDevice();
+    const Boolean is = uid && device && CFStringCompare(uid, gDisplayUID, 0) == kCFCompareEqualTo;
+    pthread_mutex_unlock(&gLock);
+    return is ? device : kAudioObjectUnknown;
+}
+static OSStatus propertyData(AudioObjectID o, const AudioObjectPropertyAddress *a, UInt32 qs, const void *q, UInt32 inDataSize,
+                             UInt32 *outDataSize, void *outData);
+// What a display's objects say of themselves; of everything else they say what the built-in device's say.
+static OSStatus displayData(AudioObjectID o, const AudioObjectPropertyAddress *a, UInt32 qs, const void *q, UInt32 inDataSize,
+                            UInt32 *outDataSize, void *outData) {
+    const AudioObjectPropertySelector s = a->mSelector;
+    const AudioObjectID device = o / kDisplayIds * kDisplayIds, stream = device + 1, volume = device + 2;
+    const Boolean input = a->mScope == kAudioObjectPropertyScopeInput;
+    pthread_mutex_lock(&gLock);
+    const Boolean is = isDisplay(device);
+    const Boolean running = gDisplayUsers > 0;
+    const CFStringRef name = gDisplayName, uid = gDisplayUID;   // of any monitor, they stay
+    pthread_mutex_unlock(&gLock);
+    if (!is) return kAudioHardwareBadObjectError;
+    if (o == device) switch (s) {
+        case kAudioObjectPropertyName:
+        case kAudioObjectPropertyModelName: REPLY(CFStringRef, CFRetain(name));
+        case kAudioDevicePropertyDeviceUID: REPLY(CFStringRef, CFRetain(uid));
+        case kAudioDevicePropertyModelUID: REPLY_STR("ShengAudioDisplay");
+        case kAudioDevicePropertyTransportType: REPLY(UInt32, kAudioDeviceTransportTypeDisplayPort);
+        case kAudioDevicePropertyRelatedDevices: REPLY(AudioObjectID, device);
+        case kAudioDevicePropertyDeviceIsRunning: REPLY(UInt32, running);
+        case kAudioDevicePropertyLatency: REPLY(UInt32, input ? 0 : gDisplay->lead_frames);
+        case kAudioDevicePropertySafetyOffset: REPLY(UInt32, input ? 0 : gDisplay->lead_frames + 2 * SHENG_AUDIO_PERIOD_FRAMES);
+        case kAudioObjectPropertyOwnedObjects:
+        case kAudioDevicePropertyStreams:
+        case kAudioObjectPropertyControlList: {
+            const AudioObjectID list[2] = {stream, volume};
+            UInt32 n = 0;
+            for (UInt32 i = s == kAudioObjectPropertyControlList; !input && i < (s == kAudioDevicePropertyStreams ? 1 : 2) && (n + 1) * sizeof(AudioObjectID) <= inDataSize; ++i)
+                ((AudioObjectID *)outData)[n++] = list[i];
+            *outDataSize = n * (UInt32)sizeof(AudioObjectID); return 0;
+        }
+    }
+    if (o != device && s == kAudioObjectPropertyOwner) REPLY(AudioObjectID, device);
+    if (o == stream && s == kAudioObjectPropertyName) REPLY(CFStringRef, CFRetain(name));
+    if (o == stream && s == kAudioStreamPropertyTerminalType) REPLY(UInt32, kAudioStreamTerminalTypeDisplayPort);
+    if (o == volume && s == kAudioLevelControlPropertyScalarValue) REPLY(Float32, gDisplayVolume);
+    if (o == volume && s == kAudioLevelControlPropertyDecibelValue) REPLY(Float32, toDb(gDisplayVolume));
+    return propertyData(twin(o), a, qs, q, inDataSize, outDataSize, outData);
+}
 static OSStatus propertyData(AudioObjectID o, const AudioObjectPropertyAddress *a, UInt32 qs, const void *q, UInt32 inDataSize,
                              UInt32 *outDataSize, void *outData) {
     const AudioObjectPropertySelector s = a->mSelector;
+    if (ofDisplay(o)) return displayData(o, a, qs, q, inDataSize, outDataSize, outData);
     // Lists every object answers, empty here: custom properties ('cust'), and on the plug-in its boxes and clock devices. The audio
     // server's device manager reads them for each new device and drops a device whose answer is an unknown-property error (i525).
     if (o <= kVolume && (s == kAudioObjectPropertyCustomPropertyInfoList || ((s == kAudioPlugInPropertyBoxList ||
@@ -298,12 +439,15 @@ static OSStatus propertyData(AudioObjectID o, const AudioObjectPropertyAddress *
         case kAudioObjectPropertyManufacturer: REPLY_STR("UniXNU");
         case kAudioObjectPropertyOwnedObjects:
         case kAudioPlugInPropertyDeviceList: {
-            if (inDataSize < sizeof(AudioObjectID)) {*outDataSize = 0; return 0;}
-            ((AudioObjectID *)outData)[0] = kDevice; *outDataSize = sizeof(AudioObjectID); return 0;
+            const AudioObjectID list[2] = {kDevice, displayDevice()};
+            UInt32 n = 0;
+            for (; n < 2 && list[n] && (n + 1) * sizeof(AudioObjectID) <= inDataSize; ++n) ((AudioObjectID *)outData)[n] = list[n];
+            *outDataSize = n * (UInt32)sizeof(AudioObjectID); return 0;
         }
         case kAudioPlugInPropertyTranslateUIDToDevice: {
             CFStringRef uid = qs >= sizeof(CFStringRef) ? *(const CFStringRef *)q : NULL;
-            REPLY(AudioObjectID, uid && CFStringCompare(uid, CFSTR(kDeviceUID), 0) == kCFCompareEqualTo ? kDevice : kAudioObjectUnknown);
+            if (uid && CFStringCompare(uid, CFSTR(kDeviceUID), 0) == kCFCompareEqualTo) REPLY(AudioObjectID, kDevice);
+            REPLY(AudioObjectID, translateDisplay(uid));
         }
         case kAudioPlugInPropertyResourceBundle: REPLY_STR("");
         default: return kAudioHardwareUnknownPropertyError;
@@ -434,11 +578,11 @@ static OSStatus GetPropertyData(AudioServerPlugInDriverRef d, AudioObjectID o, p
                                 const void *q, UInt32 inDataSize, UInt32 *outDataSize, void *outData) {
     (void)d;
     const OSStatus r = propertyData(o, a, qs, q, inDataSize, outDataSize, outData);
-    trace(o, a, 0, r);
+    trace(slot(o), a, 0, r);
     if (r == kAudioHardwareUnknownPropertyError) {
         static UInt64 seen[128];
         static atomic_uint count;
-        const UInt64 key = (UInt64)o << 56 ^ (UInt64)a->mSelector << 24 ^ a->mScope;
+        const UInt64 key = (UInt64)slot(o) << 56 ^ (UInt64)a->mSelector << 24 ^ a->mScope;
         unsigned n = atomic_load(&count);
         for (unsigned i = 0; i < n && i < 128; ++i) if (seen[i] == key) return r;
         n = atomic_fetch_add(&count, 1);
@@ -447,7 +591,7 @@ static OSStatus GetPropertyData(AudioServerPlugInDriverRef d, AudioObjectID o, p
         if (gControl && n < SHENG_AUDIO_DIAG_SLOTS) {
             ShengAudioDiag *diag = (ShengAudioDiag *)((uint8_t *)gControl + SHENG_AUDIO_DIAG_OFFSET);
             diag->selector[n] = v;
-            diag->where[n] = (UInt32)o << 24 | (sc >> 24);
+            diag->where[n] = slot(o) << 24 | (sc >> 24);
             diag->count = n + 1;
         }
         os_log_error(OS_LOG_DEFAULT, "ShengAudio: unknown property object %u selector '%c%c%c%c' scope '%c%c%c%c' element %u pid %d", o,
@@ -584,8 +728,36 @@ static void checkInput(void *context) {
     }
     pthread_mutex_unlock(&gLock);
 }
+// Where IO starts on the shared timeline, for the time stamps.
+static uint64_t originNow(void) {
+    const uint64_t host = mach_absolute_time(), anchor = gControl->out_anchor_host;
+    return host > anchor ? (uint64_t)((Float64)(host - anchor) / gHostTicksPerFrame) : 0;
+}
+static OSStatus startDisplay(AudioObjectID o) {
+    OSStatus r = 0;
+    pthread_mutex_lock(&gLock);
+    if (!isDisplay(o)) r = kAudioHardwareBadObjectError;
+    else if (!gDisplayUsers) {
+        ((ShengAudioDisplay *)gDisplay)->start = gDisplayPlug;   // whom it is for: another monitor's by now is refused
+        if (call(ShengAudioStartDisplay) != KERN_SUCCESS) r = kAudioHardwareNotRunningError;
+        else {
+            gDisplayOrigin = originNow();
+            gDisplaySeed++;
+        }
+    }
+    if (!r) gDisplayUsers++;
+    pthread_mutex_unlock(&gLock);
+    return r;
+}
+static OSStatus stopDisplay(AudioObjectID o) {   // of a device that is gone too, and that stops nothing
+    pthread_mutex_lock(&gLock);
+    if (isDisplay(o) && gDisplayUsers && --gDisplayUsers == 0) call(ShengAudioStopDisplay);
+    pthread_mutex_unlock(&gLock);
+    return 0;
+}
 static OSStatus StartIO(AudioServerPlugInDriverRef d, AudioObjectID o, UInt32 client) {
     (void)d; (void)client;
+    if (ofDisplay(o)) return startDisplay(o);
     if (o != kDevice) return kAudioHardwareBadObjectError;
     pthread_mutex_lock(&gLock);
     OSStatus r = 0;
@@ -602,8 +774,7 @@ static OSStatus StartIO(AudioServerPlugInDriverRef d, AudioObjectID o, UInt32 cl
                     dispatch_source_set_timer(gInputCheck, DISPATCH_TIME_NOW, 50 * NSEC_PER_MSEC, 10 * NSEC_PER_MSEC);
                 }
                 if (gInputCheck) dispatch_resume(gInputCheck);   // made suspended; suspended again by the last StopIO
-                const uint64_t host = mach_absolute_time(), anchor = gControl->out_anchor_host;
-                gZeroOrigin = host > anchor ? (uint64_t)((Float64)(host - anchor) / gHostTicksPerFrame) : 0;
+                gZeroOrigin = originNow();
                 gZeroSeed++;
             }
         }
@@ -614,6 +785,7 @@ static OSStatus StartIO(AudioServerPlugInDriverRef d, AudioObjectID o, UInt32 cl
 }
 static OSStatus StopIO(AudioServerPlugInDriverRef d, AudioObjectID o, UInt32 client) {
     (void)d; (void)client;
+    if (ofDisplay(o)) return stopDisplay(o);
     if (o != kDevice) return kAudioHardwareBadObjectError;
     pthread_mutex_lock(&gLock);
     if (gIoUsers && --gIoUsers == 0) {
@@ -626,23 +798,24 @@ static OSStatus StopIO(AudioServerPlugInDriverRef d, AudioObjectID o, UInt32 cli
     return 0;
 }
 static OSStatus GetZeroTimeStamp(AudioServerPlugInDriverRef d, AudioObjectID o, UInt32 client, Float64 *sampleTime, UInt64 *hostTime, UInt64 *seed) {
-    (void)d; (void)o; (void)client;
+    (void)d; (void)client;
     if (!gControl) return kAudioHardwareNotRunningError;
+    const uint64_t first = ofDisplay(o) ? gDisplayOrigin : gZeroOrigin, turns = ofDisplay(o) ? gDisplaySeed : gZeroSeed;
     uint32_t seq;
     uint64_t anchor;
     do {seq = gControl->out_seq; anchor = gControl->out_anchor_host;} while ((seq & 1) || seq != gControl->out_seq);
     const uint64_t now = mach_absolute_time();
     const Float64 period = gHostTicksPerFrame * kZeroPeriod;
-    const uint64_t origin = anchor + (uint64_t)((Float64)gZeroOrigin * gHostTicksPerFrame);
+    const uint64_t origin = anchor + (uint64_t)((Float64)first * gHostTicksPerFrame);
     const uint64_t wraps = now > origin ? (uint64_t)((Float64)(now - origin) / period) : 0;
-    *sampleTime = (Float64)(gZeroOrigin + wraps * kZeroPeriod);
+    *sampleTime = (Float64)(first + wraps * kZeroPeriod);
     *hostTime = origin + (uint64_t)((Float64)wraps * period);
-    *seed = 1 + seq / 2 + gZeroSeed;
+    *seed = 1 + seq / 2 + turns;
     return 0;
 }
 static OSStatus WillDoIOOperation(AudioServerPlugInDriverRef d, AudioObjectID o, UInt32 client, UInt32 op, Boolean *will, Boolean *inPlace) {
-    (void)d; (void)o; (void)client;
-    *will = op == kAudioServerPlugInIOOperationWriteMix || op == kAudioServerPlugInIOOperationReadInput;
+    (void)d; (void)client;
+    *will = op == kAudioServerPlugInIOOperationWriteMix || (op == kAudioServerPlugInIOOperationReadInput && !ofDisplay(o));
     *inPlace = true;
     return 0;
 }
@@ -672,10 +845,30 @@ static void noteThread(ShengAudioDiag *diag) {
     mach_port_deallocate(mach_task_self(), self);
 }
 static inline int16_t toS16(Float32 v) {v *= 32767.0f; return (int16_t)(v > 32767.0f ? 32767 : v < -32768.0f ? -32768 : v);}
+// As the built-in output below: every mix is added to what is there, and the service clears what it takes. While it takes nothing, nothing is
+// written: it would pile up, and be heard first.
+static void writeDisplay(UInt32 frames, const AudioServerPlugInIOCycleInfo *info, const Float32 *src) {
+    ShengAudioDisplay *page = (ShengAudioDisplay *)gDisplay;
+    if (atomic_load_explicit((const volatile _Atomic uint32_t *)&page->ring, memory_order_acquire) == ShengAudioRingShut) return;
+    uint64_t t = (uint64_t)info->mOutputTime.mSampleTime;
+    const Float32 g = gain(gDisplayVolume);
+    for (UInt32 i = 0; i < frames; ++i, ++t) {
+        uint32_t *at = gDisplayRing + t % SHENG_AUDIO_RING_FRAMES;
+        const int16_t l = toS16((int16_t)(uint16_t)*at / 32767.0f + src[2 * i] * g), r = toS16((int16_t)(*at >> 16) / 32767.0f + src[2 * i + 1] * g);
+        *at = (uint16_t)l | (uint32_t)(uint16_t)r << 16;
+    }
+    if (t > page->written) page->written = t;
+    page->written_host = mach_absolute_time();
+    page->writes += 1;
+}
 static OSStatus DoIOOperation(AudioServerPlugInDriverRef d, AudioObjectID o, AudioObjectID stream, UInt32 client, UInt32 op, UInt32 frames,
                               const AudioServerPlugInIOCycleInfo *info, void *main, void *secondary) {
-    (void)d; (void)o; (void)client; (void)secondary;
+    (void)d; (void)client; (void)secondary;
     if (!gControl) return 0;
+    if (ofDisplay(o)) {
+        if (isDisplay(o) && op == kAudioServerPlugInIOOperationWriteMix) writeDisplay(frames, info, main);
+        return 0;
+    }
     // The play position now, on the timeline GetZeroTimeStamp gives the audio server.
     const uint64_t host = mach_absolute_time(), anchor = gControl->out_anchor_host;
     const int64_t nowFrames = host > anchor ? (int64_t)((Float64)(host - anchor) / gHostTicksPerFrame) : 0;
@@ -693,7 +886,7 @@ static OSStatus DoIOOperation(AudioServerPlugInDriverRef d, AudioObjectID o, Aud
         diag->writes += 1;
         const Float32 *src = main;
         uint64_t t = (uint64_t)info->mOutputTime.mSampleTime;
-        const Float32 g = gain();
+        const Float32 g = gain(gVolume);
         Float32 peak = 0;
         for (UInt32 i = 0; i < 2 * frames; ++i) {const Float32 v = fabsf(src[i]); if (v > peak) peak = v;}
         const UInt32 p = (UInt32)(fminf(peak, 1.0f) * 32767.0f);

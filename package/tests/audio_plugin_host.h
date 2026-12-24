@@ -1,5 +1,6 @@
 // CoreAudio, CoreFoundation, IOKit and libdispatch as far as hal/ShengAudioPlugIn.c uses them, for audio_plugin_host.c. The kAudio
 // constants come from audio_plugin_host.sh (constants.inc): distinct numbers, the scopes with their own first letters.
+#define _GNU_SOURCE
 #include <assert.h>
 #include <dlfcn.h>
 #include <math.h>
@@ -36,6 +37,9 @@ enum {S_OK = 0, E_NOINTERFACE = -1, KERN_SUCCESS = 0, KERN_FAILURE = 5, kIORetur
 #define kCFCompareEqualTo 0
 #define CFRelease(x) ((void)(x))
 #define CFRetain(x) (x)
+#define kCFStringEncodingASCII 0
+#define CFStringCreateWithCString(a, text, e) ((CFStringRef)strdup(text))
+static inline CFStringRef CFStringCreateWithFormat(CFAllocatorRef a, CFDictionaryRef o, CFStringRef f, uint32_t v) {char *s = 0; (void)a; (void)o; return asprintf(&s, (const char *)f, v) < 0 ? 0 : s;}
 #define CFUUIDCreateFromUUIDBytes(a, u) ((void)(u), kAudioServerPlugInDriverInterfaceUUID)
 typedef struct {AudioObjectPropertySelector mSelector; AudioObjectPropertyScope mScope; AudioObjectPropertyElement mElement;} AudioObjectPropertyAddress;
 typedef struct {Float64 mSampleRate; UInt32 mFormatID, mFormatFlags, mBytesPerPacket, mFramesPerPacket, mBytesPerFrame, mChannelsPerFrame, mBitsPerChannel, mReserved;} AudioStreamBasicDescription;
@@ -87,15 +91,16 @@ typedef struct {uint32_t numer, denom;} mach_timebase_info_data_t;
 #define IOServiceGetMatchingService(a, b) 1
 #define IOServiceOpen(s, t, n, c) (*(c) = 7, KERN_SUCCESS)
 #define IOObjectRelease(s) ((void)(s))
-#define IOServiceClose(c) ((void)(c))
+void IOServiceClose(io_connect_t c);
 kern_return_t IOConnectMapMemory64(io_connect_t c, uint32_t type, int task, mach_vm_address_t *address, mach_vm_size_t *size, uint32_t options);
+kern_return_t IOConnectUnmapMemory64(io_connect_t c, uint32_t type, int task, mach_vm_address_t address);
 kern_return_t IOConnectCallScalarMethod(io_connect_t c, uint32_t selector, const uint64_t *in, uint32_t count, uint64_t *out, uint32_t *outs);
 uint64_t mach_absolute_time(void);
 #define OS_LOG_DEFAULT 0
 #define os_log_error(...) ((void)0)
 
-/* One timer source, run by the test. */
-typedef struct source {int suspended; void (*handler)(void *);} *dispatch_source_t;
+/* The timer sources, run by the test: the input's, and the display's. */
+typedef struct source {int suspended; void (*handler)(void *); uint64_t interval;} *dispatch_source_t;
 enum {DISPATCH_SOURCE_TYPE_TIMER, DISPATCH_TIME_NOW = 0};
 #define NSEC_PER_MSEC 1000000ull
 dispatch_source_t dispatch_source_create(int type, uintptr_t handle, uintptr_t mask, void *queue);
@@ -105,6 +110,8 @@ void dispatch_resume(dispatch_source_t s);
 void dispatch_suspend(dispatch_source_t s);
 
 /* DoIOOperation is real-time: no lock, no call, no allocation while it runs on this thread. */
-extern _Thread_local int in_io;
-static inline int lock_checked(pthread_mutex_t *m) {assert(!in_io); return pthread_mutex_lock(m);}
+extern _Thread_local int in_io, held;
+static inline int lock_checked(pthread_mutex_t *m) {assert(!in_io && !held++); return pthread_mutex_lock(m);}
+static inline int unlock_checked(pthread_mutex_t *m) {--held; return pthread_mutex_unlock(m);}
 #define pthread_mutex_lock lock_checked
+#define pthread_mutex_unlock unlock_checked

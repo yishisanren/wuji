@@ -4,7 +4,7 @@
 //
 // Ported from OPPO-Pad-Mini-macOS-Release board/opd2515/package/Opd2515DpProto.h (BSD-2-Clause-Patent). Changed here:
 //   - the WAS4783 side switch and its fast charging are gone: this tablet's AUX is switched by a pin (WujiDp.cpp);
-//   - audio is gone;
+//   - of audio only the registers and the packets' headers are left;
 //   - the low-rate swing table is this tablet's (device tree qcom,hbr-rbr-voltage-swing and -pre-emphasis): entry 8 is 0x36/0x20, not 0x38/0x22.
 #ifndef WUJI_DP_PROTO_H
 #define WUJI_DP_PROTO_H
@@ -127,7 +127,31 @@ constexpr uint32_t kLinkLaneMap        = 0x038u; // 0xe4 = <0 1 2 3>
 constexpr uint32_t kLinkMainlinkReady  = 0x040u; // bit0=READY_FOR_VIDEO, bit3=TPS1, bit4=TPS2, bit5=TPS3, bit6=TPS4
 constexpr uint32_t kLinkMainlinkLevels = 0x044u; // 0xa08 (safe_to_exit=8)
 constexpr uint32_t kLinkTu             = 0x04cu;
+constexpr uint32_t kLinkAudioCfg       = 0x200u; // bit0=DP_AUDIO_ENGINE_EN
+constexpr uint32_t kLinkAudioStatus    = 0x204u;
+constexpr uint32_t kLinkAudioAcr       = 0x210u; // 0x80004100 | (sel << 4)
+constexpr uint32_t kLinkAudioSdp       = 0x228u; // SDP_CFG
+constexpr uint32_t kLinkAudioSdp2      = 0x22cu; // SDP_CFG2
+constexpr uint32_t kLinkAudioTs0       = 0x230u; // AUDIO_TIMESTAMP_0 (+4 = _1)
+constexpr uint32_t kLinkAudioSt0       = 0x240u; // AUDIO_STREAM_0 (+4 = _1)
+constexpr uint32_t kLinkAudioCm0       = 0x278u; // AUDIO_COPYMANAGEMENT_0 (+4 = _1)
+constexpr uint32_t kLinkAudioIsrc0     = 0x290u; // AUDIO_ISRC_0 (+4 = _1)
+constexpr uint32_t kLinkAudioIf0       = 0x2a8u; // AUDIO_INFOFRAME_0 (+4 = _1)
+constexpr uint32_t kMdssAudioSelect    = 0x1408u; // of the display controller, not of DP: 1 = the DP controller's audio
 
+// The headers of the audio packets with their parity bytes: 2 channels, nothing in the ISRC
+constexpr uint32_t kDpAudioHdrSt0    = 0xce020000u; // HB 00 02 00 01 (2ch audio stream) + parity
+constexpr uint32_t kDpAudioHdrSt1    = 0x67010000u;
+constexpr uint32_t kDpAudioHdrTs0    = 0x67010000u; // HB 00 01 17 44 (audio timestamp) + parity
+constexpr uint32_t kDpAudioHdrTs1    = 0x33443517u;
+constexpr uint32_t kDpAudioHdrIf0    = 0x84840000u; // HB 00 84 1b 44 (audio infoframe) + parity
+constexpr uint32_t kDpAudioHdrIf1    = 0x3344d71bu;
+constexpr uint32_t kDpAudioHdrCm0    = 0xd8050000u; // HB 00 05 0f 00 (copy management) + parity
+constexpr uint32_t kDpAudioHdrCm1    = 0x00004b0fu;
+constexpr uint32_t kDpAudioHdrIsrc0  = 0x71060000u; // HB 00 06 0f 00 (ISRC_1, HB3=0) + parity
+constexpr uint32_t kDpAudioHdrIsrc1  = 0x00004b0fu;
+constexpr uint32_t dpAudioAcr(int rate) { return 0x80004100u | static_cast<uint32_t>(rate) << 4; } // rate: 0 (1.62 Gbit/s) to 3 (8.1)
+constexpr uint32_t dpAudioSafeToExit(uint8_t lanes) { return lanes >= 4 ? 5 : lanes == 2 ? 8 : 14; }
 
 // DP P0 (stream 0 / TPG) register offsets (from kDpOffP0 = 0x2000)
 constexpr uint32_t kP0BistEn           = 0x000u;
