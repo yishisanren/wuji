@@ -85,9 +85,20 @@ def memreserve(fdt):
         at += 16
 
 
+def check_arguments(data):
+    """The machine's sleep stops neither the neighbours' Wi-Fi nor the memory below 4 GiB, which nobody has seen asleep."""
+    lines = re.findall(rb'\nargs = "([^"\n]*)"', data)
+    if len(lines) != 1:
+        raise SystemExit(f'REJECT: {len(lines)} lines of arguments')
+    given = set(lines[0].decode().split())
+    if given & {'wuji-sleep=1', 'wuji-sleep=2'} and (no := given & {'wuji-outside=adopt', 'awdl=1'}):
+        raise SystemExit(f'REJECT: wuji-sleep with {" and ".join(sorted(no))}')
+
+
 def check_boot(image, serial):
     """Refuse the expanded ADT on an unverified Android layout before clearing logs."""
     with image.open('rb') as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as data:
+        check_arguments(data)
         def attribute(key, value):
             return data.find(key.ljust(32, b'\0') + struct.pack('<IQ', 8, value)) >= 0
         found = [(size, attribute(b'darwinboot-memory-size', size), attribute(b'dram-size', size + MARGIN)) for size in OWNED]
