@@ -60,6 +60,8 @@
 // Frames without a finger or palm before the reference moves again (67 ms at 120 Hz; xiaomi-sheng-thp waits 8 frames as well): what
 // a lifting finger still shows, or one coming back for a second tap, is not written into it.
 #define NVT_REFERENCE_SETTLE 8
+// wuji: during noise and as many frames after it, a new contact is one after as many frames, not after two.
+#define NVT_BURST_SETTLE 8
 
 struct nvt_contact {
     int slot, tracking_id;
@@ -69,6 +71,7 @@ struct nvt_contact {
 
 struct nvt_slot {
     int active, tracking_id, age, x, y;
+    int due;         // wuji: the age from which it is reported
     int rx, ry;      // the position last reported, after the filter (x, y stay raw: tracking uses them)
     long fx, fy;     // the filtered position, in 1/16 coordinate units
     long vx, vy;     // the smoothed speed, coordinate units per second
@@ -82,6 +85,7 @@ struct nvt_slot {
 enum {NVT_MISS_NONE, NVT_MISS_FAR, NVT_MISS_WEAK, NVT_MISS_PALM, NVT_MISS_TAKEN, NVT_MISS_KINDS};
 
 struct nvt_touch_core {
+    int burst;                      // wuji: frames until noise counts as over: the caller, in a frame with it, sets NVT_BURST_SETTLE + 1
     int16_t reference[NVT_NODES];   // wuji: starts at zero (deltas come in), then follows the quiet panel as on sheng
     // Raw frame-to-frame movement of tracked contacts that moved less than 4 * NVT_FUZZ (a resting or slow finger): frames, summed
     // and largest step per axis, in coordinate units: the noise the filter has to cover. Smoothed: the reported steps of those frames,

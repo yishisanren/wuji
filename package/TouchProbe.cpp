@@ -606,18 +606,21 @@ struct Thp {unsigned thr, swap, flip, logs, sign;} gThp = {150, 0, 0, 0, 0};
 constexpr unsigned kCells = 28 * 44, kBaseFrames = 32;
 constexpr unsigned kLogBudget = 20;
 unsigned gDupFrames;   // frames read again (same index) and skipped
+unsigned gFingerFrames;   // frames with a contact, all of them: the down/up lines run out, and kern.wuji_tap is not in here
 nvt_touch_core *gCore;   // WujiTouchCore.c's state (12 KB), allocated when the loop starts: kept out of the kernel's __DATA
 int32_t *gBase;   // baseline x 64 (allocBuffers)
 int16_t *gDelta;
+int16_t *gLow;    // per cell: frames far below the baseline, less the others since
 int32_t *gRawDelta;   // thpFrame's scratch
 unsigned gBaseCount;
+unsigned gFree;   // frames without a contact in a row since the baseline was taken, up to 60
 // wuji: one zeroed block for every large buffer (16-byte aligned pieces: the 32-bit arrays first, kCells * 2 is a multiple of 16).
 bool allocBuffers() {
-    const size_t size = kCells * (2 * sizeof(int32_t) + sizeof(int16_t)) + 3 * kXferMax + 256;
+    const size_t size = kCells * (2 * sizeof(int32_t) + 2 * sizeof(int16_t)) + 3 * kXferMax + 256;
     uint8_t *p = static_cast<uint8_t *>(IOMallocZeroData(size));
     if (!p) return false;
-    gBase = reinterpret_cast<int32_t *>(p); gRawDelta = gBase + kCells; gDelta = reinterpret_cast<int16_t *>(gRawDelta + kCells);
-    gTx = reinterpret_cast<uint8_t *>(gDelta + kCells); gRx = gTx + kXferMax; gFrame = gRx + kXferMax; gInfo = gFrame + kXferMax;
+    gBase = reinterpret_cast<int32_t *>(p); gRawDelta = gBase + kCells; gDelta = reinterpret_cast<int16_t *>(gRawDelta + kCells); gLow = gDelta + kCells;
+    gTx = reinterpret_cast<uint8_t *>(gLow + kCells); gRx = gTx + kXferMax; gFrame = gRx + kXferMax; gInfo = gFrame + kXferMax;
     return true;
 }
 void thpFrame(const uint8_t *d, unsigned rows, unsigned cols) {
@@ -630,11 +633,16 @@ void thpFrame(const uint8_t *d, unsigned rows, unsigned cols) {
         const int raw = (int)(int16_t)(d[2 * i] | (d[2 * i + 1] << 8));
         if (raw < rawLo) rawLo = raw; if (raw > rawHi) rawHi = raw;
         if (gBaseCount < kBaseFrames) {gBase[i] += raw * 64 / (int)kBaseFrames; continue;}
-        delta[i] = gBase[i] / 64 - raw; if (gThp.sign) delta[i] = -delta[i];
+        delta[i] = (gBase[i] + 32) / 64 - raw; if (gThp.sign) delta[i] = -delta[i];
         sum += delta[i];
     }
     wuji_touch_frames[6] = rawLo; wuji_touch_frames[7] = rawHi;
-    if (gBaseCount < kBaseFrames) {if (++gBaseCount == kBaseFrames) IOLog("wuji touch: baseline from %u frames, raw %d..%d\n", kBaseFrames, rawLo, rawHi); return;}
+    if (gBaseCount < kBaseFrames) {
+        if (++gBaseCount < kBaseFrames) return;
+        IOLog("wuji touch: baseline from %u frames, raw %d..%d\n", kBaseFrames, rawLo, rawHi);
+        memset(gLow, 0, kCells * sizeof(*gLow)); gFree = 0;
+        return;
+    }
     const int common = (int)(sum / (long)kCells);
     // apfs-46: what noise was left came in runs that start at multiples of 44 samples (616, 1056, 264, ...): the grid is 28 drive
     // lines of 44 sense samples, and each drive line moves as a whole. Each line's median comes off it too (a finger covers a few
@@ -649,25 +657,33 @@ void thpFrame(const uint8_t *d, unsigned rows, unsigned cols) {
         }
         lineLevel[l] = (v[21] + v[22]) / 2;
     }
+    const int near = (int)gThp.thr / 4, far = -(int)gThp.thr / 2;
+    bool low = false;
     for (unsigned i = 0; i < kCells; i++) {
         int v = delta[i] - common - lineLevel[i / 44];
         if (v > 32767) v = 32767; if (v < -32768) v = -32768;
         gDelta[i] = (int16_t)v;
         // cells far from any touch follow slow drift (1/64 a frame), common mode included in the baseline's view
-        // wuji (apfs-100: phantom contacts from 88 s to the end, deltas down to -380 and up to +496 with no finger): a cell far below
-        // its baseline (raw above it, which no finger makes) takes the new level within a few frames, and while nothing is down every
-        // cell follows slowly, whatever its delta: a cell left above thr/4 never followed before and grew into a contact.
+        // wuji (apfs-100: phantom contacts from 88 s to the end, deltas down to -380 and up to +496 with no finger): while nothing is
+        // down every cell follows slowly, whatever its delta: a cell left above thr/4 never followed before and grew into a contact.
+        // A cell far below its baseline (raw above it, which no finger makes) takes the new level within a few frames, but only after
+        // 300 of them: that is a baseline taken with a finger on the glass. Shorter is noise (under load, all over the panel, two seconds
+        // at a time): written into the baseline it was read back as fingers when it was over, and those held the baseline where it was,
+        // for good (165: eight of them, 28 minutes).
         const int shift = common + lineLevel[i / 44];
         const int raw = (int)(int16_t)(d[2 * i] | (d[2 * i + 1] << 8)) + (gThp.sign ? -shift : shift);
-        if (v < (int)gThp.thr / 4 && v > -(int)gThp.thr / 4) gBase[i] += (raw * 64 - gBase[i]) / 64;
-        else if (v <= -(int)gThp.thr / 2) gBase[i] += (raw * 64 - gBase[i]) / 8;
-        else if (!gActive) gBase[i] += (raw * 64 - gBase[i]) / 256;
+        if (v <= far) {low = true; if (gLow[i] < 300) gLow[i]++;}
+        else if (gLow[i]) gLow[i]--;
+        // Less 1/64 of the shift: what all cells follow together drifted away without end (170 in 12 minutes), but not under a finger.
+        if (v < near && v > -near) gBase[i] += (raw * 64 - (gThp.sign ? -shift : shift) - gBase[i]) / 64;
+        else if (v <= far ? gLow[i] >= 300 : !gActive) gBase[i] += (raw * 64 - gBase[i]) / (v <= far ? 8 : 256);
     }
     // wuji: fingers from UniXNU-sheng's touch core (WujiTouchCore.c: steepest-ascent blobs, a centroid over each blob above 30 % of its
     // peak, edge compensation, least-cost tracking, a two-frame onset, dropout grace and an adaptive low-pass filter), on the grid's
     // real geometry: all 44 samples of a drive line at their own centres. Sample 43, the bottom edge in portrait, is a real line but
     // the noisiest (apfs-47: every false peak left was there), so it counts half: a finger on the edge still reaches the down threshold.
     if (!gCore) return;
+    if (low) gCore->burst = NVT_BURST_SETTLE + 1;
     int lo = 0x7fff, hi = -0x8000;
     for (unsigned i = 0; i < kCells; i++) {
         if (i % 44 == 43) gDelta[i] = (int16_t)(gDelta[i] / 2);
@@ -698,8 +714,9 @@ void thpFrame(const uint8_t *d, unsigned rows, unsigned cols) {
             WUJI_LOG("wuji touch: down %d (peak %d, %d nodes)\n", id, out[k].peak, out[k].area);
         }
     }
-    // wuji: contacts that have not moved 30 px for 8 s (about 1000 frames) are taken for a stale baseline, not fingers: they are
-    // lifted and the baseline is taken again (32 frames), as touch firmware recalibrates under a stuck touch.
+    // wuji: contacts that have not moved 30 px for 2 minutes (8 s cut off who held FN down to speak) are taken for a stale baseline, not
+    // fingers: they are lifted and the baseline is taken again (32 frames), as touch firmware recalibrates under a stuck touch. 8 s it
+    // still is for those that have been there since the baseline was taken: noise may have been in it.
     static int anchorX[kMax], anchorY[kMax]; static uint32_t anchorMask; static unsigned still;
     bool same = mask != 0 && mask == anchorMask, rebased = false;
     for (unsigned id = 0; id < kMax && same; id++)
@@ -707,13 +724,15 @@ void thpFrame(const uint8_t *d, unsigned rows, unsigned cols) {
     if (!same) {
         anchorMask = mask; still = 0;
         for (unsigned id = 0; id < kMax; id++) if (mask & (1u << id)) {anchorX[id] = px[id]; anchorY[id] = py[id];}
-    } else if (++still >= 1000) {
+    } else if (++still >= (gFree ? 16000 : 1000)) {
         static unsigned rebases;
-        if (rebases++ < 20) WUJI_LOG("wuji touch: contacts %#x still for 8 s: lifted, baseline taken again\n", mask);
+        if (rebases++ < 20) WUJI_LOG("wuji touch: contacts %#x still: lifted, baseline taken again\n", mask);
         nvt_touch_reset(gCore);
         for (unsigned i = 0; i < kCells; i++) gBase[i] = 0;
         gBaseCount = 0; anchorMask = 0; still = 0; mask = 0; rebased = true;   // logged above: no 'up' lines
     }
+    if (gFree < 60) gFree = mask ? 0 : gFree + 1;
+    if (mask) gFingerFrames++;
     if (mask == 0 && gActive == 0) return;   // nothing down before or now: no report
     // wuji: lifts, with the core's reason (NVT_MISS_*: 0 none, 1 far, 2 weak, 3 palm, 4 taken) and frames down.
     for (unsigned id = 0, lifted = rebased ? 0u : gActive & ~mask; id < kMax && lifted; id++) {
@@ -819,7 +838,7 @@ void touchLoop() {
             IOLog("wuji touch: %d frames, %d bad, raw %d..%d, delta %d..%d, %d contacts, %d publishes, sink %s\n", wuji_touch_frames[0],
                   wuji_touch_frames[1], wuji_touch_frames[6], wuji_touch_frames[7], wuji_touch_frames[2], wuji_touch_frames[3],
                   wuji_touch_frames[4], wuji_touch_frames[5], gSink ? "set" : "none");
-            WUJI_LOG("wuji touch: %u repeated frames skipped\n", gDupFrames);
+            WUJI_LOG("wuji touch: %u repeated frames skipped, %u frames with fingers\n", gDupFrames, gFingerFrames);
             gThp.logs = 0;
             if (gCore)
                 WUJI_LOG("wuji touch: core lifts none %lu far %lu weak %lu palm %lu taken %lu, holds bridged %lu, merges %lu, peaks max %lu "
