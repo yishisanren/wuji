@@ -151,9 +151,7 @@ static int delta_at(const int16_t *m, const int16_t *ref, int index) {return (in
 int nvt_touch_process(struct nvt_touch_core *core, const int16_t *matrix, struct nvt_contact *out, int max) {
     ++core->frames_by_type[1];
     int *delta=core->delta;
-    int low=0;
-    for (int i=0;i<NVT_NODES;++i) {delta[i]=delta_at(matrix,core->reference,i);if (delta[i]<low) low=delta[i];}
-    if (low<=-NVT_BURST_THRESHOLD) core->burst=NVT_BURST_SETTLE; else if (core->burst) --core->burst;
+    for (int i=0;i<NVT_NODES;++i) delta[i]=delta_at(matrix,core->reference,i);
 
     // Steepest-ascent labelling: every node above the noise floor flows to the local maximum above it.
     int *label=core->label;
@@ -303,9 +301,10 @@ int nvt_touch_process(struct nvt_touch_core *core, const int16_t *matrix, struct
         slot->x=found[best].x;slot->y=found[best].y;++slot->age;
         follow(slot,found[best].x,found[best].y,found[best].peak<NVT_DOWN_THRESHOLD);
         // HID decides edge origin from tip-down. Debounce for two samples, but
-        // publish the first sample's position on that first visible report.
+        // publish the first sample's position on that first visible report (wuji: also
+        // when noise puts that off).
         if (core->burst && slot->age<=slot->due) slot->due=NVT_BURST_SETTLE;
-        if (slot->age == 2) {
+        if (slot->age <= slot->due) {
             slot->rx = px;
             slot->ry = py;
         }
@@ -323,7 +322,7 @@ int nvt_touch_process(struct nvt_touch_core *core, const int16_t *matrix, struct
         if (used_contact[c] || found[c].peak<NVT_DOWN_THRESHOLD || found[c].area<NVT_MIN_ONSET_AREA) continue;
         for (int s=0;s<NVT_SLOTS;++s) {
             if (core->slots[s].active) continue;
-            core->slots[s].active=1;core->slots[s].tracking_id=free_tracking_id(core);core->slots[s].age=1;core->slots[s].due=2;core->slots[s].missed=0;
+            core->slots[s].active=1;core->slots[s].tracking_id=free_tracking_id(core);core->slots[s].age=1;core->slots[s].due=core->burst?NVT_BURST_SETTLE:2;core->slots[s].missed=0;
             core->slots[s].x=found[c].x;core->slots[s].y=found[c].y;
             core->slots[s].rx=found[c].x;core->slots[s].ry=found[c].y;
             core->slots[s].fx=(long)found[c].x*16;core->slots[s].fy=(long)found[c].y*16;core->slots[s].vx=core->slots[s].vy=0;
@@ -336,7 +335,7 @@ int nvt_touch_process(struct nvt_touch_core *core, const int16_t *matrix, struct
     // as wide as a palm that stays below the peak threshold.
     int touching=palm_touch;
     for (int s=0;s<NVT_SLOTS && !touching;++s) touching=core->slots[s].active;
-    if (touching) {
+    if (touching || core->burst) {
         core->quiet_frames=0;
     } else if (core->quiet_frames<NVT_REFERENCE_SETTLE) {
         ++core->quiet_frames;
@@ -347,6 +346,7 @@ int nvt_touch_process(struct nvt_touch_core *core, const int16_t *matrix, struct
         }
         ++core->reference_frames;
     }
+    if (core->burst) --core->burst;
     int count=0;
     for (int c=0;c<nfound && count<max;++c) {
         if (found[c].slot<0 || core->slots[found[c].slot].age<core->slots[found[c].slot].due) continue;   // report from the second frame on
