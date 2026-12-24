@@ -401,12 +401,15 @@ struct Out {
             tmdsMaxKhz = branch[1] * 2500u;
         if (!edidBlock(0, edidRaw)) return fail("EDID", auxError, auxIntr);
         edidLen = 128;
-        if (edidRaw[126] && edidBlock(0x80, edidRaw + 128) && edidBlockChecksumOk(edidRaw + 128)) edidLen = 256;
+        for (unsigned i = 0; edidRaw[126] && edidLen == 128 && i < (big ? 3u : 1u); ++i)   // read badly once, the larger modes would be missing until the next light
+            if (edidBlock(0x80, edidRaw + 128) && edidBlockChecksumOk(edidRaw + 128)) edidLen = 256;
         parseEdidInto(edidRaw, edidLen, &edid);
         if (big & 2) {                           // what is more() says so in DisplayID, often in the third block
             uint8_t third[128];
+            bool read = false;
             if (edidLen == 256) parseDisplayIdInto(edidRaw + 128, &edid);
-            if (edidRaw[126] > 1 && edidThird(third)) parseDisplayIdInto(third, &edid);
+            for (unsigned i = 0; edidRaw[126] > 1 && !read && i < 3; ++i) read = edidThird(third) && edidBlockChecksumOk(third);
+            if (read) parseDisplayIdInto(third, &edid);
         }
         const uint8_t unread = static_cast<uint8_t>(edidRaw[126] + 1 - edidLen / 128);   // macOS is given what was read, and told of no more
         edidRaw[126] = static_cast<uint8_t>(edidRaw[126] - unread);

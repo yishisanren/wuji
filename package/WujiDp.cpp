@@ -1041,7 +1041,7 @@ bool returns() {
 // list             a mode given up        what macOS is told of: Both; Alone: lit, for now; Settled: lit, until the next plug of the cable. With Out::big Both is
 //                                         all but the given ones, and Alone is not needed
 // theirs           a request, a held one  macOS has asked for aim and would again
-// failures         every failure          of aim; since macOS asked, a mode held or was given up
+// failures         every failure          of aim, not of gOut->missed; since macOS asked, a mode held or was given up
 // given, gave      a mode given up        those, since macOS asked or everything began anew; with Out::big what macOS asks for does not bring them back
 // rounds           a wait                 everything has failed so often since a mode held
 // plugs            a plug                 of macOS' display, for one of the cable
@@ -1101,10 +1101,11 @@ int session(uint32_t level, bool first) {
         }
         End end = Shown;
         bool out = false, drew = false;          // out: for the rest of the boot, or of this plug
-        const bool due = gOut->again && nowMs() >= gOut->again;
-        struct ext_mode lit = due && !asked ? gOut->missed : aim;
-        if (due || asked) gOut->again = 0;
+        const bool extra = !asked && gOut->again && nowMs() >= gOut->again;
+        struct ext_mode lit = extra ? gOut->missed : aim;
+        if (extra || asked) gOut->again = 0;
         const bool up = light(level, lit, good, first);
+        if (extra && !up && !gOut->again && gOut->agains++ < kAgains) gOut->again = nowMs() + kAgainMs;
         const uint64_t from = nowMs();
         (void)shield(false);                     // from here on others are waited for
         if (!up) {
@@ -1159,7 +1160,7 @@ int session(uint32_t level, bool first) {
         const bool stale = offers && gOut->asked;   // macOS wants something else by now: what became of aim does not matter to that
         IOLockUnlock(gOut->lock);
         const bool bad = end == Failed || end == Lost || end == Refused, only = offers == 1;
-        const bool over = bad && !stale && (++failures >= (!offers && rounds ? 1 : same(lit, good) ? kTries : kTriesNew) || out || end == Refused);
+        const bool over = bad && !stale && ((extra ? 0 : ++failures) >= (!offers && rounds ? 1 : same(lit, good) ? kTries : kTriesNew) || out || end == Refused);
         // No picture any more, macOS told if it is to know, then the display controller stopped and everything under it.
         scan(false);
         if (drew) drops = 0;
@@ -1177,6 +1178,7 @@ int session(uint32_t level, bool first) {
         if (end == Restless) {
             WUJI_LOG("wuji dp: out: macOS does not come to rest between the modes\n");
             list = Settled;
+            gOut->again = 0;
             theirs = false;
             gave = failures = 0;
             if (good.w) aim = good;
@@ -1193,7 +1195,7 @@ int session(uint32_t level, bool first) {
             const struct ext_mode next = other(good, given, gave);
             const bool refused = end == Refused, last = again || !next.w;
             if (gOut->big) WUJI_LOG("wuji dp: out: %u x %u is given up\n", lit.w, lit.h);
-            if (refused) list = Settled;
+            if (refused) { list = Settled; gOut->again = 0; }
             else if (theirs && !gOut->big) list = Alone;   // macOS would ask for it again
             theirs = false;
             failures = 0;
