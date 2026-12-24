@@ -173,7 +173,8 @@ static_assert(kBackMs + 2 * kUsbRestartMs + 4 * kStuckMs + kFilesMs < WSL_GUARD_
 struct Clocks {uint64_t counter, mach, continuous;};
 struct Ping {uint32_t at_ms; int32_t rc;};
 constexpr uint32_t kPings = 8;
-// The stretch of dark that autoSleep waits in. The worker's own; written with the lock held, for the reader.
+// The stretch of dark that autoSleep waits in, and then the round's: the first two are what it is for. The worker's own, and nobody writes it while a round
+// is on; written with the lock held, for the reader.
 struct Dark {
     uint32_t spell, inputs;                                    // wuji_dark_spell, 0: none; wuji_inputs, as they were when it began to count
     uint32_t wait, givenUp;                                    // ms; rounds in a row that came to nothing
@@ -575,17 +576,16 @@ void startAgain() {
         WUJI_LOG("wuji sleep: round %u: no new picture yet: asked=%u heard=%u\n", w.round, native_legacy_picture[1], native_legacy_picture[2]);
     // Only here: a computer that writes it back has read what this port sends after the wake.
     if (number && !own) WUJI_LOG("wuji sleep: round %u number %08X\n", w.round, number);
-    // The timer's wake, or never down: the display goes dark again, for nobody is there. Not after an input since the round began.
-    const bool slept = own && number && !confirm(w.round, number) && armcpu_sleep_stats.last_reason == kWokeByTimer;
-    const bool failed = alone && w.stage == WslCancelled && w.result != ECANCELED;
-    if (failed) {
-        IOLockLock(s->lock);
-        s->dark.after = nowMs() + (++s->dark.givenUp < 3 ? kAgainMs : kThriceMs);
-        IOLockUnlock(s->lock);
-    }
-    if ((slept || failed) && !wuji_key_news(false)) {          // nor when the key cannot be read: it could not light it
-        // The system's own round has to be over as well, and WindowServer lights the display then, a moment after the first picture perhaps.
-        (void)waitFor(nowMs() + kAskedMs, [] {return !__atomic_load_n(&wuji_sleep_bound, __ATOMIC_ACQUIRE) && !wuji_display_dark();});
+    // The timer's wake, and it is to sleep again: the display goes dark again, for nobody is there. Not after an input since the round began.
+    const bool timer = own && number && !confirm(w.round, number) && armcpu_sleep_stats.last_reason == kWokeByTimer;
+    IOLockLock(s->lock);
+    if (alone && w.stage == WslCancelled && w.result != ECANCELED) s->dark.after = nowMs() + (++s->dark.givenUp < 3 ? kAgainMs : kThriceMs);
+    s->dark.spell = 0;                                         // that one is over, even if it stays dark
+    const bool again = timer && s->keyMode && !s->keyOff;
+    IOLockUnlock(s->lock);
+    if (again && !wuji_key_news(false)) {                      // nor when the key cannot be read: it could not light it
+        // WindowServer lights the display, a moment after the first picture perhaps.
+        (void)waitFor(nowMs() + kAskedMs, [] {return !wuji_display_dark();});
         wuji_power_ask(s->dark.inputs);
     }
     // The reset is coming, and somebody was using it: what is not on the disk yet.
@@ -1101,7 +1101,7 @@ extern "C" int wuji_sleep_text(char *text, size_t size, size_t *length) {
     putParts(&t, SC("back"), s->back, s->backMs);
     put(&t, SC("key mode=%u off=%s line=%d own=%d noise=%u raised=%u other_reset=%u\n"), s->keyMode, s->keyOff ? s->keyOff : SC("-"), wuji_key_state, s->own,
         s->noise, s->raised, otherReset());
-    put(&t, SC("dark spell=%u quiet_ms=%llu wait_ms=%u later_ms=%llu given_up=%u inputs=%u most=%u minutes=%d cpu=%d serial=%d rate=%u why=%s\n"), s->dark.spell, s->dark.spell ? nowMs() - s->dark.from : 0,
+    put(&t, SC("dark spell=%u quiet_ms=%llu wait_ms=%u later_ms=%llu given_up=%u inputs=%u most=%u minutes=%d cpu=%d serial=%d rate=%u why=%s\n"), wuji_dark_spell, s->dark.spell ? nowMs() - s->dark.from : 0,
         s->dark.wait, s->dark.after > nowMs() ? s->dark.after - nowMs() : 0, s->dark.givenUp, wuji_inputs, s->keyMost, s->dark.minutes,
         s->dark.cpu, s->dark.serial, s->dark.rate, s->dark.why ? s->dark.why : SC("-"));
     put(&t, SC("picture fresh=%u asked=%u heard=%u\n"), native_legacy_picture[0], native_legacy_picture[1], native_legacy_picture[2]);

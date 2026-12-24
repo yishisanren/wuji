@@ -59,10 +59,11 @@ constexpr unsigned kBeatMs = 30000, kBeats = 20;
 constexpr uint32_t kReportPower = 1u << 1, kReportVolumeUp = 1u << 2, kReportVolumeDown = 1u << 3;
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
 constexpr unsigned kPowerMinMs = 420;   // loginwindow ignores a press under its 350 ms debounce (UniXNU-sheng)
-constexpr uint64_t kPowerBriefNs = 1000000000, kBlindNs = 500000000, kAskNs = 5000000000;
+constexpr uint64_t kPowerBriefNs = 1000000000, kBlindNs = 500000000, kAskNs = 5000000000, kLateNs = 50000000000;
 uint64_t gPressedAt;            // when a press that may ask for a dark display began, 0: none
+uint32_t gPressed;              // wuji_inputs with the last press in it and nothing after
 volatile bool gBrief;           // such a press is over, and its release not reported yet
-IOLock *gAskLock;               // these two, wuji_power_lit and wuji_dark_spell
+IOLock *gAskLock;               // these two, wuji_power_lit and wuji_dark_spell. Only with wuji-sleep=1 or 2: without it the key is as it was before there was one
 uint64_t gAskedAt, gTakenBackAt;   // the display was asked to go dark then, 0: nobody asks; an input has taken that back then
 IOLock *gPonLock;               // the PON's channels take one command at a time
 volatile bool gSwallow;         // the press that woke the machine is not told to macOS as well
@@ -140,9 +141,10 @@ void sendReport(void (*sink)(void *, uint32_t), uint32_t mask) {
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
     if ((mask & kReportPower) || !gBrief) return;
     gBrief = false;
-    const uint32_t inputs = __atomic_load_n(&wuji_inputs, __ATOMIC_ACQUIRE);
+    if (!gAskLock) {(void)__atomic_fetch_add(&wuji_power_lit, 1, __ATOMIC_RELAXED); return;}
+    if (__atomic_load_n(&wuji_inputs, __ATOMIC_ACQUIRE) != gPressed) return;   // something else since, while the report was held back
     (void)wuji_key_news(true);
-    wuji_power_ask(inputs);
+    wuji_power_ask(gPressed);
 #endif
 }
 
@@ -154,7 +156,8 @@ uint64_t nowNs() {
 }
 // ---- a dark display because somebody asks for it ----
 // kern.wuji_power_lit counts the wishes: wuji-rotated (the user's session, 3 looks a second) sleeps the display when it finds another number there, but not
-// for one with this bit: that wish was taken back. If the display goes dark all the same, for the wish was under way already, it is lit again.
+// for one with this bit: that wish was taken back. If the display goes dark all the same, for the wish was under way already, it is lit again, unless there
+// is another wish by then: for kLateNs, for the input has put off the system's own dark by a minute at the least.
 constexpr int32_t kTakenBack = 1 << 30;
 void takeBack() {                                       // with gAskLock held
     gAskedAt = 0;
@@ -171,7 +174,7 @@ void darkness() {
     if (began) wuji_dark_spell = ++spells << 1 | (gAskedAt != 0);
     if (began) gAskedAt = 0;
     else if (gAskedAt && now - gAskedAt >= kAskNs) takeBack();   // nobody hears it: not some time later either
-    const bool light = began && gTakenBackAt && now - gTakenBackAt < kAskNs;
+    const bool light = began && gTakenBackAt && now - gTakenBackAt < kLateNs;
     if (began) gTakenBackAt = 0;
     IOLockUnlock(gAskLock);
     IOPMrootDomain *root = light ? IOService::getPMRootDomain() : nullptr;
@@ -185,7 +188,8 @@ void powerMoved(bool down) {
         gPressedAt = 0;
         return;
     }
-    const bool again = wuji_user_input() || gBrief;
+    gPressed = __atomic_load_n(&wuji_inputs, __ATOMIC_ACQUIRE) + 1;
+    const bool again = wuji_user_input() || (gBrief && gAskLock);
     gPressedAt = again || wuji_display_dark() ? 0 : nowNs();
 }
 #endif
@@ -233,9 +237,10 @@ uint32_t pressed() {
 bool setup() {
     gArb.ee = 0;
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
-    IOLock *const ask = IOLockAlloc();
-    if (!ask || !(gPonLock = IOLockAlloc())) {fail(6, -12); return false;}
-    __atomic_store_n(&gAskLock, ask, __ATOMIC_RELEASE);   // touches come from the start
+    unsigned sleeps = 0;
+    if (PE_parse_boot_argn(KC("wuji-sleep"), &sleeps, sizeof sleeps) && (sleeps == 1 || sleeps == 2))
+        __atomic_store_n(&gAskLock, IOLockAlloc(), __ATOMIC_RELEASE);   // touches come from the start
+    if (!(gPonLock = IOLockAlloc())) {fail(6, -12); return false;}
 #endif
     if (!mapWindow(gCore, kCore, 0x1000) || !mapWindow(gMap, kChnlMap, 4 * kMaxApids) || !mapWindow(gOwner, kChnlOwner, 4 * kMaxApids) ||
         !mapWindow(gTlmm, kTlmmGpio101, 0x1000)) {
@@ -449,10 +454,6 @@ void buttonsThread(void *, wait_result_t) {
     native_buttons_stats[0] = 3;
     uint32_t last = 0;
     unsigned quietMs = 0, beatMs = 0, beats = 0, powerMs = 0;
-#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
-    unsigned sleeps = 0;
-    if (!PE_parse_boot_argn(KC("wuji-sleep"), &sleeps, sizeof sleeps)) sleeps = 0;
-#endif
     for (;;) {
         uint32_t mask = pressed();
         native_buttons_stats[1] = native_buttons_stats[1] + 1;
@@ -477,8 +478,8 @@ void buttonsThread(void *, wait_result_t) {
         }
         IOSleep(period);
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
-        darkness();
-        if ((sleeps == 1 || sleeps == 2) && !wuji_key_state) {
+        if (gAskLock) darkness();
+        if (gAskLock && !wuji_key_state) {
             const int state = keyReady();
             if (state) WUJI_LOG("wuji key: %s (%d)\n", state > 0 ? KC("ready") : KC("NOT ready, the machine does not sleep"), state);
             wuji_key_state = state;
@@ -498,23 +499,23 @@ extern "C" void native_buttons_set_sink(void (*sink)(void *, uint32_t), void *co
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
 // ---- for WujiSleep.cpp, and TouchProbe.cpp the first ----
 extern "C" bool wuji_user_input(void) {
+    IOLock *const lock = __atomic_load_n(&gAskLock, __ATOMIC_ACQUIRE);
+    if (!lock) return false;
     (void)__atomic_fetch_add(&wuji_inputs, 1u, __ATOMIC_ACQ_REL);
-    bool asked = false;
-    if (IOLock *const lock = __atomic_load_n(&gAskLock, __ATOMIC_ACQUIRE)) {
-        IOLockLock(lock);
-        asked = gAskedAt != 0;
-        if (asked) {takeBack(); gTakenBackAt = nowNs();}
-        wuji_dark_spell = wuji_dark_spell & ~1u;
-        IOLockUnlock(lock);
-    }
+    IOLockLock(lock);
+    const bool asked = gAskedAt != 0;
+    if (asked) {takeBack(); gTakenBackAt = nowNs();}
+    wuji_dark_spell = wuji_dark_spell & ~1u;
+    IOLockUnlock(lock);
     const bool round = wuji_sleep_give_up();
     return asked || round;
 }
 extern "C" void wuji_power_ask(uint32_t inputs) {
-    if (!gAskLock) return;                               // a synthetic press without the buttons
+    if (!gAskLock) return;                               // no buttons
     IOLockLock(gAskLock);
     if (__atomic_load_n(&wuji_inputs, __ATOMIC_ACQUIRE) == inputs && !wuji_display_dark()) {
         gAskedAt = nowNs();
+        gTakenBackAt = 0;
         wuji_power_lit = (wuji_power_lit & ~kTakenBack) + 1;
     }
     IOLockUnlock(gAskLock);
