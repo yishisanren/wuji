@@ -33,6 +33,7 @@ struct wuji_dp_link {
     uint8_t lanes;          /* 4 for C and E, 2 for the others, 0 */
     uint8_t mux;
     bool hpd;
+    uint32_t connection;    /* another one: in between nothing was plugged in. HPD alone comes and goes on the same one */
 };
 /* 0, ENODATA: no display that is known of: none since listening began (kern.wuji_dp=1), unplugged, a notice that makes no sense, or an ACK
  * or a message was lost on this connection (then until the next one). */

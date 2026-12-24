@@ -73,6 +73,7 @@ enum : uint32_t {
     kSealedS = 60,                                                 // for the log to get out, then the reset
     kPortMs = 500,
     kSteadyMs = 300,                                               // a plug counts once it has been the same for so long
+    kDropMs = 1500 + kSteadyMs,                                    // HPD away and steady again within that: macOS keeps its display
     kPatternMs = 5000, kBarsMs = 3000,
     kWatchMs = 100, kStuckMs = 200, kLinkMs = 1000,
     kTries = 4, kTriesNew = 2,                                     // at the mode that has held, and at one that has not
@@ -143,7 +144,8 @@ struct Dpout {
     bool reserved, always;                       // what this run is: a reservation has a time to end
     bool late;                                   // a log line has not come to the disk in time
     const char *doing;                           // for the log
-    struct wuji_dp_link link;                    // the connection begun with
+    struct wuji_dp_link link;                    // the connection begun with, or the last one that came back
+    uint64_t lost;                               // when it was first seen to be another; 0: it is not
     bool linked, turned;                         // turned: the AUX switch's pin is ours
     uint32_t pageBytes, underruns;
     DpTimingMode mode[2];
@@ -174,6 +176,13 @@ bool sameLink(const struct wuji_dp_link &a, const struct wuji_dp_link &b) {   //
 bool here() {                                    // the monitor begun with is still the one
     struct wuji_dp_link now;
     return !gOut->linked || (!wuji_dp_link(&now) && sameLink(now, gOut->link));
+}
+// It is not, and macOS is to know: at once when the cable is out or another way round; when only HPD went, a dock may have it back in a moment.
+bool gone() {
+    struct wuji_dp_link now;
+    if (wuji_dp_link(&now) || now.connection != gOut->link.connection || now.pins != gOut->link.pins || now.orientation != gOut->link.orientation) return true;
+    if (!gOut->lost) gOut->lost = nowMs();
+    return nowMs() - gOut->lost >= kDropMs;
 }
 bool landed() {                                  // everything logged so far is on the disk
     if (!&boot_log_ask || !&boot_log_landed) return false;
@@ -409,12 +418,13 @@ bool sound() {
 }
 // The way down begins here. The DSP's port reads registers behind this link's clock, and nothing can restart the DSP: however long it takes, the clock stays
 // until the DSP has let go. Meanwhile we are `busy`, so the built-in screen stays on, and the desktop with it. No lock is held, and automatic has no reset
-// armed. offers: the session's, when macOS keeps its display for what comes next; without the monitor nothing does, so it goes now, and is 0.
+// armed. offers: the session's, when macOS keeps its display for what comes next; once the monitor is gone nothing does, so it goes now, and is 0.
 void hush(unsigned *offers) {
     Out &o = gOut->out;
     if (!o.sounds) return;
     wuji_dpaudio_revoke();
     unsigned said = 0;
+    bool absent = false;
     for (const uint64_t from = nowMs(); !wuji_dpaudio_released(); IOSleep(5)) {
         const uint64_t ms = nowMs() - from;
         if (!said && ms >= kHushMs) {
@@ -425,9 +435,9 @@ void hush(unsigned *offers) {
             ++said;
         }
         if (offers && *offers && (gOut->cancel || !here())) {
-            wuji_dpaudio_absent();
-            (void)wuji_extdisp_unplug();
-            *offers = 0;
+            if (!absent) wuji_dpaudio_absent();
+            absent = true;
+            if (gOut->cancel || gone()) { (void)wuji_extdisp_unplug(); *offers = 0; }
         }
     }
     if (said) WUJI_LOG("wuji dp: out: the DSP has let go of the link\n");
@@ -536,8 +546,8 @@ int picture() {
 }
 
 // ---- a monitor ----
-enum End {Failed, Lost, Refused, Gone, Cancelled, Dark, Mode, Restless, TakenOut, TimeUp, Shown};
-End whyNot() { return gOut->cancel ? Cancelled : gOut->quiet ? Dark : here() ? Failed : Gone; }
+enum End {Failed, Lost, Refused, Gone, Dropped, Cancelled, Dark, Mode, Restless, TakenOut, TimeUp, Shown};
+End whyNot() { return gOut->cancel ? Cancelled : gOut->quiet ? Dark : here() ? Failed : gone() ? Gone : Dropped; }
 // The rest of a reservation is the computer's, to come back.
 bool timeUp() { return gOut->reserved && boot_reset_guard_left(BR_GUARD_DPOUT) < kBackS; }
 
@@ -726,8 +736,30 @@ int plug(const struct ext_mode *list, unsigned modes, unsigned want) {
     if (error == ETIMEDOUT) (void)wuji_extdisp_unplug();   // it would come later, to nobody
     return error;
 }
+// A plug as it has been for a while, or none.
+bool plugIn(struct wuji_dp_link *seen, uint64_t *since) {
+    struct wuji_dp_link l;
+    if (wuji_dp_link(&l) || !l.hpd) { *since = 0; return false; }
+    if (!*since || !sameLink(l, *seen)) { *seen = l; *since = nowMs(); return false; }
+    *seen = l;
+    return nowMs() - *since >= kSteadyMs;
+}
+// HPD went and the cable is in. Nothing is on, and the machine may go dark meanwhile. true: it is back, and what is there now is what we have begun with.
+bool returns() {
+    struct wuji_dp_link seen = {};
+    uint64_t since = 0;
+    wuji_dpaudio_absent();
+    state("HPD went away: back in a moment?");
+    for (; !gOut->cancel && !gone(); IOSleep(kWatchMs)) if (plugIn(&seen, &since)) {
+        WUJI_LOG("wuji dp: out: HPD went away and is back: macOS has kept its display\n");
+        gOut->link = seen;
+        gOut->lost = 0;
+        return true;
+    }
+    return false;
+}
 // One monitor, from its plug to its unplug, with everything in between: the screen off and on, another mode, a link that has to be trained
-// again. While it is only the output that comes and goes, macOS keeps the display. first: with the levels' pictures.
+// again, HPD away for a moment. While it is only the output that comes and goes, macOS keeps the display. first: with the levels' pictures.
 // The modes are kept as timings, not by their place: the monitor is read anew for every light, and may tell of others then.
 //   written by                            is
 // offer, offers    a plug, an unplug      what macOS has been told of. 0: it has no display
@@ -741,13 +773,15 @@ int plug(const struct ext_mode *list, unsigned modes, unsigned want) {
 // given            a mode given up        the other one was, since macOS asked or everything began anew
 // rounds           a wait                 everything has failed so often since a mode held
 // plugs            a plug                 of macOS' display, for one of the cable
+// drops            HPD away               so often in a row before there was a picture
 int session(uint32_t level, bool first) {
     struct ext_mode offer[2] = {}, aim = {}, good = {};
     enum {Both, Alone, Settled} list = Both;
-    unsigned offers = 0, plugs = 0, failures = 0, rounds = 0;
+    unsigned offers = 0, plugs = 0, failures = 0, rounds = 0, drops = 0;
     bool given = false, theirs = false;
     int error = 0;
     gOut->modes = 0;
+    gOut->lost = 0;
     IOLockLock(gOut->lock);
     bzero(gOut->changed, sizeof gOut->changed);
     gOut->restless = gOut->asked = false;
@@ -760,9 +794,10 @@ int session(uint32_t level, bool first) {
     }
     if ((error = windows())) return error;
     for (;;) {
+        if (!here() && (!offers || !returns())) break;
         fresh();
         if (const char *why = enter()) {
-            if (gOut->cancel || gOut->sealed || !here() || timeUp()) break;
+            if (gOut->cancel || gOut->sealed || timeUp()) break;
             state(why);
             IOSleep(kWatchMs);
             continue;
@@ -835,13 +870,17 @@ int session(uint32_t level, bool first) {
         const bool over = bad && !stale && (++failures >= (!offers && rounds ? 1 : same(lit, good) ? kTries : kTriesNew) || out || end == Refused);
         // No picture any more, macOS told if it is to know, then the display controller stopped and everything under it.
         scan(false);
-        if (offers && end != Dark && end != Mode && (!bad || over)) { wuji_dpaudio_absent(); (void)wuji_extdisp_unplug(); offers = 0; }
+        const bool dropped = offers && end == Dropped && (drew ? drops = 0 : ++drops) < kTries;
+        if (offers && end != Dark && end != Mode && (!bad || over)) {
+            wuji_dpaudio_absent();
+            if (!dropped) { (void)wuji_extdisp_unplug(); offers = 0; }
+        }
         const bool undone = down(&offers);
         if (bad || !undone) failed(gOut->doing);
         error = bad || !undone ? EIO : 0;
         if (gOut->sealed) break;
         if (end == Mode) WUJI_LOG("wuji dp: out: macOS wants another mode\n");
-        if (end == Dark || end == Mode || (bad && stale)) continue;
+        if (end == Dark || end == Mode || dropped || (bad && stale)) continue;
         if (end == Restless) {
             WUJI_LOG("wuji dp: out: macOS does not come to rest between the modes\n");
             list = Settled;
@@ -905,14 +944,6 @@ void answer(int result) {
     IOLockWakeup(gOut->lock, &gOut->result, false);
     IOLockUnlock(gOut->lock);
 }
-// A plug as it has been for a while, or none.
-bool plugIn(struct wuji_dp_link *seen, uint64_t *since) {
-    struct wuji_dp_link l;
-    if (wuji_dp_link(&l) || !l.hpd) { *since = 0; return false; }
-    if (!*since || !sameLink(l, *seen)) { *seen = l; *since = nowMs(); return false; }
-    *seen = l;
-    return nowMs() - *since >= kSteadyMs;
-}
 int reserve(uint32_t what) {
     int error = 0;
     for (const uint64_t until = nowMs() + kBusyMs; !gOut->cancel && (error = wuji_dp_command(1)) == EBUSY && nowMs() < until; ) IOSleep(kWatchMs);   // a round of the ports
@@ -962,6 +993,7 @@ int reserve(uint32_t what) {
             if (error) continue;
         }
         error = session(what, true);
+        done = gOut->link;
         gOut->linked = false;
         since = 0;
         WUJI_LOG("wuji dp: out: the monitor's turn is over: result %d\n", error);
@@ -1054,6 +1086,7 @@ int always() {
             gOut->link = done = seen;
             gOut->linked = true;
             const int result = session(5, false);
+            done = gOut->link;
             WUJI_LOG("wuji dp: out: the monitor's turn is over: result %d\n", result);
             gOut->linked = false;
             since = 0;
