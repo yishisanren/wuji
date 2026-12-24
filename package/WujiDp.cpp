@@ -13,6 +13,7 @@
 //   30  read what the display controller's own clock runs at
 //   6   automatic, until 0: whatever is plugged in lights up at once with macOS' desktop, whatever is pulled goes
 //   0   end what is under way, the normal way back
+//   70, 71   without, with the modes up to 4K at 60 Hz, in two halves, for the desktop; they take wuji-dp-low=1. wuji-dp-big=1 is a 71 from the beginning
 // 1 to 3 and 30 answer when they are through. 4 needs 1 and 2, 5 and 46 need 3 too, and 46 an MDP clock that is fast enough as it is. A reading tells the state, the levels passed and the first
 // error of what failed last.
 //
@@ -82,6 +83,7 @@ enum : uint32_t {
     kPatternMs = 5000, kBarsMs = 3000,
     kStillMs = 30000, kStillS = 120,                               // of the picture in two halves; and in place of the desktop's time, for it and what follows
     kWatchMs = 100, kStuckMs = 200, kLinkMs = 1000,
+    kBig = 70,                                                     // of kern.wuji_dpout: this and Out::big
     kTries = 4, kTriesNew = 2,                                     // at the mode that has held, and at one that has not
     kLater = 3, kLaterMs = 3000,                                   // everything has failed: from the beginning again, so often, after so long, each mode once
     kHeldMs = 10000,                                               // a mode that was on for so long, with a picture, has held
@@ -156,6 +158,7 @@ struct Dpout {
     uint32_t copyUs;                             // the longest copy of a picture to its page; read without it
     // The thread's.
     vm_offset_t window[Wins];
+    uint32_t big, most;                          // Out's of every session; big: changed under the lock, while the thread rests; most: since the plug
     bool low, clean;                             // the pictures are in kLow; nothing of it is in a cache any more
     Block block[2];                              // a page's each; in the tail, which has one mapping, the second one begins behind the present mode's first page
     Out out;
@@ -425,6 +428,7 @@ bool flippedLocked() {
     if (gOut->flying && gOut->out.flipped()) gOut->flying = false;
     return !gOut->flying;
 }
+// Whoever fills the page that is not on show, pageAt(!gOut->page), without wuji_dpout_show() (the GPU, one day) ends here too: once it is all written, not before.
 void showLocked(unsigned page) {
     gOut->out.flip(pageAt(page));
     gOut->page = page;
@@ -725,6 +729,20 @@ bool lead() {
     const uint32_t is = aux(&level);
     return (is == kAuxDriven && (level & 1) == l.orientation) || gOut->out.fail("the AUX switch's pin does not turn", is, level);
 }
+// Two halves take an MDP clock that is fast enough, and nothing here makes it faster. false: until the next plug the monitor does not have such a mode.
+bool clocked(const DpTimingMode &m) {
+    Out &o = gOut->out;
+    if (!Out::halved(m) || !stay()) return true;   // gone or dark meanwhile: what follows says so
+    Out::MdpClock c = {};
+    const uint32_t need = Out::twinKhz(m), khz = o.mdpClock(c) ? c.khz : 0;
+    told([khz](Told &t) { t.mdp = khz; });
+    if (khz >= need) return true;
+    WUJI_LOG("wuji dp: out: without %ux%u at %u.%03u Hz: it takes an MDP clock of %u kHz, and that runs at %u%s%s\n", m.hdisplay, m.vdisplay, m.vrefreshMhz / 1000, m.vrefreshMhz % 1000, need, khz,
+             o.why ? ": " : "", o.why ? o.why : "");
+    o.why = nullptr;
+    gOut->most = o.most = need - 1;
+    return false;
+}
 // From nothing to the test pattern (4) and on to the display controller's picture (5), in the mode `lit`; if the monitor does not have it now, in `good`,
 // else in the one it prefers, and lit is that. `first`: with the levels' pictures and their verdicts. Gives the port back.
 bool light(uint32_t level, struct ext_mode &lit, const struct ext_mode &good, bool first) {
@@ -734,24 +752,28 @@ bool light(uint32_t level, struct ext_mode &lit, const struct ext_mode &good, bo
     const bool led = lead();
     wuji_port0_give();
     if (!led || !o.controllerOn() || !o.identify()) return false;
-    readMonitor();
-    if (!gOut->modes) return o.fail("no mode for it", o.edid.modeCount);
-    unsigned index = find(lit);
-    if (index == gOut->modes) index = find(good);
-    if (index == gOut->modes) --index;
+    unsigned index;
+    do {
+        readMonitor();
+        if (!gOut->modes) return o.fail("no mode for it", o.edid.modeCount);
+        index = find(lit);
+        if (index == gOut->modes) index = find(good);
+        if (index == gOut->modes) --index;
+    } while (!clocked(gOut->mode[index]));
     lit = gOut->shown[index];
     const DpTimingMode &m = gOut->mode[index];
+    const bool two = Out::halved(m);
     if (!o.train(pickMinRateIdxForMode(m.pclkKhz, o.fastest(), o.mostLanes()), o.fastest(), o.mostLanes())) return false;
     // A link that came down in training carries less.
     if (!o.usable(m, kDpPllRates[o.rate].bwCode, o.lanes, room())) return o.fail("the link is too slow for the mode", static_cast<uint32_t>(o.rate) << 8 | o.lanes, m.pclkKhz);
-    if (!o.stream(m)) return false;
-    WUJI_LOG("wuji dp: out: %ux%u at %u.%03u Hz over %u lanes at %u Mbit/s, TPS%u, swing %u, pre-emphasis %u, try %u\n", m.hdisplay, m.vdisplay, m.vrefreshMhz / 1000, m.vrefreshMhz % 1000, o.lanes,
-             kDpPllRates[o.rate].linkKhz / 100, o.tps, o.swing, o.pre, o.tries);
+    if (!o.stream(m, two)) return false;
+    WUJI_LOG("wuji dp: out: %ux%u at %u.%03u Hz over %u lanes at %u Mbit/s, TPS%u, swing %u, pre-emphasis %u, try %u%s\n", m.hdisplay, m.vdisplay, m.vrefreshMhz / 1000, m.vrefreshMhz % 1000, o.lanes,
+             kDpPllRates[o.rate].linkKhz / 100, o.tps, o.swing, o.pre, o.tries, two ? ", in two halves" : "");
     told([&](Told &t) {
         t.width = m.hdisplay; t.height = m.vdisplay; t.mhz = m.vrefreshMhz;
         t.khz = kDpPllRates[o.rate].linkKhz; t.streamLanes = o.lanes; t.tps = o.tps; t.swing = o.swing; t.pre = o.pre;
     });
-    if (first) {
+    if (first && !two) {                         // two halves have no test pattern: 4 is not passed with them
         state("level 4: test pattern");
         if (!hold(kPatternMs)) return false;
         WUJI_LOG("wuji dp: out: level 4: good: the controller's test pattern was on for %u s, the link held\n", kPatternMs / 1000);
@@ -771,7 +793,7 @@ bool light(uint32_t level, struct ext_mode &lit, const struct ext_mode &good, bo
     gOut->page = 0;
     gOut->flying = false;
     gOut->underruns = 0;
-    const bool on = o.pipeOn(pageAt(0), o.bytes);
+    const bool on = o.pipeOn(pageAt(0), o.bytes, 0, two ? m.hdisplay / 2 : 0);
     // What pipeOff() has flushed behind the last frame stays there, for want of another one, until this start: that much is as it should be.
     if (o.unflushed && o.unflushed != Out::FlushAll && o.unflushed != Out::FlushTwin) WUJI_LOG("wuji dp: out: CTL_1 had something else to take before this start: flush %#x\n", o.unflushed);
     if (!on) return false;
@@ -829,7 +851,7 @@ bool halves() {
     const uint64_t began = nowMs();
     if (!hold(kStillMs)) return false;
     const uint32_t frames = rd(Mdss, Out::Intf0 + Out::IntfFrame) - from, ms = static_cast<uint32_t>(nowMs() - began);
-    const uint32_t left = rd(Mdss, Out::Rec0 + 0x64), right = rd(Mdss, Out::Rec0 + Out::NextPipe + 0x64), khz = Out::mdpClockNow().khz;
+    const uint32_t left = rd(Mdss, Out::Rec0 + Out::Fetched), right = rd(Mdss, Out::Rec0 + Out::NextPipe + Out::Fetched), khz = Out::mdpClockNow().khz;
     WUJI_LOG("wuji dp: out: %u frames in %u ms, the pipes fetch at %#x and %#x, the monitor says %02x of the stream (1: in step), the MDP clock is %u kHz\n", frames, ms, left, right,
              o.status[5], khz);
     told([khz](Told &t) { t.mdp = khz; });
@@ -954,6 +976,7 @@ int session(uint32_t level, bool first) {
     bool given = false, theirs = false;
     int error = 0;
     gOut->modes = 0;
+    gOut->most = 0;
     gOut->lost = 0;
     IOLockLock(gOut->lock);
     bzero(gOut->changed, sizeof gOut->changed);
@@ -970,6 +993,8 @@ int session(uint32_t level, bool first) {
         if (gOut->cancel || gOut->sealed || timeUp()) break;
         if (!here() && (!offers || !returns())) break;
         fresh();
+        if (level > 4) gOut->out.big = static_cast<uint8_t>(gOut->big);
+        gOut->out.most = gOut->most;
         if (const char *why = enter()) {
             state(why);
             IOSleep(kWatchMs);
@@ -1054,7 +1079,7 @@ int session(uint32_t level, bool first) {
             wuji_dpaudio_absent();
             if (!dropped) { (void)wuji_extdisp_unplug(); offers = 0; }
         }
-        const bool undone = down(&offers);
+        const bool undone = down(&offers, gOut->out.twin);   // one pipe on top of what is left of two halves may hang the whole display controller
         if (bad || !undone) failed(gOut->doing);
         error = bad || !undone ? EIO : 0;
         if (gOut->sealed) break;
@@ -1352,8 +1377,9 @@ void outThread(void *, wait_result_t) {
 }
 
 int command(uint32_t what) {
+    const bool sets = what == kBig || what == kBig + 1;
     const uint32_t need = what == 4 ? L1 | L2a : what == 5 || what == 46 ? L1 | L2a | L3 : what == 24 ? L2a : 0;
-    if (what > 6 && what != 24 && what != 30 && what != 46) return EINVAL;
+    if (what > 6 && what != 24 && what != 30 && what != 46 && !sets) return EINVAL;
     uint64_t deadline;
     clock_interval_to_deadline(what ? 60000 : 15000, NSEC_PER_MSEC, &deadline);
     IOLockLock(gOut->lock);
@@ -1369,6 +1395,8 @@ int command(uint32_t what) {
         error = EBUSY;
     } else if ((gOut->told.passed & need) != need) {
         error = EPERM;
+    } else if (sets) {
+        gOut->big = what - kBig;
     } else {
         gOut->working = true;
         gOut->answered = false;
@@ -1404,6 +1432,7 @@ size_t text(char *to, size_t room) {
     if (gOut->sealed) add("sealed=%s\n", gOut->out.stuck ? "something did not stop" : "not every register is as it was");
     add("pll two=%x four=%x aux=%x not_restored=%u\n", t.pll & 15, t.pll >> 4, t.aux, t.wrong);
     if (t.mdp) add("mdp_khz=%u\n", t.mdp);
+    if (gOut->big) add("big=%u\n", gOut->big);
     if (t.plugs) add("plug=%u pins=%c lanes=%u %s\nmonitor=%s %04x '%s' modes=%u\n", t.plugs, t.pins + 'A' - 1, t.lanes, t.reversed ? "reversed" : "normal", t.maker, t.product, t.name, t.modes);
     if (t.khz) add("stream=%ux%u@%u.%03u lanes=%u mbps=%u tps=%u swing=%u pre=%u bytes=%u underruns=%u relights=%u copy_us=%u\n", t.width, t.height, t.mhz / 1000, t.mhz % 1000, t.streamLanes, t.khz / 100, t.tps, t.swing,
                    t.pre, t.bytes, t.underruns, t.relights, __atomic_load_n(&gOut->copyUs, __ATOMIC_RELAXED));
@@ -1517,6 +1546,8 @@ extern "C" void wuji_dpout_start(bool automatic) {
     }
     uint32_t low = 0;
     d->low = PE_parse_boot_argn("wuji-dp-low", &low, sizeof low) && low == 1;
+    uint32_t big = 0;
+    d->big = PE_parse_boot_argn("wuji-dp-big", &big, sizeof big) && big == 1;
     if (d->low) for (unsigned i = 0; i < 2; ++i) d->block[i] = {kLow[i], kLowBytes, 0};
     else d->block[0] = {kTail, kTailBytes, 0};
     __atomic_store_n(&gOut, d, __ATOMIC_RELEASE);   // the standby's worker may be asking already

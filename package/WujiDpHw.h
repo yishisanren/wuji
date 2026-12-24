@@ -64,9 +64,11 @@ struct Out {
     uint32_t lineNs;                             // of the mode
     bool twin;                                   // the stream comes in two halves, each from a pipe and a mixer of its own, two pixels at a time
     bool after;                                  // one pipe, just after two halves were tried (46)
+    uint8_t big;                                 // the modes that only two halves show are the monitor's too. 1: up to 4K at 60 Hz
+    uint32_t most;                               // kHz: more than that the MDP clock does not run at, for them; 0: that has not shown
     bool pipe, statusBit;                        // statusBit: INTF_0's status word is known to tell that it runs
     uint8_t bytes;                               // a pixel
-    uint32_t frame, flips;                       // the frame counter at the last flip
+    uint32_t frame, flips, next;                 // the frame counter at the last flip, and the page it asked for
     bool sounds;                                 // the link carries the DSP's sound: its clock must not go while the DSP's port is open
     bool selects;                                // and the display controller's audio source was asked for with it
     uint32_t unflushed;                          // what CTL_1 had not taken yet of the last stop, as the pipeline came up
@@ -691,10 +693,10 @@ struct Out {
 
     // ---- the second pipeline ----
     enum : uint32_t {Top = 0x1014, TopClear = 0x1018, Underrun = 1u << 24, Ctl0 = 0x20000, Ctl1 = 0x21000, Vig0 = 0x2c000, Dma0 = 0x98000, Rec0 = 0x99000,
-                     Lm4 = 0x124000, Intf0 = 0x18e000, IntfFrame = 0xac, IntfLine = 0xb0, IntfStatus = 0x26c, Flush = 0x18, Address = 0x4c,
-                     FlushDma0 = 1u << 11, FlushAll = 1u << 11 | 1u << 10 | 1u << 17 | 1u << 31, Dpu = 0xd0000000,
+                     Lm4 = 0x124000, Intf0 = 0x18e000, IntfFrame = 0xac, IntfLine = 0xb0, IntfStatus = 0x26c, Flush = 0x18, Address = 0x4c, Fetched = 0x64,
+                     FlushDma0 = 1u << 11, FlushDma1 = 1u << 12, FlushAll = 1u << 11 | 1u << 10 | 1u << 17 | 1u << 31, Dpu = 0xd0000000,
                      // The right half's: DMA_1 and LM_5, the same registers so much further on; and what puts the halves side by side, 3D merge 2.
-                     NextPipe = 0x9000, NextLm = 0x8000, Merge = 0x166000, FlushTwin = FlushAll | 1u << 12 | 1u << 20 | 1u << 23, kTwinKhz = 278000};
+                     NextPipe = 0x9000, NextLm = 0x8000, Merge = 0x166000, FlushTwin = FlushAll | FlushDma1 | 1u << 20 | 1u << 23, kTwinKhz = 278000};
     uint32_t flushAll() const { return twin ? FlushTwin : FlushAll; }
     // What the MDP clock has to be for two halves of the mode: half its pixels and 5 % more, as Android's driver has it, and never less than for the first
     // monitor this was worked out for.
@@ -781,14 +783,20 @@ struct Out {
         wr(Mdss, Ctl1 + 0x110, 1);
         wr(Mdss, Ctl1 + Flush, flushAll());
     }
-    // The page the next frame is fetched from. The one before is fetched until flipped().
+    // The page the next frame is fetched from, by both pipes of two halves. The one before is fetched until flipped(): there each pipe says so too.
+    uint32_t flushPage() const { return twin ? FlushDma0 | FlushDma1 : FlushDma0; }
     void flip(uint32_t address) {
         frame = rd(Mdss, Intf0 + IntfFrame);
         wr(Mdss, Rec0 + Address, address);
-        wr(Mdss, Ctl1 + Flush, FlushDma0);
+        if (twin) wr(Mdss, Rec0 + NextPipe + Address, address);
+        wr(Mdss, Ctl1 + Flush, flushPage());
+        next = address;
         ++flips;
     }
-    bool flipped() const { return !(rd(Mdss, Ctl1 + Flush) & FlushDma0) && rd(Mdss, Intf0 + IntfFrame) != frame; }
+    bool flipped() const {
+        return !(rd(Mdss, Ctl1 + Flush) & flushPage()) && rd(Mdss, Intf0 + IntfFrame) != frame &&
+               (!twin || (rd(Mdss, Rec0 + Fetched) == next && rd(Mdss, Rec0 + NextPipe + Fetched) == next));
+    }
     bool underrun() {
         if (!(rd(Mdss, Top) & Underrun)) return false;
         wr(Mdss, TopClear, Underrun);
@@ -863,15 +871,17 @@ struct Out {
     }
 
     // ---- modes ----
-    // The first is where the display begins: 1080p60, then what the monitor prefers, or the largest it has if that is too much for us, as 4K and 5K
-    // are. 60 Hz only in this version.
+    // The first is where the display begins: 1080p60, then what the monitor prefers, or the largest it has if that is too much for us, as 5K is, and
+    // 4K without `big`. 60 Hz only in this version.
     // out: room for two. room: of both pages together.
     static uint8_t pixelBytes(const DpTimingMode &m, uint64_t room) {
         for (uint8_t n = 4; n >= 3; --n) if (2 * ((static_cast<uint64_t>(m.hdisplay) * m.vdisplay * n + 4095) & ~4095ull) <= room) return n;
         return 0;
     }
+    static bool halved(const DpTimingMode &m) { return m.hdisplay > 2560; }   // wider than a mixer
     bool usable(const DpTimingMode &m, uint8_t bw, uint8_t n, uint64_t room) const {
-        return m.vrefreshMhz >= 59000 && m.vrefreshMhz <= 61000 && !(m.hdisplay & 7) && pixelBytes(m, room) && dpModeFitsAll(m, edid, bw, n, 2560, tmdsMaxKhz);
+        if (halved(m) && (!big || (most && twinKhz(m) > most) || (m.hdisplay & 15) || (m.hsync & 1) || ((m.hfp + m.hbp) & 1))) return false;
+        return m.vrefreshMhz >= 59000 && m.vrefreshMhz <= 61000 && !(m.hdisplay & 7) && pixelBytes(m, room) && dpModeFitsAll(m, edid, bw, n, 3840, tmdsMaxKhz);
     }
     unsigned modes(DpTimingMode *out, uint8_t bw, uint8_t n, uint64_t room) const {
         int fhd = -1, wish = -1, best = -1;
