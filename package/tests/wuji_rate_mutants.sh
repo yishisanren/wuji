@@ -211,11 +211,8 @@ mutant $S '(row != kRates && !(st->rate.allowed & row->bit)) || ' ''
 mutant $S '(row != kRates && !(st->rate.allowed & row->bit)) || ' '(row != kRates && !st->rate.allowed) || '
 mutant $S 'if ((link || row != kRates) && wuji_dpout_busy()) return EBUSY;' 'if (link && wuji_dpout_busy()) return EBUSY;'
 mutant $S 'st->state != SHENG_DISP_STATE_AWAKE || st->wantOff || st->inSystemSleep || st->held) err = EAGAIN;' 'false) err = EAGAIN;'
-mutant $B0 'req->newlen > 4) return EINVAL;
-  const int result = SYSCTL_IN(req, text, req->newlen);
-  uint32_t hz' 'req->newlen > 5) return EINVAL;
-  const int result = SYSCTL_IN(req, text, req->newlen);
-  uint32_t hz'
+mutant $B0 'req->newlen > 5) return EINVAL;' 'req->newlen > 6) return EINVAL;'
+mutant $B0 'req->newlen > 5) return EINVAL;' 'req->newlen > 4) return EINVAL;'
 mutant $B0 "    if (text[n] < '0' || text[n] > '9') return EINVAL;
     hz" '    hz'
 # The rate that System Settings has chosen (wuji-rates + 32).

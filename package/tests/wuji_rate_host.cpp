@@ -1027,7 +1027,7 @@ static void texts() {                         // kern.wuji_panel_hz
         return;
     }
     CHECK(sysctlWrite("", 0) == EINVAL && sysctlWrite("x", 1) == EINVAL && sysctlWrite("\0", 1) == EINVAL && sysctlWrite("12 ", 3) == EINVAL &&
-          sysctlWrite("00165", 5) == EINVAL && sysctlWrite("9999", 4) == EINVAL && sysctlWrite("165x", 4) == EINVAL && sysctlWrite("5:", 2) == EINVAL);
+          sysctlWrite("000165", 6) == EINVAL && sysctlWrite("9999", 4) == EINVAL && sysctlWrite("165x", 4) == EINVAL && sysctlWrite("5:", 2) == EINVAL);
     std::string t = sysctlRead();
     CHECK(t.find("want=120 sent=120 good=120 panel=0 step=idle try=0 why=none at=120 fps=1") == 0 && t.find(" left=0 id=0/0 lost=0 rates=79 link=1489 send=60") != std::string::npos);
     CHECK(sscanf(t.c_str() + t.find("send="), "send=%u period=%u", &send, &period) == 2 && send > 6000 && send < 6400 && period > 8300 && period < 8366);
@@ -1040,8 +1040,12 @@ static void texts() {                         // kern.wuji_panel_hz
                  &want, &sent, &good, &seen, step, &tried, why, &at, &whole, &tenth, &frames, &te, &ms, &left, &doing, &id, &lost, &rates) == 18);
     CHECK(want == 165 && sent == 165 && good == 165 && seen == 165 && !lost && tried == 165 && at == 165 && !strcmp(step, "held") && !strcmp(why, "none") && left >= 13 && left <= 14);
     CHECK(near(whole, 165) && near(frames, 825) && near(te, 825) && ms >= 5000 && doing == 1 && id == 1);
-    CHECK(sysctlWrite("60", 2) == 0);
+    CHECK(sysctlWrite("60\0", 3) == 0);         // as sysctl(8) sends them: the NUL is counted
     WAIT(rate().good == 60, 9000);
+    for (const char *to : {"1160", "1489"}) {
+        CHECK(sysctlWrite(to, 5) == 0 && rate().linkWant == (uint32_t)atoi(to));
+        WAIT(idle() && rate().link == rate().linkWant, 20000);
+    }
     settle();
 }
 static void many() {                          // whatever comes, in whatever order, without anything being broken

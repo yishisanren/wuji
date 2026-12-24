@@ -286,7 +286,7 @@ static int wuji_panel_hz SYSCTL_HANDLER_ARGS {
   char text[320];
   if (!&wuji_panel_rate) return ENOTSUP;
   if (!req->newptr) return SYSCTL_OUT(req, text, wuji_panel_rate_text(text, sizeof text));
-  if (req->newlen < 1 || req->newlen > 4) return EINVAL;
+  if (req->newlen < 1 || req->newlen > 5) return EINVAL;   // four digits and the NUL that sysctl(8) sends with them
   const int result = SYSCTL_IN(req, text, req->newlen);
   uint32_t hz = 0;
   for (size_t n = 0; !result && n < req->newlen && (text[n] || !n); ++n) {
