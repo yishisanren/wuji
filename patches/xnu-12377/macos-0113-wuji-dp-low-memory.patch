@@ -25,7 +25,7 @@ diff --git a/osfmk/arm64/arm_vm_init.c b/osfmk/arm64/arm_vm_init.c
 index bc2a234..5ef58d9 100644
 --- a/osfmk/arm64/arm_vm_init.c
 +++ b/osfmk/arm64/arm_vm_init.c
-@@ -399,6 +399,19 @@ SECURITY_READ_ONLY_LATE(vm_map_address_t)               arm_vm_outside_va_end;
+@@ -399,6 +399,20 @@ SECURITY_READ_ONLY_LATE(vm_map_address_t)               arm_vm_outside_va_end;
  SECURITY_READ_ONLY_LATE(static arm_vm_excluded_range_t) arm_vm_outside_table[ARM_VM_OUTSIDE_RANGES];
  SECURITY_READ_ONLY_LATE(static unsigned int)            arm_vm_outside_count;
  
@@ -39,13 +39,14 @@ index bc2a234..5ef58d9 100644
 +#define ARM_VM_DP_LOW_BASE      0xe0000000ULL
 +#define ARM_VM_DP_LOW_BYTES     (2ULL * 5120 * 2880 * 4)
 +SECURITY_READ_ONLY_LATE(static uint64_t)                arm_vm_dp_low_base;
++uint64_t arm_vm_dp_low(uint64_t *bytes);     /* also declared where machine_routines.c asks */
 +/* What is wrong with the loader's table, for kern.wuji_memcheck: it is read before anything can be printed. */
 +SECURITY_READ_ONLY_LATE(const char *)                   arm_vm_outside_fault = "";
 +
  /*
   * Bounds of the kernelcache; used for accounting.
   */
-@@ -645,7 +658,11 @@ arm_vm_outside_add(uint64_t base, uint64_t end, const uint8_t *reserved, unsigne
+@@ -645,7 +659,11 @@ arm_vm_outside_add(uint64_t base, uint64_t end, const uint8_t *reserved, unsigne
  	/* Whole pages only; a page partly outside the run is not the kernel's. */
  	base = (base + PAGE_MASK) & ~((uint64_t)PAGE_MASK);
  	end &= ~((uint64_t)PAGE_MASK);
@@ -58,7 +59,7 @@ index bc2a234..5ef58d9 100644
  		return;
  	}
  	arm_vm_outside_table[arm_vm_outside_count].base = base;
-@@ -663,15 +680,27 @@ arm_vm_outside_init(void)
+@@ -663,15 +681,27 @@ arm_vm_outside_init(void)
  	DTEntry chosen;
  	const uint8_t *pairs, *reserved = NULL;
  	unsigned int pairs_size, reserved_size = 0;
@@ -89,7 +90,7 @@ index bc2a234..5ef58d9 100644
  	if (SecureDTGetProperty(chosen, "darwinboot-memory-outside-kept", (void const **)&reserved, &reserved_size) != kSuccess) {
  		reserved = NULL;
  		reserved_size = 0;
-@@ -680,7 +709,17 @@ arm_vm_outside_init(void)
+@@ -680,7 +710,17 @@ arm_vm_outside_init(void)
  		if (end <= base || base < gDramBase || end > gPhysBase || end - gDramBase > gDramSize) {
  			continue;
  		}
@@ -108,7 +109,7 @@ index bc2a234..5ef58d9 100644
  	}
  	for (unsigned int i = 0; i < arm_vm_outside_count; i++) {
  		low = MIN(low, arm_vm_outside_table[i].base);
-@@ -715,6 +754,14 @@ arm_vm_outside_range(unsigned int index, pmap_paddr_t *base, pmap_paddr_t *end)
+@@ -715,6 +755,14 @@ arm_vm_outside_range(unsigned int index, pmap_paddr_t *base, pmap_paddr_t *end)
  	return true;
  }
  
