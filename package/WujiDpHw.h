@@ -175,7 +175,7 @@ struct Out {
         const uint32_t ahb = rd(GccDisp, kGccDispAhbCbcr & 0xfff);
         if (!pmic::clockRuns(ahb)) return fail("GCC display AHB clock off", ahb);
         const uint32_t gdscr = rd(Dispcc, kCcMdssGdsc), cfg = rd(Dispcc, kCcMdssGdsc + 4);
-        if (pmic::domain(gdscr, cfg)) return fail("MDSS domain off", gdscr, cfg);
+        if (pmic::domain(gdscr, cfg) || (gdscr & 1)) return fail("MDSS domain off", gdscr, cfg);   // bit 0: still on, but asked to go off
         const uint32_t cc = rd(Dispcc, kCcAhbCbcr);
         if (!pmic::clockRuns(cc)) return fail("DISPCC AHB clock off", cc);
         return runs(kCcMdpCbcr) || fail("MDP clock off", rd(Dispcc, kCcMdpCbcr));
@@ -196,7 +196,8 @@ struct Out {
             c.l = rd(Dispcc, pll + 0x10) & 0xffff;
             c.alpha = rd(Dispcc, pll + 0x14) & 0xffff;
             c.user = rd(Dispcc, pll + 0x18);
-            if (c.mode >> 31 && (c.mode & 1) && (c.opmode & 7) == 1 && (c.user & 1) && c.l) khz = 19200ull * c.l + (19200ull * c.alpha >> 16);   // locked, let out, runs
+            // Locked, let out, not in reset, runs; and not all ones, which is no answer.
+            if (c.mode != ~0u && c.user != ~0u && c.mode >> 31 && (c.mode & 5) == 5 && (c.opmode & 7) == 1 && (c.user & 1) && c.l) khz = 19200ull * c.l + (19200ull * c.alpha >> 16);
         }
         if (div > 1) khz = khz * 2 / (div + 1);
         // The source is off, a change is asked for or written and not asked for, or there is an M and N.
@@ -718,6 +719,8 @@ struct Out {
         const DpTimingMode &m = mode;
         if (stages != 4 || !(ready || twin) || !pipeFree() || !begin()) return fail("no stream");
         unflushed = rd(Mdss, Ctl1 + Flush);      // told, not refused: it may wait for frames of INTF_0, and then for the ones that come now
+        // The right half's are only there after a picture in two halves: then nothing may join two any more, and the first frame takes these too (below).
+        if (!twin && (unflushed & FlushTwin & ~FlushAll) && rd(Mdss, Ctl1 + 0xe4)) return fail("the right half's pipeline in use", 1, unflushed);
         if (!mark(MarkIntf)) return fail("log");
         if (rd(Mdss, Intf0) & 1) return fail("INTF_0 runs already");
         const DpoIntfTiming t = computeDpoIntfTiming(m.hdisplay, m.hfp, m.hsync, m.hbp, m.vdisplay, m.vfp, m.vsync, m.vbp, m.hsyncNeg, m.vsyncNeg, twin);
@@ -764,7 +767,7 @@ struct Out {
         wr(Mdss, Intf0, 1);
         testPattern(false);
         if (!video(100)) return false;
-        if (!wait(Mdss, Ctl1 + Flush, flushAll(), 0, 100000, 1000)) return fail("the first frame is not taken", rd(Mdss, Ctl1 + Flush));
+        if (!wait(Mdss, Ctl1 + Flush, flushAll() | (unflushed & FlushTwin), 0, 100000, 1000)) return fail("the first frame is not taken", rd(Mdss, Ctl1 + Flush));
         const uint32_t f = rd(Mdss, Intf0 + IntfFrame);
         for (uint32_t ms = 0; ms < 60 && rd(Mdss, Intf0 + IntfFrame) == f; ++ms) pause(1000);
         if (rd(Mdss, Intf0 + IntfFrame) == f) return fail("no frames", f);
@@ -798,6 +801,7 @@ struct Out {
             (void)intr2(kDpIntr2IdleSent, 30);
         }
         const uint32_t was = rd(Mdss, Intf0 + IntfFrame);
+        statusBit = statusBit || (rd(Mdss, Intf0 + IntfStatus) & 1);   // a start that failed has not asked
         wr(Mdss, Intf0, 0);
         for (uint32_t i = 0; i < 60 && rd(Mdss, Intf0 + IntfFrame) == was; ++i) pause(1000);
         uint32_t still = 0, f = rd(Mdss, Intf0 + IntfFrame), l = rd(Mdss, Intf0 + IntfLine);
