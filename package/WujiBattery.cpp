@@ -185,6 +185,7 @@ class WujiBattery : public IOPMPowerSource {
     ShengBattmgr bm;
     uint32_t sdpLimit = 0;
     bool sdpAsked = false;       // by kern.wuji_usb_ma, not usb-sdp-ma: for this plug only
+    int32_t askedPort = -1;      // and what limit_port was then
     uint8_t qtiIds = 1;  // wuji: ShengBattmgr.h qti_ids, kept across the codec's re-inits as sheng keeps sdpLimit
     ShengAdspChannel *channel = nullptr;
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
@@ -549,19 +550,22 @@ class WujiBattery : public IOPMPowerSource {
         sheng_battmgr_refresh(&bm, 0);
         handle(BmAnswer);
     }
+    // A computer's port, whatever the connector: the USB type is the port's own (1, SDP), limit_port may be the connector's (5, Type-C).
+    bool computer() const {return (bm.valid >> BmUsbType) & 1 && bm.value[BmUsbType] == 1;}
     void takeLimit() {
         const uint32_t ma = __atomic_exchange_n(&gUsbMa, 0u, __ATOMIC_ACQ_REL);
         if (!ma || !wasUp) return;
-        WUJI_LOG("wuji battery: %u mA asked of the USB port, type %d\n", ma, bm.limit_port);
-        if (bm.limit_port != 1) return;         // a charger's limit is the firmware's
+        WUJI_LOG("wuji battery: %u mA asked of the USB port, a computer's %d, port %d\n", ma, computer(), bm.limit_port);
+        if (!computer()) return;                // a charger's limit is the firmware's
         sdpAsked = true;
+        askedPort = bm.limit_port;
         sdpLimit = bm.sdp_limit_ua = bm.limit_due = ma * 1000u;
         bm.limit_tries = 0;
         handle(BmAnswer);
     }
     // At the end of a cycle: another port has not been asked about.
     void dropLimit() {
-        if (!sdpAsked || bm.limit_port == 1) return;
+        if (!sdpAsked || (computer() && bm.limit_port == askedPort)) return;
         sdpAsked = false;
         sdpLimit = bm.sdp_limit_ua = 0;
     }
