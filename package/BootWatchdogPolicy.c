@@ -88,6 +88,8 @@ static const char lite_jobs[] __attribute__((section("__DATA_CONST,__const")))=
 char PE_builtin_boot_args[]="sched_preemption_disable_debug_mode=0 interrupt-masked-debug-mode=0 validation_disables=0x19040"
     " owner-dataprotect=1 disable-jobs=com.apple.cameracaptured disable-watchdogd=1 offline-legacy-cpu-present=1"
     " timebase-user=1 cs-lazy=1 acm_fastsim=1 gpu-bundle-system=1 vm-swapin-io=1"
+    " offline-legacy-unit-scale=2 offline-legacy-phase=4 offline-key-events=1 offline-hid-input=1"
+    " offline-hid-home=1 wuji-snapshot-exits=0"
     " vmm-hide=adid,fairplayd,fairplaydeviceidentityd,akd,wifip2pd,rapportd,sharingd,Weather,WeatherWidget";
 #else
 char PE_builtin_boot_args[]="owner-staged-apps=1 owner-dataprotect=1 uefi-watchdog=1 disable-jobs=com.apple.cameracaptured sched_preemption_disable_debug_mode=0 interrupt-masked-debug-mode=0 validation_disables=0x19040";
