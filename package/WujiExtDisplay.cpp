@@ -188,7 +188,7 @@ class WujiExtDisplay : public IOMobileFramebufferLegacy {
     bool waiting;                                // the next frame, for the GPU
     bool ticking;                                // the frame on show is being finished; the next one is looked at after that
     uint32_t published;                          // the EXT_* the properties describe, plugged in or not
-    uint32_t late, failures, drains, colorRemap; // failures: of retire(), in a row; drains: tries since the unplug
+    uint32_t late, failures, drains, colorRemap, asked; // failures: of retire(), in a row; drains: tries since the unplug
     uint64_t retiredAt, retiredAtContinuous;
     struct SwapInfo { uint32_t swapID, pad; uint64_t words[5]; } swapInfo[6];
     unsigned swapInfoRead, swapInfoWrite;
@@ -465,6 +465,7 @@ class WujiExtDisplay : public IOMobileFramebufferLegacy {
         const struct ext_mode *m = shape(to);
         if (!memoryUp(to)) { memoryDown(); return ENOMEM; }
         size(m);
+        __atomic_store_n(&asked, 0, __ATOMIC_RELEASE);
         mode = to;
         if (!publishMode(to) || !tellMode(real.now)) {   // as it was before
             mode = published;
@@ -513,6 +514,7 @@ class WujiExtDisplay : public IOMobileFramebufferLegacy {
             turn(to);
             wuji_dpout_mode(to);
         }
+        if (mode) __atomic_store_n(&asked, timingID, __ATOMIC_RELEASE);
         return kIOReturnSuccess;
     }
     bool tellMode(uint32_t k) {                  // k: which one of a monitor's
@@ -524,6 +526,7 @@ class WujiExtDisplay : public IOMobileFramebufferLegacy {
         drains = 0;
         if (!mode) { drain(); return; }
         mode = EXT_OFF;
+        __atomic_store_n(&asked, 0, __ATOMIC_RELEASE);
         stat([](Stat &s) { s.mode = EXT_OFF; }); // nothing is taken any more
         timer->cancelTimeout();
         armed = false;
@@ -903,6 +906,16 @@ public:
         return getWorkLoop()->runAction([](OSObject *me, void *color, void *timing, void *, void *) -> IOReturn {
             return static_cast<WujiExtDisplay *>(me)->setMode(*static_cast<uint32_t *>(color), *static_cast<uint32_t *>(timing));
         }, this, &colorID, &timingID);
+    }
+    // Block 0x41: the mode macOS has set, as the built-in display answers it (NativeLegacyDisplay.cpp). Without it QuartzCore goes back to its
+    // default mode at every power-on.
+    IOReturn getBlock(void *, uint32_t block, uint32_t offset, const uint64_t *, uint32_t, void *out, uint32_t bytes) override {
+        const uint32_t timing = __atomic_load_n(&asked, __ATOMIC_ACQUIRE);
+        if (block != 0x41 || !timing) return kIOReturnUnsupported;
+        const uint32_t words[11] = { 0, kColorID, timing };
+        if (offset || !out || bytes < sizeof words) return kIOReturnBadArgument;
+        memcpy(out, words, sizeof words);
+        return kIOReturnSuccess;
     }
     IOReturn setDisplayDevice(uint32_t) override { return kIOReturnSuccess; }
     uint64_t protectionBits() override { return 0; }                             // no protected surfaces; the family's 7 offers them
