@@ -888,11 +888,12 @@ void native_legacy_display_late_probe(void) {
         if(nub && memory && ranges && parent && nub->init()) {
             ranges->setObject(memory);nub->setDeviceMemory(ranges);nub->setName("NativeGOPFramebuffer");
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
-            // macOS: the panel's density (8.8 inch, 1600 x 2560: 343 dots per inch), which the framebuffer reports as its dot pitch
-            // and turns into the display's physical size. Without one WindowServer sees a 0 x 0 inch panel and makes the unscaled
-            // mode the default (UniXNU-sheng macOS run40); with it the default is the 2x mode, 800 x 1280 points.
+            // macOS: the panel's density, which the framebuffer reports as its dot pitch and turns into the display's physical size.
+            // Without one WindowServer sees a 0 x 0 inch panel and makes the unscaled mode the default (UniXNU-sheng macOS run40); with it
+            // the default is the 2x mode, 800 x 1280 points. The panel has 343 (8.8 inch, 1600 x 2560). It says 317, an 8% larger panel,
+            // because Settings lists a mode of 180 points an inch or more only behind a switch: 1440 x 900 has 193, and 178 like this, also in whole millimetres.
             {
-                const uint32_t dotsPerInch=343;
+                const uint32_t dotsPerInch=317;
                 if(OSData *pitch=OSData::withBytes(&dotsPerInch,sizeof(dotsPerInch))){nub->setProperty("dot-pitch",pitch);pitch->release();}
             }
 #endif
