@@ -729,12 +729,11 @@ int calledOff() {
     because(what);
     return EBUSY;
 }
-// How many of these seconds the battery may be left to itself, 0: none. On a charger too, which may be pulled. Not while it is low: rounds a few
-// seconds apart would keep the low-battery guard from ever getting to its end. Without a battery a short one.
+// How many of these seconds the battery may be left to itself, 0: none, nor without all of its values. On a charger too, which may be pulled. Not while it
+// is low: rounds a few seconds apart would keep the low-battery guard from ever getting to its end.
 uint32_t batteryLasts(uint32_t seconds) {
     struct wuji_cell cell = {};
     const int32_t age = wuji_battery_cell(&cell);
-    if (age == -1) return seconds < 60 ? seconds : 0;
     if (age < 0 || age > 90 || cell.low || cell.temperature > 4500 || cell.percent < 20) return 0;
     const uint32_t most = cell.percent > 40 ? kAutoS : kLowS;
     return seconds < most ? seconds : most;
