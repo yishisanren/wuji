@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // wuji: UniXNU-sheng drivers/ShengNovatekTouch/NvtTouchCore.c (Apache-2.0; see WujiTouchCore.h), unchanged but for the node centres
-// (uniform, computed: the GT9976N grid's own pitch) and the startup reference (deltas come in, the reference starts at zero).
+// (uniform, computed: the GT9976N grid's own pitch) the startup reference (deltas come in, the reference starts at zero) and the bursts.
 #include "WujiTouchCore.h"
 #include <string.h>
 
@@ -151,7 +151,9 @@ static int delta_at(const int16_t *m, const int16_t *ref, int index) {return (in
 int nvt_touch_process(struct nvt_touch_core *core, const int16_t *matrix, struct nvt_contact *out, int max) {
     ++core->frames_by_type[1];
     int *delta=core->delta;
-    for (int i=0;i<NVT_NODES;++i) delta[i]=delta_at(matrix,core->reference,i);
+    int low=0;
+    for (int i=0;i<NVT_NODES;++i) {delta[i]=delta_at(matrix,core->reference,i);if (delta[i]<low) low=delta[i];}
+    if (low<=-NVT_BURST_THRESHOLD) core->burst=NVT_BURST_SETTLE; else if (core->burst) --core->burst;
 
     // Steepest-ascent labelling: every node above the noise floor flows to the local maximum above it.
     int *label=core->label;
@@ -302,6 +304,7 @@ int nvt_touch_process(struct nvt_touch_core *core, const int16_t *matrix, struct
         follow(slot,found[best].x,found[best].y,found[best].peak<NVT_DOWN_THRESHOLD);
         // HID decides edge origin from tip-down. Debounce for two samples, but
         // publish the first sample's position on that first visible report.
+        if (core->burst && slot->age<=slot->due) slot->due=NVT_BURST_SETTLE;
         if (slot->age == 2) {
             slot->rx = px;
             slot->ry = py;
@@ -320,7 +323,7 @@ int nvt_touch_process(struct nvt_touch_core *core, const int16_t *matrix, struct
         if (used_contact[c] || found[c].peak<NVT_DOWN_THRESHOLD || found[c].area<NVT_MIN_ONSET_AREA) continue;
         for (int s=0;s<NVT_SLOTS;++s) {
             if (core->slots[s].active) continue;
-            core->slots[s].active=1;core->slots[s].tracking_id=free_tracking_id(core);core->slots[s].age=1;core->slots[s].missed=0;
+            core->slots[s].active=1;core->slots[s].tracking_id=free_tracking_id(core);core->slots[s].age=1;core->slots[s].due=2;core->slots[s].missed=0;
             core->slots[s].x=found[c].x;core->slots[s].y=found[c].y;
             core->slots[s].rx=found[c].x;core->slots[s].ry=found[c].y;
             core->slots[s].fx=(long)found[c].x*16;core->slots[s].fy=(long)found[c].y*16;core->slots[s].vx=core->slots[s].vy=0;
@@ -346,12 +349,12 @@ int nvt_touch_process(struct nvt_touch_core *core, const int16_t *matrix, struct
     }
     int count=0;
     for (int c=0;c<nfound && count<max;++c) {
-        if (found[c].slot<0 || core->slots[found[c].slot].age<2) continue;   // report from the second frame on
+        if (found[c].slot<0 || core->slots[found[c].slot].age<core->slots[found[c].slot].due) continue;   // report from the second frame on
         out[count++]=found[c];
     }
     for (int s=0;s<NVT_SLOTS && count<max;++s) {   // held fingers, where they were last reported
         const struct nvt_slot *slot=&core->slots[s];
-        if (!slot->active || !slot->missed || slot->age<2) continue;
+        if (!slot->active || !slot->missed || slot->age<slot->due) continue;
         out[count].slot=s;out[count].tracking_id=slot->tracking_id;out[count].x=slot->rx;out[count].y=slot->ry;
         out[count].peak=out[count].area=out[count].weight=0;++count;
     }
