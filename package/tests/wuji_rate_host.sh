@@ -53,7 +53,7 @@ p, a, b = sys.argv[1:]; t = open(p).read(); assert t.count(a) == 1, (t.count(a),
 PY
   build "$m" "$m/out" 2> "$m/err" || { echo "BROKEN $n: $what: $(grep -m1 error "$m/err")"; return; }
   for s in $("$m/out/t" list); do
-    if ! why=$(timeout 60 "$m/out/t" "$s" "${MSEEDS:-40}" 2>&1); then
+    if ! why=$(ulimit -v 1000000; timeout 60 "$m/out/t" "$s" "${MSEEDS:-40}" 2>&1); then   # one that never ends may eat it all
       echo "caught $n: ${what:0:130}: $s: $(grep -aoE 'FAILED.*|runtime error.*|Alarm clock' <<< "$why" | head -1 | cut -c1-110)"; return; fi
   done
   echo "MISSED $n: $what"

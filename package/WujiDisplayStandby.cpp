@@ -200,6 +200,7 @@ struct RateRow {uint32_t hz, bit, count; uint8_t timing;};   // bit: of wuji-rat
 struct Rate {
     uint32_t allowed;       // wuji-rates
     uint32_t want, id;      // the last request, and its number
+    uint32_t keep;          // the rate of macOS's own display mode (native_legacy_panel_run): it stays
     uint32_t doing, hz;     // the one being served
     uint32_t set, good;     // sent last, and its number of transfers measured; 0: not known
     uint32_t panel, tes;    // the rate that the tear effects show as well, 0: nothing shows it; 1 their number was right at 120 Hz, 2 at another rate too
@@ -419,7 +420,8 @@ bool executeEnterStandby(StandbyState *st) {
 
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
 // ---- the panel's refresh rate (kern.wuji_panel_hz) ----
-// A rate is tried for kTrialMs and then 120 Hz comes back by itself: macOS paces its frames at 120 all the while. The panel's rate and the tear
+// A rate is tried for kTrialMs and then 120 Hz comes back by itself: macOS paces its frames at 120 all the while. The rate that System Settings has
+// chosen (kOffered) is set the same way and stays once it has been measured, but for each time that the panel goes off. The panel's rate and the tear
 // check's count change together, with the transfers stopped, on this file's thread, the only one that sends the panel's switches. No other rate is
 // tried before 120 has been measured, and before the panel goes off it runs at 120 again: the wake above knows nothing else.
 // There is one way back to 120, rateBack and kRateBack, whatever went wrong and wherever: the transfers stay off (shut) until all of 120 has been sent
@@ -431,6 +433,7 @@ bool executeEnterStandby(StandbyState *st) {
 const RateRow kRates[] __attribute__((section("__DATA_CONST,__const"))) = {
     {120, 1, 60, 0x07}, {144, 2, 50, 0x05}, {165, 4, 44, 0x00}, {60, 8, 60, 0x06},
 };
+constexpr uint32_t kOffered = 32;   // of wuji-rates: the others of it are modes of the display, so System Settings lists them (16 was meant for 30 Hz)
 const RateRow *rateRow(uint32_t hz) {
     for (const RateRow &row : kRates) if (row.hz == hz) return &row;
     return nullptr;
@@ -464,7 +467,7 @@ bool rateReady(const StandbyState *st) {
 // Why the request that is being served is not wanted any more.
 uint32_t rateDropped(const StandbyState *st) {
     const Rate &r = st->rate;
-    return !rateLit(st) ? kWhyDark : r.id != r.doing ? kWhyNewer : r.hz != kBase && wuji_dpout_busy() ? kWhyBusy : kWhyNone;
+    return !rateLit(st) ? kWhyDark : r.id != r.doing ? kWhyNewer : r.hz != kBase && r.hz != r.keep && wuji_dpout_busy() ? kWhyBusy : kWhyNone;
 }
 
 // Puts the panel and the count on one rate. Holds st->lock on entry and on return, not in between. kWhyNone: all of it was sent, has read back, and the
@@ -550,6 +553,7 @@ bool rateMeasure(StandbyState *st, uint32_t hz, bool first, unsigned *left, uint
 
 void rateNote(Rate &r, uint32_t why) {
     if (why) r.good = r.panel = 0;
+    if (why && why != kWhyDark && why != kWhyNewer && r.hz == r.keep) r.keep = kBase;   // not again by itself: macOS goes on as if it were there
     if (!r.why) r.why = why;
     if (r.id == r.doing) r.want = kBase;   // nobody has asked for another one since
 }
@@ -609,17 +613,22 @@ unsigned rateStep(StandbyState *st, bool *run) {
     uint32_t why = kWhyNone;
     switch (r.step) {
     case kRateIdle:
-        if (r.id == r.doing) return kIdleMs;
+        if (r.id == r.doing) {              // nobody asks for one: the one that stays, and 120 before the panel goes off
+            const uint32_t stay = lit ? r.keep : kBase;
+            if (r.set == stay) return kIdleMs;
+            r.want = stay;                  // sent stays: the 120 of before the darkness has not been measured yet
+        } else r.sent = false;
         r.doing = r.id;
         r.hz = r.want;
         r.why = kWhyNone;
-        r.sent = r.cycled = false;
+        r.cycled = false;
         r.t0 = 0;
         r.panel = r.tes = 0;
+        if (r.hz == kBase && r.set != kBase) {r.step = kRateBack; return 0;}
         if (!lit || !rateReady(st) || !wuji_dpu_rate_ready()) {rateBack(st, !lit ? kWhyDark : survey != 2u ? kWhySurvey : kWhyState); return 0;}
         r.step = kRateBase;
         // The boot's change to one transfer per tear effect did not hold: all of 120 Hz once, before it is measured. Not without wuji-rates.
-        if ((r.allowed & ~kRates[0].bit) && !wuji_dpu_rate_is(kRates[0].count) && (why = rateSend(st, kBase, true))) rateBack(st, why);
+        if ((r.allowed & ~kRates[0].bit) && (r.set != kBase || !wuji_dpu_rate_is(kRates[0].count)) && (why = rateSend(st, kBase, true))) rateBack(st, why);
         return 0;
     case kRateBase:
     case kRateFirst:
@@ -638,8 +647,9 @@ unsigned rateStep(StandbyState *st, bool *run) {
             else rateBack(st, why);
             return 0;
         }
-        if (r.step == kRateFirst) {r.step = kRateLong; return 0;}
+        if (r.step == kRateFirst && r.hz != r.keep) {r.step = kRateLong; return 0;}
         r.good = hz;
+        if (r.step == kRateFirst) {r.step = kRateIdle; return 0;}   // it stays
         if (r.step == kRateLong && hz == kBase) {rateBack(st, kWhyNone); return 0;}
         if (r.step == kRateLong) {r.step = kRateHeld; return 0;}
         if (r.hz == kBase) {r.step = kRateLong; return 0;}
@@ -660,7 +670,11 @@ unsigned rateStep(StandbyState *st, bool *run) {
             if ((why = rateSend(st, kBase, false))) rateWorse(st, why);
             return 0;
         }
-        if (!lit) {r.t0 = 0; return kIdleMs;}
+        if (!lit) {
+            r.t0 = 0;
+            if ((r.allowed & kOffered) && !r.cycled) r.step = kRateIdle;   // read back, that has to do: else the machine would not sleep
+            return kIdleMs;
+        }
         *run = true;
         if (rateMeasure(st, kBase, true, &left, &why)) return left;
         if (why) {rateWorse(st, why); return 0;}
@@ -916,7 +930,7 @@ extern "C" void sheng_display_standby_probe(void) {
     st->lastBlank = blankFrames();
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
     (void)PE_parse_boot_argn(DC("wuji-rates"), &st->rate.allowed, sizeof st->rate.allowed);
-    st->rate.want = st->rate.set = kBase;   // the boot loader's, not measured yet
+    st->rate.want = st->rate.keep = st->rate.set = kBase;   // the boot loader's, not measured yet
 #endif
     st->lock = IOLockAlloc();
     if (!st->lock) {
@@ -1246,7 +1260,7 @@ extern "C" bool wuji_display_shown(void) {
 
 // kern.wuji_panel_hz. Tries a rate, or measures 120 Hz; the answer comes in the text. 0; EINVAL: not one of the panel's; ENOTSUP: wuji-rates does
 // not allow it; ENXIO: no panel to switch on this boot, or its survey did not end; EIO: the panel has failed; EAGAIN: it is off or going off; EBUSY: an external display is on.
-// The same rate again while it is tried changes nothing, its end least of all.
+// The same rate again while it is tried changes nothing, its end least of all. 120 also ends the one that System Settings has chosen.
 extern "C" int wuji_panel_rate(uint32_t hz) {
     const RateRow *row = rateRow(hz);
     if (!row) return EINVAL;
@@ -1261,13 +1275,36 @@ extern "C" int wuji_panel_rate(uint32_t hz) {
     if (r.dead || st->state == SHENG_DISP_STATE_FAULTED || __atomic_load_n(&st->unlit, __ATOMIC_ACQUIRE)) err = EIO;
     else if (st->mode < SHENG_DISP_MODE_SOFT || !dsiReady() || !survey || survey == 3u) err = ENXIO;
     else if (st->state != SHENG_DISP_STATE_AWAKE || st->wantOff || st->inSystemSleep || st->held) err = EAGAIN;
-    else if (r.want != hz || (r.step == kRateIdle && r.id == r.doing)) {
-        r.want = hz;
+    else {
+        if (hz == kBase) r.keep = kBase;
+        if (r.want != hz || (r.step == kRateIdle && r.id == r.doing)) {
+            r.want = hz;
+            ++r.id;
+            thread_wakeup(reinterpret_cast<event_t>(&st->workEvent));
+        }
+    }
+    IOLockUnlock(st->lock);
+    return err;
+}
+// GopFramebuffer, for the display's modes: the panel's rates by their place in kRates, 0: not one that System Settings may offer. The same all through a boot.
+extern "C" unsigned native_legacy_panel_rate(unsigned index) {
+    uint32_t allowed = 0;
+    (void)PE_parse_boot_argn(DC("wuji-rates"), &allowed, sizeof allowed);
+    return index < sizeof kRates / sizeof *kRates && (allowed & kOffered) && (allowed & kRates[index].bit) ? kRates[index].hz : 0;
+}
+// GopFramebuffer, inside the display's gate: macOS's mode has this rate from now on. The panel follows on this file's thread, once it is lit and the survey
+// is over. Nobody waits for the gate with st->lock held (every frame takes the two in this order as well).
+extern "C" void native_legacy_panel_run(unsigned hz) {
+    StandbyState *st = __atomic_load_n(&gState, __ATOMIC_ACQUIRE);
+    if (!st || !st->lock || !rateRow(hz)) return;
+    IOLockLock(st->lock);
+    Rate &r = st->rate;
+    if (r.keep != hz) {
+        r.keep = r.want = hz;
         ++r.id;
         thread_wakeup(reinterpret_cast<event_t>(&st->workEvent));
     }
     IOLockUnlock(st->lock);
-    return err;
 }
 extern "C" size_t wuji_panel_rate_text(char *text, size_t size) {
     StandbyState *st = __atomic_load_n(&gState, __ATOMIC_ACQUIRE);

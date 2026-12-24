@@ -23,11 +23,11 @@ mutant $D '	__atomic_store_n(&dpu_kept, AUTOREFRESH_EACH, __ATOMIC_SEQ_CST);' ''
 mutant $S '            if (hz == kBase && r.sent) rateWorse(st, why);' '            if (false) rateWorse(st, why);'
 mutant $S '            if (hz == kBase && r.sent) rateWorse(st, why);' '            if (hz == kBase) rateWorse(st, why);'
 mutant $S '            if (hz == kBase && r.sent) rateWorse(st, why);' '            if (r.sent) rateWorse(st, why);'
-mutant $S '!wuji_dpu_rate_is(kRates[0].count) && (why' '(why'
+mutant $S '(r.set != kBase || !wuji_dpu_rate_is(kRates[0].count)) && (why' '(why'
 mutant $S 'if ((r.allowed & ~kRates[0].bit) && ' 'if ('
 mutant $S 'if ((r.allowed & ~kRates[0].bit) && ' 'if (r.allowed && '
-mutant $S ' : r.hz != kBase && wuji_dpout_busy() ? kWhyBusy : kWhyNone;' ' : kWhyNone;'
-mutant $S ' : r.hz != kBase && wuji_dpout_busy() ? kWhyBusy : kWhyNone;' ' : wuji_dpout_busy() ? kWhyBusy : kWhyNone;'
+mutant $S ' : r.hz != kBase && r.hz != r.keep && wuji_dpout_busy() ? kWhyBusy : kWhyNone;' ' : kWhyNone;'
+mutant $S ' : r.hz != kBase && r.hz != r.keep && wuji_dpout_busy() ? kWhyBusy : kWhyNone;' ' : wuji_dpout_busy() ? kWhyBusy : kWhyNone;'
 mutant $D 'return dpu_va && dpu_intf1 && !sc.ready && ' 'return dpu_va && dpu_intf1 && '
 mutant $D 'return dpu_va && dpu_intf1 && !sc' 'return dpu_va && !sc'
 mutant $D 'return dpu_va && dpu_intf1 ? ' 'return dpu_va ? '
@@ -147,17 +147,19 @@ mutant $S '        if (!lit || r.id != r.doing || (hz != kBase && over)) {' '   
 mutant $S '        if (!lit || r.id != r.doing || (hz != kBase && over)) {' '        if (!lit || (hz != kBase && over)) {'
 mutant $S '        if (!lit || r.id != r.doing || (hz != kBase && over)) {' '        if (!lit || r.id != r.doing) {'
 mutant $S '        if (!lit || r.id != r.doing || (hz != kBase && over)) {' '        if (!lit || r.id != r.doing || over) {'
-mutant $S '        if (r.step == kRateFirst) {r.step = kRateLong; return 0;}' '        if (r.step == kRateFirst) {r.step = kRateLong; r.until = deadlineIn(kTrialMs); return 0;}'
-mutant $S 'else if (r.want != hz || (r.step == kRateIdle && r.id == r.doing)) {' 'else {'
-mutant $S 'else if (r.want != hz || (r.step == kRateIdle && r.id == r.doing)) {' 'else if (r.want != hz) {'
+mutant $S '        if (r.step == kRateFirst && r.hz != r.keep) {r.step = kRateLong; return 0;}' '        if (r.step == kRateFirst && r.hz != r.keep) {r.step = kRateLong; r.until = deadlineIn(kTrialMs); return 0;}'
+mutant $S '        if (r.want != hz || (r.step == kRateIdle && r.id == r.doing)) {' '        if (true) {'
+mutant $S '        if (r.want != hz || (r.step == kRateIdle && r.id == r.doing)) {' '        if (r.want != hz) {'
 mutant $S '            if (soon < wait) wait = soon;' ''
 mutant $S '                if (st->rate.id != id) continue;' ''
 mutant $S '    if (r.id == r.doing) r.want = kBase;' ''
 mutant $S '    if (r.id == r.doing) r.want = kBase;' '    r.want = kBase;'
-mutant $S '        thread_wakeup(reinterpret_cast<event_t>(&st->workEvent));
+mutant $S '            thread_wakeup(reinterpret_cast<event_t>(&st->workEvent));
+        }
     }
     IOLockUnlock(st->lock);
-    return err;' '    }
+    return err;' '        }
+    }
     IOLockUnlock(st->lock);
     return err;'
 # The commands, the count, the number.
@@ -172,7 +174,8 @@ mutant $D 'return dpu_rd(i + INTF_TEAR_SYNC) == sync;' 'return true;'
 mutant $S '!wuji_dpu_rate_is(rateRow(hz)->count) ? kWhyCount : kWhyNone' 'kWhyNone'
 # Back to 120 Hz.
 mutant $S '        if (why) {rateWorse(st, why); return 0;}' ''
-mutant $S '        if (!lit) {r.t0 = 0; return kIdleMs;}' '        if (!lit) return kIdleMs;'
+mutant $S '            r.t0 = 0;
+            if ((r.allowed' '            if ((r.allowed'
 mutant $S '    if (r.cycled) {rateFault(st, kWhyNone); return;}' ''
 mutant $S '    if (r.cycled) {rateFault(st, kWhyNone); return;}' '    if (true) {rateFault(st, kWhyNone); return;}'
 mutant $S 'const bool wantOff = st->wantOff || st->cycle;' 'const bool wantOff = st->wantOff;'
@@ -193,3 +196,33 @@ mutant $B0 'req->newlen > 4) return EINVAL;
   uint32_t hz'
 mutant $B0 "    if (text[n] < '0' || text[n] > '9') return EINVAL;
     hz" '    hz'
+# The rate that System Settings has chosen (wuji-rates + 32).
+mutant $S '    if (why && why != kWhyDark && why != kWhyNewer && r.hz == r.keep) r.keep = kBase;' ''
+mutant $S 'why && why != kWhyDark && why != kWhyNewer && r.hz == r.keep' 'why && why != kWhyNewer && r.hz == r.keep'
+mutant $S 'why && why != kWhyDark && why != kWhyNewer && r.hz == r.keep' 'why && why != kWhyDark && r.hz == r.keep'
+mutant $S 'why && why != kWhyDark && why != kWhyNewer && r.hz == r.keep' 'why && why != kWhyDark && why != kWhyNewer'
+mutant $S 'stay = lit ? r.keep : kBase;' 'stay = r.keep;'
+mutant $S 'stay = lit ? r.keep : kBase;' 'stay = kBase;'
+mutant $S '        } else r.sent = false;' '        }
+        r.sent = false;'
+mutant $S '        if (r.hz == kBase && r.set != kBase) {r.step = kRateBack; return 0;}' ''
+mutant $S '(r.set != kBase || !wuji_dpu_rate_is(kRates[0].count))' '!wuji_dpu_rate_is(kRates[0].count)'
+mutant $S 'if (r.step == kRateFirst && r.hz != r.keep) {' 'if (r.step == kRateFirst) {'
+mutant $S '        if (r.step == kRateFirst) {r.step = kRateIdle; return 0;}   // it stays' ''
+mutant $S 'if ((r.allowed & kOffered) && !r.cycled) r.step = kRateIdle;' ';'
+mutant $S 'if ((r.allowed & kOffered) && !r.cycled) r.step = kRateIdle;' 'if (r.allowed & kOffered) r.step = kRateIdle;'
+mutant $S '        if (hz == kBase) r.keep = kBase;' ''
+mutant $S 'r.hz != kBase && r.hz != r.keep && wuji_dpout_busy()' 'r.hz != kBase && wuji_dpout_busy()'
+mutant $S '(allowed & kOffered) && (allowed & kRates[index].bit)' '(allowed & kRates[index].bit)'
+mutant $S '(allowed & kOffered) && (allowed & kRates[index].bit)' '(allowed & kOffered)'
+mutant $S 'return index < sizeof kRates / sizeof *kRates && ' 'return '
+mutant $S 'if (!st || !st->lock || !rateRow(hz)) return;' 'if (!st || !st->lock) return;'
+mutant $S '    if (r.keep != hz) {' '    if (true) {'
+mutant $S '        r.keep = r.want = hz;' '        r.keep = hz;'
+mutant $S '        r.keep = r.want = hz;
+        ++r.id;' '        r.keep = r.want = hz;'
+mutant $S '        r.keep = r.want = hz;
+        ++r.id;
+        thread_wakeup(reinterpret_cast<event_t>(&st->workEvent));' '        r.keep = r.want = hz;
+        ++r.id;'
+mutant $S 'st->rate.want = st->rate.keep = st->rate.set = kBase;' 'st->rate.want = st->rate.set = kBase;'
