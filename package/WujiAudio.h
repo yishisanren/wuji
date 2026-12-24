@@ -9,12 +9,12 @@
  * convention "feature bit << 8, << 16, << 24" so that features with bits below 0x100 never collide:
  *   0x00000004 WUJI_F_AUDIO        ADSP start (or attach) + GLINK + "adsp_apps" + SPF ready + amplifier ids, then the path up and the
  *                                  audio service iOS's plug-in opens (ShengAudioService.cpp, ShengAudioAbi.h), served "dry": the DSP
- *                                  plays the ring with the amplifiers never powered (same ladder timing); the lock-sound press at 260 s
+ *                                  plays the ring with the amplifiers never powered (same ladder timing)
  *   0x00000400 WUJI_F_AUDIO_TONE   also, once per boot and only with the battery at 30 % or more: the amplifiers loaded from their
  *                                  register scripts, the graphs started on the primary MI2S SD1, a 1 s 1 kHz tone at -24 dBFS (10 ms
  *                                  ramps) between zeros, the amplifiers unmuted 12 dB below the acf's volume (WujiAudioAmp.c); then
  *                                  the service with the speakers (the AW88480 ladder at each start, -6 dB clamp; dry while the battery
- *                                  is under 30 %, after an amplifier fault, three DSP stalls or wuji_audio_quiesce), no lock press
+ *                                  is under 30 %, after an amplifier fault, three DSP stalls or wuji_audio_quiesce)
  *   0x00040000 WUJI_F_AUDIO_LOOK   survey only: SMEM/SMP2P state, amplifier ids (resets low, amp rails L12B_E0 / L1G_E0 voted on
  *                                  (never off), resets high, ids read); never starts the DSP, never writes an amplifier register
  *   0x04000000 WUJI_F_AUDIO_32     32-bit I2S slots (3.072 MHz bit clock) instead of 16-bit (1.536 MHz): the board's format
@@ -22,7 +22,7 @@
  *   0x01000000 WUJI_F_AUDIO_SPEAKERS  b10: the service with the speakers and no boot tone: the scripts loaded once before the path
  *                                  comes up (the tone's order), then every start runs the AW88480 ladder with the same rules as
  *                                  0x400's service (battery >= 30 %, -6 dB clamp, status every 50 ms, DOWN before the graph stops,
- *                                  quiesce on reboot and panic); the lock-sound press at 260 s as in the dry mode. Clear: dry (the
+ *                                  quiesce on reboot and panic). Clear: dry (the
  *                                  fallback). The bit is outside the << 8/16/24 slots (audio's three are taken); it was the sleep
  *                                  test's (WUJI_F_SLEEP_DRY_RUN), which left this tree, and nothing here reads it otherwise.
  */
