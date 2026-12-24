@@ -119,7 +119,11 @@ extern volatile uint64_t native_audio_requests[17];
 void wuji_gpu_hold(bool on);
 bool wuji_gpu_quiet(void), wuji_gpu_woke(void), wuji_gpu_up(void), wuji_gpu_worked(void);
 void wuji_gpu_slept(void);
-bool wuji_video_busy(void), wuji_cam_busy(void), wuji_mpss_busy(void), wuji_torch_busy(void);
+bool wuji_video_busy(void), wuji_cam_busy(void), wuji_torch_busy(void);
+bool wuji_mpss_idle(void), wuji_mpss_still(void);
+int wuji_mpss_sleep(uint32_t limit), wuji_mpss_woke(void);     // WujiMpss.c
+void wuji_mpss_wake(void);
+uint64_t wuji_cell_bytes(void);
 int wuji_battery_sleep(uint32_t limit);
 void wuji_battery_wake(void), wuji_soccp_look(void);
 bool wuji_usb_idle(void), wuji_usb_settled(void);
@@ -136,12 +140,12 @@ namespace {
 #define SL_CONST __attribute__((section("__DATA_CONST,__const")))
 
 enum {PmCancelled = 1, PmEnter, PmWoke};                       // macos-0095
-enum Part {Cores, Wifi, Display, Touch, Sensors, Audio, Battery, Files, Gpu, Usb, Disk, Parts};
-constexpr char kParts[Parts][8] SL_CONST = {"cores", "wifi", "display", "touch", "sensors", "audio", "battery", "files", "gpu", "usb", "disk"};
+enum Part {Cores, Modem, Wifi, Display, Touch, Sensors, Audio, Battery, Files, Gpu, Usb, Disk, Parts};
+constexpr char kParts[Parts][8] SL_CONST = {"cores", "modem", "wifi", "display", "touch", "sensors", "audio", "battery", "files", "gpu", "usb", "disk"};
 constexpr char kStages[WslStages][12] SL_CONST = {"idle", "queued", "quieting", "quiet", "entering", "asleep", "waking", "restoring", "awake",
                                                   "done", "cancelled", "failed"};
 // How long each part may take to stop, ms; and all of them, from the root domain's notice on: under the 28 s asked of it (it gives at most 30).
-constexpr uint16_t kStopMs[Parts] SL_CONST = {2000, 5000, 3000, 1000, 2500, 3000, 2500, 5000, 1000, 500, 0};
+constexpr uint16_t kStopMs[Parts] SL_CONST = {2000, 6000, 5000, 3000, 1000, 2500, 3000, 2500, 5000, 1000, 500, 0};
 constexpr uint32_t kStopAllMs = 26000;
 // By itself (autoSleep): so long after the display went dark, for so long, and after a round that came to nothing or was refused no sooner than that.
 constexpr uint32_t kAskedMs = 5000, kDarkMs = 60000, kClaimMs = 10000, kAutoS = 3600, kLowS = 600, kAgainMs = 300000, kThriceMs = 1800000, kRefusedMs = 10000;
@@ -164,11 +168,13 @@ static_assert(WSL_QUEUE_MS + kStopAllMs + WSL_QUIET_MS + WSL_GUARD_ENTER_S * 100
 //   sensors, audio   the DSP answers                      it does not                                 a round of its own: it does not
 //   wifi      the chip is as it was left and the radio    nobody can say that it keeps off the        a round of its own: no Wi-Fi until the
 //             is as the user has it                       memory, or nothing is said in 15 s          next boot, but the chip is shut out
+//   modem     its thread goes on: the network is its    -                                         no mobile network until the next boot, or
+//             own to see to, and nobody waits for it                                              nothing is said in kStuckMs
 //   files     the write-out has ended                     it does not                                 -
 //   disk      no command is lost or still out             one is                                      -
 // kStuckMs counts for one and the same copy or submission, from its own beginning, and is on top of kBackMs; so is the USB's restart.
 constexpr uint32_t kBackMs = 60000, kFedMs = 5000, kStuckMs = 5000, kFilesMs = 10000;
-static_assert(kBackMs + 2 * kUsbRestartMs + 4 * kStuckMs + kFilesMs < WSL_GUARD_AWAKE_S * 1000, "the reset would come before the last look");
+static_assert(kBackMs + 2 * kUsbRestartMs + 5 * kStuckMs + kFilesMs < WSL_GUARD_AWAKE_S * 1000, "the reset would come before the last look");
 
 struct Clocks {uint64_t counter, mach, continuous;};
 struct Ping {uint32_t at_ms; int32_t rc;};
@@ -406,6 +412,7 @@ int copyEnds() {
 int stopPart(unsigned part, uint32_t limit) {
     switch (part) {
     case Cores: return crossed(nowMs() + limit);
+    case Modem: return wuji_mpss_sleep(limit);
     case Wifi: return wuji_wifi_sleep(limit);
     case Display: return wuji_display_sleep(limit);
     case Touch: return wuji_touch_sleep(limit);
@@ -445,6 +452,7 @@ void startParts() {
     if (asked(Display)) wuji_display_wake();
     if (asked(Touch)) wuji_touch_wake();
     if (asked(Wifi)) wuji_wifi_wake();
+    if (asked(Modem)) wuji_mpss_wake();
     if (s->slept) wuji_soccp_look();
     if (asked(Battery)) {
         wuji_battery_wake();
@@ -469,6 +477,7 @@ int partBack(unsigned part, uint64_t until) {
         const int err = waitFor(until, wuji_display_shown);
         return err ? err : copyEnds();
     }
+    case Modem: return waitWoke(nowMs() + kStuckMs, wuji_mpss_woke);
     case Wifi: return waitWoke(until, wuji_wifi_woke);
     case Touch: return waitWoke(until, wuji_touch_woke);
     case Sensors: return waitWoke(until, wuji_sns_woke);
@@ -542,22 +551,23 @@ void startAgain() {
     // The Wi-Fi early, whose word is late after 15 s. The display and the GPU late, to see as much of what they do as can be; the disk last, when the
     // files' own writes are over: nothing comes between its answer and the guard. The display again after the GPU: another copy may be under way by now,
     // and the reset may go away right here.
-    static const uint8_t order[] SL_CONST = {Cores, Wifi, Usb, Touch, Battery, Sensors, Audio, Files, Display, Gpu, Display, Disk};
+    static const uint8_t order[] SL_CONST = {Cores, Wifi, Usb, Touch, Battery, Sensors, Audio, Modem, Files, Display, Gpu, Display, Disk};
     bool good = fed;
     for (const uint8_t part : order) {
         if (!asked(part)) continue;
         const int err = partBack(part, until);
         if (err || s->back[part] < 0) record(s->back, s->backMs, part, err, began);
-        // A tablet in somebody's hands is not reset for what it can be used without; it only sleeps by itself no more.
-        const bool spared = err && own && (part == Usb || part == Sensors || part == Audio || (part == Wifi && wuji_wifi_woke() == -1));
-        if (spared) {
+        // A tablet in somebody's hands is not reset for what it can be used without; it only sleeps by itself no more. The modem costs nobody anything
+        // but the mobile network, and it is never what is wrong with the round.
+        const bool spared = err && (part == Modem || (own && (part == Usb || part == Sensors || part == Audio || (part == Wifi && wuji_wifi_woke() == -1))));
+        if (spared && part != Modem) {
             IOLockLock(s->lock);
             s->keyOff = kParts[part];
             IOLockUnlock(s->lock);
         }
         good = good && (!err || spared);
         if (!err) continue;
-        because(kParts[part]);
+        if (part != Modem) because(kParts[part]);
         WUJI_LOG("wuji sleep: round %u: %s is not back: %d\n", s->w.round, kParts[part], err);
     }
     uint32_t number = 0;
@@ -605,8 +615,8 @@ void startAgain() {
 }
 void stopAll() {
     State *s = gS;
-    // The Wi-Fi early: it is the likeliest to say no, and then little has to be started again.
-    static const uint8_t order[] SL_CONST = {Cores, Wifi, Display, Touch, Sensors, Audio, Battery, Files, Gpu, Usb};
+    // The modem and the Wi-Fi early: they are the likeliest to say no, and then little has to be started again.
+    static const uint8_t order[] SL_CONST = {Cores, Modem, Wifi, Display, Touch, Sensors, Audio, Battery, Files, Gpu, Usb};
     const uint64_t until = s->w.since + kStopAllMs;
     int err = 0;
     if (!wuji_sleep_own()) {because(SC("shutdown")); err = ECANCELED;}
@@ -676,9 +686,11 @@ bool needSensors() {return !stopped(Sensors) && !wuji_sns_still();}
 bool needUsbHost() {return !wuji_usb_idle();}
 // Stopped, the registers have to say so still: nobody else looks after the chip by now.
 bool needWifi() {return stopped(Wifi) == -1 ? !wuji_wifi_idle() : !stopped(Wifi) && !wuji_wifi_still();}
+// So with the modem, whose thread stands still by then.
+bool needModem() {return stopped(Modem) ? !wuji_mpss_idle() : !wuji_mpss_still();}
 bool needTypec() {return !wuji_pmic_idle() || !wuji_usb_settled();}
 struct Need {char name[8]; bool (*on)();};
-constexpr Need kNeeds[] SL_CONST = {{"modem", wuji_mpss_busy}, {"camera", wuji_cam_busy}, {"video", wuji_video_busy}, {"audio", needAudio},
+constexpr Need kNeeds[] SL_CONST = {{"modem", needModem}, {"camera", wuji_cam_busy}, {"video", wuji_video_busy}, {"audio", needAudio},
                                     {"usbhost", needUsbHost}, {"screen2", wuji_ext_busy}, {"dpout", wuji_dpout_busy}, {"wifi", needWifi},
                                     {"awdl", wuji_awdl_there}, {"typec", needTypec}, {"sensors", needSensors}, {"scanout", wuji_dpu_scanout_on},
                                     {"torch", wuji_torch_busy}};
@@ -702,7 +714,7 @@ uint32_t busiest() {
     static const uint16_t spans[] SL_CONST = {2000, 10000, 60000};
     Traffic *const t = &gS->traffic;
     IOLockLock(gS->lock);
-    const uint64_t bytes = wuji_wifi_bytes(), now = nowMs();
+    const uint64_t bytes = wuji_wifi_bytes() + wuji_cell_bytes(), now = nowMs();
     uint32_t most = 0;
     for (const uint16_t span : spans) {
         uint32_t i = t->n > kLooks ? t->n - kLooks : 0;
@@ -722,9 +734,10 @@ uint32_t busiest() {
 // A computer reads along: "key 2" waits for it to go, unless somebody has pressed the key.
 bool readAlong(uint32_t spell, bool trying) {return !(spell & 1) && !trying && !usbState();}
 // Once the round is on its way: 0, or an errno and why it goes no further. Asked before each part stops, by the Wi-Fi's thread before it cuts the network
-// (wuji_sleep_called_off), and before the cores stop. One that began by itself is for its own stretch of dark without an input since, and for a machine nobody
-// uses. What programs say or move counts no more, as in macOS itself: its own (timed, apsd, searchpartyd) answer the word that it will sleep with "do not
-// sleep", for a moment each, in every round, and with a few KB now and then. A transfer that had begun before kept the round from starting.
+// and while the modem is parked (wuji_sleep_called_off), and before the cores stop. One that began by itself is for its own stretch of dark without an
+// input since, and for a machine nobody uses. What programs say or move counts no more, as in macOS itself: its own (timed, apsd, searchpartyd) answer the
+// word that it will sleep with "do not sleep", for a moment each, in every round, and with a few KB now and then. A transfer that had begun before kept
+// the round from starting.
 int calledOff() {
     State *s = gS;
     IOLockLock(s->lock);
@@ -1077,7 +1090,7 @@ extern "C" int wuji_sleep_command(const char *text) {
     return !what ? EINVAL : what >= 4 ? 0 : what == 2 ? confirm(value, number) : begin(value, what == 3, false, false);
 }
 
-// ---- for the Wi-Fi's thread, and for wuji_user_input() ----
+// ---- for the Wi-Fi's thread and the modem's parking, and for wuji_user_input() ----
 extern "C" bool wuji_sleep_called_off(void) {return calledOff() != 0;}
 extern "C" bool wuji_sleep_give_up(void) {
     State *s = gS;
