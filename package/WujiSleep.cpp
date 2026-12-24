@@ -723,7 +723,8 @@ uint32_t busiest() {
 bool readAlong(uint32_t spell, bool trying) {return !(spell & 1) && !trying && !usbState();}
 // Once the round is on its way: 0, or an errno and why it goes no further. Asked before each part stops, by the Wi-Fi's thread before it cuts the network
 // (wuji_sleep_called_off), and before the cores stop. One that began by itself is for its own stretch of dark without an input since, and for a machine nobody
-// uses. An assertion is somebody's: the root domain does not let it come this far before powerd's own, of 5 s, is over.
+// uses. What programs say counts no more, as in macOS itself: its own (timed, apsd, searchpartyd) answer the word that it will sleep with "do not sleep", for a
+// moment each, in every round.
 int calledOff() {
     State *s = gS;
     IOLockLock(s->lock);
@@ -734,12 +735,11 @@ int calledOff() {
     if (abort) return abort;
     const char *what = nullptr;
     if (s->alone) {
-        Dark now = {};
         if (__atomic_load_n(&wuji_inputs, __ATOMIC_ACQUIRE) != inputs || __atomic_load_n(&wuji_dark_spell, __ATOMIC_ACQUIRE) != spell) {
             because(SC("input"));
             return ECANCELED;
         }
-        what = late ? SC("time") : claimed(&now);
+        if (late) what = SC("time");
         if (!what && reads && readAlong(spell, trying)) what = SC("serial");
         if (!what && busiest() >= kBusy) what = SC("traffic");
     }
