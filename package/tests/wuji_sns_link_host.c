@@ -6,8 +6,10 @@
 //     pexpert/pexpert; do mkdir -p $T/${h%/*}; : > $T/$h.h; done
 //   clang -std=gnu11 -Wall -Wextra -Werror -Wno-format -fsanitize=address,undefined -I$T -I<UniXNU kits/ArmSmmu4K> -o $T/t \
 //     package/tests/wuji_sns_link_host.c <kits/ArmSmmu4K>/ArmSmmu4K{,Context,Program}.c -Ipackage && $T/t        (VERBOSE=1: the log)
+// The two scenarios "looked at by another processor" once more with -fsanitize=thread alone and ONLY=50, ONLY=51.
 #include <assert.h>
 #include <errno.h>
+#include <pthread.h>
 #include <setjmp.h>
 #include <stdarg.h>
 #include <stdbool.h>
@@ -71,12 +73,15 @@ static __attribute__((format(printf, 1, 2))) void simLog(const char *format, ...
 static void *IOMallocZero(size_t n) {return calloc(1, n);}
 static void *IOMallocZeroData(size_t n) {return calloc(1, n);}
 static void *IOMallocData(size_t n) {return malloc(n);}
-static void IOFree(void *p, size_t n) {(void)n; free(p);}
+static unsigned gFreed;
+static void IOFree(void *p, size_t n) {(void)n; ++gFreed; free(p);}
 static void IOFreeData(void *p, size_t n) {(void)n; free(p);}
 static bool gOff;
 static int PE_parse_boot_argn(const char *name, void *value, int size) {(void)size; assert(!strcmp(name, "wuji-f")); *(uint32_t *)value = gOff ? 4 : 0x44; return 1;}
 static void (*gThread)(void *, wait_result_t);
-static kern_return_t kernel_thread_start(void (*f)(void *, wait_result_t), void *a, thread_t *t) {(void)a; (void)t; gThread = f; return KERN_SUCCESS;}
+static void (*gStarting)(void);
+static bool gNoThread;
+static kern_return_t kernel_thread_start(void (*f)(void *, wait_result_t), void *a, thread_t *t) {(void)a; (void)t; gThread = f; if (gStarting) gStarting(); return gNoThread;}
 static void thread_deallocate(thread_t t) {(void)t;}
 static thread_t current_thread(void) {return 0;}
 static void thread_set_thread_name(thread_t t, const char *n) {(void)t; (void)n;}
@@ -214,6 +219,9 @@ static QcomGlinkChannel gChannels[2];
 static struct {uint8_t data[4096]; uint32_t length, channel; uint64_t at;} gInbox[64];
 static unsigned gInHead, gInTail, gAsked;                         /* gAsked: delivered up to here, the DSP's last request has reached us */
 static uint64_t gGoneAt, gFaultAt, gSampleAt, gAudioAt, gEnd;
+/* Its light sensor: found gFindMs after it was asked for and said once more gAgainMs later, as often as not when all is off; a sample at once and with every change. */
+static uint32_t gFindMs = 30, gAgainMs = 300, gLuxStreams;
+static uint64_t gLuxFoundAt[2], gLuxAt;
 static struct {uint64_t at; int command;} gCommands[4];
 static void (*gHook)(void);
 static uint32_t gMinIdle = 1000, gMaxIdle, gRefused;             /* sends refused for good */
@@ -393,7 +401,13 @@ static void indication(const uint64_t suid[2], uint32_t id, const uint8_t *paylo
     memcpy(q, h, 32); memcpy(q + 32, qmi, 12); memcpy(q + 44, m, n);
     deliver(0, q, (44 + n + 3) & ~3u, 2);
 }
-static const uint64_t kFinder[2] = {WSN_SUID_LOOKUP_WORD, WSN_SUID_LOOKUP_WORD}, kImu[2] = {0x1111, 0x2222};
+static const uint64_t kFinder[2] = {WSN_SUID_LOOKUP_WORD, WSN_SUID_LOOKUP_WORD}, kImu[2] = {0x1111, 0x2222}, kLux[2] = {0x3333, 0x4444};
+static void found(const char *type, const uint64_t suid[2])
+{
+    uint8_t p[40], s[18];
+    const uint32_t n = field(s, field(s, 0, 0x09, &suid[0], 8), 0x11, &suid[1], 8);
+    indication(kFinder, WSN_MSGID_SUID_EVENT, p, field(p, field(p, 0, 0x0a, type, (uint32_t)strlen(type)), 0x12, s, n));
+}
 static void routerMessage(const uint8_t *m, uint32_t length)
 {
     const uint32_t type = rd32(m + 4);
@@ -401,27 +415,28 @@ static void routerMessage(const uint8_t *m, uint32_t length)
     if (type != 1) return;
     assert(rd32(m + 24) == 5 && rd32(m + 28) == 77 && rd32(m + 12) == SensorPort && length > 60);
     const uint8_t *q = m + 32;
-    bool find = false, stop = false, light = false;
-    for (uint32_t i = 0; i + 5 <= length - 32; ++i) stop |= q[i] == 0x15 && rd32(q + i + 1) == WSN_MSGID_CLIENT_DISABLE;
+    bool find = false, stop = false, light = false, lux = false;
+    for (uint32_t i = 0; i + 5 <= length - 32; ++i) {
+        stop |= q[i] == 0x15 && rd32(q + i + 1) == WSN_MSGID_CLIENT_DISABLE; lux |= rd32(q + i) == kLux[0];
+        find |= !memcmp(q + i, "accel", 5); light |= !memcmp(q + i, "ambient_light", 5);
+    }
     if (stop) {
-        gDsp.stops++;
+        gDsp.stops += !lux;
         if (gDsp.stopSays >= 0) {
             uint32_t p[12] = {1, 1, 5, 77, 0, 14, 1, SensorPort};
             const uint8_t r[14] = {2, q[1], q[2], 0x20, 0, 7, 0, 2, 4, 0, (uint8_t)(gDsp.stopSays != 0), 0, (uint8_t)gDsp.stopSays, 0};
             memcpy(p + 8, r, 14);
             deliver(0, p, sizeof p, 30);
         }
-        if (!gDsp.stopSays) gSampleAt = 0;
+        if (!gDsp.stopSays) *(lux ? &gLuxAt : &gSampleAt) = 0;
         return;
     }
-    for (uint32_t i = 0; i + 5 <= length - 32; ++i) {find |= !memcmp(q + i, "accel", 5); light |= !memcmp(q + i, "ambient_light", 5);}
-    if (light) return;                                                          /* no such sensor here */
+    if (lux) {gLuxStreams++; gLuxAt = gNow + 5; return;}
+    if (light) {if (gDsp.requests >= 5 || gDsp.late) {gLuxFoundAt[0] = gNow + gFindMs; gLuxFoundAt[1] = gNow + gFindMs + gAgainMs;} return;}
     if (!find) {gDsp.streams++; gSampleAt = gNow + 100; return;}
     gDsp.lookups++;
     if (gDsp.never || (gDsp.requests < 5 && !gDsp.late)) return;                 /* it does not know the sensor before it has read the registry */
-    uint8_t p[40], s[18];
-    const uint32_t n = field(s, field(s, 0, 0x09, &kImu[0], 8), 0x11, &kImu[1], 8);
-    indication(kFinder, WSN_MSGID_SUID_EVENT, p, field(p, field(p, 0, 0x0a, "accel", 5), 0x12, s, n));
+    found("accel", kImu);
 }
 static QcomGlinkClient gClients[2];
 static void *gContexts[2];
@@ -467,6 +482,13 @@ static void tickMs(void)
         memcpy(p + 2, v, 12);
         if (!gDsp.silent) indication(kImu, WSN_MSGID_STD_SENSOR_EVENT, p, 14);
     }
+    for (unsigned i = 0; i < 2; ++i) if (gLuxFoundAt[i] && gNow >= gLuxFoundAt[i]) {gLuxFoundAt[i] = 0; found("ambient_light", kLux);}
+    if (gLuxAt && gNow >= gLuxAt) {
+        gLuxAt = gNow + 700;
+        const uint8_t p[6] = {0x0a, 4, 0, 0, 0xc8, 0x42};        /* 100 lux */
+        indication(kLux, WSN_MSGID_STD_SENSOR_EVENT, p, 6);
+    }
+    if (!gL->dead && wuji_sensors_quieted() && (wuji_sensors_resting() || gL->asleep == Still)) assert(!gLuxAt);   /* off is off, for the light sensor too */
     const uint32_t idle = wuji_sns_idle_ms();
     if (gNow < gAudioAt && !gAudioWake) return;
     gAudioWake = false;
@@ -831,7 +853,7 @@ static void darkRefused(int says) {gDsp.stopSays = says; pack(); gHook = refused
 static void darkNo(void) {darkRefused(3);}
 static void darkUnanswered(void) {darkRefused(-1);}
 static void darkDies(void) {pack(); gHook = refusedHook; gGoneAt = gNow + 9000; play(16000); assert(gL->dead && step() == -12 && wuji_sensors_degrees() == -1);}
-/* The stop cannot even be queued: found, heard and asked to stop once more, as soon as there is room. */
+/* The stop cannot even be queued: asked again until there is room, and nothing started for it. */
 static void darkFullHook(void)
 {
     static const uint32_t none[8] = {1, 9};
@@ -840,9 +862,9 @@ static void darkFullHook(void)
     if (t >= 7000 && t < 8000) while (!wsn_ring_push(&gL->tx[Router], 0, none, sizeof none)) {}
     gDsp.noIntent = t >= 7000 && t < 8000;
     if (t == 7999) assert(!gDsp.stops && wuji_sensors_degrees() == -1);
-    if (t == 10500) assert(resting() && gDsp.stops == 1 && gDsp.streams == 2);      /* the next lookup is 2 s after the last */
+    if (t == 10500) assert(resting() && gDsp.stops == 1);        /* behind all that stood in the queue */
 }
-static void darkFull(void) {pack(); gHook = darkFullHook; play(12000); assert(resting() && gDsp.stops == 1);}
+static void darkFull(void) {pack(); gHook = darkFullHook; play(12000); assert(resting() && gDsp.stops == 1 && gDsp.streams == 1);}
 static void darkCommandHook(void) {if (gNow == 45000 + 7000) screen(true); if (gNow == 45000 + 12000) assert(resting() && gDsp.streams == 2);}
 static void darkCommand(void)
 {
@@ -850,16 +872,82 @@ static void darkCommand(void)
     pack(); gHook = darkCommandHook; play(13000); assert(gDsp.stops == 2 && resting());
 }
 /* The machine sleeps in the dark, wakes dark, and is lit later. */
+static uint32_t gWokeMs;
 static void darkSleepHook(void)
 {
     const uint64_t t = gNow - 45000;
     since();
     if (t == 6500) screen(true);
     sleepHook();
+    if (gL->asleep == Wake) assert(wuji_sns_idle_ms() == 20);
+    if (t > 9000 && !gWokeMs && wuji_sns_woke() == 1) gWokeMs = (uint32_t)t - 9000;
     if (t == 10500) assert(wuji_sns_woke() == 1 && resting() && gDsp.stops == 2 && gDsp.streams == 2);
     if (t == 15000) lit();
 }
-static void darkSleep(void) {pack(); gHook = darkSleepHook; play(20000); assert(gStill && gDsp.streams == 3 && wuji_sensors_degrees() == 270 && gLitMs <= 300);}
+static void darkSleep(void)
+{
+    pack(); gHook = darkSleepHook; play(20000);
+    assert(gStill && gDsp.streams == 3 && wuji_sensors_degrees() == 270 && gLitMs <= 300 && gWokeMs && gWokeMs <= 400);
+    printf("      a sample %u ms after the machine woke\n", gWokeMs);
+}
+/* The light sensor is found late, or said to be there once more, when all is off already: the invariant in tickMs. In each its own process. */
+static void lateLight(void)
+{
+    static const uint16_t finds[] = {1, 80, 100, 110, 120, 130, 150, 200, 500, 1200, 2500, 6000};
+    static void (*const runs[])(void) = {darkBoot, dark, darkSwitch, darkFull, darkCommand, darkSleep};
+    unsigned late = 0;
+    bool bad = false;
+    for (unsigned i = 0; i < 12 * 6; ++i) {
+        int out[2], status = 0;
+        uint32_t streams = 0;
+        fflush(stdout);
+        assert(!pipe(out));
+        const pid_t pid = fork();
+        if (!pid) {
+            assert(freopen("/dev/null", "w", stdout));
+            gFindMs = finds[i / 6]; runs[i % 6]();
+            assert(write(out[1], &gLuxStreams, 4) == 4);
+            _exit(0);
+        }
+        waitpid(pid, &status, 0);
+        if (status) {printf("BAD: found after %u ms, scenario %u\n", finds[i / 6], i % 6); bad = true; continue;}
+        assert(read(out[0], &streams, 4) == 4);
+        close(out[0]); close(out[1]);
+        late += !streams;
+        if (i % 6 && finds[i / 6] < 80) assert(streams);
+    }
+    assert(!bad && late);                                         /* some never had it: found at rest only */
+}
+/* The same while the machine is about to sleep, lit: no rest then. On again with the rest once it is awake. */
+static void lateSleepHook(void)
+{
+    sleepHook();
+    if (gNow == 45000 + 7300) gLuxFoundAt[0] = gNow;
+    if (gNow == 45000 + 9000) {assert(!gLuxStreams && gS.known[kLight]); gFindMs = 30;}
+}
+static void sleepLateLight(void) {gFindMs = 1 << 20; pack(); gHook = lateSleepHook; play(20000); assert(gStill && gLuxStreams == 1 && gLuxAt && wuji_sns_woke() == 1);}
+/* The display turns dark on another processor just as all this is made, or cannot be made. For -fsanitize=thread. */
+static struct sns *gMade;
+static uint32_t gLooks, gOver;
+static void *looker(void *unused)
+{
+    while (!__atomic_load_n(&gOver, __ATOMIC_RELAXED)) {wuji_sns_look(); (void)__atomic_fetch_add(&gLooks, 1, __ATOMIC_RELAXED);}
+    return unused;
+}
+static void looks(void) {const uint32_t n = __atomic_load_n(&gLooks, __ATOMIC_RELAXED); while (__atomic_load_n(&gLooks, __ATOMIC_RELAXED) - n < 100) {}}
+static void making(void) {gMade = gL; looks();}
+static void beingMade(void)
+{
+    pthread_t other;
+    gStarting = making;
+    assert(!pthread_create(&other, 0, looker, 0));
+    looks();
+    const int none = wuji_sns_channels(&gGlink);
+    looks();
+    __atomic_store_n(&gOver, 1u, __ATOMIC_RELAXED);
+    assert(!pthread_join(other, 0) && none == -gNoThread && gMade && gL == gMade && gL->wake && !gFreed);
+}
+static void neverMade(void) {gNoThread = true; beingMade(); assert(gL->dead && wuji_sns_command(1) == ENXIO && wuji_sns_sleep(10) == ENXIO && !step() && said("no memory or thread") == 1);}
 /* On and off at every distance from each other: what counts is the last. */
 static uint32_t gStep, gFlips;
 static void flickerHook(void)
@@ -934,6 +1022,8 @@ int main(void)
         {"started in the dark: up to the first sample, then off", darkBoot}, {"the DSP refuses the stop in the dark", darkNo},
         {"no answer to the stop in the dark", darkUnanswered}, {"no room for the stop in the dark", darkFull}, {"the DSP dies in the dark", darkDies}, {"kern.wuji_sns=1 in the dark", darkCommand},
         {"the machine sleeps and wakes in the dark, lit later", darkSleep}, {"41 times on and off, 1 to 500 ms apart", flicker},
+        {"the light sensor found late, at rest", lateLight}, {"the light sensor found while the machine is about to sleep", sleepLateLight},
+        {"looked at by another processor while it is made", beingMade}, {"looked at by another processor, no thread for it", neverMade},
     };
     int bad = 0;
     enum {All = sizeof all / sizeof all[0], Lit = 37};           /* the first 37 once more, dark and with the switch off */

@@ -137,12 +137,14 @@ static struct sns *gL;
 static uint64_t nowMs(void) {uint64_t ns; absolutetime_to_nanoseconds(mach_absolute_time(), &ns); return ns / 1000000;}
 static uint32_t usSince(uint64_t t0) {uint64_t ns; absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns); return (uint32_t)(ns / 1000);}
 static void barrier(void) {__asm__ volatile("dsb sy" ::: "memory");}
-static void wakeThread(void)
+static __attribute__((noinline)) void wakeThread(void)
 {
-    __atomic_store_n(&gL->wake, 1u, __ATOMIC_RELEASE);
-    thread_wakeup((event_t)&gL->wake);
+    struct sns *l = __atomic_load_n(&gL, __ATOMIC_ACQUIRE);      /* once: wuji_sns_look comes from any thread, at any time since the boot */
+    if (!l) return;
+    __atomic_store_n(&l->wake, 1u, __ATOMIC_RELEASE);
+    thread_wakeup((event_t)&l->wake);
 }
-void wuji_sns_look(void) {if (gL) wakeThread();}
+void wuji_sns_look(void) {wakeThread();}
 static int enabled(void)
 {
     uint32_t flags = 0;
@@ -187,7 +189,7 @@ int wuji_sns_channels(QcomGlink *glink)
         wsn_ring_init(&l->tx[Rpc], rings + RxBytes + TxBytes, TxBytes);
         l->request = request; l->reply = reply;
         l->started = nowMs();
-        gL = l;
+        __atomic_store_n(&gL, l, __ATOMIC_RELEASE);
         if (kernel_thread_start(snsThread, 0, &thread) == KERN_SUCCESS) {
             thread_deallocate(thread);
             const QcomGlinkClient client = {onState, onReceive};
@@ -201,7 +203,8 @@ int wuji_sns_channels(QcomGlink *glink)
             wakeThread();
             return -1;
         }
-        gL = 0;
+        l->dead = 1;
+        l = 0;                                                   /* it stays: another thread may be in wakeThread with it */
     }
     if (l) IOFree(l, sizeof *l);
     if (rings) IOFreeData(rings, RxBytes + 2 * TxBytes);
@@ -255,7 +258,10 @@ uint32_t wuji_sns_idle_ms(void)
 {
     struct sns *l = gL;
     if (l->dead || l->step == -StepRegistry) return 250;         /* no registry: nothing to hurry for until kern.wuji_sns=1 finds one */
-    if (!__atomic_load_n(&l->fast, __ATOMIC_ACQUIRE)) {l->fast_at = 0; return wuji_sensors_resting() && wuji_sensors_quieted() ? 250 : 20;}
+    if (!__atomic_load_n(&l->fast, __ATOMIC_ACQUIRE)) {
+        l->fast_at = 0;
+        return wuji_sensors_resting() && wuji_sensors_quieted() && __atomic_load_n(&l->asleep, __ATOMIC_ACQUIRE) != Wake ? 250 : 20;
+    }
     if (!l->fast_at) l->fast_at = nowMs();
     return nowMs() - l->fast_at < FastMs ? 2 : 20;
 }
@@ -841,7 +847,10 @@ static void sensors(uint64_t now)
     }
     const int dark = wuji_dark(32);
     if (wuji_sensors_resting()) {
-        if (dark) return;
+        if (dark) {
+            if (!l->told) l->told = !wuji_sensors_quiet();       /* there was no room for it */
+            return;
+        }
         wuji_sensors_detach();                                   /* lit: looked up anew at once, below, as after the machine's sleep */
         l->attached = 0;
     }
@@ -871,7 +880,7 @@ static void sensors(uint64_t now)
     if (l->fresh.at && samples != l->fresh.samples) {
         reached(StepSamples);
         if (dark) {                                              /* only now: who waits for a sample (wuji_sns_woke) has it */
-            if (wuji_sensors_rest()) {wuji_sensors_detach(); l->attached = 0;}
+            l->told = !wuji_sensors_rest();
             return;
         }
     }
@@ -905,7 +914,7 @@ static void snsThread(void *unused, wait_result_t result)
     while (!stopped()) {
         const uint64_t now = nowMs();
         __atomic_store_n(&l->fast, (uint32_t)(l->listening && l->next_calls && now - l->file_at < 1000), __ATOMIC_RELEASE);
-        pump(wuji_sensors_resting() ? 1000 : 100);
+        pump(wuji_sensors_resting() && !__atomic_load_n(&l->asleep, __ATOMIC_ACQUIRE) ? 1000 : 100);
         const uint32_t lost = l->listening ? __atomic_load_n(&l->rpc_lost, __ATOMIC_ACQUIRE) : 0;
         if (lost) {                                              /* it may have been next2's answer: its pages stay as they are */
             WUJI_LOG("sns: FastRPC message lost: %#x (1 receive ring full, 2 channel down, 4 not sent), next2 pending %u\n", lost, l->next_busy);

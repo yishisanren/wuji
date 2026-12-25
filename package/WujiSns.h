@@ -18,7 +18,7 @@ void wuji_sns_serving(void);
  * link), or the audio thread ends; the sensor thread then ends too. */
 void wuji_sns_service(QcomGlink *glink, int gone);
 /* How long an idle audio thread may sleep: 2 ms while the DSP reads files (60 s at most), else 20; 250 without a registry (step -5), once the
- * sensors are off, and while they rest in the dark. */
+ * sensors are off, and while they rest in the dark, but not while the machine wakes. */
 uint32_t wuji_sns_idle_ms(void);
 /* WujiAudio.cpp: wakes the audio thread to run wuji_sns_service. */
 void wuji_audio_wake(void);

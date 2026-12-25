@@ -52,7 +52,7 @@ static volatile uint32_t gAxes = 0;
 
 static struct {
     uint8_t gate_read, enabled, attached, known[kSensors], streaming[kSensors];
-    uint8_t rest;            /* since wuji_sensors_rest */
+    uint8_t rest, quiet;     /* since wuji_sensors_rest until the detach; since wuji_sensors_quiet until the next attach */
     uint16_t transaction, stopping[kSensors];   /* stopping: the word to stop that has no good answer yet, 0 none */
     WsnSuid suid[kSensors];
     WsnOrientState orient;
@@ -113,7 +113,7 @@ static void suidEvent(const WsnEvent *e)
             if (k == kAccel && wuji_sensors_stats[0] < 3) wuji_sensors_stats[0] = 3;
             WUJI_LOG("sns: %s SUID %016llx%016llx\n", type, (unsigned long long)suid.high, (unsigned long long)suid.low);
         }
-        enableSensor(k);
+        if (!gS.quiet) enableSensor(k);   /* an answer that comes, or comes again, once all were told to stop starts none */
         return;
     }
 }
@@ -191,6 +191,7 @@ int wuji_sensors_attach(WujiSensorsSend send, void *context)
     gS.send_context = context;
     __atomic_store_n(&gS.send, send, __ATOMIC_RELEASE);
     gS.attached = 1;
+    gS.quiet = 0;
     for (unsigned k = 0; k < kSensors; ++k) {gS.known[k] = 0; gS.streaming[k] = 0; gS.stopping[k] = 0;}
     forgetOrientation();
     if (wuji_sensors_stats[0] < 2) wuji_sensors_stats[0] = 2;
@@ -211,6 +212,7 @@ int wuji_sensors_quiet(void)
 {
     uint8_t message[128];
     int bad = 0;
+    gS.quiet = 1;
     for (unsigned k = 0; k < kSensors; ++k)
         if (gS.streaming[k]) {
             __atomic_store_n(&gS.stopping[k], nextTransaction(), __ATOMIC_RELEASE);

@@ -3199,7 +3199,7 @@ static void writer(void *arg, wait_result_t result) {
       assert_wait_timeout((event_t)&log_asked, THREAD_UNINT, LogPeriodMs, NSEC_PER_MSEC);
       if (log_asked != asked) clear_wait(current_thread(), THREAD_AWAKENED);   // asked for since the round began
       thread_block(THREAD_CONTINUE_NULL);
-    } while (ok && log_asked == asked && msgbufp->msg_bufx == msg_stream.bufx && !(autoreset | diag_at | diag | hci_reserve) && wuji_dark(32) && ++boot_log_rounds);
+    } while (ok && log_asked == asked && boot_log_msg_ring && msgbufp && msgbufp->msg_bufx == msg_stream.bufx && !(autoreset | diag_at | diag | hci_reserve) && wuji_dark(32) && ++boot_log_rounds);
   }
 }
 
