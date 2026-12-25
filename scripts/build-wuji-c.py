@@ -13,7 +13,8 @@ CLANG, AR = (['xcrun', 'clang'], ['xcrun', 'ar', 'rcs']) if MAC else (['clang'],
 # The four pointer authentication and branch target options are how Apple builds kexts; the kernel signs and checks kmod_info's start that way.
 FLAGS = ['-target', 'arm64e-apple-ios' + os.environ.get('UNIXNU_IOS_VERSION', '27.0'), '-mkernel', '-Os', '-ffreestanding', '-fno-builtin',
          '-fno-common', '-mgeneral-regs-only', '-fptrauth-calls', '-fptrauth-intrinsics', '-fptrauth-function-pointer-type-discrimination',
-         '-mbranch-protection=bti', '-Wall', '-Werror']
+         '-mbranch-protection=bti', '-Wall', '-Werror',
+         '-Wno-incompatible-sysroot']   # xcrun hands over the macOS SDK, which nothing here reads
 
 source, output, *replaced = map(Path, sys.argv[1:])
 for old in (output, *replaced):

@@ -47,7 +47,7 @@ class Component:
 
     def __init__(self, path):
         self.path, self.raw = path, path.read_bytes()
-        if len(self.raw) < 32 or struct.unpack_from('<2I', self.raw) != (0xfeedfacf, 0x100000c) or self.raw[8] != 2 or self.raw[12] != 1:
+        if len(self.raw) < 32 or struct.unpack_from('<2IB3xI', self.raw) != (0xfeedfacf, 0x100000c, 2, 1):
             stop(f'{path} is not an arm64e object')
         self.sections, self.symbols, self.va, at = [], [], {}, 32
         for _ in range(struct.unpack_from('<I', self.raw, 16)[0]):
@@ -56,8 +56,8 @@ class Component:
                 self.sections += [self.section(s) for s in range(at + 72, at + length, 80)]
             elif command == LC_SYMTAB:
                 symbols, count, strings, _ = struct.unpack_from('<4I', self.raw, at + 8)
-                self.symbols = [(text(self.raw[strings + name:].split(b'\0', 1)[0]), kind, section, value) for name, kind, section, _, value
-                                in struct.iter_unpack('<IBBHQ', self.raw[symbols:symbols + 16 * count])]
+                self.symbols = [(text(self.raw[strings + name:self.raw.index(b'\0', strings + name)]), kind, section, value)
+                                for name, kind, section, _, value in struct.iter_unpack('<IBBHQ', self.raw[symbols:symbols + 16 * count])]
             at += length
         parts = {name: [s for s in self.sections if s['segment'] == name] for name in SEGMENTS}
         self.parts = {name: found for name, found in parts.items() if found or name == '__TEXT'}
@@ -76,6 +76,8 @@ class Component:
         place = PLACES.get((segment, name))
         if size and not place and segment != '__LD' and not flags & 0x02000000:   # S_ATTR_DEBUG
             stop(f'{self.path}: there is no place for section {segment},{name}')
+        if power > 14:   # hole() finds the begin of a page
+            stop(f'{self.path}: section {segment},{name} wants more than a page of alignment')
         return {'name': name, 'segment': place if size else None, 'address': address, 'size': size, 'align': power, 'flags': flags, 'old': segment,
                 'bytes': bytes(size) if flags & 0xff == 1 else self.raw[offset:offset + size],   # S_ZEROFILL
                 'relocations': struct.iter_unpack('<iI', self.raw[relocations:relocations + 8 * count])}
@@ -92,13 +94,13 @@ class Component:
 
     def link(self, emit, kernel):
         """Resolve every symbol a relocation names, then apply the relocations; pointers go to the emitter, which chains them."""
-        base, pointers = emit.layout.cache.base, {}
+        base, pointers, places = emit.layout.cache.base, {}, []
 
         def resolve(number, where):
             name, kind, section, value = self.symbols[number]
-            if kind & 0x0e == 0x0e and self.sections[section - 1]['segment']:
+            if kind & 0xee == 0x0e and self.sections[section - 1]['segment']:
                 return self.sections[section - 1]['va'] + value - self.sections[section - 1]['address']
-            return kernel[name] if kind & 0x0e == 0 and not value else stop(f'{where} refers to {name}, a common, absolute or debug symbol')
+            return kernel[name] if kind & 0xee == 0 and not value else stop(f'{where} refers to {name}, a common, absolute or debug symbol')
 
         for s in [s for parts in self.parts.values() for s in parts]:
             held = None   # an ADDEND or SUBTRACTOR, which belongs to the record right behind it
@@ -115,6 +117,7 @@ class Component:
                     held = kind, at, length, signed(number, 24) if kind == ADDEND else resolve(number, where)
                     continue
                 target, previous, held = resolve(number, where), held, None
+                places.append((site, site + width))
                 here = slice(site - base, site - base + width)
                 word = int.from_bytes(emit.data[here], 'little')
                 if kind == UNSIGNED and previous:
@@ -132,8 +135,9 @@ class Component:
                     emit.data[here] = self.instruction(kind, word, site, target + (previous[3] if previous else 0), where).to_bytes(4, 'little')
             if held:
                 stop(f"{self.path}: {s['old']},{s['name']} ends with half a relocation")
-        if any(b - a < 8 for a, b in zip(sorted(pointers), sorted(pointers)[1:])):
-            stop(f'{self.path}: two pointers overlap')
+        places.sort()
+        if any(b[0] < a[1] for a, b in zip(places, places[1:])):
+            stop(f'{self.path}: two relocations overlap')
         emit.native_pointers.update(pointers)
 
     @staticmethod
@@ -154,7 +158,7 @@ class Component:
     def describe(self, emit, metadata):
         """The Mach-O header, kmod_info's three numbers and the property list entry."""
         base = emit.layout.cache.base
-        found = [(s, value) for name, kind, s, value in self.symbols if name == '_kmod_info' and kind & 0x0f == 0x0f]
+        found = [(s, value) for name, kind, s, value in self.symbols if name == '_kmod_info' and kind & 0xef == 0x0f]
         section = self.sections[found[0][0] - 1] if len(found) == 1 else {'segment': None}
         offset = found[0][1] - section['address'] if section['segment'] == '__DATA' else -1
         if not 0 <= offset <= section['size'] - KMOD_SIZE:

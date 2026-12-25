@@ -62,7 +62,7 @@ def facts(image, entry, info, pointers, kernel, versions):
     code = segments['__TEXT_EXEC']
     for name, site in (('start', kmod + 180), ('stop', kmod + 188)):
         target, *signature = pointers.get(site, (0,))
-        result[name] = (signature, code['va'] <= target < code['va'] + code['size']
+        result[name] = (signature, target % 4 == 0 and code['va'] <= target <= code['va'] + code['size'] - 4
                         and struct.unpack_from('<I', data, target - image.base)[0] in LANDING)
     result.update({f'key {key}': type(value).__name__ for key, value in info.items() if key not in NOT_READ and not key.startswith('DT')})
     return result

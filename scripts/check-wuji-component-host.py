@@ -22,6 +22,7 @@ import sys
 import tomllib
 import traceback
 import types
+import uuid
 from collections import Counter
 from pathlib import Path
 
@@ -43,9 +44,9 @@ from kc_image import Image, signed
 
 BASE = fileset_segmented.SegmentedEmit
 NATIVE_CHAINS, CHAIN_READER = BASE.rewrite_native_chains, fileset_segmented.ChainReader
-# Collections that ran on the tablet: SHA-256 of the native kernel and the kernelcache -> of emit_prelink.py's output (36i).
-KNOWN = {('46499924d4d204afadabb0a8da60f3dcd0691e566105424e71f9185b4c30db96', 'd1003b5143ffd88439b4d45b6017f587171cfe6855660bed05370a2ea5db9fe9'):
-         '223331beba217e4d97d97e792ff956ce72fa5b2af7b8c03cc4dd2c47aa9a0c41'}
+# Collections that ran on the tablet: LC_UUID of the native kernel -> SHA-256 of what emit_prelink.py made of it and macOS 27.3 (26C5035r).
+KNOWN = {'5f07b1cf-7c26-3a93-b781-656467ceae68': '223331beba217e4d97d97e792ff956ce72fa5b2af7b8c03cc4dd2c47aa9a0c41',   # 36i
+         'bd2853e3-4f0b-3e68-af31-8d9ac51c5d9f': 'f620ec812245f25af1d4d323b2e92c13b17c0a4b93bcd427799040bf6603e00b'}   # 36m
 S = types.SimpleNamespace()   # the finished collection without components, and where the emitter stood; the workers inherit it
 
 
@@ -369,8 +370,7 @@ def _(s):
     ours, theirs = command(s.prelink.main), command(emit_prelink.main)
     if ours != theirs or ours != S.data:
         return 'without components the output is not emit_prelink.py\'s'
-    known = KNOWN.get((S.native_sha, S.cache_sha))
-    if known and hashlib.sha256(ours).hexdigest() != known:
+    if S.known and hashlib.sha256(ours).hexdigest() != S.known:
         return 'the output is not the collection that runs on the tablet'
 
 
@@ -453,7 +453,7 @@ def _(s):
 
 @case('build script', ('占位和构建', NONE))
 def _(s):
-    """As board.toml calls it, in a tree with the two archives of an earlier build."""
+    """As board.toml calls it, in a tree with the two archives of an earlier build, and with the macOS SDK that xcrun puts into the environment."""
     tree = WORK / f'tree-{multiprocessing.current_process().name}'
     out = tree / 'build/corecrypto-2023'
     for folder in (out, tree / 'kits/wuji', tree / 'scripts'):
@@ -464,7 +464,7 @@ def _(s):
     for a in archives:
         a.write_bytes(b'old')
     script, *arguments = board_line().split()
-    subprocess.run([sys.executable, '-B', f'scripts/{script}', *arguments], cwd=tree, check=True)
+    subprocess.run([sys.executable, '-B', f'scripts/{script}', *arguments], cwd=tree, check=True, env={**os.environ, 'SDKROOT': str(WORK / 'MacOSX.sdk')})
     left = [a for a in archives if a.exists() and a.read_bytes()[:8] != b'!<arch>\n']
     if left or [a.exists() for a in archives] != [False, True]:
         return f'old archives stay: {left}'
@@ -547,9 +547,19 @@ def refusals():
     refused('common symbol', row, compiled('common', SAMPLE.replace('static int starts;', 'int starts;'), [("'-fno-common'", "'-fcommon'")]),
             'refers to _starts, a common')
 
+    def debug(name, source='sample'):   # the same symbol as an entry for debuggers (N_STAB)
+        def apply(o):
+            at = o.symbols[o.number(name)][4] + 4
+            o.raw[at] = o.raw[at] & 0x0e | 0x20
+        return spoiled('stab' + name, apply, source)
+    refused('debug symbol', row, debug('_say'), 'refers to _say, a common, absolute or debug symbol')
+    refused('debug symbol without a value', row, debug('_printf'), 'refers to _printf, a common, absolute or debug symbol')
+
     row = '段、重定位、r_extern 不支持'
     refused('section', row, compiled('section', SAMPLE.replace('static int starts;', '__attribute__((section("__DATA,__odd"))) static int starts = 1;')),
             'no place for section __DATA,__odd')
+    refused('alignment', row, compiled('aligned', SAMPLE.replace('static int starts;', 'static int starts; __attribute__((used, aligned(32768))) static char far;')),
+            'wants more than a page of alignment')
     say = lambda kind: f'relocation type {kind} of this form'
 
     def change(name, which, pattern, n=0, **fields):
@@ -596,7 +606,20 @@ def refusals():
         current, stop = ([r for r in o.records() if r[9] == AUTHENTICATED and o.symbols[r[5]][0] == name and r[1] == '__data'][0] for name in ('_say', '_stop'))
         o.rewrite(stop, at=current[4] - 4)
         struct.pack_into('<3I', o.raw, current[3] - 4, 0, 0x8000e4fe, 0x8000e4fe)
-    refused('overlapping pointers', row, spoiled('r-overlap', overlap, 'sample'), 'two pointers overlap')
+    refused('overlapping pointers', row, spoiled('r-overlap', overlap, 'sample'), 'two relocations overlap')
+
+    def twice_here(o):   # two pointers in one place
+        current, stop = ([r for r in o.records() if r[9] == AUTHENTICATED and o.symbols[r[5]][0] == name and r[1] == '__data'][0] for name in ('_say', '_stop'))
+        o.rewrite(stop, at=current[4])
+    refused('two pointers in one place', row, spoiled('r-twice', twice_here, 'sample'), 'two relocations overlap')
+
+    def inside(o):   # a difference of 4 bytes in the second half of a pointer
+        both = [r for r in o.records() if r[1] == '__data']
+        n = next(i for i, r in enumerate(both) if r[9] == SUBTRACTOR and r[7] == 2)
+        pointer = next(r for r in both if r[9] == UNSIGNED and r[7] == 3 and both[both.index(r) - 1][9] != SUBTRACTOR)
+        for r in both[n:n + 2]:
+            o.rewrite(r, at=pointer[4] + 4)
+    refused('difference inside a pointer', row, spoiled('r-inside', inside), 'two relocations overlap')
 
     row = '不是 arm64e .o'
     refused('arm64 object', row, compiled('arm64', SAMPLE, [("'arm64e-apple-ios'", "'arm64-apple-ios'"), ("'-fptrauth-calls', '-fptrauth-intrinsics', "
@@ -614,11 +637,18 @@ def refusals():
         o.raw[12] = 11
     refused('kext bundle', row, spoiled('linked', linked), 'is not an arm64e object')
 
+    def odd_type(o):
+        o.raw[13] = 1
+    refused('file type 0x101', row, spoiled('oddtype', odd_type), 'is not an arm64e object')
+
     row = 'kmod_info 不对'
     last_line = 'kmod_info_t kmod_info = {'
     refused('no kmod_info', row, compiled('nokmod', SAMPLE.replace(last_line, 'kmod_info_t info = {')), 'has no kmod_info')
     refused('read-only kmod_info', row, compiled('constkmod', SAMPLE.replace(last_line, 'const ' + last_line)), 'has no kmod_info in __DATA')
     refused('static kmod_info', row, compiled('statickmod', SAMPLE.replace(last_line, '__attribute__((used)) static ' + last_line)), 'has no kmod_info')
+    def debug_kmod(o):
+        o.raw[o.symbols[o.number('_kmod_info')][4] + 4] |= 0x20
+    refused('kmod_info for debuggers', row, spoiled('stabkmod', debug_kmod, 'sample'), 'has no kmod_info')
     refused('short kmod_info', row, compiled('shortkmod', 'int kmod_info = 1;'), 'has no kmod_info in __DATA')
     for name, old, new, pattern in (
             ('info_version', '{0, 1, -1U', '{0, 2, -1U', 'kmod_info is'), ('id', '{0, 1, -1U', '{0, 1, 0', 'kmod_info is'),
@@ -832,6 +862,20 @@ def damages():
             struct.pack_into('<I', d, struct.unpack_from('<Q', d, at.kmod + where)[0] & 0x3fffffff, 0xd503201f)
         damaged(f'{name}: no landing', f'{name} is', land)
 
+        def between(d, at, where=where):   # a landing instruction where none can be: two bytes on
+            old, = struct.unpack_from('<Q', d, at.kmod + where)
+            struct.pack_into('<Q', d, at.kmod + where, old + 2)
+            struct.pack_into('<I', d, (old & 0x3fffffff) + 2, 0xd503245f)
+        damaged(f'{name}: between two instructions', f'{name} is', between)
+
+        def cut(d, at, where=where):   # the last instruction, and the segment ends inside it
+            code = at.segments['__TEXT_EXEC']
+            end = code['va'] + code['size'] - at.base
+            struct.pack_into('<Q', d, at.kmod + where, struct.unpack_from('<Q', d, at.kmod + where)[0] & ~0x3fffffff | end - 4)
+            struct.pack_into('<I', d, end - 4, 0xd503245f)
+            struct.pack_into('<Q', d, code['command_offset'] + 32, code['size'] - 2)
+        damaged(f'{name}: half outside the code', f'{name} is', cut)
+
 
 @case('坏/kmod_info: address in the chain', ('自检抓到改坏的成品', ONE))
 def _(s):
@@ -877,7 +921,13 @@ def prepare():
     os.environ['PATH'] = f"{WORK / 'bin'}:{os.environ['PATH']}"
     S.files = {n: (REPO / n).read_text() for n in ('board.toml', 'package/LegacyDisplayProbe.cpp', 'package/WujiNoCorecrypto.c', 'scripts/build-wuji-c.py')}
     snapshot()
-    S.native_sha, S.cache_sha = (hashlib.sha256(p.read_bytes()).hexdigest() for p in (NATIVE, CACHE))
+    native = Image(NATIVE.read_bytes())
+    at = native.command(0x1b)[0] + 8
+    S.known = KNOWN.get(str(uuid.UUID(bytes=native.data[at:at + 16])))
+    if not S.known:
+        print('  this kernel is not one that ran on the tablet: "none" compares with emit_prelink.py only')
+    (WORK / 'MacOSX.sdk').mkdir(exist_ok=True)
+    (WORK / 'MacOSX.sdk/SDKSettings.json').write_text('{"CanonicalName": "macosx27.0", "Version": "27.0", "MaximumDeploymentTarget": "27.0.99"}')
     compiled('sample', SAMPLE)
     compiled('second', SECOND)
     spoiled('second', negative)
@@ -905,7 +955,7 @@ def run(task):
         S.files = files
 
 
-# What the pre-review found (its number first), then every other condition of the scripts: file, text, broken text, the case that must fail.
+# What the pre-review found (its number first), then what the review of the first version found (8), then every other condition of the scripts: file, text, broken text, the case that must fail.
 MUTATIONS = [
     ('1 no CFBundleExecutable', 'prelink', "'CFBundleExecutable': short, ", '', 'one'),
     ('1 library version too new', 'prelink', "'20.0'", "'99.0'", 'one'),
@@ -987,7 +1037,7 @@ MUTATIONS = [
     ('4 hdr_size', 'prelink', "start, self.sizes['__TEXT'], 0)", "start, self.sizes['__TEXT'], self.header_size)", 'one'),
     ('4 kmod_info in constants', 'prelink', "if section['segment'] == '__DATA' else -1", "if section['segment'] else -1", 'read-only kmod_info/带一个'),
     ('4 kmod_info cut short', 'prelink', "section['size'] - KMOD_SIZE", "section['size']", 'short kmod_info/带一个'),
-    ('4 kmod_info static', 'prelink', 'kind & 0x0f == 0x0f]', 'kind & 0x0e == 0x0e]', 'static kmod_info/带一个'),
+    ('4 kmod_info static', 'prelink', 'kind & 0xef == 0x0f]', 'kind & 0xee == 0x0e]', 'static kmod_info/带一个'),
     ('4 self-check: next', 'check', '(next_, version, number_,', '(0, version, number_,', '坏/kmod_info: next'),
     ('4 self-check: version', 'check', '(next_, version, number_,', '(next_, 1, number_,', '坏/kmod_info: info_version'),
     ('4 self-check: id', 'check', '(next_, version, number_,', '(next_, version, 0,', '坏/kmod_info: id'),
@@ -1002,12 +1052,12 @@ MUTATIONS = [
      '0', '坏/kmod_info: in constants'),
     ('4 self-check: chained', 'check', 'any(site in pointers for site in range(kmod - 7, kmod + 180))', 'False', '坏/kmod_info: address in the chain'),
     ('4 self-check: size', 'check', "info['_PrelinkExecutableSize'] == sum(s['size'] for s in segments.values())", 'True', '坏/list: size'),
-    ('4 self-check: key', 'check', "(signature, code['va']", "([], code['va']", '坏/start: key'),
-    ('4 self-check: diversity', 'check', "(signature, code['va']", "([], code['va']", '坏/start: diversity'),
-    ('4 self-check: address diversity', 'check', "(signature, code['va']", "([], code['va']", '坏/start: address diversity'),
-    ('4 self-check: not signed', 'check', "(signature, code['va']", "([], code['va']", '坏/start: not signed'),
+    ('4 self-check: key', 'check', "(signature, target", "([], target", '坏/start: key'),
+    ('4 self-check: diversity', 'check', "(signature, target", "([], target", '坏/start: diversity'),
+    ('4 self-check: address diversity', 'check', "(signature, target", "([], target", '坏/start: address diversity'),
+    ('4 self-check: not signed', 'check', "(signature, target", "([], target", '坏/start: not signed'),
     ('4 self-check: stop', 'check', "('stop', kmod + 188)", "('stop', kmod + 180)", '坏/stop: diversity'),
-    ('4 self-check: target', 'check', "code['va'] <= target < code['va'] + code['size']\n                        and struct.unpack_from('<I', data, target - image.base)[0] in LANDING",
+    ('4 self-check: target', 'check', "target % 4 == 0 and code['va'] <= target <= code['va'] + code['size'] - 4\n                        and struct.unpack_from('<I', data, target - image.base)[0] in LANDING",
      'True', '坏/start: outside the code'),
     ('4 self-check: landing', 'check', "struct.unpack_from('<I', data, target - image.base)[0] in LANDING", 'True', '坏/stop: no landing'),
     ('5 not translated', 'prelink', 'emit.layout.translate(shared[0])', 'shared[0]', 'one'),
@@ -1038,7 +1088,7 @@ MUTATIONS = [
     ('5 between two instructions', 'prelink', 'pcrel | (kind in (PAGEOFF, GOT_PAGEOFF)) and at % 4', 'False', 'relocation between two instructions/带一个'),
     ('5 authenticated word', 'prelink', 'word >> 51 == 1 << 12', 'word >> 63', 'authenticated bind/带一个'),
     ('5 authenticated word plain', 'prelink', 'word >> 51 == 1 << 12', 'not word >> 51 & 0xfff', 'unsigned as authenticated/带一个'),
-    ('5 overlapping pointers', 'prelink', 'b - a < 8', 'b - a < 4', 'overlapping pointers/带一个'),
+    ('5 overlapping pointers', 'prelink', 'places.append((site, site + width))', 'places.append((site, site + 4))', 'overlapping pointers/带一个'),
     ('5 branch: other word', 'prelink', 'word & 0x7fffffff == 0x14000000', 'word & 0x7c000000 == 0x14000000', 'instructions'),
     ('5 branch: address', 'prelink', 'not target % 4 and -1 << 27', '-1 << 27', 'instructions'),
     ('5 branch: too far', 'prelink', 'target - site < 1 << 27', 'target - site <= 1 << 27', 'instructions'),
@@ -1068,16 +1118,27 @@ MUTATIONS = [
     ('7 hook in the iPadOS kernel', 'package/LegacyDisplayProbe.cpp', '"wuji.component.sample", false));\n#endif\n',
      '"", false));\n#endif\nWUJI_LOG("", "wuji.component.sample");\n', 'board and hook'),
     ('7 hook asks for another name', 'package/LegacyDisplayProbe.cpp', '"wuji.component.sample"', '"wuji.component.samples"', 'board and hook'),
+    ('8 the macOS SDK is an error', 'scripts/build-wuji-c.py', "'-Wno-incompatible-sysroot'", "'-Wincompatible-sysroot'", 'build script'),
+    ('8 alignment', 'prelink', 'if power > 14:', 'if power > 15:', 'alignment/带一个'),
+    ('8 one byte of the file type', 'prelink', "('<2IB3xI', self.raw)", "('<2IB3xB', self.raw)", 'file type 0x101/带一个'),
+    ('8 debug symbol', 'prelink', 'if kind & 0xee == 0x0e and self', 'if kind & 0x0e == 0x0e and self', 'debug symbol/带一个'),
+    ('8 debug symbol without a value', 'prelink', 'if kind & 0xee == 0 and not value', 'if kind & 0x0e == 0 and not value', 'debug symbol without a value/带一个'),
+    ('8 debug kmod_info', 'prelink', 'kind & 0xef == 0x0f]', 'kind & 0x0f == 0x0f]', 'kmod_info for debuggers/带一个'),
+    ('8 two relocations in one place', 'prelink', 'if any(b[0] < a[1] for', 'if any(a[0] < b[0] < a[1] for', 'two pointers in one place/带一个'),
+    ('8 only pointers may not overlap', 'prelink', '                places.append((site, site + width))\n',
+     '                places += [(site, site + width)] * (length == 3)\n', 'difference inside a pointer/带一个'),
+    ('8 self-check: whole instructions', 'check', 'target % 4 == 0 and ', '', '坏/start: between two instructions'),
+    ('8 self-check: the last instruction', 'check', "<= code['va'] + code['size'] - 4", "< code['va'] + code['size']", '坏/stop: half outside the code'),
     ('0 no such symbol', 'prelink', "' does not exist'", "' is static to one file'", 'no such symbol/带一个'),
     ('0 static', 'prelink', 'bool(kind & 0x11)', 'True', 'static symbol/带一个'),
     ('0 ambiguous', 'prelink', "if len(shared) == 1 and s['va'] <= shared[0]", "if shared and s['va'] <= shared[0]", 'ambiguous symbol/带一个'),
     ('0 boot segment', 'prelink', "if home and home[0] in ('__TEXT', '__TEXT_EXEC', '__DATA', '__DATA_CONST'):", 'if home:', 'boot symbol/带一个'),
-    ('0 common', 'prelink', 'kind & 0x0e == 0 and not value', 'kind & 0x0e == 0', 'common symbol/带一个'),
+    ('0 common', 'prelink', 'kind & 0xee == 0 and not value', 'kind & 0xee == 0', 'common symbol/带一个'),
     ('0 unknown section', 'prelink', "if size and not place and segment != '__LD' and not flags & 0x02000000:", 'if False:', 'section/带一个'),
-    ('0 arm64 object', 'prelink', 'self.raw[8] != 2', 'False', 'arm64 object/带一个'),
-    ('0 not an object', 'prelink', 'self.raw[12] != 1', 'False', 'kext bundle/带一个'),
+    ('0 arm64 object', 'prelink', "('<2IB3xI', self.raw) != (0xfeedfacf, 0x100000c, 2, 1)", "('<2I4xI', self.raw) != (0xfeedfacf, 0x100000c, 1)", 'arm64 object/带一个'),
+    ('0 not an object', 'prelink', "('<2IB3xI', self.raw) != (0xfeedfacf, 0x100000c, 2, 1)", "('<2IB', self.raw) != (0xfeedfacf, 0x100000c, 2)", 'kext bundle/带一个'),
     ('0 empty file', 'prelink', 'len(self.raw) < 32 or ', '', 'empty/带一个'),
-    ('0 not a Mach-O', 'prelink', "struct.unpack_from('<2I', self.raw) != (0xfeedfacf, 0x100000c)", 'False', 'other CPU/带一个'),
+    ('0 not a Mach-O', 'prelink', "('<2IB3xI', self.raw) != (0xfeedfacf, 0x100000c, 2, 1)", "('<I4xB3xI', self.raw) != (0xfeedfacf, 2, 1)", 'other CPU/带一个'),
     ("0 Apple's name", 'prelink', '(?!com\\.apple\\.)', '', 'kmod_info: name of Apple/带一个'),
     ('0 name', 'prelink', '[A-Za-z][\\w.-]{0,62}', '.*', 'kmod_info: no name/带一个'),
     ('0 version', 'prelink', '\\d{1,4}(\\.\\d{1,2}){0,2}', '.*', 'kmod_info: version/带一个'),
