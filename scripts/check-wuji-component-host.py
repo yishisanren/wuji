@@ -50,7 +50,10 @@ NATIVE_CHAINS, CHAIN_READER = BASE.rewrite_native_chains, fileset_segmented.Chai
 KNOWN = {'5f07b1cf-7c26-3a93-b781-656467ceae68': '223331beba217e4d97d97e792ff956ce72fa5b2af7b8c03cc4dd2c47aa9a0c41',   # 36i
          'bd2853e3-4f0b-3e68-af31-8d9ac51c5d9f': 'f620ec812245f25af1d4d323b2e92c13b17c0a4b93bcd427799040bf6603e00b'}   # 36m
 S = types.SimpleNamespace(alias={'_wuji_bt_register': '_native_legacy_display_late_probe', '_wuji_video_register': '_native_legacy_set_refresh_properties',
-                                 '_wuji_video_now': '_native_legacy_default_surface_create', '_wuji_video_thread': '_native_legacy_relbufinfo_notify_dispatch'}, checked=0)   # the finished collection without components, and where the emitter stood; the workers inherit it
+                                 '_wuji_video_now': '_native_legacy_default_surface_create', '_wuji_video_thread': '_native_legacy_relbufinfo_notify_dispatch',
+                                 '_wuji_wifi_register': '_wuji_ar_open_dp_device', '_wuji_memory': '_wuji_ar_parse', '_wuji_memory_clean': '_wuji_ar_prm_clock',
+                                 '_wuji_memory_free': '_wuji_ar_dp_write', '_wuji_memory_physical': '_wuji_ar_graph_command',
+                                 '_wuji_memory_uncached': '_wuji_ar_open_dp_stream', '_wuji_registers': '_wuji_ar_prm_vote'}, checked=0)   # the finished collection without components, and where the emitter stood; the workers inherit it
 
 
 # ---- running the scripts
@@ -262,8 +265,8 @@ def negative(o):
 # ---- decoding the result
 
 HOME = {('__TEXT', '__text'): '__TEXT_EXEC', ('__TEXT', '__const'): '__TEXT', ('__TEXT', '__cstring'): '__TEXT', ('__DATA', '__const'): '__DATA_CONST',
-        ('__TEXT', '__literal16'): '__TEXT', ('__TEXT', '__literal8'): '__TEXT', ('__DATA_CONST', '__const'): '__DATA_CONST',
-        ('__DATA', '__data'): '__DATA', ('__DATA', '__bss'): '__DATA'}
+        ('__TEXT', '__literal16'): '__TEXT', ('__TEXT', '__ustring'): '__TEXT', ('__TEXT', '__literal8'): '__TEXT', ('__DATA_CONST', '__const'): '__DATA_CONST',
+        ('__DATA', '__data'): '__DATA', ('__DATA', '__bss'): '__DATA', ('__DATA', '__common'): '__DATA', ('__TEXT', '__literal4'): '__TEXT'}
 
 
 def exported(image):
@@ -858,8 +861,8 @@ def several():
     refused('static in another object', row, [first, middle, hidden], '_third does not exist')
 
     row = '名字不在公开清单'
-    public = native_name(lambda t, h: '_IODelay' if len(t['_IODelay']) == 1 else None)
-    refused('not in exports.txt', row, compiled('private', SAMPLE.replace('extern int printf', 'extern void IODelay(unsigned); extern int printf').replace('current(++starts);', 'IODelay(1); current(++starts);')),
+    public = native_name(lambda t, h: '_delay' if len(t['_delay']) == 1 else None)
+    refused('not in exports.txt', row, compiled('private', SAMPLE.replace('extern int printf', 'extern void delay(int); extern int printf').replace('current(++starts);', 'delay(1); current(++starts);')),
             f'{public} is not in exports.txt')
     refused('commented out in exports.txt', row, compiled('comment', SAMPLE.replace('extern int printf', 'extern void IOPause(unsigned); extern int printf').replace('current(++starts);', 'IOPause(1); current(++starts);')),
             '_IOPause is not in exports.txt')

@@ -16,6 +16,7 @@
 #define WUJI_SIZE(structure) sizeof(struct structure),
 #define WUJI_SLOT(type, name, parameters, arguments, otherwise) type (*name) parameters;
 #define WUJI_ENTRY(type, name, parameters, arguments, otherwise) name,
+#define WUJI_DECLARE(type, name, parameters, arguments, otherwise) WUJI_C type name parameters;
 #define WUJI_CALL(type, name, parameters, arguments, otherwise) \
     type name parameters {__typeof__(table) t = __atomic_load_n(&table, __ATOMIC_ACQUIRE); if (!t) return otherwise; return t->name arguments;}
 #define WUJI_TABLE(block, functions, structures) \

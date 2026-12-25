@@ -800,6 +800,7 @@ for stem, recipe in (('WujiSensorsCore', 'osfmk/DEVELOPMENT/startup.o.json'), ('
                      ('WujiCamera', 'bsd/DEVELOPMENT/wuji_ufs.o.json'), ('WujiCameraIsp', 'bsd/DEVELOPMENT/wuji_ufs.o.json'),
                      ('WujiCameraStream', 'bsd/DEVELOPMENT/wuji_ufs.o.json'),
                      ('WujiIpa', 'bsd/DEVELOPMENT/wuji_ufs.o.json'),     # kern.wuji_ipa: the modem's packet engine; kern.wuji_mpss=4 and up drive it too
+                     ('WujiMemory', 'bsd/DEVELOPMENT/wuji_ufs.o.json'),  # the kernel's memory and registers for the components
                      ('WujiVideo', 'bsd/DEVELOPMENT/wuji_ufs.o.json'),   # kern.wuji_video: the video core's firmware; with the decoder test clips
                      ('WujiMic', 'bsd/DEVELOPMENT/wuji_ufs.o.json'), ('WujiRtc', 'osfmk/DEVELOPMENT/startup.o.json'),
                      *([('WujiTorch', 'bsd/DEVELOPMENT/wuji_ufs.o.json'),        # kern.wuji_torch: the rear flash LED
@@ -838,7 +839,7 @@ if VIDEO:
                    (compile_c, ROOT / 'kits/wuji/WujiVideo.c', 'bsd/DEVELOPMENT/wuji_ufs.o.json', ['-fno-jump-tables', '-DWUJI_VIDEO=1'])])
     else:
         print("video: decoder, self test and VideoToolbox's channel linked (GPL-2.0-only: not to be passed on)")
-    video_sources += [*channel, *(ROOT / f'kits/wuji/{n}.h' for n in ('WujiVideoMedia', 'WujiVideoComponent', 'WujiKernel', 'WujiVt', 'WujiVtWire')),
+    video_sources += [*channel, *(ROOT / f'kits/wuji/{n}.h' for n in ('WujiVideoMedia', 'WujiVideoComponent', 'WujiVt', 'WujiVtWire')),
                       *(p for p in sorted(IRIS.rglob('*')) if p.suffix == '.h')]
 qbt_flags = ['-I', str(bt_src / 'include'), '-I', str(bt_src / 'src'), '-I', str(bt_src / 'shim'), '-I', str(bt_src / 'out/linux'),
              '-Wno-sign-compare', '-Wno-unused-parameter', '-Wno-shadow']
@@ -875,7 +876,7 @@ input_objects.append(OUT / 'WujiTouchCore.o')
 # v2 17cb:110e), the board's nw_abi callbacks (kits/wuji/WujiWifiProbe.cpp, sheng WifiProbe.cpp's shape) over the PCIe0/SMMU hardware
 # layer (kits/wuji/WujiWifi.c, bsd recipe), and sheng's WifiNet.cpp verbatim, whose classes register late (WujiWifiProbe.cpp runs its
 # initializer). wuji-f 0x2 survey/link, 0x2|0x20000 the stack. WifiFirmware.c is built by the source-storage recipe, not here.
-# ArmSmmu4K comes with the GPU objects, else it is built below.
+# ArmSmmu4K comes with the GPU objects, else it is built below. On macOS the module and WujiWifi.c are the component wuji.component.wifi.
 DEVICE = Path(os.environ.get('UNIXNU_DEVICE') or ROOT)
 WIFI = Path(os.environ.get('ATH12K_WIFI_DIR') or
             (ROOT / 'drivers/Ath12kWifi' if (ROOT / 'drivers/Ath12kWifi').is_dir() else DEVICE / 'drivers/Ath12kWifi'))
@@ -883,26 +884,32 @@ require((WIFI / 'include/nw_abi.h').exists(), 'Ath12kWifi module directory (boar
 WIFI_PATCHES = next((p for p in (ROOT / 'patches/Ath12kWifi', (ROOT / 'kits/wuji').resolve().parent / 'patches/Ath12kWifi')
                      if (p / 'series').is_file()), None)
 require(WIFI_PATCHES, 'patches/Ath12kWifi (WCN7860 support)')
-compile_c(ROOT / 'kits/wuji/WujiWifi.c', OUT / 'WujiWifi.o', 'bsd/DEVELOPMENT/wuji_ufs.o.json')
-compile_cpp(ROOT / 'kits/wuji/WujiWifiProbe.cpp', OUT / 'WujiWifiProbe.o', ('-I', str(WIFI / 'include'), '-I', str(ROOT / 'kits/wuji')))
-compile_cpp(ROOT / 'kits/wuji/WifiNet.cpp', OUT / 'WifiNet.o', ('-I', str(WIFI / 'include')))
-run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func', '--globalize-symbol=__GLOBAL__sub_I_WifiNet.cpp',
-     OUT / 'WifiNet.o', OUT / 'WifiNet.late.o'])
 # The component's first build fetches nothing new (deps are locked) but prepares and compiles 128 sources: no 300 s limit here.
 wifi_objects = [Path(line.split(' ', 1)[1]) for line in subprocess.check_output(
     ['python3', str(ROOT / 'scripts/build-ath12k-wifi.py'), str(WIFI), str(OUT / 'ath12k-wifi'), '--patches', str(WIFI_PATCHES)],
     text=True).splitlines() if line.startswith('OBJ ')]
 require(len(wifi_objects) > 100, 'Ath12kWifi objects')
-if MACOS:   # the two with the most literals, 53 KB, and the AWDL bridge: the kernel's __TEXT had 4.6 KB left in its hole, __DATA_CONST 109 KB
-    literal_heavy = [obj for obj in wifi_objects if obj.name in ('ath12k_wmi.o', 'ath12k_mac.o', 'nw_awdl_bridge.o')]
-    require(len(literal_heavy) == 3, 'the three Ath12kWifi objects whose literals move')
-    for obj in literal_heavy:
-        data_const_strings(obj)
-input_objects += [OUT / 'WujiWifi.o', OUT / 'WujiWifiProbe.o', OUT / 'WifiNet.late.o', *wifi_objects]
-if MACOS:   # awdl0 (AirDrop): UniXNU-sheng 639d6a0 package/WifiAwdl.cpp (but nw_wifi_country_get), on ShengEthernet.cpp's second controller; no classes
-    compile_cpp(ROOT / 'kits/wuji/WifiAwdl.cpp', OUT / 'WifiAwdl.o', ('-I', str(WIFI / 'include')))
+wifi_flags = ['-I', str(WIFI / 'out/wuji-src/include'), '-I', str(ROOT / 'kits/ArmSmmu4K')]   # the patched headers
+for name in ('nw_abi.h', 'nw_control.h', 'nw_control_endpoint.h'):   # which the module's own sources opened too, as its script notes, and ours find nowhere else
+    opened = {Path(p).resolve() for r in (OUT / 'ath12k-wifi/raw').glob('*.inputs.json') for p in json.loads(r.read_text())['dependencies'] if Path(p).name == name}
+    require(opened == {(Path(wifi_flags[1]) / name).resolve()} and not (ROOT / 'kits/wuji' / name).exists(), f'{name}: {opened}')
+compile_c(ROOT / 'kits/wuji/WujiWifi.c', OUT / 'WujiWifi.o', 'bsd/DEVELOPMENT/wuji_ufs.o.json', wifi_flags)
+wifi_objects.insert(0, OUT / 'WujiWifi.o')
+# awdl0 (AirDrop), macOS: UniXNU-sheng 639d6a0 package/WifiAwdl.cpp (but nw_wifi_country_get), on ShengEthernet.cpp's second controller; no classes
+wifi_users = [ROOT / f'kits/wuji/{stem}.cpp' for stem in ('WujiWifiProbe', 'WifiNet', *(['WifiAwdl'] if MACOS else []))]
+for src in wifi_users:
+    compile_cpp(src, OUT / f'{src.stem}.o', wifi_flags)
+run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func', '--globalize-symbol=__GLOBAL__sub_I_WifiNet.cpp',
+     OUT / 'WifiNet.o', OUT / 'WifiNet.late.o'])
+input_objects += [OUT / 'WujiWifiProbe.o', OUT / 'WifiNet.late.o']
+if MACOS:
     data_const_strings(OUT / 'WifiAwdl.o')
     input_objects.append(OUT / 'WifiAwdl.o')
+    component('Wifi', 'wifi', wifi_objects, wifi_flags, [(compile_c, ROOT / 'kits/wuji/WujiWifi.c', 'bsd/DEVELOPMENT/wuji_ufs.o.json', wifi_flags),
+                                                         *((compile_cpp, src, wifi_flags) for src in wifi_users)])
+else:
+    data_const_strings(OUT / 'WujiWifi.o')
+    input_objects += wifi_objects
 # The audio service iOS's audio server plug-in opens (UniXNU-sheng 639d6a0 package/ShengAudioService.cpp verbatim, interface
 # ShengAudioAbi.h; the plug-in is sheng's hal/ShengAudioPlugIn.c in the addon). Its classes register late, as WifiNet.cpp's:
 # kits/wuji/WujiAudio.cpp publishService runs the initializer taken out of __mod_init_func. Its literals (class and property names)
@@ -1263,7 +1270,8 @@ sources = [
                                               'WujiSensors.c', 'WujiSensors.h', 'WujiSensorsCore.c', 'WujiSensorsCore.h')),
     hid_probe, ROOT / 'kits/wuji/ButtonProbe.cpp', ROOT / 'kits/wuji/TouchProbe.cpp', ROOT / 'kits/wuji/WujiTouchCore.c', ROOT / 'kits/wuji/WujiBacklight.cpp',
     ROOT / 'kits/wuji/WujiDisplayStandby.cpp', Path(__file__).resolve().with_name(f'hid-device-{BUILD}.json'),
-    ROOT / 'kits/wuji/WujiWifi.c', ROOT / 'kits/wuji/WujiWifiProbe.cpp', ROOT / 'kits/wuji/WujiLogScrub.h', ROOT / 'kits/wuji/WujiWifiPark.h', ROOT / 'kits/wuji/WifiNet.cpp', ROOT / 'scripts/build-ath12k-wifi.py',
+    ROOT / 'kits/wuji/WujiWifi.c', ROOT / 'kits/wuji/WujiWifiComponent.h', ROOT / 'kits/wuji/WujiMemory.c', ROOT / 'kits/wuji/WujiMemory.h',
+    ROOT / 'kits/wuji/WujiKernel.h', ROOT / 'kits/wuji/WujiWifiProbe.cpp', ROOT / 'kits/wuji/WujiLogScrub.h', ROOT / 'kits/wuji/WujiWifiPark.h', ROOT / 'kits/wuji/WifiNet.cpp', ROOT / 'scripts/build-ath12k-wifi.py',
     ROOT / 'kits/wuji/ShengAudioService.cpp', ROOT / 'kits/wuji/ShengAudioAbi.h', ROOT / 'kits/wuji/WujiAudio.cpp', ROOT / 'kits/wuji/WujiCarve.h',
     ROOT / 'kits/wuji/WujiThermalLevel.cpp', ROOT / 'kits/wuji/WujiThermalLevel.h',
     ROOT / 'kits/wuji/WujiMpss.c', ROOT / 'kits/wuji/WujiMpssCore.h', ROOT / 'kits/wuji/QcomTftp.c', ROOT / 'kits/wuji/QcomTftp.h',
@@ -1279,7 +1287,7 @@ sources = [
     WIFI / 'tools/source-lock.json', *sorted(WIFI_PATCHES.glob('*.patch')),
 ]
 if MACOS:
-    sources += [ROOT / f'kits/wuji/{name}' for name in ('WujiBtComponent.c', 'WujiVideoComponent.c', 'WujiPmicGlink.cpp', 'WujiPmicGlink.h', 'WujiPmicGlinkCore.h', 'WujiDp.cpp', 'WujiDp.h', 'WujiDpHw.h', 'WujiDpProto.h', 'WujiMdpClock.c', 'WujiMdpClock.h', 'WujiDsiLink.c', 'WujiDsiLink.h')]
+    sources += [ROOT / f'kits/wuji/{name}' for name in ('WujiBtComponent.c', 'WujiVideoComponent.c', 'WujiWifiComponent.c', 'WujiPmicGlink.cpp', 'WujiPmicGlink.h', 'WujiPmicGlinkCore.h', 'WujiDp.cpp', 'WujiDp.h', 'WujiDpHw.h', 'WujiDpProto.h', 'WujiMdpClock.c', 'WujiMdpClock.h', 'WujiDsiLink.c', 'WujiDsiLink.h')]
     sources += [*(ROOT / f'kits/wuji/{name}' for name in ('WujiSleep.cpp', 'WujiSleep.h', 'WujiSleepCore.h', 'WujiPark.h', 'WujiTorch.c', 'WujiHaptic.c', 'WujiDpAudio.c')),
                 ROOT / 'kits/wuji/ShengEthernet.cpp', ROOT / 'kits/wuji/WifiAwdlIoucRing.h',
                 ROOT / 'kits/wuji/WifiAwdl.cpp', ROOT / 'kits/wuji/WifiAwdl.h', ROOT / 'kits/wuji/WifiAwdlCore.h', ROOT / 'kits/wuji/WifiAwdlDiag.h',

@@ -29,7 +29,7 @@ extern "C" {
 #include <stdint.h>
 #include <string.h>
 
-#include "nw_abi.h"
+#include "WujiWifiComponent.h"
 #include "WifiAwdlCore.h"
 #include "WifiAwdlDiag.h"
 
@@ -46,10 +46,6 @@ extern "C" void native_wifi_logf(int level, const char *fmt, ...);
 extern "C" void sheng_wifi_wake(void);
 extern "C" int sheng_awdl_kev_post(struct kev_msg *) __asm__("_kev_post_msg");
 extern "C" void sheng_bt_set_awdl_coex(int active) __attribute__((weak_import));
-extern "C" size_t nw_wifi_awdl_diag_text(char *out, size_t cap);   // patches/Ath12kWifi/src-0001
-extern "C" void nw_wifi_awdl_admin(int up);                         // patches/Ath12kWifi/src-0002
-extern "C" int nw_awdl_diag_try(int set, int value);                // patches/Ath12kWifi/src-0003
-extern "C" void nw_wifi_awdl_country_get(char cc[2]);              // patches/Ath12kWifi/src-0005
 SYSCTL_DECL(_kern);
 extern "C" void proc_selfname(char *buf, int size);
 // KERNEL_PRIVATE in <net/kpi_interface.h>; signatures as in bsd/net/kpi_interface.c.

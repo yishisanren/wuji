@@ -7,16 +7,12 @@
 // touches the hardware, and what it has taken it brings to an end: once the sleep has let go it turns back at its next step.
 #include "WujiSleep.h"
 extern "C" {
-int nw_wifi_park_mgmt(void);                           // these five: patches/Ath12kWifi/src-0004
-int nw_wifi_park_busy(char *b, int n);
-int nw_wifi_park(char *b, int n);
-int nw_wifi_park_still(char *b, int n);
-int nw_wifi_unpark(char *b, int n);
 extern volatile uint32_t wuji_wifi_parked;             // WifiNet.cpp, with the next two
 int sheng_wifi_net_power(void);
 void sheng_wifi_net_park(int parked);
 }
 namespace {
+struct nw_wifi_stats wifiCounts() {struct nw_wifi_stats s{}; wuji_wifi_counts(&s, nullptr); return s;}
 struct Park {uint64_t sums[WUJI_WIFI_DMA_MIB_MAX << 4]; IOLock *lock; uint32_t run; char text[WUJI_WIFI_PARK_TEXT];} *gPark;   // from the first write on; a sum for each 64 KiB
 constexpr uint32_t kParkSleep = ~0u - 1, kParkTaken = ~0u - 2;
 volatile uint32_t gParkAsk;                            // one at a time: a test's seconds; the sleep's kParkSleep, kParkTaken once this thread has it; ~0: being written; 0 again once it is over
@@ -209,7 +205,7 @@ bool parkIfAsked(bool l1) {
     return true;
 }
 int parkRequest(uint32_t ask) {
-    if (native_wifi_mhi[0] != 21 || nw_wifi_stats.stage < 4) return ENXIO;
+    if (native_wifi_mhi[0] != 21 || wifiCounts().stage < 4) return ENXIO;
     uint32_t none = 0;
     if (!__atomic_compare_exchange_n(&gParkAsk, &none, ~0u, false, __ATOMIC_SEQ_CST, __ATOMIC_ACQUIRE)) return EBUSY;
     if (ask != kParkSleep && wuji_sleep_holds()) {__atomic_store_n(&gParkAsk, 0u, __ATOMIC_RELEASE); return EBUSY;}
@@ -259,7 +255,7 @@ extern "C" int wuji_wifi_woke(void) {parkOver(0); return __atomic_load_n(&gParkE
 // Nothing to stop, or a chip that can be: not on its way up, not lost, and no test has it (this thread may have it for the sleep already).
 extern "C" bool wuji_wifi_idle(void) {
     const uint32_t ask = __atomic_load_n(&gParkAsk, __ATOMIC_SEQ_CST);
-    return !(wuji_wifi_board_flags() & WUJI_F_WIFI) || (native_wifi_mhi[0] == 21 && nw_wifi_stats.stage >= 4 && (!ask || ask == kParkTaken));
+    return !(wuji_wifi_board_flags() & WUJI_F_WIFI) || (native_wifi_mhi[0] == 21 && wifiCounts().stage >= 4 && (!ask || ask == kParkTaken));
 }
 // What wuji_wifi_sleep() stopped still is, and always was.
 extern "C" bool wuji_wifi_still(void) {

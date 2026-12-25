@@ -37,9 +37,8 @@
 #include <kern/cpu_data.h>
 #include <pexpert/pexpert.h>
 #include <string.h>
-#include "nw_abi.h"
 #include "WifiFirmware.h"
-#include "nw_control_endpoint.h"
+#include "WujiWifiComponent.h"
 #include <sys/kern_control.h>
 #include <sys/kern_control_private.h>
 #include <sys/kpi_mbuf.h>
@@ -50,7 +49,6 @@
 #include <stdarg.h>
 #include <kern/task.h>
 #include <stdint.h>
-#include "WujiWifi.h"
 #include "WujiLog.h"
 #include "WujiLogScrub.h"
 #include "WifiAwdl.h"
@@ -656,7 +654,6 @@ void msiWait(unsigned ms) {
 extern "C" {volatile uint32_t wuji_wifi_trim;}
 // The network side calls this after it queued a frame: the WiFi thread sends it now instead of at its next wake.
 extern "C" volatile uint32_t wuji_wifi_save;   // WujiDisplayStandby.cpp: the display is off
-extern "C" int nw_ath12k_power_save(bool on);   // patches/Ath12kWifi/0009
 extern "C" void sheng_wifi_wake(void) {__atomic_store_n(&gMsiWake, 1u, __ATOMIC_RELEASE); thread_wakeup(event_t(&gMsiWake));}
 #include "WujiWifiPark.h"
 namespace {
@@ -760,7 +757,7 @@ struct Backoff {bool off; uint64_t activeAt; uint32_t scans; uint64_t waits, sle
 // Milliseconds to sleep now (0: poll again after the usual 1 ms).
 unsigned idleBackoff(Backoff &b, bool netDone) {
     const uint64_t now = pNow();
-    const uint32_t scans = nw_wifi_stats.scans;
+    const uint32_t scans = wifiCounts().scans;
     if (b.off || !netDone || scans != b.scans) {b.scans = scans; b.activeAt = now; return 0;}
     if (now - b.activeAt < kBackoffAfterMs) return 0;
     nw_wifi_status st{}; nw_wifi_status_get(&st);
@@ -841,7 +838,7 @@ void wifiStack(const wuji_wifi_ep &ep, const wuji_wifi_arena &arena) {
         const uint64_t stepNs = pNowNs() - began;
         activeNs += stepNs; rounds++;
         if (stepNs > longestStep) longestStep = stepNs;
-        if (!netDone && nw_wifi_stats.stage >= 4) {netDone = true; netStart();}
+        if (!netDone && wifiCounts().stage >= 4) {netDone = true; netStart();}
         if (__atomic_exchange_n(&wuji_wifi_trim, 0u, __ATOMIC_ACQ_REL)) nw_wifi_buffer_pool_trim();
         // A join makes the station anew, without power save: it is asked for again once the link is up.
         nw_wifi_status joined{}; nw_wifi_status_get(&joined);
@@ -887,14 +884,14 @@ void wifiStack(const wuji_wifi_ep &ep, const wuji_wifi_arena &arena) {
             // What this thread cost in that time and what it moved: its processor time (the steps' time above includes their
             // waits), the frames handed to the network side and the interrupts that woke it.
             const uint64_t cpu = thread_get_runtime_self(); uint64_t cpuNs = 0; absolutetime_to_nanoseconds(cpu - reportedCpu, &cpuNs);
-            const uint32_t frames = nw_wifi_stats.frames, msis = gMsiCount;
+            const uint32_t frames = wifiCounts().frames, msis = gMsiCount;
             native_wifi_logf(6, K("wifi: worker cpu-ms %llu step-ms %llu frames %u interrupts %u back-off %llu ms in %llu waits"),
                             cpuNs / 1000000, activeNs / 1000000, frames - reportedFrames, msis - reportedMsis, backoff.sleptMs, backoff.waits);
             backoff.sleptMs = backoff.waits = 0;
             reportedCpu = cpu; reportedFrames = frames; reportedMsis = msis;
             activeNs = longestStep = rounds = yields = 0; reportStarted = end;
         }
-        if ((n & 63) == 0) st[1] = nw_wifi_stats.stage | nw_wifi_stats.scans << 8 | nw_wifi_stats.bss_seen << 16;
+        if ((n & 63) == 0) {const auto c = wifiCounts(); st[1] = c.stage | c.scans << 8 | c.bss_seen << 16;}
     }
 }
 
@@ -964,6 +961,19 @@ extern "C" void sheng_bt_set_awdl_coex(int) {}
 // WifiNet.cpp tells the AWDL side about a power change; iPadOS has no AWDL interface and WifiAwdl.cpp is not built.
 extern "C" void sheng_wifi_awdl_radio_power(int) {}
 #endif
+
+extern "C" uint32_t wuji_wifi_board_flags(void) {
+    uint32_t f = 0;
+    PE_parse_boot_argn(K("wuji-f"), &f, sizeof f);
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+    if (!wuji_wifi_there()) f &= ~(WUJI_F_WIFI | WUJI_F_WIFI_SURVEY | WUJI_F_WIFI_STACK);
+#endif
+    return f;
+}
+extern "C" int wuji_awdl_on(void) {
+    unsigned awdl = 0;
+    return !(~wuji_wifi_board_flags() & (WUJI_F_WIFI | WUJI_F_WIFI_STACK)) && PE_parse_boot_argn(K("awdl"), &awdl, sizeof awdl) && awdl == 1;
+}
 
 // The Wi-Fi address in the device tree before launchd, as sheng's wifiThread publishes it first thing from the late probe
 // (WifiProbe.cpp:1671): MobileGestaltHelper rebuilds its dropped cache at about 61 s (gestalt-cache=0) and, under vmm-present, answers

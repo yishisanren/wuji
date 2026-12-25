@@ -28,7 +28,7 @@ EXPORTS = Path(__file__).resolve().parents[1] / 'components/exports.txt'
 # Segment of a component: its protection and the root segment it lies in, in the order Apple's kexts have them.
 SEGMENTS = {'__TEXT': (1, '__PRELINK_TEXT'), '__TEXT_EXEC': (5, '__TEXT_EXEC'), '__DATA': (3, '__DATA'), '__DATA_CONST': (3, '__DATA_CONST')}
 PLACES = {('__TEXT', '__text'): '__TEXT_EXEC', ('__DATA', '__const'): '__DATA_CONST', ('__DATA_CONST', '__const'): '__DATA_CONST',
-          **{('__TEXT', name): '__TEXT' for name in ('__const', '__cstring', '__literal4', '__literal8', '__literal16')},
+          **{('__TEXT', name): '__TEXT' for name in ('__const', '__cstring', '__literal4', '__literal8', '__literal16', '__ustring')},
           **{('__DATA', name): '__DATA' for name in ('__data', '__bss', '__common')}}
 UNSIGNED, SUBTRACTOR, BRANCH, PAGE, PAGEOFF, GOT_PAGE, GOT_PAGEOFF, ADDEND, AUTHENTICATED = 0, 1, 2, 3, 4, 5, 6, 10, 11
 # Relocation -> pc-relative, lengths (log2). ld64's others (POINTER_TO_GOT and the two TLVP) have no place in a kext.

@@ -46,7 +46,10 @@ struct wuji_wifi_arena {
 
 extern volatile int32_t wuji_wifi_stats[8];
 
-uint32_t wuji_wifi_board_flags(void);                  /* the boot argument wuji-f, read once */
+/* WujiWifiProbe.cpp: */
+uint32_t wuji_wifi_board_flags(void);                  /* the boot argument wuji-f, on macOS without the bits above unless the component is there */
+int wuji_awdl_on(void);                                /* awdl=1, and there is a stack for it */
+/* WujiWifi.c: */
 /* Early boot (LegacyDisplayProbe.cpp, right after pudding_gpu_init, before launchd): with wuji-f 0x2|0x20000 and not 0x10000, reserve
  * the wired DMA arena (wifi-dma-mib, 2 MiB-aligned contiguous first, as sheng's NativeUfs window) and its SMMU table pages, for
  * wuji_wifi_board_dma to take later. Memory only: no register access, no SMMU slot or bank. */
