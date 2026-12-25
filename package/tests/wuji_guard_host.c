@@ -34,5 +34,6 @@ int main(void) {
   assert(!br_guard_sleep_ms(at, now, hz));
   uint64_t none[BR_GUARDS] = {0};                                                                  // asked for: the same without any guard
   assert(br_guard_set(none, &over, BR_GUARD_USB, hz, clock_now) == BR_GUARD_OVER && !none[BR_GUARD_USB]);
+  assert(BR_GUARD_USER == 0 && BR_GUARD_DEADMAN == 6);                                              // BootDiagExport.c has the numbers
   puts("guard: ok");
 }

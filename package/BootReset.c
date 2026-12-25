@@ -267,6 +267,10 @@ int boot_reset_watchdog(uint32_t deadline, char *text, unsigned cap) {
   boot_reset_wdt_stats[2] = inherited ? 0 : (int32_t)smc2(BR_WDT_CONTROL, BR_WDT_ENABLE, 0, NULL);
   if (boot_reset_wdt_stats[2]) {snprintf(text, cap, "watchdog: enable %d", boot_reset_wdt_stats[2]); return 4;}
   wdt_deadline = deadline;
+  // A reset four hours away is soon enough for a system that hangs. A day is not: BR_GUARD_DEADMAN. Not on an image that sleeps: it would run out in there.
+  uint32_t sleeps = 0;
+  if (deadline > 14430 && (!PE_parse_boot_argn("wuji-sleep", &sleeps, sizeof sleeps) || !sleeps))
+    __atomic_store_n(&guards[BR_GUARD_DEADMAN], watchdog_ticks() + 3600 * wdt_frequency(), __ATOMIC_RELEASE);
   thread_t thread;
   if (kernel_thread_start_priority(wdt_thread, NULL, MAXPRI_KERNEL, &thread) != KERN_SUCCESS) {snprintf(text, cap, "watchdog: no thread"); return 3;}
   thread_deallocate(thread);

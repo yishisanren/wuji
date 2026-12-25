@@ -28,7 +28,8 @@ enum {
   BR_WDT_ENABLE = 3, BR_WDT_DISABLE = 2, BR_WDT_TIMEOUT_MS = 30000
 };
 // Step guards, counter ticks at which each runs out, 0 for none: a step that may leave the tablet without a console, or stuck in one thread,
-// arms its own; once one has run out the watchdog is not pinged any more. The user's is kern.wuji_guard.
+// arms its own; once one has run out the watchdog is not pinged any more. The user's is kern.wuji_guard. The deadman's (kern.wuji_deadman) is armed
+// from the boot on where wuji-autoreset is far away: launchd's org.unixnu.wuji-deadman gives it another hour as long as macOS is well.
 // int boot_reset_guard(unsigned which, uint32_t seconds) (BootReset.c) arms one for so many seconds from now, or disarms it with 0, and returns
 //   BR_GUARD_DONE      armed, or disarmed: that guard will not reset the tablet any more;
 //   BR_GUARD_NOBODY    ENXIO, arming only: no thread pings the watchdog, so nothing would act on it. Do not begin the step;
@@ -36,7 +37,7 @@ enum {
 //   BR_GUARD_OVER      ETIMEDOUT: a guard, this or another, has run out, or a reset has been asked for (boot_reset_watchdog_stop). It is on its
 //                      way and nothing takes it back: begin nothing, and do not report the step as good.
 // Every caller has to look at it, at the disarming above all.
-enum {BR_GUARD_USER, BR_GUARD_USB, BR_GUARD_DISPLAY, BR_GUARD_SLEEP, BR_GUARD_DPOUT, BR_GUARD_LINK, BR_GUARDS};
+enum {BR_GUARD_USER, BR_GUARD_USB, BR_GUARD_DISPLAY, BR_GUARD_SLEEP, BR_GUARD_DPOUT, BR_GUARD_LINK, BR_GUARD_DEADMAN, BR_GUARDS};
 enum {BR_GUARD_DONE = 0, BR_GUARD_NOBODY = 6, BR_GUARD_INVALID = 22, BR_GUARD_OVER = 60};
 static inline uint64_t br_guard_first(const uint64_t at[BR_GUARDS]) {
   uint64_t first = 0;

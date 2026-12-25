@@ -332,26 +332,27 @@ SYSCTL_PROC(_kern, OID_AUTO, wuji_smooth, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOC
 #include "WujiSleep.h"
 #include "WujiWifi.h"
 // kern.wuji_guard: write N and the tablet resets itself N seconds later unless 0 is written before; read the seconds left. For a script to
-// arm before a step that may cost it the console.
+// arm before a step that may cost it the console. kern.wuji_deadman: the same of the guard that org.unixnu.wuji-deadman keeps from running out.
 extern int boot_reset_guard(unsigned, uint32_t) __attribute__((weak_import));
 extern uint32_t boot_reset_guard_left(unsigned) __attribute__((weak_import));
 static int wuji_guard SYSCTL_HANDLER_ARGS {
-#pragma unused(arg1, arg2)
+#pragma unused(arg1)
   if (!&boot_reset_guard) return ENOTSUP;
-  int value = (int)boot_reset_guard_left(0);
+  int value = (int)boot_reset_guard_left((unsigned)arg2);
   const int result = sysctl_handle_int(oidp, &value, 0, req);
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
   if (!result && req->newptr && value > 0 && wuji_sleep_holds()) return EBUSY;   // it would run out in the sleep
 #endif
   if (result || !req->newptr || value < 0) return result || !req->newptr ? result : EINVAL;
-  const int set = boot_reset_guard(0, (uint32_t)value);
+  const int set = boot_reset_guard((unsigned)arg2, (uint32_t)value);
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
-  if (value > 0 && wuji_sleep_holds()) {(void)boot_reset_guard(0, 0); return EBUSY;}   // a round has begun since, and may not have seen it
+  if (value > 0 && wuji_sleep_holds()) {(void)boot_reset_guard((unsigned)arg2, 0); return EBUSY;}   // a round has begun since, and may not have seen it
 #endif
   return set;
 }
 SNS_TEXT(d_guard, "Seconds until the tablet resets itself, 0: not armed");
-SYSCTL_PROC(_kern, OID_AUTO, wuji_guard, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, wuji_guard, "I", d_guard);
+SYSCTL_PROC(_kern, OID_AUTO, wuji_guard, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0 /* BR_GUARD_USER */, wuji_guard, "I", d_guard);
+SYSCTL_PROC(_kern, OID_AUTO, wuji_deadman, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 6 /* BR_GUARD_DEADMAN */, wuji_guard, "I", d_guard);
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
 // kern.wuji_kmem: who holds the kernel's address ranges, a line for each (patch macos-0114).
 extern int wuji_kmem_text(char *, size_t);

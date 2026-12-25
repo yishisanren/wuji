@@ -232,14 +232,17 @@ void pLog(int level, const char *raw) {
     if (level >= 7 && (has(line, K("htc rx completion")) || has(line, K("rx ce pipe")) || has(line, K("ext irq:")) || has(line, K("event mgmt rx")) ||
                        has(line, K("mgmt rx event")) || has(line, K("chan info vdev_id")) || has(line, K("scan event foreign channel")))) {++gLogRepeats; return;}
     static uint64_t first;
-    static uint32_t recent[16];
+    static uint32_t recent[16], recentAt[16];
     uint32_t h = 2166136261u;
     for (const char *c = line; *c; ++c) h = (h ^ static_cast<uint8_t>(*c)) * 16777619u;
     h ^= static_cast<uint32_t>(level);
-    for (uint32_t r : recent) if (r == h) {++gLogRepeats; return;}
-    memmove(&recent[1], &recent[0], sizeof recent - sizeof recent[0]);
-    recent[0] = h;
     const uint64_t now = pNow();
+    // the same line again within 20 s, not later: a row of counters every 30 s is news even when they stand still
+    for (uint32_t i = 0; i < 16; ++i) if (recent[i] == h && static_cast<uint32_t>(now) - recentAt[i] < 20000) {++gLogRepeats; return;}
+    memmove(&recent[1], &recent[0], sizeof recent - sizeof recent[0]);
+    memmove(&recentAt[1], &recentAt[0], sizeof recentAt - sizeof recentAt[0]);
+    recent[0] = h;
+    recentAt[0] = static_cast<uint32_t>(now);
     if (!first) first = now;
     // wuji: notices and worse also go to the console (the USB live log and the disk log read WUJI_LOG lines)
     if (level <= 6) WUJI_LOG("wuji wifi: nw %u %d %.100s\n", static_cast<uint32_t>(now - first), level, line);
