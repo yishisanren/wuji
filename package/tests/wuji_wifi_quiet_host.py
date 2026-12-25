@@ -15,7 +15,7 @@ TREES = {'mac80211': 'out/mac80211', 'cfg80211': 'out/cfg80211', 'crypto': 'out/
 ATH, MAC, CFG = ['-I', str(R / 'out/ath12k-src'), '-I', str(R / 'out/ath12k-src/wifi7')], ['-I', str(R / 'out/mac80211')], ['-I', str(R / 'out/cfg80211')]
 WRAP = ['-Wl,--wrap=' + n for n in ('ath12k_wmi_vdev_install_key', 'ath12k_wmi_send_scan_chan_list_cmd', 'ath12k_wmi_vdev_set_param_cmd', 'ath12k_wmi_set_sta_ps_param', 'ath12k_wmi_pdev_set_ps_mode', 'nw_wifi_status_get', 'ath12k_dp_link_peer_get_sta_rate_info_stats')]
 # the files under test: name of their object, include paths
-FILES = {'out/ath12k-src/mac.c': ('ath12k_mac.o', ATH), 'out/wuji-src/src/nw_fils.c': ('w_src_nw_fils.o', MAC + ATH), 'out/wuji-src/src/nw_wifi.c': ('w_src_nw_wifi.o', ATH), 'out/wuji-src/src/nw_control.c': ('w_src_nw_control.o', ATH)}
+FILES = {'out/ath12k-src/mac.c': ('ath12k_mac.o', ATH), 'out/ath12k-src/dp_rx.c': ('ath12k_dp_rx.o', ATH), 'out/wuji-src/src/nw_fils.c': ('w_src_nw_fils.o', MAC + ATH), 'out/wuji-src/src/nw_wifi.c': ('w_src_nw_wifi.o', ATH), 'out/wuji-src/src/nw_control.c': ('w_src_nw_control.o', ATH)}
 RX = 'out/ath12k-src/wifi7/dp_rx.c'      # the test includes it
 def run(cmd, **k): return subprocess.run([str(c) for c in cmd], capture_output=True, text=True, **k)
 def cc(src, dst, *x):
@@ -73,8 +73,8 @@ def board(name, changed={}):
     r = run(['clang++', '-std=gnu++20', *(['-Os'] if FAST else ['-O1', '-g', '-fsanitize=address,undefined', '-fno-sanitize-recover=all']), '-Wall', '-Wno-unused-function', f'-I{d}', T / 'wuji_wifi_save_host.cpp', '-o', d / 't'])
     if r.returncode: raise SystemExit(f'{name}: ' + r.stderr[:3000])
     return d / 't'
-CASES = [('board',), ('keys',), ('commands',), ('row',), *(('close', str(i)) for i in range(10))]
-MAC_C, FILS, WIFI, CONTROL = FILES
+CASES = [('board',), ('keys',), ('commands',), ('row',), ('peers',), *(('close', str(i)) for i in range(10))]
+MAC_C, DELIVER, FILS, WIFI, CONTROL = FILES
 # --break: every edit undone or bent, one at a time. (file, what is there, what is put in its place)
 BREAKS = [
   (MAC_C, 'vif->type == NL80211_IFTYPE_STATION ? 1 :', ''), (MAC_C, 'const bool on = how & 2;', 'const bool on = how;'),
@@ -83,12 +83,24 @@ BREAKS = [
   (MAC_C, 'if (on)\n\t\t\t\tath12k_wmi_vdev_set_param_cmd(ar, arvif->vdev_id,\n\t\t\t\t\t\t\t      WMI_VDEV_PARAM_LISTEN_INTERVAL', 'if (0)\n\t\t\t\tath12k_wmi_vdev_set_param_cmd(ar, arvif->vdev_id,\n\t\t\t\t\t\t\t      WMI_VDEV_PARAM_LISTEN_INTERVAL'),
   (MAC_C, 'if (on && policy)', 'if (on)'), (MAC_C, 'if (on && policy)', 'if (policy)'), (MAC_C, 'arvif->ahvif->ps = on;\n', 'arvif->ahvif->ps = on; ath12k_mac_vif_setup_ps(arvif);\n'),
   (MAC_C, 'if (!arvif->is_up ||\n\t\t\t    arvif->ahvif->vdev_type', 'if (arvif->ahvif->vdev_type'), (MAC_C, ' ||\n\t\t\t    arvif->ahvif->vdev_subtype != WMI_VDEV_SUBTYPE_NONE', ''),
-  (RX, 'nw_rx_group[!peer ? 2 : !is_decrypted]++', 'nw_rx_group[!is_decrypted]++'), (RX, 'nw_rx_group[!peer ? 2 : !is_decrypted]++', 'nw_rx_group[0]++'), (RX, '\tif (rx_info->is_mcbc) {\n\t\tnw_rx_group[', '\t{\n\t\tnw_rx_group['),
-  (RX, 'mpdu_start.pn[1]) & 0xffff', 'mpdu_start.pn[1])'), (RX, 'nw_rx_group[3] = le32_to_cpu(rx_desc->u.qcc2072.mpdu_start.pn[0])', 'nw_rx_group[3] = 0'), (RX, '\t\tif (!is_decrypted)\n\t\t\tnw_rx_group[5]', '\t\tnw_rx_group[5]'), (RX, 'err_bitmap | rx_info->peer_id << 16', 'err_bitmap'),
+  (RX, 'nw_rx_group[!peer ? 2 : !is_decrypted]++', 'nw_rx_group[!is_decrypted]++'), (RX, 'nw_rx_group[!peer ? 2 : !is_decrypted]++', 'nw_rx_group[0]++'), (RX, '\tif (rx_info->is_mcbc) {\n\t\tconst struct', '\t{\n\t\tconst struct'),
+  (RX, 'le32_to_cpu(m->pn[1]) & 0xffff', 'le32_to_cpu(m->pn[1])'), (RX, 'nw_rx_group[7] = le32_to_cpu(m->pn[0])', 'nw_rx_group[7] = 0'),
+  # whose frame it is: each of the sources left out, taken in another order, taken for unicast too, or believed without being known
+  (RX, '\t\tpeer = ath12k_wifi7_dp_rx_group_peer(dp_pdev, rxcb, rx_info);\n\telse\n', '\t\trxcb->peer_id = rx_info->peer_id;\n'), (RX, '\tif (rxcb->is_mcbc)\n\t\tpeer = ath12k_wifi7_dp_rx_group_peer', '\tif (1)\n\t\tpeer = ath12k_wifi7_dp_rx_group_peer'),
+  (RX, '\tif (peer) {\n\t\trxcb->peer_id = rx_info->peer_id;\n\t\treturn peer;\n\t}\n', ''), (RX, '\t\trxcb->peer_id = rx_info->peer_id;\n\t\treturn peer;\n', '\t\treturn peer;\n'), (RX, 'if (!peer && rx_info->addr2_present) {', 'if (0) {'), (RX, 'if (!peer && rx_info->addr2_present) {', 'if (!peer) {'), (RX, 'if (!peer && rx_info->addr2_present) {', 'if (rx_info->addr2_present) {'),
+  (RX, '\t\tif (link_peer)\n\t\t\trxcb->peer_id = link_peer->peer_id;\n', ''), (RX, '\t\tspin_unlock_bh(&dp->dp_lock);\n\t\tpeer = ath12k_dp_peer_find_by_peerid(dp_pdev, rxcb->peer_id);\n', '\t\tspin_unlock_bh(&dp->dp_lock);\n'), (RX, '\tif (peer)\n\t\tnw_rx_group[way]++;', '\tnw_rx_group[way]++;'), (RX, '\t\tway = 4;\n', ''),
+  (RX, 'nw_rx_group[6] = (u32)rx_info->peer_id << 16 | rxcb->peer_id;', ''), (RX, 'nw_rx_group[6] = (u32)rx_info->peer_id << 16 | rxcb->peer_id;', 'nw_rx_group[6] = rxcb->peer_id;'), (DELIVER, 'ath12k_dp_peer_find_by_peerid(dp_pdev, rxcb->peer_id);\n\n\tpubsta', 'ath12k_dp_peer_find_by_peerid(dp_pdev, rx_info->peer_id);\n\n\tpubsta'),
+  (RX, 'u32 peer_id = ath12k_wifi7_dp_rx_get_peer_id(dp, dp->peer_metadata_ver,\n\t\t\t\t\t\t     ring_desc->rx_mpdu_info.peer_meta_data);', 'u32 peer_id = rx_info->peer_id;'),
+  # what the chip says of the decryption: believed whatever it is, and what of it is shown
+  (RX, '\tif (enctype != HAL_ENCRYPT_TYPE_OPEN && !err_bitmap)\n\t\tis_decrypted = rx_info->is_decrypted;', '\tis_decrypted = peer;'), (RX, '\tif (enctype != HAL_ENCRYPT_TYPE_OPEN && !err_bitmap)\n', '\tif (enctype != HAL_ENCRYPT_TYPE_OPEN)\n'),
+  # one that should have been decrypted and was not keeps its station: for all, for unicast, for group frames; taken from an open network's too
+  (RX, '\t\trxcb->peer_id = ATH12K_DP_PEER_ID_INVALID;', '\t\t;'), (RX, '(rxcb->is_mcbc || !named))', '(rxcb->is_mcbc))'), (RX, '(rxcb->is_mcbc || !named))', '(!named))'), (RX, '(rxcb->is_mcbc || !named))', '1)'), (RX, 'if (enctype != HAL_ENCRYPT_TYPE_OPEN && !is_decrypted &&', 'if (!is_decrypted &&'),
+  (RX, 'if (peer && !named && !is_decrypted)', 'if (peer && !is_decrypted)'), (RX, 'if (peer && !named && !is_decrypted)', 'if (!named && !is_decrypted)'), (RX, 'if (peer && !named && !is_decrypted)', 'if (peer && !named)'), (RX, 'nw_rx_group[named && is_decrypted ? 9 : 10]', 'nw_rx_group[named ? 9 : 10]'), (RX, 'nw_rx_group[named && is_decrypted ? 9 : 10]', 'nw_rx_group[is_decrypted ? 9 : 10]'),
+  (RX, '? 9 : 10] = err_bitmap |', '? 9 : 10] ='), (RX, 'RX_MSDU_END_INFO14_DECRYPT_STATUS_CODE) << 8 |', 'RX_MSDU_END_INFO14_DECRYPT_STATUS_CODE) << 9 |'), (RX, 'rx_info->decap_type << 12 |', ''), (RX, '\t\t\t  rx_info->msdu_len) & 0xff) << 16 |', '\t\t\t  rx_info->msdu_len) & 0x1f) << 16 |'), (RX, 'RX_MPDU_START_INFO5_KEY_ID) << 24;', 'RX_MPDU_START_INFO5_KEY_ID) << 25;'),
   (FILS, 'case WLAN_CIPHER_SUITE_CCMP: case WLAN_CIPHER_SUITE_CCMP_256:', 'case WLAN_CIPHER_SUITE_TKIP: case WLAN_CIPHER_SUITE_CCMP: case WLAN_CIPHER_SUITE_CCMP_256:'), (FILS, 'case WLAN_CIPHER_SUITE_GCMP: case WLAN_CIPHER_SUITE_GCMP_256:\n', '\n'),
-  (FILS, 'get_unaligned_be64(k->u.ccmp.rx_pn[0]) >> 16', 'get_unaligned_be64(k->u.ccmp.rx_pn[0])'), (FILS, 'i < 4 && o < n', 'i < 3 && o < n'), (FILS, 'i < 4 && o < n', 'i < 4'), (FILS, 'return o < n ? o : n;\n}', 'return o;\n}'), (FILS, '(u64)nw_rx_group[4] << 32 | ', ''),
+  (FILS, 'get_unaligned_be64(k->u.ccmp.rx_pn[0]) >> 16', 'get_unaligned_be64(k->u.ccmp.rx_pn[0])'), (FILS, 'i < 4 && o < n', 'i < 3 && o < n'), (FILS, 'i < 4 && o < n', 'i < 4'), (FILS, 'return o < n ? o : n;\n}', 'return o;\n}'), (FILS, '(u64)g[8] << 32 | ', ''), (FILS, 'g[6] >> 16, g[6] & 0xffff', 'g[6] >> 16, g[6]'),
   (FILS, 'sta ? (u32)sta->deflink.rx_stats.dropped : 0', '(u32)sta->deflink.rx_stats.dropped'),
-  (WIFI, 'char text[320]; nw_wifi_rx_state', 'char text[240]; nw_wifi_rx_state'), (WIFI, 'if (o < n) o += nw_rx_group_text(b + o, n - o);', ''), (WIFI, 'lx_pump(); nw_wifi_control_outer();', 'lx_pump();'),
+  (WIFI, 'char text[400]; nw_wifi_rx_state', 'char text[320]; nw_wifi_rx_state'), (WIFI, 'if (o < n) o += nw_rx_group_text(b + o, n - o);', ''), (WIFI, 'lx_pump(); nw_wifi_control_outer();', 'lx_pump();'),
   (CONTROL, 'closing = item; nw_control_held += nw_wifi_where[2] > 1;', 'closing = item; nw_control_held += nw_wifi_where[2] > 1; nw_wifi_control_outer();'), (CONTROL, 'nw_control_held += nw_wifi_where[2] > 1;', ''), (CONTROL, 'nw_control_held += nw_wifi_where[2] > 1;', 'nw_control_held++;'),
   (CONTROL, 'budget < 16 && !closing;', 'budget < 16;'), (CONTROL, 'if (!closing && nw_wifi_control_pending())', 'if (nw_wifi_control_pending())'), (CONTROL, 'int pending = closing || ', 'int pending = '),
   (CONTROL, 'cancel_work_sync(&control_work); nw_wifi_control_outer(); }', 'cancel_work_sync(&control_work); }'), (CONTROL, 'closing = NULL; lx_free', 'lx_free'), (CONTROL, '  if (dispatch.closed) dispatch.closed(dispatch.context, item->session);\n  closing', '  closing'),

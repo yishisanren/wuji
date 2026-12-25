@@ -1,0 +1,146 @@
+ath12k: find the peer of the group frames that come while the chip sleeps between beacons, and count the group frames
+
+With the station's power save on, sw_peer_id in the descriptor of most group frames is 0 (USB log 220: 1209 of 1571). The driver went by it
+alone for group frames, found no peer, took the frame for one of an open network, and mac80211 dropped it: 23% of the broadcasts arrived. The number
+in the ring's metadata is the one the vendor's driver goes by, for all frames; ath11k looks for the sender's address after that. Both in that
+order now, for group frames only when the descriptor's number leads nowhere. Delivery and fragments went by the descriptor for unicast too:
+by the ring's number now, as Linux has it for delivery and the vendor for fragments.
+
+An Ethernet frame that comes with its station goes past mac80211's checks. Frames without a peer were dropped there, whatever they were; so
+one that should have been decrypted and was not is still handed over without a station. Raw ones mac80211 then decrypts itself.
+
+The counts, in the periodic "wifi: rx" row (src-0006, nw_rx_group_text): decrypted, not decrypted, of no known peer, those found the other
+two ways, and how the last ones came.
+
+diff --git a/dp_rx.c b/dp_rx.c
+--- a/dp_rx.c
++++ b/dp_rx.c
+@@ -1345,7 +1345,7 @@
+ 	bool is_mcbc = rxcb->is_mcbc;
+ 	bool is_eapol = rxcb->is_eapol;
+ 
+-	peer = ath12k_dp_peer_find_by_peerid(dp_pdev, rx_info->peer_id);
++	peer = ath12k_dp_peer_find_by_peerid(dp_pdev, rxcb->peer_id);
+ 
+ 	pubsta = peer ? peer->sta : NULL;
+ 
+diff --git a/wifi7/dp_rx.c b/wifi7/dp_rx.c
+--- a/wifi7/dp_rx.c
++++ b/wifi7/dp_rx.c
+@@ -330,6 +330,52 @@
+ 			   CHECKSUM_NONE : CHECKSUM_UNNECESSARY;
+ }
+ 
++/* Group frames: decrypted, not decrypted, of no known peer. Of those whose
++ * descriptor names no known peer: found by the ring's number, by the sender's
++ * address, not decrypted of these; the last one's two numbers, the descriptor's
++ * << 16. The last PN, low and high. How the last ordinary one came, and the last
++ * of the others: error bits, decrypt status << 8, decap << 12, bytes that the
++ * decap took off << 16, key index << 24.
++ */
++u32 nw_rx_group[11];
++
++/* While the chip sleeps between beacons the descriptor names no peer. The ring's
++ * number is what the vendor's driver goes by, the address what ath11k takes last.
++ * Not for unicast: its PN counts as checked by the REO.
++ */
++static struct ath12k_dp_peer *
++ath12k_wifi7_dp_rx_group_peer(struct ath12k_pdev_dp *dp_pdev,
++			      struct ath12k_skb_rxcb *rxcb,
++			      struct hal_rx_desc_data *rx_info)
++{
++	struct ath12k_dp *dp = dp_pdev->dp;
++	struct ath12k_dp_link_peer *link_peer;
++	struct ath12k_dp_peer *peer;
++	int way = 3;
++
++	peer = ath12k_dp_peer_find_by_peerid(dp_pdev, rx_info->peer_id);
++	if (peer) {
++		rxcb->peer_id = rx_info->peer_id;
++		return peer;
++	}
++
++	nw_rx_group[6] = (u32)rx_info->peer_id << 16 | rxcb->peer_id;
++	peer = ath12k_dp_peer_find_by_peerid(dp_pdev, rxcb->peer_id);
++	if (!peer && rx_info->addr2_present) {
++		way = 4;
++		spin_lock_bh(&dp->dp_lock);
++		link_peer = ath12k_dp_link_peer_find_by_addr(dp, rx_info->addr2);
++		if (link_peer)
++			rxcb->peer_id = link_peer->peer_id;
++		spin_unlock_bh(&dp->dp_lock);
++		peer = ath12k_dp_peer_find_by_peerid(dp_pdev, rxcb->peer_id);
++	}
++	if (peer)
++		nw_rx_group[way]++;
++
++	return peer;
++}
++
+ static void ath12k_wifi7_dp_rx_h_mpdu(struct ath12k_pdev_dp *dp_pdev,
+ 				      struct sk_buff *msdu,
+ 				      struct hal_rx_desc *rx_desc,
+@@ -337,7 +383,7 @@
+ {
+ 	struct ath12k_skb_rxcb *rxcb;
+ 	enum hal_encrypt_type enctype;
+-	bool is_decrypted = false;
++	bool is_decrypted = false, named;
+ 	struct ieee80211_hdr *hdr;
+ 	struct ath12k_dp_peer *peer;
+ 	struct ieee80211_rx_status *rx_status = rx_info->rx_status;
+@@ -351,9 +397,9 @@
+ 	rxcb->is_mcbc = rx_info->is_mcbc;
+ 
+ 	if (rxcb->is_mcbc)
+-		rxcb->peer_id = rx_info->peer_id;
+-
+-	peer = ath12k_dp_peer_find_by_peerid(dp_pdev, rxcb->peer_id);
++		peer = ath12k_wifi7_dp_rx_group_peer(dp_pdev, rxcb, rx_info);
++	else
++		peer = ath12k_dp_peer_find_by_peerid(dp_pdev, rxcb->peer_id);
+ 	if (peer) {
+ 		/* resetting mcbc bit because mcbc packets are unicast
+ 		 * packets only for AP as STA sends unicast packets.
+@@ -371,6 +417,31 @@
+ 	if (enctype != HAL_ENCRYPT_TYPE_OPEN && !err_bitmap)
+ 		is_decrypted = rx_info->is_decrypted;
+ 
++	named = rxcb->peer_id == rx_info->peer_id;
++	if (rx_info->is_mcbc) {
++		const struct rx_mpdu_start_qcn9274 *m = &rx_desc->u.qcc2072.mpdu_start;
++
++		nw_rx_group[!peer ? 2 : !is_decrypted]++;
++		if (peer && !named && !is_decrypted)
++			nw_rx_group[5]++;
++		nw_rx_group[7] = le32_to_cpu(m->pn[0]);
++		nw_rx_group[8] = le32_to_cpu(m->pn[1]) & 0xffff;
++		nw_rx_group[named && is_decrypted ? 9 : 10] = err_bitmap |
++			le32_get_bits(rx_desc->u.qcc2072.msdu_end.info14,
++				      RX_MSDU_END_INFO14_DECRYPT_STATUS_CODE) << 8 |
++			rx_info->decap_type << 12 |
++			((le32_get_bits(m->info6, RX_MPDU_START_INFO6_MPDU_LEN) -
++			  rx_info->msdu_len) & 0xff) << 16 |
++			le32_get_bits(m->info5, RX_MPDU_START_INFO5_KEY_ID) << 24;
++	}
++
++	/* Ethernet frames that come with their station pass mac80211 unchecked:
++	 * not one that should have been decrypted and was not.
++	 */
++	if (enctype != HAL_ENCRYPT_TYPE_OPEN && !is_decrypted &&
++	    (rxcb->is_mcbc || !named))
++		rxcb->peer_id = ATH12K_DP_PEER_ID_INVALID;
++
+ 	/* Clear per-MPDU flags while leaving per-PPDU flags intact */
+ 	rx_status->flag &= ~(RX_FLAG_FAILED_FCS_CRC |
+ 			     RX_FLAG_MMIC_ERROR |
+@@ -1201,7 +1272,8 @@
+ 	struct ath12k_dp_peer *peer;
+ 	struct ath12k_dp_rx_tid *rx_tid;
+ 	struct sk_buff *defrag_skb = NULL;
+-	u32 peer_id = rx_info->peer_id;
++	u32 peer_id = ath12k_wifi7_dp_rx_get_peer_id(dp, dp->peer_metadata_ver,
++						     ring_desc->rx_mpdu_info.peer_meta_data);
+ 	u16 seqno, frag_no;
+ 	u8 tid = rx_info->tid;
+ 	int ret = 0;

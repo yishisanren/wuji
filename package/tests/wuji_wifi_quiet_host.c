@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 /* Host test of patches/Ath12kWifi 0009, 0017 and src-0006, run by wuji_wifi_quiet_host.sh: what the firmware is told when the screen goes dark, what
- * the "wifi: rx" row says of the group frames, and the supplicant's end while a work item waits (work/t465/tables.md, tables 3 to 5).
+ * the "wifi: rx" row says of the group frames, and the supplicant's end while a work item waits (work/t465/tables.md, tables 3 to 5 and 7).
  * Real: the component's own objects, ath12k's descriptor parsing, receive path, key install and channel-list and country work, cfg80211 and
  * mac80211, the control session, the shim's work queues, nw_wifi_step(). Played: the firmware (WMI commands are wrapped), the radio's operations. */
 #include DP_RX      /* wifi7/dp_rx.c, for its static functions */
@@ -60,7 +60,11 @@ int __wrap_ath12k_wmi_vdev_install_key(struct ath12k *r, struct wmi_vdev_install
   complete(&r->install_key_done); return 0; }
 
 /* what the router does: its current group key, its index and its packet number */
-static struct { u8 key[16]; int idx; u64 pn; } router; static u8 gen; static bool raw_octet, wrong_peer, status_as_data_err, eth_when_undecrypted;
+static struct { u8 key[16]; int idx; u64 pn; } router; static u8 gen; static bool raw_octet, status_as_data_err, eth_when_undecrypted;
+/* how the chip hands a frame over: the peer's number in the descriptor and in the ring, the sender and whether that is valid, the decap (-1: Ethernet if decrypted, else raw),
+ * a decrypt status and error bits of its own, really encrypted; by the ring, the monitor ring (awdl0) or the ring of the errors, as a frame without a reorder queue */
+enum { BY_RING, BY_MONITOR, BY_ERROR }; static const struct chip { u16 desc, ring; const u8 *from; bool no_addr2; int decap, status; u32 err; bool sealed, bent, open; int by; } awake = { PEER, PEER, bssid, .decap = -1, .status = -1 }; static struct chip chip = awake;
+int aes_ccm_ae(const u8 *key, size_t key_len, const u8 *nonce, size_t M, const u8 *plain, size_t plain_len, const u8 *aad, size_t aad_len, u8 *crypt, u8 *auth);
 static void put_pn(struct rx_mpdu_start_qcn9274 *m, u64 pn) { m->pn[0] = cpu_to_le32((u32)pn); m->pn[1] = cpu_to_le32((u32)(pn >> 32) | 0xdead0000u); }   /* 48 bits of the 64 */
 static void receive(const u8 *da, u16 proto, bool group, u64 pn) {
   const size_t dsz = sizeof(struct hal_rx_desc_qcc2072); size_t n = 14 + 46;
@@ -71,28 +75,36 @@ static void receive(const u8 *da, u16 proto, bool group, u64 pn) {
     if (!slot[router.idx].valid) status = RX_DESC_DECRYPT_STATUS_CODE_KEY_INVALID;           /* no such key in the hardware */
     else if (memcmp(slot[router.idx].key, router.key, 16)) { status = RX_DESC_DECRYPT_STATUS_CODE_DATA_ERR; if (status_as_data_err) err = RX_MSDU_END_INFO13_DECRYPT_ERR; }
   }
-  const bool raw = status && !eth_when_undecrypted; if (raw) n = 24 + 8 + 8 + 46 + 8;
+  if (chip.status >= 0) status = chip.status; err |= chip.err;
+  const int decap = chip.decap >= 0 ? chip.decap : status && !eth_when_undecrypted ? DP_RX_DECAP_TYPE_RAW : DP_RX_DECAP_TYPE_ETHERNET2_DIX; const size_t mpdu = 24 + 8 + 8 + 46 + 8 + 4;
+  if (decap == DP_RX_DECAP_TYPE_RAW) n = mpdu; else if (decap == DP_RX_DECAP_TYPE_NATIVE_WIFI) n = 24 + 8 + 46;
   d->msdu_end.info5 = cpu_to_le16(RX_MSDU_END_INFO5_FIRST_MSDU | RX_MSDU_END_INFO5_LAST_MSDU);
   d->msdu_end.info10 = le32_encode_bits(n, RX_MSDU_END_INFO10_MSDU_LENGTH);
-  d->msdu_end.info11 = le32_encode_bits(raw ? DP_RX_DECAP_TYPE_RAW : DP_RX_DECAP_TYPE_ETHERNET2_DIX, RX_MSDU_END_INFO11_DECAP_FORMAT);
+  d->msdu_end.info11 = le32_encode_bits(decap, RX_MSDU_END_INFO11_DECAP_FORMAT);
   d->msdu_end.info13 = cpu_to_le32((group ? RX_MSDU_END_INFO13_MCAST_BCAST : 0) | err);
   d->msdu_end.info14 = le32_encode_bits(status, RX_MSDU_END_INFO14_DECRYPT_STATUS_CODE) | cpu_to_le32(RX_MSDU_END_INFO14_MSDU_DONE);
   d->msdu_end.phy_meta_data = cpu_to_le32(36);
   struct rx_mpdu_start_qcn9274 *m = &d->mpdu_start;
-  m->sw_peer_id = cpu_to_le16(wrong_peer ? PEER + 1 : PEER);
-  m->info4 = cpu_to_le32(RX_MPDU_START_INFO4_ENCRYPT_INFO_VALID | RX_MPDU_START_INFO4_MAC_ADDR2_VALID | RX_MPDU_START_INFO4_MPDU_FCTRL_VALID);
+  m->sw_peer_id = cpu_to_le16(chip.desc); m->info6 = le32_encode_bits(mpdu, RX_MPDU_START_INFO6_MPDU_LEN);
+  m->info4 = cpu_to_le32(RX_MPDU_START_INFO4_ENCRYPT_INFO_VALID | (chip.no_addr2 ? 0 : RX_MPDU_START_INFO4_MAC_ADDR2_VALID) | RX_MPDU_START_INFO4_MPDU_FCTRL_VALID);
   int id = group ? router.idx : 0; m->info5 = cpu_to_le32(raw_octet ? 0x20 | id << 6 : id); put_pn(m, pn);
-  m->frame_ctrl = cpu_to_le16(IEEE80211_FTYPE_DATA | IEEE80211_FCTL_FROMDS | IEEE80211_FCTL_PROTECTED);
-  memcpy(m->addr1, da, 6); memcpy(m->addr2, bssid, 6); memcpy(m->addr3, group ? other : bssid, 6);
+  m->frame_ctrl = cpu_to_le16(IEEE80211_FTYPE_DATA | IEEE80211_FCTL_FROMDS | (chip.open ? 0 : IEEE80211_FCTL_PROTECTED));
+  memcpy(m->addr1, da, 6); memcpy(m->addr2, chip.from, 6); memcpy(m->addr3, group ? other : bssid, 6);
   struct ethhdr *e = (void *)d->msdu_payload; memcpy(e->h_dest, da, 6); memcpy(e->h_source, group ? other : bssid, 6); e->h_proto = cpu_to_be16(proto);
-  if (raw) {   /* the frame as it came over the air: header, IV, ciphertext */
-    struct ieee80211_hdr_3addr *h = (void *)d->msdu_payload; memset(h, 0x5a, n); memset(h, 0, 24); h->frame_control = m->frame_ctrl; memcpy(h->addr1, da, 6); memcpy(h->addr2, bssid, 6); memcpy(h->addr3, other, 6);
-    u8 *iv = (u8 *)(h + 1); iv[0] = pn; iv[1] = pn >> 8; iv[2] = 0; iv[3] = 0x20 | id << 6; iv[4] = pn >> 16; iv[5] = pn >> 24; iv[6] = pn >> 32; iv[7] = pn >> 40; }
+  if (decap != DP_RX_DECAP_TYPE_ETHERNET2_DIX) {   /* raw: as it came over the air, header, IV, ciphertext, MIC, FCS; native: the header and what was inside */
+    struct ieee80211_hdr_3addr *h = (void *)d->msdu_payload; memset(h, 0x5a, n); memset(h, 0, 24); h->frame_control = m->frame_ctrl; memcpy(h->addr1, da, 6); memcpy(h->addr2, chip.from, 6); memcpy(h->addr3, m->addr3, 6);
+    u8 *in = (u8 *)(h + 1), llc[8] = {0xaa, 0xaa, 3, 0, 0, 0, proto >> 8, proto};
+    if (decap == DP_RX_DECAP_TYPE_RAW) { in[0] = pn; in[1] = pn >> 8; in[2] = 0; in[3] = 0x20 | id << 6; in[4] = pn >> 16; in[5] = pn >> 24; in[6] = pn >> 32; in[7] = pn >> 40; in += 8; }
+    if (!status) memcpy(in, llc, 8);
+    if (chip.sealed) {   /* IEEE 802.11 12.5.3: a data frame without QoS */
+      u8 plain[54] = {0}, aad[22], nonce[13] = {0}; memcpy(plain, llc, 8); memcpy(aad, h, 2); memcpy(aad + 2, h->addr1, 18); memset(aad + 20, 0, 2); memcpy(nonce + 1, h->addr2, 6); for (int i = 0; i < 6; i++) nonce[7 + i] = pn >> (40 - 8 * i);
+      assert(!aes_ccm_ae(router.key, 16, nonce, 8, plain, 54, aad, 22, in, in + 54)); if (chip.bent) in[20] ^= 1; } }
   if (proto == ETH_P_PAE) { u8 *p = (u8 *)(e + 1); p[0] = 2; p[1] = 3; p[3] = 42; }
-  struct ath12k_skb_rxcb *cb = ATH12K_SKB_RXCB(skb); memset(cb, 0, sizeof(*cb)); cb->is_first_msdu = cb->is_last_msdu = true; cb->peer_id = PEER;
+  struct ath12k_skb_rxcb *cb = ATH12K_SKB_RXCB(skb); memset(cb, 0, sizeof(*cb)); cb->is_first_msdu = cb->is_last_msdu = true; cb->peer_id = chip.ring; cb->err_rel_src = HAL_WBM_REL_SRC_MODULE_REO; cb->err_code = HAL_REO_DEST_RING_ERROR_CODE_DESC_ADDR_ZERO; cb->rx_desc = (void *)d;
   struct ieee80211_rx_status st = {}; struct hal_rx_desc_data info = { .rx_status = &st }; struct sk_buff_head list; __skb_queue_head_init(&list);
   rcu_read_lock();
-  assert(!ath12k_wifi7_dp_rx_process_msdu(&ar->dp, skb, &list, &info)); ath12k_dp_rx_deliver_msdu(&ar->dp, NULL, skb, &info);
+  if (chip.by == BY_MONITOR) ath12k_wifi7_dp_rx_awdl_reinject(&ar->dp, NULL, skb); else if (chip.by == BY_ERROR) ath12k_wifi7_dp_rx_wbm_err(&ar->dp, NULL, skb, &list);
+  else { assert(!ath12k_wifi7_dp_rx_process_msdu(&ar->dp, skb, &list, &info)); ath12k_dp_rx_deliver_msdu(&ar->dp, NULL, skb, &info); }
   rcu_read_unlock(); lx_pump(); ticks++;
 }
 static unsigned group_frames(unsigned n) { unsigned was = delivered; while (n--) receive(all, ETH_P_ARP, true, ++router.pn); return delivered - was; }
@@ -140,7 +152,7 @@ static void bring_up(void) {
   static const u32 suites[] = { WLAN_CIPHER_SUITE_CCMP }; hw->wiphy->cipher_suites = suites; hw->wiphy->n_cipher_suites = 1;
   u8 mac[] = {2, 1, 2, 3, 4, 5}; SET_IEEE80211_PERM_ADDR(hw, mac); assert(!ieee80211_register_hw(hw));
   ab = calloc(1, sizeof(*ab) + 65536); ah = hw->priv; ar = &ah->radio[0]; ah->hw = hw; ah->num_radio = 1; ar->ah = ah; ar->ab = ab; ab->dp = &dp; dp.ab = ab; dp.hal = &hal;
-  hal.ops = &hal_qcc2072_ops; hal.hal_desc_sz = sizeof(struct hal_rx_desc_qcc2072); static struct ath12k_hw_params params; dp.hw_params = &params; ab->hw_params = &params;
+  hal.ops = &hal_qcc2072_ops; hal.hal_desc_sz = ab->hal.hal_desc_sz = sizeof(struct hal_rx_desc_qcc2072); static struct ath12k_hw_params params; dp.hw_params = &params; ab->hw_params = &params;
   init_completion(&ar->install_key_done); init_completion(&ar->scan.completed); init_completion(&ar->completed_11d_scan); init_completion(&ar->regd_update_completed);
   spin_lock_init(&ar->data_lock); INIT_LIST_HEAD(&ar->regd_channel_update_queue); spin_lock_init(&dp.dp_lock); INIT_LIST_HEAD(&dp.peers);
   INIT_WORK(&ar->regd_channel_update_work, ath12k_regd_update_chan_list_work); INIT_WORK(&ar->regd_update_work, ath12k_regd_update_work);
@@ -156,7 +168,8 @@ static void associate(void) {
   sta = sta_info_alloc(sdata, bssid, GFP_KERNEL); assert(sta);
   sta_info_pre_move_state(sta, IEEE80211_STA_AUTH); sta_info_pre_move_state(sta, IEEE80211_STA_ASSOC); assert(!sta_info_insert(sta)); wiphy_unlock(hw->wiphy);
   memcpy(dpeer.addr, bssid, 6); dpeer.peer_id = PEER; dpeer.sta = &sta->sta; dpeer.ucast_ra_only = false; dph.dp_peers[PEER] = &dpeer;
-  memcpy(lpeer.addr, bssid, 6); lpeer.dp_peer = &dpeer; list_add(&lpeer.list, &dp.peers);
+  memcpy(lpeer.addr, bssid, 6); lpeer.dp_peer = &dpeer; lpeer.peer_id = PEER; list_add(&lpeer.list, &dp.peers);
+  static const struct ath12k_mem_profile_based_param sizes = { .max_client_single = 8 }; ab->profile_param = &sizes; mutex_init(&dp.link_peer_rhash_tbl_lock); assert(!ath12k_dp_link_peer_rhash_tbl_init(&dp)); spin_lock_bh(&dp.dp_lock); assert(!ath12k_dp_link_peer_rhash_add(&dp, &lpeer)); spin_unlock_bh(&dp.dp_lock);
   static const u8 ptk[16] = {1}; assert(!install(true, 0, ptk, 0));
   rekey_router(1); assert(!install(false, 1, router.key, 0)); sdata->control_port_over_nl80211 = true; sdata->control_port_protocol = cpu_to_be16(ETH_P_PAE);
   wiphy_lock(hw->wiphy); assert(!sta_info_move_state(sta, IEEE80211_STA_AUTHORIZED)); wiphy_unlock(hw->wiphy);
@@ -180,7 +193,7 @@ static void part_one(void) {
   rekey_router(1); u32 r = replays(1); SHOW("  old key still sits at the new index (1): broadcasts of 20", group_frames(20), 0); SHOW("  unicast still works", unicast(), 1);
   SHOW("  replay counter moved by (the old key's number is higher, so this too looks like a replay)", replays(1) - r, 20);
   slot[1].valid = false; SHOW("  no key at the new index: broadcasts of 20", group_frames(20), 0); SHOW("  unicast still works", unicast(), 1);
-  eth_when_undecrypted = true; printf("     the same if the hardware strips undecrypted frames to Ethernet: %u of 20 reach the stack as garbage\n", group_frames(20)); eth_when_undecrypted = false;
+  eth_when_undecrypted = true; SHOW("  the same if the hardware makes Ethernet frames of what it did not decrypt", group_frames(20), 0); eth_when_undecrypted = false;
   assert(!install(false, 1, router.key, router.pn)); SHOW("  the key is installed after all: broadcasts of 20", group_frames(20), 20);
   puts("== B: the packet number");
   r = replays(1); u64 keep = router.pn; receive(all, ETH_P_ARP, true, keep + (1ULL << 40)); SHOW("  one frame with a PN 2^40 ahead, then normal ones: delivered of 20", group_frames(20), 0); SHOW("  replay counter moved by", replays(1) - r, 20);
@@ -189,7 +202,7 @@ static void part_one(void) {
   router.pn = 100; SHOW("  and heals once past the old number", group_frames(20), 20);
   for (int b = 8; b <= 40; b += 8) { char t[96]; rekey_router(b & 8 ? 1 : 2); router.pn = (1ULL << b) - 10; assert(!install(false, router.idx, router.key, router.pn)); snprintf(t, sizeof(t), "  PN crossing 2^%d", b); SHOW(t, group_frames(20), 20); }
   puts("== C: the frame names a peer we do not know");
-  wrong_peer = true; SHOW("  delivered of 20", group_frames(20), 0); wrong_peer = false; SHOW("  peer known again", group_frames(20), 20);
+  chip.desc = chip.ring = PEER + 1; chip.no_addr2 = true; SHOW("  delivered of 20", group_frames(20), 0); chip = awake; SHOW("  peer known again", group_frames(20), 20);
   puts("== KEY_ID as the whole IV octet instead of the index"); raw_octet = true; SHOW("  delivered of 20", group_frames(20), 0); raw_octet = false; SHOW("  as the index", group_frames(20), 20);
   puts("== a failed install poisons the next one");
   rekey_router(1); fail_install = 1; int e = install(false, 1, router.key, 0); printf("     install that the firmware refuses returns %d\n", e);
@@ -286,12 +299,19 @@ int nw_rx_group_text(char *, int); void nw_wifi_hw_ready(struct ieee80211_hw *);
 void __wrap_ath12k_dp_link_peer_get_sta_rate_info_stats(struct ath12k_dp *d, const u8 *addr, struct ath12k_dp_link_peer_rate_info *info) {}   /* the row for the signal, not this one */
 static void row(const char *what, const char *want) { char b[200]; memset(b, 0x55, sizeof(b)); int n = nw_rx_group_text(b, sizeof(b)); bool ok = n == (int)strlen(b) && !strncmp(b, want, strlen(want)); if (!ok) failed = 1; printf("%s %-46s%s%s%s\n", ok ? "ok  " : "FAIL", what, b, ok ? "" : "  want ", ok ? "" : want); }
 static void part_row(void) {
-  memset(nw_rx_group, 0, sizeof(nw_rx_group)); group_frames(20); row("20 decrypted", " group 20 0 0 pn 14 bad 0 drop 0 k1 0 14"); unicast(); row("a unicast frame changes nothing", " group 20 0 0 pn 14 bad 0 drop 0 k1 0 14");
-  receive(all, ETH_P_ARP, true, 0x123456789abcULL); group_frames(20); row("one number far ahead, 20 replays, all 48 bits", " group 41 0 0 pn 28 bad 0 drop 20 k1 20 123456789abc"); 
-  router.pn = 0xfffffffffffeULL; group_frames(1); row("the highest number", " group 42 0 0 pn ffffffffffff bad 0 drop 20 k1 20 ffffffffffff");
-  rekey_router(1); assert(!install(false, 1, router.key, 0)); group_frames(5); row("a new key starts at 0", " group 47 0 0 pn 5 bad 0 drop 20 k1 0 5");
-  slot[1].valid = false; group_frames(20); row("no key in the hardware: 20 not decrypted", " group 47 20 0 pn 19 bad 50000 drop 40 "); slot[1].valid = true;
-  wrong_peer = true; group_frames(20); row("20 of a peer we do not know", " group 47 20 20 pn 2d bad 60000 "); wrong_peer = false;
+#define N(a, b, c, rest) " group " #a " " #b " " #c " via " rest
+#define N0 N(20, 0, 0, "0 0 0 ids 0 0 how 1262000 0 pn")   /* key 1, 38 bytes off (header, IV, LLC, MIC and FCS for 14 of Ethernet), Ethernet, decrypted, no error */
+  memset(nw_rx_group, 0, sizeof(nw_rx_group)); group_frames(20); row("20 decrypted", N0 " 14 drop 0 k1 0 14"); unicast(); row("a unicast frame changes nothing", N0 " 14 drop 0 k1 0 14");
+  receive(all, ETH_P_ARP, true, 0x123456789abcULL); group_frames(20); row("one number far ahead, 20 replays, all 48 bits", N(41, 0, 0, "0 0 0 ids 0 0 how 1262000 0 pn 28 drop 20 k1 20 123456789abc")); 
+  router.pn = 0xfffffffffffeULL; group_frames(1); row("the highest number", N(42, 0, 0, "0 0 0 ids 0 0 how 1262000 0 pn ffffffffffff drop 20 k1 20 ffffffffffff"));
+  rekey_router(1); assert(!install(false, 1, router.key, 0)); group_frames(5); row("a new key starts at 0", N(47, 0, 0, "0 0 0 ids 0 0 how 1262000 0 pn 5 drop 20 k1 0 5"));
+  slot[1].valid = false; group_frames(20); row("no key in the hardware: 20 not decrypted", N(47, 20, 0, "0 0 0 ids 0 0 how 1262000 1000300 pn 19 drop 40 ")); slot[1].valid = true;
+  chip.desc = 0; chip.ring = 0xabc; chip.no_addr2 = true; group_frames(20); row("20 of a peer we do not know", N(47, 20, 20, "0 0 0 ids 0 abc how 1262000 1262000 pn 2d drop 40 "));
+  chip = awake; chip.desc = 0; group_frames(20); row("20 found by the ring's number", N(67, 20, 20, "20 0 0 ids 0 5 how 1262000 1262000 pn 41 drop 40 "));
+  chip.ring = 7; group_frames(20); row("20 found by the address", N(87, 20, 20, "20 20 0 ids 0 7 how 1262000 1262000 pn 55 drop 40 "));
+  chip.status = RX_DESC_DECRYPT_STATUS_CODE_PEER_ENTRY_INVALID; chip.decap = DP_RX_DECAP_TYPE_NATIVE_WIFI; chip.err = RX_MSDU_END_INFO13_DECRYPT_ERR; group_frames(20); row("  and not decrypted, native, with an error", N(87, 40, 20, "20 40 20 ids 0 7 how 1262000 1141402 pn 69 drop 60 "));
+  chip = awake; group_frames(1); row("awake again: the odd one stays to be seen", N(88, 40, 20, "20 40 20 ids 0 7 how 1262000 1141402 pn 6a drop 60 "));
+  chip.desc = 3; chip.decap = DP_RX_DECAP_TYPE_NATIVE_WIFI; group_frames(1); row("a wrong number, found and decrypted: the usual one stays, both numbers told apart", N(89, 40, 20, "21 40 20 ids 3 5 how 1262000 1141000 pn 6b drop 60 "));
   { const u32 r = replays(1); struct ieee80211_key *k = rcu_dereference(sdata->deflink.gtk[1]); const u32 d = sta->deflink.rx_stats.dropped; k->flags |= KEY_FLAG_TAINTED; group_frames(20); k->flags &= ~KEY_FLAG_TAINTED;
     SHOW("mac80211 drops for another reason: drop moves", sta->deflink.rx_stats.dropped - d, 20); SHOW("  and the replays do not", replays(1) - r, 0); }
   rekey_router(2); assert(!install(false, 2, router.key, 0)); rekey_router(3); assert(!install(false, 3, router.key, 0)); memset(nw_rx_group, 0, sizeof(nw_rx_group)); group_frames(3);
@@ -307,15 +327,58 @@ static void part_row(void) {
   { static const u8 tk[32] = {0xa5, 0xa5, 0xa5, 0xa5}; removed(2); cipher = WLAN_CIPHER_SUITE_TKIP; assert(!install(false, 2, tk, 0));   /* mac80211 changes no key's kind */
      cipher = WLAN_CIPHER_SUITE_CCMP; k = rcu_dereference(sdata->deflink.gtk[2]); memset(k->u.tkip.rx, 0xa5, sizeof(k->u.tkip.rx)); memset(&k->u.tkip.tx, 0xa5, sizeof(k->u.tkip.tx));
     nw_rx_group_text(b, sizeof(b)); SHOW("a TKIP group key: its kind only", strstr(b, " k2 cfac02 k3 ") && !strstr(b, "a5a5") && !strstr(b, "2779096485"), 1); }
-  for (int n = 0; n < 120; n++) { u8 s[130]; memset(s, 0x55, sizeof(s)); int o = nw_rx_group_text((char *)s, n); int past = 0; for (int i = n; i < 130; i++) past |= s[i] != 0x55; if (o > n || past || (n && strlen((char *)s) >= (size_t)n)) { printf("FAIL a buffer of %d\n", n); failed = 1; } }
+  for (int n = 0; n < 160; n++) { u8 s[170]; memset(s, 0x55, sizeof(s)); int o = nw_rx_group_text((char *)s, n); int past = 0; for (int i = n; i < 170; i++) past |= s[i] != 0x55; if (o > n || past || (n && strlen((char *)s) >= (size_t)n)) { printf("FAIL a buffer of %d\n", n); failed = 1; } }
   /* the whole line with three keys, the driver's error codes and counts of a long day: nothing of its second half is lost */
   removed(2); assert(!install(false, 2, router.key, 0)); struct ath12k_device_dp_stats *st = &dp.device_stats;
   for (int i = 0; i < 4; i++) { st->reo_rx[i][0] = 12345678; st->hal_reo_error[i] = 1234; } st->err_ring_pkts = 123456; st->rxdma_error[3] = 1234; st->reo_error[0] = 12345; st->reo_error[2] = 1234;
-  for (int i = 0; i < 3; i++) nw_rx_group[i] = 1234567; nw_rx_group[3] = ~0u; nw_rx_group[4] = 0xffff; nw_rx_group[5] = 0xffff1234; for (int i = 1; i < 4; i++) { k = rcu_dereference(sdata->deflink.gtk[i]); k->u.ccmp.replays = 123456; memset(k->u.ccmp.rx_pn[0], 0xff, 6); } sta->deflink.rx_stats.dropped = 1234567;
+  for (int i = 0; i < 3; i++) nw_rx_group[i] = nw_rx_group[3 + i] = 1234567; nw_rx_group[6] = nw_rx_group[7] = nw_rx_group[9] = nw_rx_group[10] = ~0u; nw_rx_group[8] = 0xffff; for (int i = 1; i < 4; i++) { k = rcu_dereference(sdata->deflink.gtk[i]); k->u.ccmp.replays = 123456; memset(k->u.ccmp.rx_pn[0], 0xff, 6); } sta->deflink.rx_stats.dropped = 1234567;
   nw_wifi_hw_ready(hw); joined = true; ticks += 60000; nw_wifi_stats.frames += 100; rows[0] = 0; nw_wifi_step(); joined = false; nw_wifi_hw_ready(NULL); fputs(rows, stdout);
+  for (char *s; (s = strstr(rows, "\nwifi: rx ")) && s[10] != 'r'; ) memmove(s, s + 9, strlen(s + 9) + 1);   /* it is wrapped at 80 */
   SHOW("the row has the three keys", !!strstr(rows, "k1 123456 ffffffffffff") + !!strstr(rows, "k2 123456") + !!strstr(rows, "k3 123456"), 3); SHOW("  and the rings to the end", strstr(rows, "wifi: rx rings refill free") && strstr(rows, "dropped "), 1);
+}
+
+/* ---- whose frame it is (table 7) ---- */
+static bool fragment(u16 desc, u16 ring) {   /* the first piece of a unicast frame, from the ring of the exceptions: kept for its peer? */
+  const size_t dsz = sizeof(struct hal_rx_desc_qcc2072); struct sk_buff *skb = alloc_skb(2048, GFP_ATOMIC); memset(skb->data, 0, dsz + 64); skb_put(skb, dsz + 64);
+  struct ieee80211_hdr *h = (void *)(skb->data + dsz); h->frame_control = cpu_to_le16(IEEE80211_FTYPE_DATA | IEEE80211_FCTL_FROMDS | IEEE80211_FCTL_MOREFRAGS);
+  struct hal_reo_dest_ring entry = { .rx_mpdu_info.peer_meta_data = le32_encode_bits(ring, RX_MPDU_DESC_META_DATA_V1B_PEER_ID) }; struct hal_rx_desc_data info = { .peer_id = desc, .seq_ctl_valid = true, .fc_valid = true, .seq_no = 1, .enctype = HAL_ENCRYPT_TYPE_CCMP_128 };
+  struct ath12k_dp_rx_tid *q = &dpeer.rx_tid[0]; static bool ready; if (!ready) { __skb_queue_head_init(&q->rx_frags); timer_setup(&q->frag_timer, NULL, 0); dpeer.dp_setup_done = ready = true; }
+  rcu_read_lock(); const int r = ath12k_wifi7_dp_rx_frag_h_mpdu(&ar->dp, skb, &entry, &info); rcu_read_unlock(); const bool kept = !r && skb_queue_len(&q->rx_frags) == 1;
+  timer_delete_sync(&q->frag_timer); if (kept) ath12k_wifi7_dp_rx_frags_cleanup(q, false); else kfree_skb(skb); return kept; }
+static void part_peers(void) {
+  static const u16 ids[] = {PEER, 0, 9}; static const char *const by[] = {"the ring", "the monitor ring", "the ring of the errors"}; static const u8 old[6] = {2, 8, 8, 8, 8, 1};   /* 9: of the router before, gone; so is its address */
+  puts("== every number and address, group and unicast, by every way");
+  for (int w = 0; w < 3; w++) { unsigned runs = 0, bad = 0;
+    for (int i = 0; i < 3 * 3 * 3 * 2; i++) { const int d = i % 3, r = i / 3 % 3, a = i / 9 % 3; const bool group = i / 27; if (w == BY_MONITOR && r != d) continue;   /* that one has no ring's number */
+      chip = awake; chip.by = w; chip.desc = ids[d]; chip.ring = ids[r]; chip.from = a == 1 ? old : bssid; chip.no_addr2 = a == 2; memset(nw_rx_group, 0, sizeof(nw_rx_group));
+      const bool found = group ? !d || !r || !a : !r; const unsigned way = !group || !found || !d ? 0 : !r ? 3 : 4, got = group ? group_frames(1) : unicast();
+      const bool ok = got == found &&
+        nw_rx_group[0] == (group && found) && nw_rx_group[2] == (group && !found) && nw_rx_group[3] == (way == 3) && nw_rx_group[4] == (way == 4) && !nw_rx_group[5] && nw_rx_group[6] == (group && d ? (u32)ids[d] << 16 | ids[r] : 0);
+      runs++; if (!ok && !bad++) printf("     first: %s descriptor %u ring %u address %d: delivered %u, counts %u %u %u via %u %u\n", group ? "group" : "unicast", ids[d], ids[r], a, got, nw_rx_group[0], nw_rx_group[1], nw_rx_group[2], nw_rx_group[3], nw_rx_group[4]); }
+    char t[90]; snprintf(t, sizeof(t), "%u by %s: not as in the table", runs, by[w]); SHOW(t, bad, 0); }
+  puts("== found, by either way: decrypted or not is still the chip's word");
+  for (int way = 0; way < 2; way++) { const char *const what = way ? "by the address" : "by the ring's number"; char t[100]; struct chip asleep = awake; asleep.desc = 0; if (way) asleep.ring = 0;
+#define ROUND(text, want) do { snprintf(t, sizeof(t), "%s: %s, of 20", what, text); SHOW(t, group_frames(20), want); } while (0)
+    for (int c = 0; c < 3; c++) { chip = asleep; chip.decap = c; ROUND(((const char *[]){"decrypted, raw", "decrypted, native", "decrypted, Ethernet"})[c], 20); }
+    for (int c = 1; c < 6; c++) for (int k = 0; k < 3; k++) { chip = asleep; chip.status = c; chip.decap = k; snprintf(t, sizeof(t), "%s: status %d, decap %d, of 20", what, c, k); SHOW(t, group_frames(20), 0); }
+    chip = asleep; chip.err = RX_MSDU_END_INFO13_DECRYPT_ERR; ROUND("status good, but an error bit", 0);
+    chip = asleep; chip.status = RX_DESC_DECRYPT_STATUS_CODE_UNPROTECTED_FRAME; chip.open = true; for (int k = 0; k < 3; k++) { chip.decap = k; ROUND("sent in the clear", 0); }
+    chip = asleep; chip.status = RX_DESC_DECRYPT_STATUS_CODE_PEER_ENTRY_INVALID; chip.decap = DP_RX_DECAP_TYPE_RAW; chip.sealed = true; ROUND("not decrypted, raw and whole: mac80211 does it", 20);
+    { const u32 r = replays(router.idx); router.pn -= 20; ROUND("  the same numbers again", 0); SHOW("    counted as replays", replays(router.idx) - r, 20); }
+    chip.bent = true; ROUND("  one bit bent", 0); chip.bent = false; router.key[0] ^= 1; ROUND("  another key", 0); router.key[0] ^= 1;
+    chip = asleep; ROUND("decrypted ones after that", 20);
+    chip = asleep; { const u32 r = replays(router.idx); router.pn -= 20; ROUND("decrypted, the same numbers again", 0); SHOW("  counted as replays", replays(router.idx) - r, 20); }
+    ROUND("then newer ones", 20); }
+  puts("== unicast that is not decrypted: with its number as before the change, without it dropped, as then"); { static u64 pn = 5000; unsigned got[2]; for (int k = 0; k < 2; k++) { chip = awake; chip.status = RX_DESC_DECRYPT_STATUS_CODE_UNPROTECTED_FRAME; chip.decap = DP_RX_DECAP_TYPE_ETHERNET2_DIX; chip.open = true; if (k) chip.desc = 0;
+      const unsigned was = delivered; receive(dev->dev_addr, ETH_P_IP, false, ++pn); got[k] = delivered - was; } SHOW("  with it (the hardware's own check comes before)", got[0], 1); SHOW("  without it", got[1], 0); }
+  puts("== an open network: nothing is decrypted, everything arrives"); { const u16 g = dpeer.sec_type_grp; dpeer.sec_type_grp = HAL_ENCRYPT_TYPE_OPEN; struct ieee80211_key *k = rcu_dereference(sdata->deflink.gtk[router.idx]); rcu_assign_pointer(sdata->deflink.gtk[router.idx], NULL);
+    for (int d = 0; d < 2; d++) { chip = awake; chip.status = RX_DESC_DECRYPT_STATUS_CODE_UNPROTECTED_FRAME; chip.decap = DP_RX_DECAP_TYPE_ETHERNET2_DIX; chip.open = true; if (d) chip.desc = 0; SHOW(d ? "  asleep, of 20" : "  awake, of 20", group_frames(20), 20); } rcu_assign_pointer(sdata->deflink.gtk[router.idx], k); dpeer.sec_type_grp = g; }
+  puts("== the router is gone, its peer with it"); chip = awake; dph.dp_peers[PEER] = NULL; spin_lock_bh(&dp.dp_lock); ath12k_dp_link_peer_rhash_delete(&dp, &lpeer); spin_unlock_bh(&dp.dp_lock);
+  SHOW("  group frames of 20", group_frames(20), 0); SHOW("  unicast", unicast(), 0); dph.dp_peers[PEER] = &dpeer; SHOW("  back, not yet found by address: awake", group_frames(20), 20); chip.desc = chip.ring = 0; SHOW("  asleep", group_frames(20), 0); chip = awake;
+  puts("== a piece of a unicast frame goes by the ring's number"); dp.peer_metadata_ver = ATH12K_PEER_METADATA_V1B;
+  SHOW("  both known", fragment(PEER, PEER), 1); SHOW("  the descriptor's is 0", fragment(0, PEER), 1); SHOW("  the ring's is not known", fragment(PEER, 9), 0); SHOW("  neither", fragment(0, 0), 0);
 }
 int main(int argc, char **argv) {
   setvbuf(stdout, 0, _IOLBF, 0); bring_up(); open_session(); associate(); const char *part = argc > 1 ? argv[1] : "keys";
-  if (!strcmp(part, "close")) part_close(atoi(argv[2])); else if (!strcmp(part, "commands")) part_commands(); else if (!strcmp(part, "row")) part_row(); else part_one();
+  if (!strcmp(part, "close")) part_close(atoi(argv[2])); else if (!strcmp(part, "commands")) part_commands(); else if (!strcmp(part, "row")) part_row(); else if (!strcmp(part, "peers")) part_peers(); else part_one();
   return failed; }

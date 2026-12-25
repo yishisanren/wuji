@@ -80,21 +80,22 @@ diff --git a/src/nw_control.c b/src/nw_control.c
 diff --git a/src/nw_fils.c b/src/nw_fils.c
 --- a/src/nw_fils.c
 +++ b/src/nw_fils.c
-@@ -28,3 +28,25 @@
+@@ -28,3 +28,26 @@
    return result ? -EINVAL : 0;
  }
  #include "mac80211-fils-protocol.inc"
 +/* What became of the group frames, for the periodic "wifi: rx" row: the driver's counts (wifi7/dp_rx.c), what mac80211 dropped of the access
 + * point's frames (not the unicast ones of its fast path), and of each group key the replays and the last PN taken without QoS. Of a key
 + * of any other kind only that kind: what lies there is not a counter but the key's own state. */
-+extern u32 nw_rx_group[6]; struct net_device *nw_cfg80211_primary(void);
++extern u32 nw_rx_group[11]; struct net_device *nw_cfg80211_primary(void);
 +int nw_rx_group_text(char *b, int n) {
 +  struct net_device *dev = nw_cfg80211_primary(); if (!dev || n <= 0) return 0;
 +  struct ieee80211_sub_if_data *sdata = IEEE80211_DEV_TO_SUB_IF(dev);
 +  rcu_read_lock();
 +  struct sta_info *sta = sta_info_get(sdata, sdata->vif.cfg.ap_addr);
-+  int o = snprintf(b, n, " group %u %u %u pn %llx bad %x drop %u", nw_rx_group[0], nw_rx_group[1], nw_rx_group[2],
-+                   (u64)nw_rx_group[4] << 32 | nw_rx_group[3], nw_rx_group[5], sta ? (u32)sta->deflink.rx_stats.dropped : 0);
++  const u32 *g = nw_rx_group;
++  int o = snprintf(b, n, " group %u %u %u via %u %u %u ids %x %x how %x %x pn %llx drop %u", g[0], g[1], g[2], g[3], g[4], g[5], g[6] >> 16, g[6] & 0xffff,
++                   g[9], g[10], (u64)g[8] << 32 | g[7], sta ? (u32)sta->deflink.rx_stats.dropped : 0);
 +  for (int i = 1; i < 4 && o < n; i++) {
 +    struct ieee80211_key *k = rcu_dereference(sdata->deflink.gtk[i]); if (!k) continue;
 +    BUILD_BUG_ON(offsetof(struct ieee80211_key, u.gcmp.replays) != offsetof(struct ieee80211_key, u.ccmp.replays));
@@ -139,7 +140,7 @@ diff --git a/src/nw_wifi.c b/src/nw_wifi.c
    unsigned frames = nw_wifi_stats.frames, moved = frames - reported; reported = frames;
    if (state.state != NW_STA_UP || !moved) return;
 -  char text[240]; nw_wifi_rx_state(text, sizeof text);
-+  char text[320]; nw_wifi_rx_state(text, sizeof text);
++  char text[400]; nw_wifi_rx_state(text, sizeof text);
    char *rings = strchr(text, ';'); if (rings) *rings++ = 0;
    log_counters("wifi: rx", text); if (rings) log_counters("wifi: rx rings", rings);
    if (nw_board && nw_board->diagnostics && moved >= 20000 && now >= next_firmware) { next_firmware = now + 120000; nw_wifi_htt_stats(2); }

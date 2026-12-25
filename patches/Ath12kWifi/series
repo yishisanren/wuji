@@ -19,4 +19,4 @@
 0014-ath12k-awdl-uplink-by-stay.patch
 0015-ath12k-mhi-suspend-says-how-it-went.patch
 0016-ath12k-dp-bank-profiles-gone.patch
-0017-ath12k-dp-rx-group-counts.patch
+0017-ath12k-dp-rx-group-peer-and-counts.patch
