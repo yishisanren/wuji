@@ -12,9 +12,9 @@ mutant 'GENI_SCL_COUNTERS, ~0u, 0x130ec62}' 'GENI_SCL_COUNTERS, 0, 0}'
 mutant '{"gsi", Engine, 0xe18, 0xf, 0}' '{"gsi", Engine, 0xe18, 0, 0}'
 mutant '{"sda", Sda, 0, 0x38, 0}' '{"sda", Sda, 0, 0x3c, 0}'
 mutant '{"rst_l", ResetL, 0, 0x3c, 0}' '{"rst_l", ResetL, 0, 0x38, 0}'
-mutant 'Clocks, Rest = Clocks + 6' 'Clocks, Rest = Clocks + 5'
+mutant 'Rest = Clocks + 6' 'Rest = Clocks + 5'
 mutant '*const rest = off ? off : look(' '*const rest = look('
-mutant 'return pins ? pins : rest;' 'return rest;'
+mutant 'return pins ? pins : ready' 'return ready'
 mutant 'if (!why && (now.value[i]' 'if ((now.value[i]'
 mutant '1000, VM_WIMG_IO))) return "mapping";' '1000, VM_WIMG_IO))) continue;'
 # never above 28, no boost, CONT, counted
@@ -39,9 +39,20 @@ mutant '	if (!why) why = transfer(chip, reg, 1, 0);' ''
 mutant 'const char *why = clocks();
 	int is' 'const char *why = NULL;
 	int is'
-mutant '		if ((why = clocks())) return why;
-		is' '		is'
-mutant 'if (i == 250) (void)geni_i2c_timeout(&bus);' ''
+mutant '		if ((why = clocks())) return why;    /* right before either */
+' ''
+mutant '		delay(20);
+		if ((why = clocks())) return why;    /* right before either */
+		if (i == 250) (void)geni_i2c_timeout(&bus);
+		else is' '		if (i == 250) (void)geni_i2c_timeout(&bus);
+		delay(20);
+		if ((why = clocks())) return why;
+		is'
+mutant 'if (i == 250) (void)geni_i2c_timeout(&bus);
+		else ' ''
+mutant '(void)geni_i2c_timeout(&bus);
+		else is' '(void)geni_i2c_timeout(&bus);
+		is'
 mutant 'if (i == 250)' 'if (i && i % 200 == 0)'
 mutant 'i < 500; i++' 'i < 250; i++'
 mutant 'is == GeniPending || bus.error == GeniErrTimeout ? "timeout"' 'bus.error == GeniErrTimeout ? "timeout"'
@@ -53,55 +64,118 @@ mutant '(bus.rx & 0xff) << 8 | (bus.rx >> 8 & 0xff)' 'bus.rx & 0xffff'
 mutant 'wuji_audio_gpio(216, 0, 0, 2, high);' ''
 mutant 'wuji_audio_gpio(215, 0, 0, 2, high);' 'wuji_audio_gpio(215, 0, 0, 2, true);'
 mutant 'if (!reset(high)) return "reset pins";' '(void)reset(high);'
-mutant ' && (v[RstLIo] & 2) == out' ''
-mutant ' && (v[RstRIo] & 2) == out' ''
+mutant '	(void)look(0, Clocks);
+	return' '	return'
+mutant 'pin_is(RstR, 0x23c, 0x200, 2, high) && ' ''
+mutant ' && pin_is(RstL, 0x23c, 0x200, 2, high)' ''
+mutant 'pin_is(RstR, 0x23c,' 'pin_is(RstR, 0x200,'
+mutant 'pin_is(RstL, 0x23c, 0x200,' 'pin_is(RstL, 0x3c, 0,'
+mutant ' && (v[0] >> 11 & 3) != 1' ''
+mutant ' && !(v[1] & bit) == !level' ''
+mutant 'pin_is(PinSda, 0x3c, 4, 1, true) && ' ''
+mutant ' && pin_is(PinScl, 0x3c, 4, 1, true)' ''
+mutant 'pin_is(PinSda, 0x3c, 4,' 'pin_is(PinSda, 0, 0,'
+mutant '	if (!bus_is_ours()) return "bus pins";       /* read 2 ms after they became SE6'"'"'s */
+' ''
+mutant 'ready && !(bus_is_ours() && resets_are(true)) ? "pins" : rest' 'rest'
+mutant 'ready && !(bus_is_ours() && resets_are(true))' 'ready && !bus_is_ours()'
+mutant 'ready && !(bus_is_ours() && resets_are(true))' 'ready && !resets_are(true)'
+mutant 'ready && !(bus_is_ours()' '!(bus_is_ours()'
+mutant 'check(state == Ready)' 'check(false)'
 mutant 'IOSleep(high ? 5 : 2);' 'IOSleep(high ? 3 : 2);'
 mutant 'unsigned high = 0; high < 2' 'unsigned high = 1; high < 2'
 mutant '	if ((why = clocks())) return why;
 	if (geni' '	why = NULL;
 	if (geni'
+mutant 'delay(100);' 'delay(60);'
+mutant 'if (!asked || state != Ready) delay(100);' 'if (!asked) delay(100);'
+mutant 'if (!asked || state != Ready) delay(100);' 'if (state != Ready) delay(100);'
+# both are looked at first
+mutant 'if (setup[i].ours == ours) why' 'why'
+mutant 'for (unsigned ours = 0; ours < 2; ours++) for (unsigned c = 0; !why && c < 2; c++) {' 'for (unsigned c = 0; !why && c < 2; c++) for (unsigned ours = 0; !why && ours < 2; ours++) {'
+mutant 'if (!why && now.id[c] != 0x9370) why = "chip";' ''
 # the tap
 mutant 'for (unsigned c = 0; !why && c < 2; c++) why = transfer(c, GO, 0, 1);' 'for (unsigned c = 0; c < 2; c++) why = transfer(c, GO, 0, 1);'
 mutant 'for (unsigned c = 0; !why && c < 2; c++) why = transfer(c, GO, 0, 1);' 'for (unsigned c = 0; !why && c < 1; c++) why = transfer(c, GO, 0, 1);'
-mutant '(now.after[0] | now.after[1]) & 0x0f' 'now.after[0] & 0x0f'
-mutant '(now.after[0] | now.after[1]) & 0x0f' 'now.after[1] & 0x0f'
-mutant '(now.after[0] | now.after[1]) & 0x0f' 'now.after[0] | now.after[1]'
-mutant 'n < 10 ? both' 'n < 1000 ? both'
-mutant 'n < 10 ? both' 'n < 2 ? both'
-mutant 'IOSleep(n ? 3 : 31);' 'IOSleep(n ? 3 : 20);'
-mutant 'if (!why) why = both(SYSINT, now.irq);
-	if' 'if'
-mutant '(now.irq[0] | now.irq[1]) & 0x26' 'now.irq[0] & 0x26'
-mutant '& 0x26)' '& 0x22)'
-mutant '& 0x26)' '& 0x27)'
-mutant 'return why ? why : both(SYSINT, now.irq);' 'return why;'
+mutant '(now.tap.after[0] | now.tap.after[1]) & 0x0f' 'now.tap.after[0] & 0x0f'
+mutant '(now.tap.after[0] | now.tap.after[1]) & 0x0f' 'now.tap.after[1] & 0x0f'
+mutant '(now.tap.after[0] | now.tap.after[1]) & 0x0f' 'now.tap.after[0] | now.tap.after[1]'
+mutant 'LIMIT_US 60000u' 'LIMIT_US 70000u'
+mutant 'LIMIT_US 60000u' 'LIMIT_US 55000u'
+mutant 'if (!why && us > LIMIT_US) why = "does not stop";' ''
+mutant '		if (!why && us > LIMIT_US) why = "does not stop";            /* nor if it is only now known that it has */
+		if (!((now.tap.after[0] | now.tap.after[1]) & 0x0f)) break;' '		if (!((now.tap.after[0] | now.tap.after[1]) & 0x0f)) break;
+		if (!why && us > LIMIT_US) why = "does not stop";'
+mutant 'us < LIMIT_US ? MIN(ms, (LIMIT_US - us) / 1000) : 0' 'ms'
+mutant 'us < LIMIT_US ? MIN(ms, (LIMIT_US - us) / 1000) : 0' 'MIN(ms, (LIMIT_US - us) / 1000)'
+mutant '	const uint64_t from = now_us();
+	for (unsigned c = 0; !why && c < 2; c++) why = transfer(c, GO, 0, 1);
+	if (why) return why;
+' '	for (unsigned c = 0; !why && c < 2; c++) why = transfer(c, GO, 0, 1);
+	if (why) return why;
+	delay(3000);
+	const uint64_t from = now_us();
+'
+mutant 'ms = 31; !why' 'ms = 20; !why'
+mutant '	if (!why) why = faults();
+	if (why || ' '	if (why || '
+mutant '	if (!why) why = faults();
+	now.plays' '	now.plays'
+mutant '(now.tap.irq[0] | now.tap.irq[1]) & 0x26' 'now.tap.irq[0] & 0x26'
+mutant '& 0x26 ?' '& 0x22 ?'
+mutant '& 0x26 ?' '& 0x24 ?'
+mutant '& 0x26 ?' '& 0x06 ?'
+mutant '& 0x26 ?' '& 0x27 ?'
 mutant 'now.plays += !why;' 'now.plays++;'
+mutant 'if (why || !wuji_display_lit(&offs_now) || offs_now != offs) return why;' 'if (why) return why;'
+mutant ' || offs_now != offs' ''
+mutant '!wuji_display_lit(&offs_now) || offs_now' '!wuji_display_lit(&offs_now) || 0 * offs_now'
+mutant 'offs_now != offs) return why;' 'offs_now != offs) return "screen";'
 # the end
-mutant 'const bool low = !driven || reset(false);' 'const bool low = true;'
-mutant 'const bool low = !driven || reset(false);' 'const bool low = reset(false);'
-mutant 'if (driven && !clocks()) {' 'if (driven) {'
-mutant 'if (driven && !clocks()) {' 'if (!clocks()) {'
+mutant 'return low ? "low" : "not-low";' 'return "low";'
+mutant '	if (!clocks()) {
+		se_write' '	{
+		se_write'
 mutant '& ~GENI_SE_M_IRQ_EN' ''
-mutant '	driven = true;' ''
+mutant '	opened = true;' ''
+mutant 'if (!asked || why) resets = close_chips();' 'if (!asked) resets = close_chips();'
+mutant 'if (!asked || why) resets = close_chips();' 'if (why) resets = close_chips();'
+mutant 'asked || opened ? check(state == Ready) : NULL' 'asked ? check(state == Ready) : NULL'
+mutant 'if (!why && asked != Look && (asked || opened)) {' 'if (asked != Look && (asked || opened)) {'
+mutant 'if (!why && asked != Look && (asked || opened)) {' 'if (!why && asked != Look) {'
+mutant 'if (!why && asked != Look && (asked || opened)) {' 'if (!why && (asked || opened)) {'
 # who asks, and when
-mutant 'if (why) end(why);' ''
-mutant 'state != Ready) why = open_chips();' 'state == Unchecked) why = open_chips();'
-mutant 'const char *why = asked ? check() : "asked for";' 'const char *why = !asked ? "asked for" : state == Ready ? NULL : check();'
-mutant 'h.state = why ? Off : asked == Look ? Checked : Ready;' 'h.state = why ? Off : Ready;'
+mutant 'if (asked && state != Ready) why = open_chips();' 'if (asked && state == Unchecked) why = open_chips();'
+mutant 'asked == Look && state != Ready ? Checked : Ready' 'asked == Look ? Checked : Ready'
+mutant 'asked == Look && state != Ready ? Checked : Ready' 'Ready'
 mutant 'h.state = why ? Off :' 'h.state = why ? Unchecked :'
 mutant '		h.seen = now;' ''
+mutant '		h.resets = resets;' '		h.resets = "low";'
 mutant 'if (!kauth_cred_issuser(kauth_cred_get())) return EPERM;' ''
 mutant 'req->newlen > 2 ? EINVAL' 'req->newlen > 8 ? EINVAL'
 mutant "text[0] > '3' ||" "text[0] > '4' ||"
 mutant ' || text[1]) return' ') return'
-mutant 'else if (h.state == Off || h.off) err = ENXIO;' 'else if (h.state == Off) err = ENXIO;'
-mutant 'else if (h.state == Off || h.off) err = ENXIO;' 'else if (h.off) err = ENXIO;'
-mutant 'if (!what) h.off = true;' 'if (!what && !h.asked) h.off = true;'
-mutant 'h.asked || wuji_sleep_holds()' 'h.asked'
-mutant 'h.asked || wuji_sleep_holds()' 'wuji_sleep_holds()'
-mutant 'else if (what != Look || h.state == Unchecked) {' 'else {'
+mutant 'if (h.state == Off || h.off) err = what ? ENXIO : 0;' 'if (h.state == Off) err = what ? ENXIO : 0;'
+mutant 'if (h.state == Off || h.off) err = what ? ENXIO : 0;' 'if (h.off) err = what ? ENXIO : 0;'
+mutant 'err = what ? ENXIO : 0;' 'err = ENXIO;'
+mutant '!lit || wuji_sleep_holds() ||' 'wuji_sleep_holds() ||'
+mutant '!lit || wuji_sleep_holds() ||' '!lit ||'
+mutant '!lit || wuji_sleep_holds() ||' '!lit || (what && wuji_sleep_holds()) ||'
+mutant '(what && h.asked)) err' '0) err'
+mutant '(what && h.asked)) err' 'h.asked) err'
+mutant 'const bool lit = !what || what == Look ||' 'const bool lit = what == Look ||'
+mutant 'const bool lit = !what || what == Look ||' 'const bool lit = !what ||'
+mutant '		} else h.off = true;' '		} else h.off = true, h.offs = offs;'
+mutant '		} else h.off = true;' '		} else if (!h.asked) h.off = true;'
+mutant 'err || under_way() ? "before"' 'under_way() ? "before"'
+mutant 'h.state == Off ? h.resets' 'h.why ? "low"'
 mutant 'i < 50; i++' 'i < 2; i++'
-mutant '	thread_wakeup(&h);' ''
+mutant '		thread_wakeup(&h);' ''
+mutant '		thread_wakeup(&h);
+	}
+' '	}
+	thread_wakeup(&h);
+'
 mutant 'if (!busy && h.state != Off) h.state = Unchecked;' ''
 mutant 'if (!busy && h.state != Off) h.state = Unchecked;' 'if (h.state != Off) h.state = Unchecked;'
 mutant 'if (!busy && h.state != Off) h.state = Unchecked;' 'if (!busy) h.state = Unchecked;'
