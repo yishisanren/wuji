@@ -266,7 +266,9 @@ _Static_assert(4 * MP_MAX_VMS <= MP_ARG_MEM && MP_ARG_MEM + 16 <= MP_ARG_TO && M
 #define MP_CELL_LONG_MS  60000u          /* a session that lasted so long: the pauses begin anew; and between two looks with a session, at a lock */
 #define MP_CELL_CALM_MS  5000u           /* between two looks at the card, after MP_CELL_CARD_MS or a session */
 #define MP_CELL_DIAL_S   90u             /* the network is asked up to five times, 16 s each (3GPP 24.501, T3580): the modem gives up first */
-#define MP_CELL_4G_MS    20000u          /* with 4G alone: from online, or from when it was asked for; a network that lets us dial is there by then */
+#define MP_CELL_4G_MS    20000u          /* with 4G alone: from when it was asked for; a network that lets us dial is there by then */
+#define MP_CELL_OWN_MS   25000u          /* the other way, on 5G: no dial sooner after online; 0: at once. Many of those before 2.3 s had no answer */
+#define MP_CELL_TOLD_MS  200u            /* with 4G alone, before a dial: what is allowed is told by then, some 1 ms behind the network */
 #define MP_CELL_LAST_MS  (MP_CELL_LONG_MS - 1000u)       /* a look then, too: behind the minute it is 4G alone again. Its three answers take some 0.1 s */
 #define MP_CELL_PINGS_MS 15000u          /* the pings are given up */
 #define MP_CELL_SUM_MS   600000u         /* a line with the counts */
@@ -473,8 +475,8 @@ struct mp_run {
 		uint64_t look_told;             /* what the last line of a look said, but for the signal */
 		uint16_t own;                   /* the radios that were allowed before Cell4G; 0: not told, and nothing is changed */
 		bool only, giving, widened;     /* CellOwn is owed; cell.said is about it; it is done, and 5G was not seen since */
-		uint8_t way;                    /* WayOpen, ...: how this try dials, once that is settled */
-		bool flip;                      /* the next one dials with own at once; never with Way4G */
+		uint8_t way;                    /* WayOpen, ...: how this try dials, once that is settled (cell_way()) */
+		bool flip;                      /* this try, or the next one, dials with own; never with Way4G */
 		uint32_t own_due, net_from;     /* CellOwn not before; since when this try waits for a network that lets us dial, 0: it does not */
 		uint32_t received;
 		uint32_t moved, moved_at, sent_seen;    /* cell_pace() */
@@ -516,7 +518,7 @@ LCK_MTX_DECLARE(mp_scm_lock, &mp_grp);
  * where it is registered << 16. In the order of kStages, kWhys and kPlaces. */
 enum { StageOff, StageStarting, StageWaiting, StageOnline, StageStopping, StageFailed };
 enum { UseNot, UseAsked, UseOver, UseTold };
-enum { WayOpen, Way4G, WayOwn };
+enum { WayOpen, WayOwn, Way4G, Way4GAgain };       /* Way4GAgain: asked for a second time, as the first one did not hold */
 enum { WhyNone, WhyNoCard, WhySlot, WhyLocked, WhyNoSignal, WhyDenied, WhyRoaming, WhyNoDial, WhyApn };
 static const char kStages[][9] __attribute__((section("__DATA_CONST,__const"))) = {"off", "starting", "waiting", "online", "stopping", "failed"};
 static const char kWhys[][9] __attribute__((section("__DATA_CONST,__const"))) = {"none", "nocard", "slot", "locked", "nosignal", "denied", "roaming",
@@ -1949,9 +1951,9 @@ ipa_turn(struct mp_run *m)
  *
  * Before it goes online the modem is told once to put data before voice (CellUse), for as long as it runs. Whatever becomes of that, it goes online.
  *
- * Then, and before each later try, it is told to use 4G alone (Cell4G): the first dial on 5G is often not answered in time. Once the session is the
- * interface's, or that try has failed, what it was allowed before holds again (CellOwn). After a try that failed, or a session of less than a minute,
- * the next one goes the other way.
+ * Before a dial on 5G it is told to use 4G alone (Cell4G), as many of them are not answered in time: only once the network lets us dial, for going
+ * online brings back what was allowed before within a second. Once the session is the interface's, or that try has failed, what it was allowed before
+ * holds again (CellOwn). After a try that failed, or a session of less than a minute, the next one goes the other way. All of that is cell_way()'s.
  *
  * Beside the steps NAS is asked four more questions at every look at the network (cell_beside()), for the log and for one decision: whether a
  * network that is not our own is one of the card's own country. Its home country is asked right before the look and counts for that look only: the
@@ -1983,10 +1985,10 @@ ipa_turn(struct mp_run *m)
  *   used                  never: asked for once a start, from when it is sent                                          -
  *   extra, extra_asked    the next look at the network; the home country with the answer it is for                     -
  *   country               the next answer about the network                                                            -
- *   own; only             never, as first said; CellOwn done: it is asked beside the steps (cell_gives_back())         -
- *   way                   the first end of the try, so that it counts once for flip; a new way online                  cell_way()
+ *   own; only             never, as first said; CellOwn done, beside the steps (cell_gives_back()), or online: true again if 4G alone holds yet     -
+ *   way                   the first end of the try, so that it counts once for flip; online; Cell4G does not hold, twice     cell_way()
  *   flip                  the end of the next try; a session of a minute, or a minute's wait for the network           cell_way()
- *   net_from              a network that lets us dial; no card; the next try. With Cell4G a refused look begins it, too                     -
+ *   net_from              a network that lets us dial; no card; online; the next try; Cell4G does not hold, twice. With Cell4G a refused look begins it, too     -
  *   settled, up_at, look, look_net, open, pinged     the session's: it begins or ends                                -
  *   look_gen              the next look: it tells whether something has happened since that one began                -
  *   unsent                sent, or nothing to send; after MP_SEND_MS, whatever the steps, the modem is stopped       - */
@@ -2112,7 +2114,7 @@ cell_again(struct mp_run *m, uint32_t pause_ms)
 {
 	if (m->cell.stays) {
 		const uint32_t waits = ms_since(m->started) - m->cell.net_from;
-		if (m->cell.way == WayOwn && m->cell.flip && m->cell.net_from && waits < MP_CELL_LAST_MS) {
+		if (m->cell.way < Way4G && m->cell.flip && m->cell.net_from && waits < MP_CELL_LAST_MS) {
 			pause_ms = MIN(pause_ms, MP_CELL_LAST_MS - waits);
 		}
 		m->cell.mapped = 0;
@@ -2137,7 +2139,7 @@ static void
 cell_redial(struct mp_run *m)
 {
 	const bool up = m->cell.up_at != 0;
-	const uint32_t lasted = cell_over(m);
+	const uint32_t lasted = cell_over(m), dialled = m->cell.dial.at ? ms_since(m->started) - m->cell.dial.at : 0;
 
 	mp_quiet = true;
 	m->cell.pinged = m->cell.settled && m->cell.lost != kNoWay;
@@ -2147,16 +2149,16 @@ cell_redial(struct mp_run *m)
 	m->cell.looks = m->cell.lost == kNo4G ? 0 : m->cell.looks;      /* with the other radios it is another look, and no failure */
 	m->cell.pause = cell_pause(m->cell.lost == kNo4G ? &m->cell.looks : &m->cell.tries);
 	if (m->cell.way != WayOpen) {           /* else it has counted */
-		m->cell.flip = m->cell.way == Way4G && lasted < MP_CELL_LONG_MS;
+		m->cell.flip = m->cell.way >= Way4G && lasted < MP_CELL_LONG_MS;
 	}
-	m->cell.way = m->cell.dial.at = 0;
+	m->cell.way = m->cell.dial.at = m->cell.net_from = 0;
 	if (up) {
 		WUJI_LOG("mpss: cell: THE SESSION IS OVER after %u s: %s (call end reason %u, type %u, reason %u; 4G %d dBm, 5G %d dBm at the last look; "
 		    "0: not told); again in %u s\n", lasted / 1000, m->cell.lost, m->cell.end.reason, m->cell.end.type, m->cell.end.detail,
 		    m->cell.extra.signal[0][0], m->cell.extra.signal[1][0], m->cell.pause / 1000);
 	} else {
-		WUJI_LOG("mpss: cell: NO SESSION: %s (error %d, call end reason %u; 0: none); again in %u s\n", m->cell.lost, m->cell.refusal,
-		    m->cell.end.reason, m->cell.pause / 1000);
+		WUJI_LOG("mpss: cell: NO SESSION: %s (error %d, call end reason %u, type %u, reason %u, %u ms behind the dial; 0: none); again in %u s\n",
+		    m->cell.lost, m->cell.refusal, m->cell.end.reason, m->cell.end.type, m->cell.end.detail, dialled, m->cell.pause / 1000);
 	}
 	m->cell.lost = NULL;
 	m->cell.open = false;
@@ -2274,14 +2276,47 @@ cell_use_told(struct mp_run *m)
 	}
 }
 
-/* How this try dials, settled where it goes online or, online already, before it looks at the network: with 4G alone once GLINK has taken that, or
- * with what the modem is allowed. What is told of that later is for the next try. */
-static unsigned
-cell_way(struct mp_run *m, unsigned next)
+/* The network lets us dial: how, settled at each such look and nowhere else. On 5G with 4G alone, asked for first; the other way with what the modem is
+ * allowed, on 5G not before MP_CELL_OWN_MS. */
+static void
+cell_way(struct mp_run *m)
 {
-	m->cell.way = !m->cell.flip && (m->cell.own & 0x50) == 0x50 ? WayOpen : WayOwn; /* 4G and 5G both; =7 is not told */
-	m->cell.net_from = 0;
-	return m->cell.way == WayOpen ? Cell4G : next;
+	const bool wide = m->cell.way < Way4G && m->cell.radio == 12;
+	if (wide && !m->cell.flip && (m->cell.own & 0x50) == 0x50) {    /* 4G and 5G both; =7 is not told */
+		cell_step(m, Cell4G, 0);
+	} else if (wide && m->cell.flip && ms_since(m->started) - m->cell.online_at < MP_CELL_OWN_MS) {
+		cell_again(m, MP_CELL_LOOK_MS);
+	} else {
+		m->cell.way = MAX(m->cell.way, WayOwn);
+		cell_step(m, m->cell.stays ? m->cell.resume : CellPort, m->cell.way >= Way4G && m->cell.extra_asked[CellExtraUse] ? MP_CELL_TOLD_MS : 0);
+	}
+}
+
+/* What is allowed is told, right behind a look: 4G alone that does not hold is asked for once more, and then it goes the other way, which is no
+ * failure. Nobody dials then, though it may be on 4G yet. And 4G alone that holds where nothing is owed any more: neither going online has ended it,
+ * nor the way back a minute ago. That is owed again. */
+static void
+cell_4g_holds(struct mp_run *m)
+{
+	const unsigned allowed = m->cell.extra.allowed;
+	const uint32_t now = ms_since(m->started), online = m->cell.online_at ? now - m->cell.online_at : 0;
+	if (allowed == 0x10 && !m->cell.only && (m->cell.own & 0x50) == 0x50 && now >= m->cell.own_due && online >= 2 * MP_CELL_LOOK_MS) {
+		TELL("cell: 4G ALONE YET, %u ms after online: %#x is asked for", online, m->cell.own);
+		m->cell.only = true;
+		m->cell.widened = false;
+	}
+	if (m->cell.way < Way4G || m->cell.asking != CellServing || !m->cell.online_at || m->cell.handle || m->cell.lost || m->cell.leaving ||
+	    m->cell.step_gen != m->cell.gen || !allowed || allowed == 0x10) {
+		return;
+	}
+	TELL("cell: 4G ALONE DOES NOT HOLD: allowed %#x, asked for %u times", allowed, m->cell.way - Way4G + 1u);
+	if (m->cell.way == Way4G) {
+		cell_step(m, Cell4G, 0);
+	} else {
+		m->cell.flip = true;
+		m->cell.way = m->cell.net_from = 0;
+		cell_again(m, 0);
+	}
 }
 
 /* CellUse is over, whatever became of it: online all the same, and it is not asked again. */
@@ -2294,7 +2329,7 @@ cell_used(struct mp_run *m)
 	m->cell.extra.use = 0;
 	cell_beside(m, CellExtraUse);
 	if (m->cell.step_gen == m->cell.gen) {
-		cell_step(m, cell_way(m, CellOnline), 0);
+		cell_step(m, CellOnline, 0);
 	} else {
 		cell_again(m, 0);               /* something has happened while it was waited for: the card first */
 	}
@@ -2310,8 +2345,8 @@ cell_rats_told(struct mp_run *m, int error)
 	if (own && (!error || error == (int)CELL_NO_EFFECT)) {
 		m->cell.only = false;
 		m->cell.widened = true;
-	} else if (!own && m->cell.step_gen == m->cell.gen) {
-		cell_step(m, m->cell.online_at ? CellSlots : CellOnline, 0);    /* the last look at the card was before that */
+	} else if (!own) {
+		cell_again(m, MP_CELL_LOOK_MS);         /* for a few ms it is said to be as before */
 	}
 }
 
@@ -2360,6 +2395,9 @@ cell_beside_told(struct mp_run *m, uint32_t node, uint32_t port, const uint8_t *
 			cell_use_told(m);
 		}
 		cell_looked(m, false);
+		if (what == CellExtraUse) {
+			cell_4g_holds(m);
+		}
 	}
 }
 
@@ -2444,11 +2482,14 @@ cell_ask(struct mp_run *m, unsigned ask)
 	m->cell.asking = ask;
 	m->cell.asked_at = ms_since(m->started);
 	m->cell.waiting = sent;
+	if (ask == CellStart && m->cell.stays) {
+		WUJI_LOG("mpss: cell: DIALLED: radio %u, %u ms after online\n", m->cell.radio, m->cell.asked_at - m->cell.online_at);
+	}
 	if (ask == Cell4G) {
-		m->cell.way = Way4G;
+		m->cell.way = m->cell.way == Way4G ? Way4GAgain : Way4G;
 		m->cell.only = true;
-		m->cell.widened = false;
 		m->cell.net_from = m->cell.asked_at;
+		m->cell.due = m->cell.asked_at + MP_CELL_LOOK_MS;       /* the same if NAS goes, and nobody answers */
 	}
 	m->cell.own_due = ask == Cell4G ? 0 : ask == CellOwn ? m->cell.asked_at + MP_CELL_LONG_MS : m->cell.own_due;
 	if (ask == CellStart) {
@@ -2530,7 +2571,7 @@ cell_card_told(struct mp_run *m, const QcomQmiMessage *msg)
 		m->cell.card_at = m->cell.card_at ? m->cell.card_at : 1;
 		m->cell.checked = m->cell.gen;
 		cell_step(m, m->cell.handle ? (m->cell.net.address ? CellPing : CellSettings) : !m->cell.stays || !m->cell.online_at ? CellMode :
-		    m->cell.way == WayOpen ? cell_way(m, CellServing) : CellServing, 0);
+		    CellServing, 0);
 	} else {
 		cell_step(m, (unsigned)next, 0);
 	}
@@ -2608,7 +2649,7 @@ cell_later(struct mp_run *m, uint32_t pause_ms)
 static bool
 cell_4g_over(struct mp_run *m)
 {
-	const bool over = m->cell.way == Way4G && m->cell.online_at && m->cell.net_from && ms_since(m->started) - m->cell.net_from >= MP_CELL_4G_MS;
+	const bool over = m->cell.way >= Way4G && m->cell.online_at && m->cell.net_from && ms_since(m->started) - m->cell.net_from >= MP_CELL_4G_MS;
 	m->cell.lost = over && !m->cell.lost ? kNo4G : m->cell.lost;
 	return over;
 }
@@ -2654,25 +2695,24 @@ cell_serving_told(struct mp_run *m, const QcomQmiMessage *msg)
 	}
 	const uint32_t now = ms_since(m->started);
 	m->cell.missing = s.registration == 1 || denied ? 0 : m->cell.missing ? m->cell.missing : now;
-	const bool goes = s.attached == 1 && ours && (m->cell.way != Way4G || (s.radio == 8 && !cell_4g_over(m)));
-	const bool slow = goes && m->cell.flip && m->cell.net_from && now - m->cell.net_from > MP_CELL_LONG_MS; /* it was the signal, not 4G alone */
-	m->cell.flip &= !slow;
+	const bool goes = s.attached == 1 && ours && (m->cell.way < Way4G || (s.radio == 8 && !cell_4g_over(m)));
+	m->cell.flip &= !goes || !m->cell.net_from || now - m->cell.net_from <= MP_CELL_LONG_MS;        /* else it was the signal, not 4G alone */
 	m->cell.net_from = goes ? 0 : m->cell.net_from ? m->cell.net_from : now;
 	if (goes) {
 		park_mark(m, ParkReg);
 		m->cell.looks = 0;
 		if (m->cell.why >= WhyNoSignal && m->cell.why <= WhyRoaming) {
 			m->cell.why = WhyNone;          /* and with Cell4G, or just behind it, that alone may have kept the network away */
-			m->cell.tries = m->cell.way == WayOwn && !m->cell.flip ? 0 : m->cell.tries;
+			m->cell.tries = m->cell.way < Way4G && !m->cell.flip ? 0 : m->cell.tries;
 		}
 		mp_quiet &= m->cell.settled || m->cell.redials > 2;     /* the first tries to dial are told of in full, however late */
-		cell_step(m, slow ? cell_way(m, CellServing) : m->cell.stays ? m->cell.resume : CellPort, 0);
+		cell_way(m);
 	} else if (!m->cell.stays || (!m->cell.settled && m->cell.missing && now - m->cell.missing < MP_CELL_REGISTER_MS)) {
 		m->cell.why = WhyNoSignal;
 		cell_later(m, MP_CELL_LOOK_MS);
 	} else {
 		m->cell.why = denied ? WhyDenied : roams ? WhyRoaming : WhyNoSignal;
-		cell_later(m, m->cell.way == Way4G ? MP_CELL_LOOK_MS : m->cell.looks++ < MP_CELL_SEEKS ? MP_CELL_SEEK_MS :
+		cell_later(m, m->cell.way >= Way4G ? MP_CELL_LOOK_MS : m->cell.looks++ < MP_CELL_SEEKS ? MP_CELL_SEEK_MS :
 		    MP_CELL_LONG_MS);                                   /* the modem is asked, not the network */
 	}
 	return 0;
@@ -2704,14 +2744,14 @@ static unsigned
 cell_to_online(struct mp_run *m)
 {
 	if (!m->cell.stays || m->cell.used != UseNot) {
-		return cell_way(m, CellOnline);
+		return CellOnline;
 	}
 	if (m->cell.data_first) {
 		return CellUse;
 	}
 	m->cell.used = UseTold;
 	TELL("cell: kern.wuji_cell_data is 0: who comes first stays as it is");
-	return cell_way(m, CellOnline);
+	return CellOnline;
 }
 
 /* The request was refused with a QMI error, or answered without a result (-1). */
@@ -2732,7 +2772,7 @@ cell_refused(struct mp_run *m, const QcomQmiMessage *msg, int error)
 		if (ask == CellCard && m->cell.stays) { /* from the slots on */
 			cell_card_later(m, m->cell.why, cell_pause(&m->cell.looks));
 		} else if (!m->cell.up_at) {            /* asked again until its time is over */
-			m->cell.net_from = m->cell.way != Way4G || m->cell.net_from ? m->cell.net_from : now;  /* 4G alone has no longer for that */
+			m->cell.net_from = m->cell.way < Way4G || m->cell.net_from ? m->cell.net_from : now;  /* 4G alone has no longer for that */
 			cell_later(m, m->cell.stays ? cell_pause(&m->cell.looks) : MP_CELL_LOOK_MS);
 		}
 		return 0;
@@ -2841,7 +2881,8 @@ cell_done(struct mp_run *m, const QcomQmiMessage *msg)
 		return cell_used(m);
 	case CellOnline:
 		m->cell.online_at = now;
-		m->cell.net_from = m->cell.way == Way4G ? now : 0;
+		m->cell.way = m->cell.net_from = m->cell.own_due = 0;
+		m->cell.only = false;           /* that brings back what was allowed before; if not: cell_4g_holds() */
 		cell_step(m, CellServing, 0);
 		return 0;
 	case CellLow:
@@ -3208,13 +3249,14 @@ wuji_cell_transmit(const uint8_t *packet, size_t length, const uint32_t *turns, 
 	return err;
 }
 
-/* =8, beside the steps, which stand while it is on its way to GLINK: with a session, or after a try with 4G alone, the modem is told that what it was
- * allowed before holds again. true: that was this turn. */
+/* =8, beside the steps, which stand while it is on its way to GLINK: with a session, or before a dial that is not with 4G alone, the modem is told that
+ * what it was allowed before holds again. true: that was this turn. */
 static bool
 cell_gives_back(struct mp_run *m, uint32_t now, bool parks)
 {
 	const bool mine = m->cell.giving && m->cell.said;       /* GLINK has not taken it yet; else that is about the step's */
-	m->cell.giving = m->cell.only && now >= m->cell.own_due && (m->cell.up_at || (m->cell.flip && !m->cell.handle)) && m->cell.step != CellStop &&
+	m->cell.giving = m->cell.only && now >= m->cell.own_due &&
+	    (m->cell.up_at || ((m->cell.flip || m->cell.online_at) && m->cell.way < Way4G && !m->cell.handle)) && m->cell.step != CellStop &&
 	    !parks && !m->cell.waiting && mine == m->cell.said && m->cell.at[CellNas].port;
 	m->cell.said &= !mine || m->cell.giving;
 	return m->cell.giving && !cell_ask(m, CellOwn);
