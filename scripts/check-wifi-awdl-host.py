@@ -1533,8 +1533,8 @@ def main():
         raise SystemExit("FAIL: WifiAwdl.cpp must include <net/bpf.h> and call bpf_tap_in before mbuf_adj(m, 14)")
     if "ifnet_stat_increment_in(ifp, 1," not in awdl_src:
         raise SystemExit("FAIL: WifiAwdl.cpp must increment RX ifnet stats on successful ifnet_input")
-    if "nw_wifi_bss_count()" not in awdl_src:
-        raise SystemExit("FAIL: WifiAwdl.cpp opsCountryGet must inspect 802.11d Country IEs from cached BSSes")
+    if "  nw_wifi_awdl_country_get(cc);\n" not in awdl_src or "nw_wifi_bss_count()" in awdl_src:
+        raise SystemExit("FAIL: WifiAwdl.cpp opsCountryGet must tell the country awdl0 has on air, nothing else")
     if "sheng_ethernet_awdl_post_event(code, payload, length);" not in awdl_src:
         raise SystemExit("FAIL: WifiAwdl.cpp postAwdlEvent must push events to the awdl0 IOUC event pipe")
     # what opsTxAction() answers for each refusal is run in scripts/check-awdl-bridge-host.py, case "asked"
