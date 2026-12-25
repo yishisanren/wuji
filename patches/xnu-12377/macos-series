@@ -115,3 +115,4 @@ macos-0115-oppo-read-failure-leaves-no-page.patch
 macos-0116-oppo-changed-text-pages.patch
 macos-0117-oppo-pipe2-registers.patch
 macos-0118-wuji-heap-below-image.patch
+macos-0119-wuji-own-cc-kext.patch

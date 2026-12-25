@@ -280,6 +280,7 @@ patch_series = ["arch:patches/xnu/series", "device:patches/xnu-12377/pre-os-seri
 # As 24A446 without the RELEASE fileset reference: this kernelcache keeps its symbols.
 archives = [
   "build-wuji-c.py kits/wuji/WujiNoCorecrypto.c build/corecrypto-2023/libcorecrypto_kernel_noasm-namespaced.a build/corecrypto-2023/libcorecrypto_kernel_noasm.a",
+  "build-wuji-c.py kits/wuji/WujiCcKext.c .cache/fakeroot/usr/local/lib/kernel/libcc_kext.a",
   "component:ArmDTPlatform",
   "component:ArmCpu",
   "build-wuji-patched.py ArmCpu",

@@ -19,6 +19,7 @@ import json
 import multiprocessing
 import os
 import re
+import shlex
 import shutil
 import struct
 import subprocess
@@ -40,6 +41,7 @@ REPO, WORK = Path(__file__).resolve().parents[1], OPTIONS.work / ('fast' if OPTI
 GPL = ['btqca.o', 'qbt_core.o', 'qbt_linux.o']
 SOURCES = ['package/WujiComponent.h', 'package/WujiBtComponent.h', 'package/WujiBtComponent.c', 'package/WujiBt.h', 'package/WujiBt.cpp', 'package/WujiLog.h',
            'package/LegacyDisplayProbe.cpp', 'components/WujiKext.h', 'components/bluetooth/WujiBtKext.c', 'components/exports.txt',
+           'components/include/sys/errno.h', 'components/include/sys/systm.h',
            'patches/QcaBluetooth/0001-qbt-board-variant-peach.patch', 'scripts/build-wuji-legacy-display-27.py', 'scripts/build-wuji-c.py',
            *(f'package/{n}' for n in ('WujiVideoComponent.h', 'WujiVideoComponent.c', 'WujiKernel.h', 'WujiAudio.h', 'WujiVideo.h', 'WujiVideo.c', 'WujiVideoCore.h', 'WujiVideoMedia.h',
                                       'WujiVideoMedia.c', 'WujiVideoDecode.c', 'WujiVt.h', 'WujiVtHost.cpp', 'WujiVtParavirt.cpp', 'WujiVtWire.h')), 'components/video/WujiVideoKext.c',
@@ -114,12 +116,16 @@ def build(top, macos, name, video=None, wifi=False):
 
     def run(cmd, **kw):
         cmd = [str(x) for x in cmd]
-        return subprocess.check_output(['llvm-ar', '--format=darwin', *cmd[2:]] if cmd[:2] == ['xcrun', 'ar'] else cmd, **kw)
+        if cmd == ['xcrun', '-f', 'clang']:
+            return shutil.which('clang')
+        if '-mkernel' in cmd and cmd[-1] != '/dev/null':   # compile_kext()
+            compiled[Path(cmd[-1])] = Path(cmd[-3]), cmd[2:-6]
+        return subprocess.check_output(cmd, **kw)
 
     def require(value, why):
         if not value:
             raise SystemExit(why)
-    space = dict(ROOT=root, OUT=out, MACOS=macos, Path=Path, os=os, sys=sys, re=re, struct=struct, shutil=shutil, hashlib=hashlib, compile_c=compile_c, run=run, require=require,
+    space = dict(__file__=str(top / 'scripts/build-wuji-legacy-display-27.py'), ROOT=root, OUT=out, MACOS=macos, Path=Path, os=os, sys=sys, re=re, struct=struct, shutil=shutil, hashlib=hashlib, compile_c=compile_c, run=run, require=require, json=json, shlex=shlex, TRIPLE=flags[1],
                  llvm=Path('/usr/bin'), compile_cpp=lambda src, dst, extra=(): compile_c(src, dst, '', extra, False), input_objects=[], print=lambda *_: None, sha=lambda p: hashlib.sha256(Path(p).read_bytes()).hexdigest())
     os.environ['QCA_BLUETOOTH_DIR'] = str(OPTIONS.qca)
     if wifi:
@@ -128,8 +134,8 @@ def build(top, macos, name, video=None, wifi=False):
         for header in (OPTIONS.wifi / 'out/wuji-src/include').glob('*.h'):   # the module as it comes; its script lays the patched ones out
             write(root / 'module/include' / header.name, header.read_text() + MORE.replace('more', header.stem))
         os.environ['ATH12K_WIFI_DIR'] = str(root / 'module')
-        space.update(json=json, subprocess=types.SimpleNamespace(check_output=lambda cmd, text: module(top, root, flags, *cmd[1:])))
-        exec(between(script, "WUJI_DEVICE = (ROOT / 'kits/wuji')", '\n# wuji sensors') + between(script, "\nDEVICE = Path(os.environ.get('UNIXNU_DEVICE')", "\n# The audio service iOS's"), space)
+        space.update(subprocess=types.SimpleNamespace(check_output=lambda cmd, text: module(top, root, flags, *cmd[1:])))
+        exec(between(script, "WUJI_DEVICE = (ROOT / 'kits/wuji')", '\n# wuji sensors') + '\ngpl_source = lambda *_: None\n' + between(script, "\nDEVICE = Path(os.environ.get('UNIXNU_DEVICE')", "\n# The audio service iOS's"), space)
         return types.SimpleNamespace(**{k: space.get(k) for k in ('input_objects', 'bt_src', 'data_const_strings', 'components')}, compiled=compiled, out=out, root=root)
     os.environ['WUJI_VIDEO'] = video or ''
     exec(between(script, "WUJI_DEVICE = (ROOT / 'kits/wuji')", '\n# wuji sensors') + (between(script, 'qbt_flags = [', "# UniXNU-sheng's touch core") if video is None else
@@ -147,6 +153,21 @@ def case(name, *cells):
 
 
 # ---- the build
+
+def members_own(b, member, linked):
+    """What is wrong with a component's object. It has its own options, so not the code of the one that a kernel has linked in, but its names; and no path of this computer."""
+    names = [subprocess.check_output(['llvm-nm', '-j', '--extern-only', '--defined-only', o], text=True) for o in (member, linked)]
+    if names[0] != names[1]:
+        yield f'{member.name} gives {names[0].split()} and not {names[1].split()}'
+    if str(WORK).encode() in member.read_bytes() or str(REPO).encode() in member.read_bytes():
+        yield f'{member.name} names a directory of this computer'
+    if member.name == 'btqca.o':   # it has literals
+        moved = member.with_name('moved.o')
+        moved.write_bytes(member.read_bytes())
+        b.data_const_strings(moved)
+        if moved.read_bytes() == member.read_bytes():
+            yield f'{member.name} has its literals moved in the archive'
+
 
 @case('macOS build', ('构建', 'macOS'))
 def _(top):
@@ -166,15 +187,9 @@ def _(top):
     subprocess.run(['llvm-ar', 'x', b.bt_src / 'out/WujiBluetooth.a'], cwd=folder, check=True)
     if sorted(members) != sorted(['WujiBtKext.o', *GPL]):
         return f'the archive has {members}'
-    for name in GPL:   # the objects of the kernel before the split, but for the move of their literals
-        moved = folder / f'moved-{name}'
-        moved.write_bytes((folder / name).read_bytes())
-        other.data_const_strings(moved)
-        if name == 'btqca.o' and moved.read_bytes() == (folder / name).read_bytes():   # the only one with literals
-            return f'{name} has its literals moved in the archive'
-        size = (other.out / f'qca-bluetooth/{name}').stat().st_size
-        if moved.read_bytes()[:size] != (other.out / f'qca-bluetooth/{name}').read_bytes() or moved.read_bytes()[size:].strip(b'\n\0'):
-            return f'{name} is not the object that the kernel had'
+    wrong = [w for name in GPL for w in members_own(b, folder / name, other.out / f'qca-bluetooth/{name}')]
+    if wrong:
+        return wrong[0]
     names = lambda option: {line.split()[-1] for m in members for line in subprocess.check_output(['llvm-nm', option, folder / m], text=True).splitlines() if line.strip()}
     public = {w for line in (top / 'components/exports.txt').read_text().splitlines() for w in line.split('#')[0].split()}
     missing = names('--undefined-only') - names('--defined-only') - public
@@ -198,11 +213,11 @@ def hashes(b, names=('WujiBtComponent.o', 'WujiBtKext.o')):
 
 
 MORE = '\nstruct wuji_more {int more;};\n'   # what another version of a header has
-FLAGS, CPP = "recipe, flags = 'bsd/DEVELOPMENT/wuji_ufs.o.json', [*flags, ", "compile_cpp, ROOT / 'kits/wuji/WujiBt.cpp', ['-I', "
+FLAGS, CPP = "    recipe = 'bsd/DEVELOPMENT/wuji_ufs.o.json'\n", "compile_cpp, ROOT / 'kits/wuji/WujiBt.cpp', ['-I', "
 SHADOWS = {   # where else a compiler finds a header of ours: that part of the build script changed, and where, and who has other headers than the component's side. The build stops
     "beside the component's source": ('', '', 'components/bluetooth/WujiBtComponent.h', 'WujiBtComponent.c'),
-    'joined -I': (FLAGS, FLAGS.replace('[', "[f'-I{WUJI_DEVICE}/other', "), 'other/qbt.h', 'WujiBtComponent.c'),
-    '-iquote': (FLAGS, FLAGS + "'-iquote', str(WUJI_DEVICE / 'other'), ", 'other/qbt.h', 'WujiBtComponent.c'),
+    'joined -I': (FLAGS, FLAGS + "    flags = [f'-I{WUJI_DEVICE}/other', *flags]\n", 'other/qbt.h', 'WujiBtComponent.c'),
+    '-iquote': (FLAGS, FLAGS + "    flags = ['-iquote', str(WUJI_DEVICE / 'other'), *flags]\n", 'other/qbt.h', 'WujiBtComponent.c'),
     'kits/ArmSmmu4K before qbt': ('', '', 'macos/kits/ArmSmmu4K/qbt.h', 'WujiBt.cpp'),
     "WujiBt.cpp's path": (CPP, CPP.replace("['-I', ", "['-I', str(WUJI_DEVICE / 'other'), '-I', "), 'other/qbt.h', 'WujiBt.cpp'),
 }
@@ -366,13 +381,9 @@ def _(top):
     subprocess.run(['llvm-ar', 'x', archive], cwd=folder, check=True)
     if sorted(members) != sorted(['WujiVideoKext.o', *GPL_VIDEO]):
         return f'the archive has {members}'
-    for name in GPL_VIDEO:   # the objects of a kernel with the decoder in it, but for the move of their literals
-        moved = folder / f'moved-{name}'
-        moved.write_bytes((folder / name).read_bytes())
-        b.data_const_strings(moved)
-        new, old = moved.read_bytes(), (other.out / name).read_bytes()
-        if new[:len(old)] != old or new[len(old):].strip(b'\n\0'):
-            return f'{name} is not the object that such a kernel had'
+    wrong = [w for name in GPL_VIDEO for w in members_own(b, folder / name, other.out / name)]
+    if wrong:
+        return wrong[0]
     names = lambda option: {line.split()[-1] for m in members for line in subprocess.check_output(['llvm-nm', option, folder / m], text=True).splitlines() if line.strip()}
     public = {w for line in (top / 'components/exports.txt').read_text().splitlines() for w in line.split('#')[0].split()}
     missing = names('--undefined-only') - names('--defined-only') - public
@@ -1564,11 +1575,11 @@ MUTATIONS = [
     ('early: bit not looked at', T, ' && (features & WUJI_F_BLUETOOTH);', ';', 'good boot 0'),
     ('early: argument not looked at', T, 'return PE_parse_boot_argn(kArg, &features, sizeof features) &&', 'return PE_parse_boot_argn(kArg, &features, sizeof features) |', 'good no-argument 1'),
     ('start without the look', T, 'extern "C" void wuji_bt_start(void) {\n    if (!wanted()) return;', 'extern "C" void wuji_bt_start(void) {', 'absent step-first 1'),
-    ('build: GPL files stay in the kernel', S, "if MACOS and 'GPL' in", "if False and 'GPL' in", 'macOS build'),
-    ('build: only one licence line counts', S, "if MACOS and 'GPL' in", "if MACOS and '// SPDX-License-Identifier: GPL' in", 'macOS build'),
-    ('build: iPadOS split too', S, "if MACOS and 'GPL' in", "if 'GPL' in", 'iPadOS build'),
+    ('build: GPL files stay in the kernel', S, "gpl = MACOS and 'GPL' in", "gpl = False and 'GPL' in", 'macOS build'),
+    ('build: only one licence line counts', S, "gpl = MACOS and 'GPL' in", "gpl = MACOS and '// SPDX-License-Identifier: GPL' in", 'macOS build'),
+    ('build: iPadOS split too', S, "gpl = MACOS and 'GPL' in", "gpl = 'GPL' in", 'iPadOS build'),
     ('build: literals of the component moved', S, '        bt_component.append(obj)\n', '        bt_component.append(obj)\n        data_const_strings(obj)\n', 'macOS build'),
-    ('build: an object left out of the archive', S, "Kext.o', *objects]", "Kext.o', *objects[:2]]", 'macOS build'),
+    ('build: an object left out of the archive', S, ".o', *objects]", ".o', *objects[:2]]", 'macOS build'),
     ('build: what a shared header includes left out', S, 'names += sorted(', 'sorted(', 'interface hash'),
     ('build: the hash without the text', S, "(name.encode(), len(text)) + text", "(name.encode(), len(text))", 'interface hash'),
     ('build: the compiler asked without its options', S, "[*flags, '-E', '-MD'", "['-I', str(bt_src / 'include'), '-I', str(WUJI_DEVICE / 'components'), '-E', '-MD'", 'other header: joined -I'),
@@ -1578,7 +1589,7 @@ MUTATIONS = [
     ("build: a header left out of the table", S, "ROOT / 'kits/wuji/WujiVideoMedia.h', ROOT", 'ROOT', 'source table'),
     ("build: a component's source left out of the table", S, "'video/WujiVideoKext.c', ", '', 'source table'),
     ("build: the archives' hashes not in the report", S, "    component_sha256=components,\n", '', 'source table'),
-    ("build: another hash in the report", S, "components[name] = sha(archive)", "components[name] = sha(OUT / f'Wuji{block}Component.o')", 'bluetooth: stand-ins'),
+    ("build: another hash in the report", S, "component_objects[archive] = sha(archive), ", "component_objects[archive] = sha(OUT / f'Wuji{block}Component.o'), ", 'bluetooth: stand-ins'),
     ('build: conditions allowed', S, "require(re.fullmatch(", "require(True or re.fullmatch(", 'condition: a macro of the build'),
     ('build: a condition on two lines not seen', S, r"text.replace(b'\\\n', b'')", 'text', 'condition: on the next line'),
     ('build: elif not seen', S, "(?:el)?if", "if", 'condition: elif'),
@@ -1655,7 +1666,8 @@ MUTATIONS = [
     ('wifi build: the unpatched headers', S, "wifi_flags = ['-I', str(WIFI / 'out/wuji-src/include'),", "wifi_flags = ['-I', str(WIFI / 'include'),", 'wifi: macOS build'),
     ("wifi build: the callers' headers not compared", S, "*((compile_cpp, src, wifi_flags) for src in wifi_users)", "*((compile_cpp, src, wifi_flags) for src in wifi_users[:2])", 'wifi: other header: WifiAwdl.cpp'),
     ("wifi build: the module's headers not looked at", S, "    require(opened == {", "    require(True or opened == {", "wifi: the module's own header"),
-    ("wifi build: the component's options on the kernel's side", S, "[*kernel_flags, shared])", "[*flags, shared])", 'wifi: stand-ins'),
+    ("wifi build: the component's options on the kernel's side", S, "compile_c(kernel, ", "compile_kext(kernel, ", 'wifi: stand-ins'),
+    ("build: the components with debug information", S, "['-target', TRIPLE, '-mkernel', ", "['-target', TRIPLE, '-mkernel', '-g', ", 'macOS build'),
     ("wifi build: the module's shim for everybody", S, "str(ROOT / 'kits/ArmSmmu4K')]   # the patched", "str(ROOT / 'kits/ArmSmmu4K'), '-I', str(WIFI / 'shim/libc')]   # the patched", 'wifi: stand-ins'),
     ('wifi build: a second copy not seen', S, " and not (ROOT / 'kits/wuji' / name).exists()", '', "wifi: the module's own header"),
     ('wifi exports: a name missing', 'components/exports.txt', '_wuji_memory_clean ', '', 'wifi: macOS build'),

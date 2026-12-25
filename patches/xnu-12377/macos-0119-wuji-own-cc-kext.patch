@@ -1,0 +1,15 @@
+The kernel is linked with package/WujiCcKext.c instead of libclang_rt.cc_kext.a, which comes with Apple's compiler and is not ours to
+pass on. board.toml's archive step puts it where a Linux host has its own (UniXNU scripts/linux/prepare-xnu.py); clang turns -lcc_kext
+into the path of Apple's, so the library has to be named by its file.
+---
+--- a/makedefs/MakeInc.def
++++ b/makedefs/MakeInc.def
+@@ -1157,7 +1157,7 @@
+ #
+ # Default runtime libraries to be linked with the kernel
+ #
+-LD_KERNEL_LIBS	   = -lcc_kext
++LD_KERNEL_LIBS	   = $(KERNEL_SDKROOT)/usr/local/lib/kernel/libcc_kext.a
+ LD_KERNEL_ARCHIVES = $(LDFLAGS_KERNEL_SDK) -lfirehose_kernel
+ 
+ # Link binary support library
