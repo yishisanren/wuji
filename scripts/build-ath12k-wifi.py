@@ -124,6 +124,7 @@ keep.update({'_nw_wifi_awdl_set_events', '_nw_wifi_awdl_configure', '_nw_wifi_aw
              '_nw_wifi_awdl_tx_action', '_nw_wifi_awdl_set_service_tlvs', '_nw_awdl_diag_rxcfg'})
 keep.add('_nw_wifi_set_platform')
 keep.add('_nw_ath12k_power_save')   # patches/Ath12kWifi/0009, called by package/WujiWifiProbe.cpp
+keep.add('_nw_control_held')         # patches/Ath12kWifi/src-0006, read there
 keep.update({'_nw_wifi_park_mgmt', '_nw_wifi_park_busy', '_nw_wifi_park', '_nw_wifi_park_still', '_nw_wifi_unpark'})   # patches/Ath12kWifi/src-0004, called by package/WujiWifiPark.h
 keep.update({'_nw_wifi_awdl_diag_text', '_nw_wifi_awdl_admin', '_nw_awdl_diag_try', '_nw_wifi_awdl_country_get'})   # patches/Ath12kWifi/src-0001 to src-0003 and src-0005, called by package/WifiAwdl.cpp
 objs = [o for _, o, _ in jobs]

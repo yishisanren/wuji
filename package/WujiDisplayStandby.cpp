@@ -377,7 +377,7 @@ void idleSwitch(bool dark) {
     const int32_t what = dark ? __atomic_load_n(&wuji_idle, __ATOMIC_RELAXED) : 0;
     if (!dark) wuji_display_frame();   // before the panel wakes: it lost its memory
     else if (what & 1) (void)wuji_dpu_refresh(false);
-    const uint32_t save = (uint32_t)what & 10;
+    const uint32_t save = dark ? 10 : 0;   // kern.wuji_idle's 2 and 8 are asked by the Wi-Fi thread, which sees them change in the dark too
     if (__atomic_exchange_n(&wuji_wifi_save, save, __ATOMIC_RELAXED) != save) sheng_wifi_wake();
 }
 

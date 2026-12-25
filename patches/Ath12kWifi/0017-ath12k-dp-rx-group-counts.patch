@@ -1,0 +1,35 @@
+ath12k: count what becomes of the group frames
+
+Decrypted, not decrypted, and of a peer the driver does not know, with the last packet number: which of the ways broadcasts are lost after
+they have reached the host. Printed with mac80211's own counts in the periodic "wifi: rx" row (src-0006, nw_rx_group_text).
+
+diff --git a/wifi7/dp_rx.c b/wifi7/dp_rx.c
+--- a/wifi7/dp_rx.c
++++ b/wifi7/dp_rx.c
+@@ -330,6 +330,11 @@
+ 			   CHECKSUM_NONE : CHECKSUM_UNNECESSARY;
+ }
+ 
++/* Group frames: decrypted, not decrypted, of no known peer; the last one's PN,
++ * low and high; error bits | peer << 16 of the last one not decrypted.
++ */
++u32 nw_rx_group[6];
++
+ static void ath12k_wifi7_dp_rx_h_mpdu(struct ath12k_pdev_dp *dp_pdev,
+ 				      struct sk_buff *msdu,
+ 				      struct hal_rx_desc *rx_desc,
+@@ -371,6 +376,14 @@
+ 	if (enctype != HAL_ENCRYPT_TYPE_OPEN && !err_bitmap)
+ 		is_decrypted = rx_info->is_decrypted;
+ 
++	if (rx_info->is_mcbc) {
++		nw_rx_group[!peer ? 2 : !is_decrypted]++;
++		nw_rx_group[3] = le32_to_cpu(rx_desc->u.qcc2072.mpdu_start.pn[0]);
++		nw_rx_group[4] = le32_to_cpu(rx_desc->u.qcc2072.mpdu_start.pn[1]) & 0xffff;
++		if (!is_decrypted)
++			nw_rx_group[5] = err_bitmap | rx_info->peer_id << 16;
++	}
++
+ 	/* Clear per-MPDU flags while leaving per-PPDU flags intact */
+ 	rx_status->flag &= ~(RX_FLAG_FAILED_FCS_CRC |
+ 			     RX_FLAG_MMIC_ERROR |
