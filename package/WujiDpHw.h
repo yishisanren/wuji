@@ -558,6 +558,7 @@ struct Out {
         lanes = n;
         (void)dpcdWrite(0x00600, 0x01);          // the sink awake
         if (compressed && dpcdWrite(0x00120, 0x01)) return fail("the monitor does not take error correction", auxError);
+        if (compressed) (void)dpcdWrite(0x00280, 0x03);   // what it has seen before: it stays until the source takes it away, and i915 does that here, not right before the correction begins (intel_dp_sink_set_fec_ready)
         if (!begin()) return false;
         const uint32_t stage = stages;
         unsigned same = 0;                       // failed at this rate, with so many lanes
@@ -650,7 +651,7 @@ struct Out {
         mode = m;
         twin = two;
         slices = static_cast<uint8_t>(inSlices);
-        const DpTuResult tu = slices ? kDscTu : calcDpTu(m, r.bwCode, lanes);
+        const DpTuResult tu = slices ? *dpDscTu(m) : calcDpTu(m, r.bwCode, lanes);
         uint32_t mvid = 0, nvid = 0;
         computeDpMvidNvid(mnd.m, mnd.n, r.bwCode, two, &mvid, &nvid);
         if (pack == 4) mvid *= 2;                // that was for two
@@ -702,8 +703,8 @@ struct Out {
         const uint32_t l = kDpOffLink;
         wr(Dp, l + kLinkStateCtrl, 0x80);
         (void)readies(100);
-        for (uint32_t i = 0; i < 2; ++i) {       // what there was before counts for nothing: written back it goes
-            (void)dpcdWrite(i ? 0x00280 : 0x0020f, i ? 0x03 : 0x07);
+        (void)dpcdWrite(0x0020f, 0x07);          // what there was before counts for nothing: written back it goes
+        for (uint32_t i = 0; i < 2; ++i) {
             if (dpcdRead(i ? 0x00280 : 0x0020f, stale + i, 1)) stale[i] = 0xff;
         }
         uint8_t seen = 0;
@@ -1051,11 +1052,11 @@ struct Out {
         return count + 1;
     }
     // For two halves: 3840 x 2160 at 60 Hz, the one with the least blanking. nullptr: it has none that so many lanes carry.
-    const DpTimingMode *uhd(uint8_t bw, uint8_t n, bool compressed = false) const {   // compressed: only the one there are numbers for
+    const DpTimingMode *uhd(uint8_t bw, uint8_t n, bool compressed = false) const {   // compressed: only those there are numbers for
         const DpTimingMode *best = nullptr;
         for (uint32_t i = 0; i < edid.modeCount; ++i) {
             const DpTimingMode &m = edid.modes[i];
-            if (m.hdisplay == 3840 && m.vdisplay == 2160 && m.vrefreshMhz >= 59000 && m.vrefreshMhz <= 61000 && halves(m) && (!compressed || dpDscMode(m)) && dpModeFitsAll(m, edid, bw, n, 3840, tmdsMaxKhz) &&
+            if (m.hdisplay == 3840 && m.vdisplay == 2160 && m.vrefreshMhz >= 59000 && m.vrefreshMhz <= 61000 && halves(m) && (!compressed || dpDscTu(m)) && dpModeFitsAll(m, edid, bw, n, 3840, tmdsMaxKhz) &&
                 (!best || m.pclkKhz < best->pclkKhz)) best = &m;
         }
         return best;
