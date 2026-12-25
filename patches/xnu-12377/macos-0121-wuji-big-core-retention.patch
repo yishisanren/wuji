@@ -1,0 +1,103 @@
+wuji: the big cores' retention state in the dark
+
+Core "ret" (0074: PSCI CPU_SUSPEND 0x4) for cpus 6 and 7 too, only while the panel is dark and kern.wuji_idle has 64 (package/WujiIdle.h: wuji_dark);
+off by default. In Android's device tree their state, large-cluster1-c4, is the same 0x4 with an entry of 172 us, an exit of 130 us and a min-residency
+of 686 us, which pandora_idle_wfi already keeps for them. Light, or the switch, holds from a core's next idle on; a core in the state leaves it at its
+next interrupt. Three wake-ups more than 50 ms after the timer, or 8 refusals, of the big cores stop these two alone ("mode 3" in the log), those of
+the others stop all, as before. Cpu 0 stays out: it takes the devices' interrupts and pings the watchdog.
+Not for iPadOS, which has none of the macos- patches.
+
+--- a/osfmk/arm/wuji_cpu_idle.c
++++ b/osfmk/arm/wuji_cpu_idle.c
+@@ -78,6 +78,12 @@
+ #define WUJI_F_CPU_RETENTION    0x00400000u   /* b11 P6: core "ret" on the cpus of PIDLE_MASK */
+ #define PIDLE_MASK              0x3eu         /* cpus 1-5 */
+ /*
++ * macos-0121: the big cores as well (large-cluster1-c4: 0x4 again, entry 172 us, exit 130 us), only while the panel is dark and
++ * kern.wuji_idle has 64: a finger never waits for them. Three late wake-ups or 8 refusals of theirs stop the two alone.
++ */
++#define PIDLE_BIG               0xc0u         /* cpus 6-7 */
++extern bool wuji_dark(int32_t bit);           /* package/WujiIdle.h */
++/*
+  * EndOfAllTime. A no-op in practice, kept as a harmless guard: only CPU init (rtclock_init, cpu_data_init) stores it in
+  * rtcPop; every setPop after that goes through deadline_to_decrementer, which caps at DECREMENTER_MAX, so rtcPop is at
+  * most now + ~89 s once the CPU has armed its first timer, long before pandora_idle_start (3 s).
+@@ -96,7 +102,7 @@
+ static uint64_t pidle_res[2];          /* min-residency in mach time: [0] cpu 0-5, [1] cpu 6-7 */
+ static uint64_t pidle_late, pidle_stop_late;   /* 1 ms, 50 ms in mach time */
+ static uint32_t pidle_mask;
+-static uint32_t pidle_late_stops;
++static uint32_t pidle_late_stops[2];   /* as pidle_res */
+ static int pidle_mode;                 /* 0 = WFI, 1 = core retention */
+ static int pidle_held;                 /* wuji_cpu_idle_hold: WFI whatever pidle_mode says, which goes on applying afterwards */
+ static int32_t pidle_error;            /* the last PSCI error */
+@@ -165,7 +171,7 @@
+ 	nanoseconds_to_absolutetime(686 * 1000ull, &pidle_res[1]);
+ 	nanoseconds_to_absolutetime(1000 * 1000ull, &pidle_late);
+ 	nanoseconds_to_absolutetime(50 * 1000 * 1000ull, &pidle_stop_late);
+-	pidle_mask = PIDLE_MASK;
++	pidle_mask = PIDLE_MASK | PIDLE_BIG;
+ 	__atomic_store_n(&pidle_mode, mode == 1, __ATOMIC_RELEASE);
+ 	PIDLE_FMT(fmt, "PANDORA IDLE: %s (wuji-f 0x%x; DT \"ret\" 0x%x on cpus mask 0x%x when the next timer is at least 560 us / "
+ 	    "686 us away)\n");
+@@ -182,6 +188,17 @@
+ 	__atomic_store_n(&pidle_held, hold != 0, __ATOMIC_RELEASE);
+ }
+ 
++/* WFI from now on */
++static void
++pidle_stop(unsigned big)
++{
++	if (big) {
++		__atomic_and_fetch(&pidle_mask, ~PIDLE_BIG, __ATOMIC_RELAXED);
++	} else {
++		__atomic_store_n(&pidle_mode, 0, __ATOMIC_RELAXED);
++	}
++}
++
+ /* In place of WFI, interrupts masked, the CPU's next timer pop at POP (mach time, EndOfAllTime when none). */
+ void pandora_idle_wfi(unsigned cpu, uint64_t pop);
+ void
+@@ -192,9 +209,10 @@
+ 		return;
+ 	}
+ 	struct pidle_cpu *pc = &pidle_cpu[cpu];
+-	if (__atomic_load_n(&pidle_mode, __ATOMIC_ACQUIRE) == 1 && !__atomic_load_n(&pidle_held, __ATOMIC_ACQUIRE) && (pidle_mask & (1u << cpu))) {
++	const unsigned big = ((__builtin_arm_rsr64("MPIDR_EL1") >> 16) & 0xff) != 0;   /* Aff2 1: cpu 6-7 */
++	if (__atomic_load_n(&pidle_mode, __ATOMIC_ACQUIRE) == 1 && !__atomic_load_n(&pidle_held, __ATOMIC_ACQUIRE) &&
++	    (__atomic_load_n(&pidle_mask, __ATOMIC_RELAXED) & (1u << cpu)) && (!big || wuji_dark(64))) {
+ 		const uint64_t now = mach_absolute_time();
+-		const unsigned big = ((__builtin_arm_rsr64("MPIDR_EL1") >> 16) & 0xff) != 0;   /* Aff2 1: cpu 6-7 */
+ 		if (pop > now && pop - now >= pidle_res[big]) {
+ 			pc->in_ret = 1;
+ 			const int32_t r = pidle_cpu_suspend(PIDLE_STATE_RET);
+@@ -212,15 +230,15 @@
+ 						pc->late_max = back - pop;
+ 					}
+ 					if (back - pop > pidle_stop_late &&
+-					    __atomic_add_fetch(&pidle_late_stops, 1u, __ATOMIC_RELAXED) >= 3) {
+-						__atomic_store_n(&pidle_mode, 0, __ATOMIC_RELAXED);   /* the timer did not wake it: WFI */
++					    __atomic_add_fetch(&pidle_late_stops[big], 1u, __ATOMIC_RELAXED) >= 3) {
++						pidle_stop(big);        /* the timer did not wake it */
+ 					}
+ 				}
+ 				return;
+ 			}
+ 			pidle_error = r;
+ 			if (++pc->fail >= 8) {
+-				__atomic_store_n(&pidle_mode, 0, __ATOMIC_RELAXED);   /* refused: WFI from now on */
++				pidle_stop(big);                /* refused */
+ 			}
+ 		} else {
+ 			pc->near++;
+@@ -276,8 +294,8 @@
+ 			    late_ns / 1000);
+ 		}
+ 	}
+-	printf(fmt_line, line, pidle_mode, fail, pidle_error);
+-	printf(fmt_late, more, pidle_late_stops);
++	printf(fmt_line, line, pidle_mode | (pidle_mask & PIDLE_BIG ? 0 : 2), fail, pidle_error);   /* 2: the big cores were stopped */
++	printf(fmt_late, more, pidle_late_stops[0] + pidle_late_stops[1]);
+ }
+ /*
+  * 0039: every CPU's state for the stall report (bsd/dev/wuji_ufs.c wuji_stall_poll), which runs from the UFS read path so that
