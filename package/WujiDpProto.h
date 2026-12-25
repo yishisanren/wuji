@@ -1214,12 +1214,19 @@ constexpr uint32_t kDscEncoder[][2] = {
     {0x50u, 0x00880120u}, {0x54u, 0x10f01800u}, {0x58u, 0x00000000u}, {0x5cu, 0x00000983u}, {0x60u, 0x00002000u}, {0x64u, 0x03316b06u}, {0x68u, 0x382a1c0eu}, {0x6cu, 0x69625446u}, {0x70u, 0x7b797770u},
     {0x74u, 0x00007e7du}, {0x78u, 0x00308400u}, {0x7cu, 0x00318c63u}, {0x80u, 0x00c494a5u}, {0x84u, 0x00731484u}, {0x88u, 0x00a4a0e7u}, {0x8cu, 0x00d62d6au}, {0x90u, 0x3cf80002u}, {0x94u, 0x36e38e3au},
     {0x98u, 0x34d34d36u}};
-constexpr DpTuResult kDscTu = {0x1fu, 0x00300009u, 0x00d20011u, true};   // Android's own function gives these for this clock, line and link, error correction included: no others are known to be good
+constexpr struct { uint32_t from, to; uint16_t htot, vtot; DpTuResult tu; } kDscTu[] = {   // Android's own function gives these for these clocks (kHz), this line and link, error correction included: no others are known to be good
+    {533250u, 533280u, 4000u, 2222u, {0x1fu, 0x00300009u, 0x00d20011u, true}},   // CVT with reduced blanking; QSN-CBB
+    {594000u, 594000u, 4400u, 2250u, {0x34u, 0x0034000fu, 0u, true}},            // CTA's 97
+    {522610u, 522620u, 3920u, 2222u, {0x1fu, 0x00380008u, 0u, true}},            // CVT, reduced blanking version 2
+    {529190u, 529200u, 3920u, 2250u, {0x3eu, 0x00590010u, 0u, true}},            // as RV100 Max has it, which does not take it compressed
+};
 constexpr int kDscRate = 2;                      // of kDpPllRates
 
-static inline bool dpDscMode(const DpTimingMode &m) {   // the one that is for, and four pixels go in one beat
+static inline const DpTuResult *dpDscTu(const DpTimingMode &m) {   // nullptr: none is known; and four pixels go in one beat
     const uint32_t porches = static_cast<uint32_t>(m.hfp) + m.hbp;
-    return m.pclkKhz == 533280u && m.hdisplay == 3840u && m.vdisplay == 2160u && m.hdisplay + porches + m.hsync == 4000u && m.vdisplay + m.vfp + m.vsync + m.vbp == 2222u && !((porches | m.hsync) & 3u);
+    for (const auto &r : kDscTu)
+        if (m.pclkKhz >= r.from && m.pclkKhz <= r.to && m.hdisplay == 3840u && m.vdisplay == 2160u && m.hdisplay + porches + m.hsync == r.htot && m.vdisplay + m.vfp + m.vsync + m.vbp == r.vtot && !((porches | m.hsync) & 3u)) return &r.tu;
+    return nullptr;
 }
 // d: DPCD 0x60 to 0x6f, fec: 0x90. In this order: it decompresses, takes corrected streams, version 1.2, four slices a line, a line buffer of 9 bits, block prediction, RGB, 8 bits a
 // component, 340 Mpixel/s a slice, slices so wide, and a buffer for one of a slice's 1368 bytes.

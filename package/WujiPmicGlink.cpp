@@ -5,11 +5,13 @@
 //   kern.wuji_typec=1  one read of the UCSI buffer as the firmware left it. Its old MESSAGE_IN belongs to no known port: no port state.
 //   kern.wuji_typec=2  the shortest way to the two ports: the necessary notifications, GET_CAPABILITY, GET_CONNECTOR_STATUS of each, and the
 //                      ACKs; then, reported apart, what the capabilities allow besides (more notifications, the partners' PDOs). It ends
-//                      where something fails. There is no PPM_RESET in this file.
+//                      where something fails.
+//   kern.wuji_typec=3  PPM_RESET first, and then that in full, as Android does at every boot: the firmware may feed a device in a port only after it. One
+//                      reset each time it is written, and none by itself. Only with nothing in the ports but a computer's cable or a plain charger (barred).
 //   kern.wuji_dp=1     PAN_EN; from the moment it is in the FIFO every notice is acknowledged with its own port, on this connection and,
 //                      once this command has succeeded, on later ones.
 //   kern.wuji_dp=2, 3, 4  the census (WujiPmicGlinkCore.h), reads only: what is always there; the display's clocks; the USB controller's version.
-// typec=2 and dp=1 have a battery reading of a new cycle before and after, for the log: without the one before nothing is sent; what the one
+// typec=2, 3 and dp=1 have a battery reading of a new cycle before and after, for the log: without the one before nothing is sent; what the one
 // after says is held against nobody, for a plug that comes or goes meanwhile takes the power along.
 //
 // Threads: the SOCCP's (state, receive, sent, lost), the timer's, the battery's work loop (wuji_pmic_power) and the sysctl callers. One mutex,
@@ -36,6 +38,8 @@ int boot_reset_guard(unsigned, uint32_t);                             // BootRes
 uint32_t boot_reset_guard_left(unsigned);
 uint32_t boot_log_ask(void) __attribute__((weak_import));             // BootLog.c
 int boot_log_landed(uint32_t) __attribute__((weak_import));
+bool wuji_dpout_busy(void) __attribute__((weak_import));              // WujiDp.cpp
+extern volatile uint32_t wuji_usb_stats[8] __attribute__((weak_import));   // WujiUsb.cpp; [0] 4: host
 }
 
 namespace {
@@ -256,18 +260,42 @@ int portText(char *text, size_t room, unsigned i) {
 const char *whyText(Why why) {
     static const char *const words[WhyCount] = {"none", "good", "timeout", "channel down", "not sent", "firmware error",
         "command error", "not supported", "cancelled", "reset by itself", "wrong data length", "no connectors",
-        "an old completion stays", "completion makes no sense", "a message was lost"};
+        "an old completion stays", "completion makes no sense", "a message was lost", "a change is still to be told of"};
     return words[why];
 }
+int refused(const char *why) {if (why) WUJI_LOG("wuji typec: no reset: %s\n", why); return EBUSY;}
+bool displayOut() {return &wuji_dpout_busy && wuji_dpout_busy();}   // it takes the display's lock: asked before ours is held
+// With the lock held: why the policy manager may not be reset now; nullptr: it may. A reset might break a PD contract, a display's link or a device's, and
+// Android's log shows only a computer's cable that outlives it. power: the reading right before.
+const char *barred(bool display, uint32_t connection, const struct wuji_power *power) {
+    if (g.asked || g.due) return "an answer is due";
+    if (!g.up || g.connection != connection) return "another connection";
+    if (power && (!(power->valid >> 5 & 1) || power->usb_mv > 6000)) return "more than 6 V come in, or nobody knows";
+    if (display) return "the display's output is at work";
+    if (g.linked) return "a display is plugged";
+    if (wuji_usb_stats && wuji_usb_stats[0] == 4) return "USB is host";
+    for (unsigned i = 0; i < kPorts; ++i) {
+        const struct wuji_typec &p = g.port[i];
+        const bool behind = !g.suspect && g.seen[i] && g.last[i].mux;   // altmode tells of a plug before UCSI does
+        const char *const why = !g.known[i] ? "a port is not known" : !p.connected ? behind ? "a plug that UCSI does not know of yet" : nullptr :
+            p.partner != 1 ? "a device, a dock or a display" : p.power_source ? "the tablet feeds a port" : p.pd ? "USB PD" : p.rdo ? "a PD request" :
+            p.status >> 22 & 1 ? "an alternate mode" : nullptr;
+        if (why) return why;
+    }
+    return nullptr;
+}
 // One round from start to end; the caller's thread does the waiting, for the answers and between two looks. WhyRunning: not begun, an answer
-// is still due.
-Ucsi runRound(bool full, uint32_t connection) {
+// is still due, or the reset is barred. reset: the reading before it.
+Ucsi runRound(bool full, uint32_t connection, const struct wuji_power *reset = nullptr) {
     uint8_t out[kHeader];
+    const bool display = reset && displayOut();
     IOLockLock(g.lock);
-    if (g.asked || g.due) {IOLockUnlock(g.lock); return Ucsi{};}
+    const char *const bar = reset ? barred(display, connection, reset) : nullptr;
+    if (bar || g.asked || g.due) {IOLockUnlock(g.lock); refused(bar); return Ucsi{};}
+    if (reset) {forget(3); g.trial = true;}   // until here they are as they were
     g.rounds++;
     g.roundUntil = inMs(kRoundMs);
-    const uint32_t length = ucsiStart(g.round, full, full && g.told.why == WhyGood && g.toldOn == connection ? &g.told : nullptr, out);
+    const uint32_t length = ucsiStart(g.round, full, full && !reset && g.told.why == WhyGood && g.toldOn == connection ? &g.told : nullptr, out, reset != nullptr);
     if (full) g.told.why = WhyRunning;   // whoever finds out meanwhile that the PPM has forgotten what it was told says so here
     if (g.connection != connection) ucsiEnd(g.round, WhyDown); else request(out, length);
     while (ucsiRunning(g.round) || g.asked) {
@@ -292,7 +320,7 @@ Ucsi runRound(bool full, uint32_t connection) {
     }
     IOLockUnlock(g.lock);
     WUJI_LOG("wuji typec: %s %s at step %u: version %04x length %u cci %08x returned %u connectors %u features %x message %08x %08x %08x %08x\n",
-             u.brief ? "short round" : full ? "round" : "buffer", whyText(u.why), u.step, u.version, u.bytes ? u.bytes + 16 : 0, u.cci, u.returned, u.ports, u.has,
+             u.brief ? "short round" : u.reset == ResetFound ? "reset round (already reset)" : reset ? "reset round" : full ? "round" : "buffer", whyText(u.why), u.step, u.version, u.bytes ? u.bytes + 16 : 0, u.cci, u.returned, u.ports, u.has,
              u.message[0], u.message[1], u.message[2], u.message[3]);
     if (full) WUJI_LOG("wuji typec: status %08x %08x read %u %u; told of a port %u times: %08x %08x %08x %08x %08x %08x\n", u.at[0].status, u.at[1].status,
                        u.at[0].read, u.at[1].read, newsCount, news[0], news[1], news[2], news[3], news[4], news[5]);
@@ -325,17 +353,18 @@ unsigned publish() {
     }
     return n;
 }
-int typecRound() {
+int typecRound(bool reset) {
+    const bool display = reset && displayOut();
     IOLockLock(g.lock);
-    if (g.asked || g.due) {IOLockUnlock(g.lock); return EBUSY;}   // runRound would refuse; the ports known so far stay
     const uint32_t connection = g.connection;
-    forget(3);
-    g.trial = true;
+    const char *const bar = reset ? barred(display, connection, nullptr) : nullptr;
+    if (bar || g.asked || g.due) {IOLockUnlock(g.lock); return refused(bar);}   // runRound would refuse; the ports known so far stay
+    if (!reset) {forget(3); g.trial = true;}
     IOLockUnlock(g.lock);
     struct wuji_power before, after;
     if (!freshPower(connection, &before)) {WUJI_LOG("wuji typec: no new battery reading: nothing sent\n"); return ETIMEDOUT;}
-    logPower("typec", "before (the ports: unknown)", before);
-    const Ucsi u = runRound(true, connection);
+    logPower("typec", reset ? "before the reset" : "before (the ports: unknown)", before);
+    const Ucsi u = runRound(true, connection, reset ? &before : nullptr);
     if (u.why == WhyRunning) return EBUSY;
     freshPower(connection, &after);
     logPower("typec", "after", after);
@@ -349,7 +378,7 @@ int typecRound() {
         portText(text, sizeof text, i);
         WUJI_LOG("wuji typec: %s%s\n", text, moved >> i & 1 ? " (changed meanwhile)" : "");
     }
-    return u.why == WhyTimeout ? ETIMEDOUT : u.why != WhyGood ? EIO : known == kPorts ? 0 : EAGAIN;
+    return u.why == WhyTimeout ? ETIMEDOUT : u.why == WhyChange ? EBUSY : u.why != WhyGood ? EIO : known == kPorts ? 0 : EAGAIN;
 }
 int listen() {
     IOLockLock(g.lock);
@@ -702,11 +731,11 @@ extern "C" bool wuji_port0_empty(void) {
 
 // ---- sysctl ----
 extern "C" int wuji_typec_command(int value) {
-    if (value != 1 && value != 2) return EINVAL;
+    if (value < 1 || value > 3) return EINVAL;
     int error = ENXIO;
-    if (!ready() || !begin(true, error)) return error;
-    if (value == 2) {
-        error = typecRound();
+    if (!ready() || !begin(true, error)) return value == 3 && error == EBUSY ? refused("another command, or the machine's sleep") : error;
+    if (value != 1) {
+        error = typecRound(value == 3);
         IOLockLock(g.lock);
         g.trial = false;
         IOLockUnlock(g.lock);
