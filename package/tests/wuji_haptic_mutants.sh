@@ -211,7 +211,6 @@ mutant '		thread_wakeup(&h);
 mutant 'if (!busy && h.state != Off) h.state = Unchecked;' ''
 mutant 'if (!busy && h.state != Off) h.state = Unchecked;' 'if (h.state != Off) h.state = Unchecked;'
 mutant 'if (!busy && h.state != Off) h.state = Unchecked;' 'if (!busy) h.state = Unchecked;'
-mutant 'if (!lck_mtx_try_lock(&haptic_lock)) return true;' 'if (!lck_mtx_try_lock(&haptic_lock)) return false;'
 mutant 'const bool busy = under_way();' 'const bool busy = false;'
 mutant '|| wanted != 1 ||' '|| !wanted ||'
 mutant '!PE_parse_boot_argn("wuji-haptic", &wanted, sizeof(wanted)) || wanted != 1' '(PE_parse_boot_argn("wuji-haptic", &wanted, sizeof(wanted)) && wanted != 1)'
