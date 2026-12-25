@@ -102,13 +102,14 @@ diff --git a/wifi7/dp_rx.c b/wifi7/dp_rx.c
  	if (peer) {
  		/* resetting mcbc bit because mcbc packets are unicast
  		 * packets only for AP as STA sends unicast packets.
-@@ -371,6 +417,31 @@
+@@ -371,6 +417,32 @@
  	if (enctype != HAL_ENCRYPT_TYPE_OPEN && !err_bitmap)
  		is_decrypted = rx_info->is_decrypted;
  
 +	named = rxcb->peer_id == rx_info->peer_id;
 +	if (rx_info->is_mcbc) {
-+		const struct rx_mpdu_start_qcn9274 *m = &rx_desc->u.qcc2072.mpdu_start;
++		const typeof(rx_desc->u.qcc2072.mpdu_start) *m =
++			&rx_desc->u.qcc2072.mpdu_start;
 +
 +		nw_rx_group[!peer ? 2 : !is_decrypted]++;
 +		if (peer && !named && !is_decrypted)
@@ -134,7 +135,7 @@ diff --git a/wifi7/dp_rx.c b/wifi7/dp_rx.c
  	/* Clear per-MPDU flags while leaving per-PPDU flags intact */
  	rx_status->flag &= ~(RX_FLAG_FAILED_FCS_CRC |
  			     RX_FLAG_MMIC_ERROR |
-@@ -1201,7 +1272,8 @@
+@@ -1201,7 +1273,8 @@
  	struct ath12k_dp_peer *peer;
  	struct ath12k_dp_rx_tid *rx_tid;
  	struct sk_buff *defrag_skb = NULL;

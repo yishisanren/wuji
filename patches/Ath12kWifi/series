@@ -20,3 +20,4 @@
 0015-ath12k-mhi-suspend-says-how-it-went.patch
 0016-ath12k-dp-bank-profiles-gone.patch
 0017-ath12k-dp-rx-group-peer-and-counts.patch
+0018-ath12k-qcc2072-mpdu-start-order.patch

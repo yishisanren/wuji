@@ -73,7 +73,7 @@ def board(name, changed={}):
     r = run(['clang++', '-std=gnu++20', *(['-Os'] if FAST else ['-O1', '-g', '-fsanitize=address,undefined', '-fno-sanitize-recover=all']), '-Wall', '-Wno-unused-function', f'-I{d}', T / 'wuji_wifi_save_host.cpp', '-o', d / 't'])
     if r.returncode: raise SystemExit(f'{name}: ' + r.stderr[:3000])
     return d / 't'
-CASES = [('board',), ('keys',), ('commands',), ('row',), ('peers',), *(('close', str(i)) for i in range(10))]
+CASES = [('board',), ('keys',), ('commands',), ('row',), ('peers',), ('descriptor',), *(('close', str(i)) for i in range(10))]
 MAC_C, DELIVER, FILS, WIFI, CONTROL = FILES
 # --break: every edit undone or bent, one at a time. (file, what is there, what is put in its place)
 BREAKS = [
@@ -83,7 +83,7 @@ BREAKS = [
   (MAC_C, 'if (on)\n\t\t\t\tath12k_wmi_vdev_set_param_cmd(ar, arvif->vdev_id,\n\t\t\t\t\t\t\t      WMI_VDEV_PARAM_LISTEN_INTERVAL', 'if (0)\n\t\t\t\tath12k_wmi_vdev_set_param_cmd(ar, arvif->vdev_id,\n\t\t\t\t\t\t\t      WMI_VDEV_PARAM_LISTEN_INTERVAL'),
   (MAC_C, 'if (on && policy)', 'if (on)'), (MAC_C, 'if (on && policy)', 'if (policy)'), (MAC_C, 'arvif->ahvif->ps = on;\n', 'arvif->ahvif->ps = on; ath12k_mac_vif_setup_ps(arvif);\n'),
   (MAC_C, 'if (!arvif->is_up ||\n\t\t\t    arvif->ahvif->vdev_type', 'if (arvif->ahvif->vdev_type'), (MAC_C, ' ||\n\t\t\t    arvif->ahvif->vdev_subtype != WMI_VDEV_SUBTYPE_NONE', ''),
-  (RX, 'nw_rx_group[!peer ? 2 : !is_decrypted]++', 'nw_rx_group[!is_decrypted]++'), (RX, 'nw_rx_group[!peer ? 2 : !is_decrypted]++', 'nw_rx_group[0]++'), (RX, '\tif (rx_info->is_mcbc) {\n\t\tconst struct', '\t{\n\t\tconst struct'),
+  (RX, 'nw_rx_group[!peer ? 2 : !is_decrypted]++', 'nw_rx_group[!is_decrypted]++'), (RX, 'nw_rx_group[!peer ? 2 : !is_decrypted]++', 'nw_rx_group[0]++'), (RX, '\tif (rx_info->is_mcbc) {\n\t\tconst typeof', '\t{\n\t\tconst typeof'),
   (RX, 'le32_to_cpu(m->pn[1]) & 0xffff', 'le32_to_cpu(m->pn[1])'), (RX, 'nw_rx_group[7] = le32_to_cpu(m->pn[0])', 'nw_rx_group[7] = 0'),
   # whose frame it is: each of the sources left out, taken in another order, taken for unicast too, or believed without being known
   (RX, '\t\tpeer = ath12k_wifi7_dp_rx_group_peer(dp_pdev, rxcb, rx_info);\n\telse\n', '\t\trxcb->peer_id = rx_info->peer_id;\n'), (RX, '\tif (rxcb->is_mcbc)\n\t\tpeer = ath12k_wifi7_dp_rx_group_peer', '\tif (1)\n\t\tpeer = ath12k_wifi7_dp_rx_group_peer'),

@@ -65,7 +65,15 @@ static struct { u8 key[16]; int idx; u64 pn; } router; static u8 gen; static boo
  * a decrypt status and error bits of its own, really encrypted; by the ring, the monitor ring (awdl0) or the ring of the errors, as a frame without a reorder queue */
 enum { BY_RING, BY_MONITOR, BY_ERROR }; static const struct chip { u16 desc, ring; const u8 *from; bool no_addr2; int decap, status; u32 err; bool sealed, bent, open; int by; } awake = { PEER, PEER, bssid, .decap = -1, .status = -1 }; static struct chip chip = awake;
 int aes_ccm_ae(const u8 *key, size_t key_len, const u8 *nonce, size_t M, const u8 *plain, size_t plain_len, const u8 *aad, size_t aad_len, u8 *crypt, u8 *auth);
-static void put_pn(struct rx_mpdu_start_qcn9274 *m, u64 pn) { m->pn[0] = cpu_to_le32((u32)pn); m->pn[1] = cpu_to_le32((u32)(pn >> 32) | 0xdead0000u); }   /* 48 bits of the 64 */
+/* rx_mpdu_start as the chip writes it, by the numbers of the words in its own header (fw-api/hw/qcc2072/v1/rx_mpdu_info.h), not by the driver's struct */
+static void mpdu_start(struct hal_rx_desc_qcc2072 *d, u16 peer, u64 pn, u8 key_octet, u8 tid, u16 seq, u32 valid, u16 length, bool group) {
+  __le32 *w = (__le32 *)&d->mpdu_start; assert(sizeof(d->mpdu_start) == 30 * 4);
+  w[0] = cpu_to_le32(0x01234567); w[1] = cpu_to_le32(HAL_ENCRYPT_TYPE_CCMP_128 << 2 | 1 << 10 | tid << 15);   /* the rest of w[0], w[2], w[3]: where it would go in the REO */
+  w[2] = cpu_to_le32(group ? 0 : 0x89abcd00); w[3] = cpu_to_le32(group ? 0 : 0x4321 << 8); w[4] = cpu_to_le32((u32)pn); w[5] = cpu_to_le32((u32)(pn >> 32) | 0xdead0000u);   /* 48 bits of the 64 */
+  w[6] = w[7] = 0; w[8] = cpu_to_le32(valid | 1 << 16 | 1 << 18 | (u32)seq << 20); w[9] = cpu_to_le32(0x00c0ffee); w[10] = cpu_to_le32((u32)peer << 16 | 0x0bad);
+  w[11] = cpu_to_le32((group ? 1 : 2) << 2 | 1 << 13 | 0x7e57u << 16); w[12] = cpu_to_le32(key_octet); w[13] = cpu_to_le32(length | group << 15);
+}
+enum { FC_VALID = 1, ADDR2_VALID = 1 << 3, SEQ_VALID = 1 << 6, ENC_VALID = 1 << 9 };      /* of w[8] */
 static void receive(const u8 *da, u16 proto, bool group, u64 pn) {
   const size_t dsz = sizeof(struct hal_rx_desc_qcc2072); size_t n = 14 + 46;
   struct sk_buff *skb = alloc_skb(DP_RX_BUFFER_SIZE + 512, GFP_ATOMIC); skb_reserve(skb, 256);
@@ -84,10 +92,8 @@ static void receive(const u8 *da, u16 proto, bool group, u64 pn) {
   d->msdu_end.info13 = cpu_to_le32((group ? RX_MSDU_END_INFO13_MCAST_BCAST : 0) | err);
   d->msdu_end.info14 = le32_encode_bits(status, RX_MSDU_END_INFO14_DECRYPT_STATUS_CODE) | cpu_to_le32(RX_MSDU_END_INFO14_MSDU_DONE);
   d->msdu_end.phy_meta_data = cpu_to_le32(36);
-  struct rx_mpdu_start_qcn9274 *m = &d->mpdu_start;
-  m->sw_peer_id = cpu_to_le16(chip.desc); m->info6 = le32_encode_bits(mpdu, RX_MPDU_START_INFO6_MPDU_LEN);
-  m->info4 = cpu_to_le32(RX_MPDU_START_INFO4_ENCRYPT_INFO_VALID | (chip.no_addr2 ? 0 : RX_MPDU_START_INFO4_MAC_ADDR2_VALID) | RX_MPDU_START_INFO4_MPDU_FCTRL_VALID);
-  int id = group ? router.idx : 0; m->info5 = cpu_to_le32(raw_octet ? 0x20 | id << 6 : id); put_pn(m, pn);
+  typeof(d->mpdu_start) *m = &d->mpdu_start; const int id = group ? router.idx : 0;
+  mpdu_start(d, chip.desc, pn, raw_octet ? 0x20 | id << 6 : id, 0, pn & 0xfff, FC_VALID | SEQ_VALID | ENC_VALID | (chip.no_addr2 ? 0 : ADDR2_VALID), mpdu, group);
   m->frame_ctrl = cpu_to_le16(IEEE80211_FTYPE_DATA | IEEE80211_FCTL_FROMDS | (chip.open ? 0 : IEEE80211_FCTL_PROTECTED));
   memcpy(m->addr1, da, 6); memcpy(m->addr2, chip.from, 6); memcpy(m->addr3, group ? other : bssid, 6);
   struct ethhdr *e = (void *)d->msdu_payload; memcpy(e->h_dest, da, 6); memcpy(e->h_source, group ? other : bssid, 6); e->h_proto = cpu_to_be16(proto);
@@ -341,10 +347,22 @@ static void part_row(void) {
 static bool fragment(u16 desc, u16 ring) {   /* the first piece of a unicast frame, from the ring of the exceptions: kept for its peer? */
   const size_t dsz = sizeof(struct hal_rx_desc_qcc2072); struct sk_buff *skb = alloc_skb(2048, GFP_ATOMIC); memset(skb->data, 0, dsz + 64); skb_put(skb, dsz + 64);
   struct ieee80211_hdr *h = (void *)(skb->data + dsz); h->frame_control = cpu_to_le16(IEEE80211_FTYPE_DATA | IEEE80211_FCTL_FROMDS | IEEE80211_FCTL_MOREFRAGS);
-  struct hal_reo_dest_ring entry = { .rx_mpdu_info.peer_meta_data = le32_encode_bits(ring, RX_MPDU_DESC_META_DATA_V1B_PEER_ID) }; struct hal_rx_desc_data info = { .peer_id = desc, .seq_ctl_valid = true, .fc_valid = true, .seq_no = 1, .enctype = HAL_ENCRYPT_TYPE_CCMP_128 };
+  struct hal_reo_dest_ring entry = { .rx_mpdu_info.peer_meta_data = le32_encode_bits(ring, RX_MPDU_DESC_META_DATA_V1B_PEER_ID) }; struct ieee80211_rx_status st = {}; struct hal_rx_desc_data info = { .rx_status = &st }; struct hal_rx_desc *rd = (void *)skb->data;
+  mpdu_start((void *)rd, desc, 1, 0, 0, 0xabc, FC_VALID | SEQ_VALID | ENC_VALID | ADDR2_VALID, 64, false); ath12k_dp_extract_rx_desc_data(&hal, &info, rd, rd);
   struct ath12k_dp_rx_tid *q = &dpeer.rx_tid[0]; static bool ready; if (!ready) { __skb_queue_head_init(&q->rx_frags); timer_setup(&q->frag_timer, NULL, 0); dpeer.dp_setup_done = ready = true; }
   rcu_read_lock(); const int r = ath12k_wifi7_dp_rx_frag_h_mpdu(&ar->dp, skb, &entry, &info); rcu_read_unlock(); const bool kept = !r && skb_queue_len(&q->rx_frags) == 1;
   timer_delete_sync(&q->frag_timer); if (kept) ath12k_wifi7_dp_rx_frags_cleanup(q, false); else kfree_skb(skb); return kept; }
+static void part_descriptor(void) {   /* each field has a value of its own, and the driver finds every one where the chip put it */
+  static u8 room[2048]; struct hal_rx_desc_qcc2072 *d = (void *)room; struct hal_rx_desc *rd = (void *)room; struct ieee80211_rx_status st = {}; struct hal_rx_desc_data i = { .rx_status = &st }; struct ieee80211_hdr h = {}; u8 iv[8] = {0};
+  mpdu_start(d, 0x5a5, 0x665544332211ULL, 2, 6, 0xabc, FC_VALID | SEQ_VALID | ENC_VALID | ADDR2_VALID, 1500, true); memcpy(d->mpdu_start.addr2, bssid, 6);
+  ath12k_dp_extract_rx_desc_data(&hal, &i, rd, rd); hal.ops->rx_desc_get_crypto_header(rd, iv, HAL_ENCRYPT_TYPE_CCMP_128); hal.ops->rx_desc_get_dot11_hdr(rd, &h);
+  puts("== the descriptor as the chip lays it out"); SHOW("peer", i.peer_id, 0x5a5); SHOW("TID", i.tid, 6); SHOW("encrypt type", i.enctype, HAL_ENCRYPT_TYPE_CCMP_128); SHOW("sequence number", i.seq_no, 0xabc);
+  SHOW("frame control, sequence, sender valid", i.fc_valid << 2 | i.seq_ctl_valid << 1 | i.addr2_present, 7); SHOW("  the sender", !memcmp(i.addr2, bssid, 6), 1); SHOW("PPDU", hal.ops->rx_desc_get_mpdu_ppdu_id(rd), 0x7e57);
+  SHOW("IV: packet number, key", !memcmp(iv, (u8[]){0x11, 0x22, 0, 0x20 | 2 << 6, 0x33, 0x44, 0x55, 0x66}, 8), 1);
+  mpdu_start(d, 0x5a5, 1, 2, 6, 0xabc, 0, 1500, true); ath12k_dp_extract_rx_desc_data(&hal, &i, rd, rd); SHOW("nothing valid: none of the three", i.fc_valid << 2 | i.seq_ctl_valid << 1 | i.addr2_present, 0); SHOW("  and no encryption", i.enctype, HAL_ENCRYPT_TYPE_OPEN);
+  puts("== the packet number goes past 16 bits, and past 32"); chip = awake; router.pn = 0xfff5; SHOW("20 group frames around number 65536", group_frames(20), 20);
+  router.pn = 0xfffffff5; SHOW("20 around 2^32", group_frames(20), 20); chip.decap = DP_RX_DECAP_TYPE_NATIVE_WIFI; SHOW("20 more, native", group_frames(20), 20); chip = awake;
+}
 static void part_peers(void) {
   static const u16 ids[] = {PEER, 0, 9}; static const char *const by[] = {"the ring", "the monitor ring", "the ring of the errors"}; static const u8 old[6] = {2, 8, 8, 8, 8, 1};   /* 9: of the router before, gone; so is its address */
   puts("== every number and address, group and unicast, by every way");
@@ -380,5 +398,5 @@ static void part_peers(void) {
 }
 int main(int argc, char **argv) {
   setvbuf(stdout, 0, _IOLBF, 0); bring_up(); open_session(); associate(); const char *part = argc > 1 ? argv[1] : "keys";
-  if (!strcmp(part, "close")) part_close(atoi(argv[2])); else if (!strcmp(part, "commands")) part_commands(); else if (!strcmp(part, "row")) part_row(); else if (!strcmp(part, "peers")) part_peers(); else part_one();
+  if (!strcmp(part, "close")) part_close(atoi(argv[2])); else if (!strcmp(part, "commands")) part_commands(); else if (!strcmp(part, "row")) part_row(); else if (!strcmp(part, "peers")) part_peers(); else if (!strcmp(part, "descriptor")) part_descriptor(); else part_one();
   return failed; }
