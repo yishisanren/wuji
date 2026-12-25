@@ -3165,7 +3165,6 @@ gpu_bo_reap(void)
 static struct {
 	bool used, reset;
 	uint64_t va_start, va_size;
-	int pid;                        /* the opening process: its connections share one window */
 	unsigned window;                /* gpu_window_of index */
 	char name[24];                  /* the opening process (patch 0189: the watch log) */
 	uint32_t allocs, imports, maps, submits, frees, fence;
@@ -3173,6 +3172,10 @@ static struct {
 	uint32_t before[2];             /* the fences before `fence`, the newest first (gpu_pace) */
 	bool slow;                      /* its submissions run for long: one at a time (gpu_pace) */
 } gpu_clients[GPU_MAX_CLIENTS];
+static struct {
+	int pid;                        /* the process this window was given to last */
+	uint64_t left;                  /* when it closed its last connection */
+} gpu_windows[GPU_MAX_CLIENTS];
 /*
  * 0219: client windows. With the GPU context's input at 36 bits (GPU_INPUT_BITS) each client gets 4 GiB from
  * 4 GiB * (client + 1), as msm gives each process a private 4 GiB at 0x1_0000_0000
@@ -3555,21 +3558,27 @@ pandora_gpu_open(void)
 	 * client the same range in its own table. A second connection of the same process (backboardd's swaptest device,
 	 * wuji apfs-65) got the next window and every BoMap from the shared heap was refused (EINVAL -> 0xe00002c2). Its
 	 * addresses never collide with the first connection's, so the two share the window; another process gets a window
-	 * no open connection uses. */
+	 * no open connection uses. The heap outlives the connection: a program that had closed its first one, as Metal's
+	 * discovery does, came back to find its window given away and was without Metal from then on (wuji 201: the screen
+	 * keyboard, drawn empty; 67 times in 53 of 235 starts, after 13.8 s at most). So a window waits a minute for its
+	 * process, unless nothing else is left. */
 	const int pid = proc_selfpid();
 	int window = -1;
-	for (unsigned i = 0; i < clients && window < 0; i++) {
-		if (gpu_clients[i].used && gpu_clients[i].pid == pid) {
-			window = (int)gpu_clients[i].window;
+	for (unsigned w = 0; w < clients && window < 0; w++) {
+		if (gpu_windows[w].pid == pid) {
+			window = (int)w;
 		}
 	}
-	for (unsigned w = 0; window < 0 && w < clients; w++) {
-		bool taken = false;
+	const uint64_t now = mach_absolute_time();
+	uint64_t minute;
+	nanoseconds_to_absolutetime(60ull * NSEC_PER_SEC, &minute);
+	for (unsigned w = 0; window < 0 && w < 2 * clients; w++) {   /* the second time round any that is not in use */
+		bool taken = w < clients && gpu_windows[w].pid && now - gpu_windows[w].left < minute;
 		for (unsigned i = 0; i < clients; i++) {
-			taken |= gpu_clients[i].used && gpu_clients[i].window == w;
+			taken |= gpu_clients[i].used && gpu_clients[i].window == w % clients;
 		}
 		if (!taken) {
-			window = (int)w;
+			window = (int)(w % clients);
 		}
 	}
 	for (unsigned i = 0; gpu_ready && window >= 0 && i < clients && c < 0; i++) {
@@ -3577,8 +3586,8 @@ pandora_gpu_open(void)
 			gpu_clients[i].used = true;
 			gpu_clients[i].opens++;
 			gpu_clients[i].reset = true;
-			gpu_clients[i].pid = pid;
 			gpu_clients[i].window = (unsigned)window;
+			gpu_windows[window].pid = pid;
 			gpu_window_of((unsigned)window, &gpu_clients[i].va_start, &gpu_clients[i].va_size);
 			gpu_clients[i].allocs = gpu_clients[i].imports = gpu_clients[i].maps = 0;
 			gpu_clients[i].submits = gpu_clients[i].frees = gpu_clients[i].fence = 0;
@@ -3640,6 +3649,7 @@ pandora_gpu_close(int client)
 		}
 	}
 	gpu_clients[client].used = false;
+	gpu_windows[gpu_clients[client].window].left = mach_absolute_time();
 	lck_mtx_unlock(&gpu_lock);
 	printf("[PUGPU]: client %d closed, %u buffers freed\n", client, n);
 	if (kept) {
