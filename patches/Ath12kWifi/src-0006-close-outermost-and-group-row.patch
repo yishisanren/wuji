@@ -77,28 +77,41 @@ diff --git a/src/nw_control.c b/src/nw_control.c
 +  while (nw_wifi_control_pending()) { control_run(&control_work); cancel_work_sync(&control_work); nw_wifi_control_outer(); }
    memset(&dispatch, 0, sizeof(dispatch));
  }
+diff --git a/src/nw_awdl_diag.h b/src/nw_awdl_diag.h
+--- a/src/nw_awdl_diag.h
++++ b/src/nw_awdl_diag.h
+@@ -486,7 +486,7 @@
+ /* ---- the receive side of en0 ---- */
+ 
+ static void awdl_diag_shot(struct awdl_diag *d, uint64_t now, uint32_t tx, bool silent) {
+-  char b[320];
++  char b[448];
+   lx_log(6, "awdl: d%u stall %s: no frame %u ms, no beacon %u ms, sent %u, roc %s%s", ++d->line, silent ? "silent" : "unanswered",
+          (unsigned)(now - d->data_ms), d->beacon_ms ? (unsigned)(now - d->beacon_ms) : 0u, tx - d->tx_then, d->open ? "open" : "none",
+          g_awdl_rescue.busy_ms > d->data_ms ? ", scan" : "");      /* one ran since the last frame */
 diff --git a/src/nw_fils.c b/src/nw_fils.c
 --- a/src/nw_fils.c
 +++ b/src/nw_fils.c
-@@ -28,3 +28,26 @@
+@@ -28,3 +28,27 @@
    return result ? -EINVAL : 0;
  }
  #include "mac80211-fils-protocol.inc"
 +/* What became of the group frames, for the periodic "wifi: rx" row: the driver's counts (wifi7/dp_rx.c), what mac80211 dropped of the access
 + * point's frames (not the unicast ones of its fast path), and of each group key the replays and the last PN taken without QoS. Of a key
 + * of any other kind only that kind: what lies there is not a counter but the key's own state. */
-+extern u32 nw_rx_group[11]; struct net_device *nw_cfg80211_primary(void);
++extern u32 nw_rx_group[13]; struct net_device *nw_cfg80211_primary(void);
 +int nw_rx_group_text(char *b, int n) {
 +  struct net_device *dev = nw_cfg80211_primary(); if (!dev || n <= 0) return 0;
 +  struct ieee80211_sub_if_data *sdata = IEEE80211_DEV_TO_SUB_IF(dev);
 +  rcu_read_lock();
 +  struct sta_info *sta = sta_info_get(sdata, sdata->vif.cfg.ap_addr);
 +  const u32 *g = nw_rx_group;
-+  int o = snprintf(b, n, " group %u %u %u via %u %u %u ids %x %x how %x %x pn %llx drop %u", g[0], g[1], g[2], g[3], g[4], g[5], g[6] >> 16, g[6] & 0xffff,
-+                   g[9], g[10], (u64)g[8] << 32 | g[7], sta ? (u32)sta->deflink.rx_stats.dropped : 0);
++  int o = snprintf(b, n, " group %u %u %u via %u %u %u ids %x %x how %x %x uni %u %x pn %llx drop %u", g[0], g[1], g[2], g[3], g[4], g[5], g[6] >> 16, g[6] & 0xffff,
++                   g[9], g[10], g[11], g[12], (u64)g[8] << 32 | g[7], sta ? (u32)sta->deflink.rx_stats.dropped : 0);
 +  for (int i = 1; i < 4 && o < n; i++) {
 +    struct ieee80211_key *k = rcu_dereference(sdata->deflink.gtk[i]); if (!k) continue;
-+    BUILD_BUG_ON(offsetof(struct ieee80211_key, u.gcmp.replays) != offsetof(struct ieee80211_key, u.ccmp.replays));
++    BUILD_BUG_ON(offsetof(struct ieee80211_key, u.gcmp.replays) != offsetof(struct ieee80211_key, u.ccmp.replays) ||
++                 offsetof(struct ieee80211_key, u.gcmp.rx_pn) != offsetof(struct ieee80211_key, u.ccmp.rx_pn));
 +    switch (k->conf.cipher) {
 +    case WLAN_CIPHER_SUITE_CCMP: case WLAN_CIPHER_SUITE_CCMP_256: case WLAN_CIPHER_SUITE_GCMP: case WLAN_CIPHER_SUITE_GCMP_256:
 +      o += snprintf(b + o, n - o, " k%d %u %llx", i, k->u.ccmp.replays, get_unaligned_be64(k->u.ccmp.rx_pn[0]) >> 16); break;
@@ -140,7 +153,7 @@ diff --git a/src/nw_wifi.c b/src/nw_wifi.c
    unsigned frames = nw_wifi_stats.frames, moved = frames - reported; reported = frames;
    if (state.state != NW_STA_UP || !moved) return;
 -  char text[240]; nw_wifi_rx_state(text, sizeof text);
-+  char text[400]; nw_wifi_rx_state(text, sizeof text);
++  char text[448]; nw_wifi_rx_state(text, sizeof text);
    char *rings = strchr(text, ';'); if (rings) *rings++ = 0;
    log_counters("wifi: rx", text); if (rings) log_counters("wifi: rx rings", rings);
    if (nw_board && nw_board->diagnostics && moved >= 20000 && now >= next_firmware) { next_firmware = now + 120000; nw_wifi_htt_stats(2); }

@@ -6,16 +6,42 @@ in the ring's metadata is the one the vendor's driver goes by, for all frames; a
 order now, for group frames only when the descriptor's number leads nowhere. Delivery and fragments went by the descriptor for unicast too:
 by the ring's number now, as Linux has it for delivery and the vendor for fragments.
 
-An Ethernet frame that comes with its station goes past mac80211's checks. Frames without a peer were dropped there, whatever they were; so
-one that should have been decrypted and was not is still handed over without a station. Raw ones mac80211 then decrypts itself.
+An Ethernet frame that comes with its station goes past mac80211's checks, so one that should have been decrypted and was not, or that has an
+error, is handed over without: mac80211 drops it. Unicast too, where Linux trusts the REO: what awdl0's monitor ring gives back never saw the
+REO. Raw and native ones, and EAPOL, mac80211 judges itself; it finds their station by the sender's address. The same for a bad Michael MIC.
+
+An EAPOL frame in the clear after the keys are installed (the access point did not hear message 4 and sends 3 again) got the eight bytes of an
+IV it never had put in front, and nobody knew it any more. Only frames that say they are encrypted get that header back now.
 
 The counts, in the periodic "wifi: rx" row (src-0006, nw_rx_group_text): decrypted, not decrypted, of no known peer, those found the other
-two ways, and how the last ones came.
+two ways, and how the last ones came; and "uni", the unicast frames that lost their station here, and how the last of them came.
 
 diff --git a/dp_rx.c b/dp_rx.c
 --- a/dp_rx.c
 +++ b/dp_rx.c
-@@ -1345,7 +1345,7 @@
+@@ -972,8 +972,9 @@
+ 	/* copy decap header before overwriting for reuse below */
+ 	memcpy(decap_hdr, hdr, hdr_len);
+ 
+-	/* Rebuild crypto header for mac80211 use */
+-	if (!(rx_info->rx_status->flag & RX_FLAG_IV_STRIPPED)) {
++	/* Rebuild crypto header for mac80211 use; none came with a frame in the clear */
++	if (!(rx_info->rx_status->flag & RX_FLAG_IV_STRIPPED) &&
++	    ieee80211_has_protected(hdr->frame_control)) {
+ 		crypto_hdr = skb_push(msdu,
+ 				      ath12k_dp_rx_crypto_param_len(dp_pdev, enctype));
+ 		ath12k_dp_rx_desc_get_crypto_header(dp_pdev->dp->hal,
+@@ -1064,7 +1065,8 @@
+ 	ath12k_dp_rx_desc_get_dot11_hdr(hal, rx_desc, &hdr);
+ 	hdr_len = ieee80211_hdrlen(hdr.frame_control);
+ 
+-	if (!(rx_info->rx_status->flag & RX_FLAG_IV_STRIPPED)) {
++	if (!(rx_info->rx_status->flag & RX_FLAG_IV_STRIPPED) &&
++	    ieee80211_has_protected(hdr.frame_control)) {
+ 		crypto_len = ath12k_dp_rx_crypto_param_len(dp_pdev, enctype);
+ 		crypto_hdr = skb_push(msdu, crypto_len);
+ 		ath12k_dp_rx_desc_get_crypto_header(dp->hal, rx_desc, crypto_hdr,
+@@ -1345,7 +1347,7 @@
  	bool is_mcbc = rxcb->is_mcbc;
  	bool is_eapol = rxcb->is_eapol;
  
@@ -27,7 +53,7 @@ diff --git a/dp_rx.c b/dp_rx.c
 diff --git a/wifi7/dp_rx.c b/wifi7/dp_rx.c
 --- a/wifi7/dp_rx.c
 +++ b/wifi7/dp_rx.c
-@@ -330,6 +330,52 @@
+@@ -330,6 +330,53 @@
  			   CHECKSUM_NONE : CHECKSUM_UNNECESSARY;
  }
  
@@ -36,9 +62,10 @@ diff --git a/wifi7/dp_rx.c b/wifi7/dp_rx.c
 + * address, not decrypted of these; the last one's two numbers, the descriptor's
 + * << 16. The last PN, low and high. How the last ordinary one came, and the last
 + * of the others: error bits, decrypt status << 8, decap << 12, bytes that the
-+ * decap took off << 16, key index << 24.
++ * decap took off << 16, key index << 24. Unicast frames that lost their station
++ * below, and how the last of them came.
 + */
-+u32 nw_rx_group[11];
++u32 nw_rx_group[13];
 +
 +/* While the chip sleeps between beacons the descriptor names no peer. The ring's
 + * number is what the vendor's driver goes by, the address what ath11k takes last.
@@ -80,16 +107,16 @@ diff --git a/wifi7/dp_rx.c b/wifi7/dp_rx.c
  static void ath12k_wifi7_dp_rx_h_mpdu(struct ath12k_pdev_dp *dp_pdev,
  				      struct sk_buff *msdu,
  				      struct hal_rx_desc *rx_desc,
-@@ -337,7 +383,7 @@
+@@ -337,7 +384,7 @@
  {
  	struct ath12k_skb_rxcb *rxcb;
  	enum hal_encrypt_type enctype;
 -	bool is_decrypted = false;
-+	bool is_decrypted = false, named;
++	bool is_decrypted = false, named, refused;
  	struct ieee80211_hdr *hdr;
  	struct ath12k_dp_peer *peer;
  	struct ieee80211_rx_status *rx_status = rx_info->rx_status;
-@@ -351,9 +397,9 @@
+@@ -351,9 +398,9 @@
  	rxcb->is_mcbc = rx_info->is_mcbc;
  
  	if (rxcb->is_mcbc)
@@ -102,40 +129,45 @@ diff --git a/wifi7/dp_rx.c b/wifi7/dp_rx.c
  	if (peer) {
  		/* resetting mcbc bit because mcbc packets are unicast
  		 * packets only for AP as STA sends unicast packets.
-@@ -371,6 +417,32 @@
+@@ -371,6 +418,37 @@
  	if (enctype != HAL_ENCRYPT_TYPE_OPEN && !err_bitmap)
  		is_decrypted = rx_info->is_decrypted;
  
 +	named = rxcb->peer_id == rx_info->peer_id;
-+	if (rx_info->is_mcbc) {
++	/* Ethernet frames that come with their station pass mac80211 unchecked:
++	 * not one that should have been decrypted and was not, or has an error.
++	 */
++	refused = (enctype != HAL_ENCRYPT_TYPE_OPEN && !is_decrypted) || err_bitmap;
++	if (rx_info->is_mcbc || refused) {
 +		const typeof(rx_desc->u.qcc2072.mpdu_start) *m =
 +			&rx_desc->u.qcc2072.mpdu_start;
-+
-+		nw_rx_group[!peer ? 2 : !is_decrypted]++;
-+		if (peer && !named && !is_decrypted)
-+			nw_rx_group[5]++;
-+		nw_rx_group[7] = le32_to_cpu(m->pn[0]);
-+		nw_rx_group[8] = le32_to_cpu(m->pn[1]) & 0xffff;
-+		nw_rx_group[named && is_decrypted ? 9 : 10] = err_bitmap |
++		const u32 how = err_bitmap |
 +			le32_get_bits(rx_desc->u.qcc2072.msdu_end.info14,
 +				      RX_MSDU_END_INFO14_DECRYPT_STATUS_CODE) << 8 |
 +			rx_info->decap_type << 12 |
 +			((le32_get_bits(m->info6, RX_MPDU_START_INFO6_MPDU_LEN) -
 +			  rx_info->msdu_len) & 0xff) << 16 |
 +			le32_get_bits(m->info5, RX_MPDU_START_INFO5_KEY_ID) << 24;
-+	}
 +
-+	/* Ethernet frames that come with their station pass mac80211 unchecked:
-+	 * not one that should have been decrypted and was not.
-+	 */
-+	if (enctype != HAL_ENCRYPT_TYPE_OPEN && !is_decrypted &&
-+	    (rxcb->is_mcbc || !named))
++		if (rx_info->is_mcbc) {
++			nw_rx_group[!peer ? 2 : !is_decrypted]++;
++			if (peer && !named && !is_decrypted)
++				nw_rx_group[5]++;
++			nw_rx_group[7] = le32_to_cpu(m->pn[0]);
++			nw_rx_group[8] = le32_to_cpu(m->pn[1]) & 0xffff;
++			nw_rx_group[named && is_decrypted ? 9 : 10] = how;
++		} else {
++			nw_rx_group[11]++;
++			nw_rx_group[12] = how;
++		}
++	}
++	if (refused)
 +		rxcb->peer_id = ATH12K_DP_PEER_ID_INVALID;
 +
  	/* Clear per-MPDU flags while leaving per-PPDU flags intact */
  	rx_status->flag &= ~(RX_FLAG_FAILED_FCS_CRC |
  			     RX_FLAG_MMIC_ERROR |
-@@ -1201,7 +1273,8 @@
+@@ -1201,7 +1279,8 @@
  	struct ath12k_dp_peer *peer;
  	struct ath12k_dp_rx_tid *rx_tid;
  	struct sk_buff *defrag_skb = NULL;
@@ -145,3 +177,12 @@ diff --git a/wifi7/dp_rx.c b/wifi7/dp_rx.c
  	u16 seqno, frag_no;
  	u8 tid = rx_info->tid;
  	int ret = 0;
+@@ -1777,6 +1856,8 @@
+ 
+ 	rx_info->rx_status->flag |= (RX_FLAG_MMIC_STRIPPED | RX_FLAG_MMIC_ERROR |
+ 				     RX_FLAG_DECRYPTED);
++	/* as in h_mpdu: an Ethernet frame goes no further, others mac80211 reports */
++	rxcb->peer_id = ATH12K_DP_PEER_ID_INVALID;
+ 
+ 	ath12k_dp_rx_h_undecap(dp_pdev, msdu, desc,
+ 			       HAL_ENCRYPT_TYPE_TKIP_MIC, false, rx_info);
