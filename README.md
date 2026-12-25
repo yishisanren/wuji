@@ -1,3 +1,17 @@
+# 联想拯救者 Y700 的 macOS 驱动
+
+这里是在联想拯救者 Y700（TB324ZC）上跑 macOS 27.3 用的驱动、XNU 补丁、设备树和构建配置，从 [ixame/wuji](https://github.com/ixame/wuji) 复刻而来，`a265cd9` 之后是我写的。
+
+安装说明、配套脚本和小程序在主仓库 [yishisanren/wuji-macos](https://github.com/yishisanren/wuji-macos)，请从那里开始看。
+
+- 编内核用的配置是 `configs/wuji_macos_defconfig`，编译步骤见主仓库的[安装说明](https://github.com/yishisanren/wuji-macos/blob/main/install/README.md)。
+- `patches/xnu-12377/` 下的 `0081-wuji-own-extents.patch` 和 `macos-0081-wuji-extents.patch` 只有占位说明。要用你自己平板的数据生成，**拿别人的块表编内核会写坏平板上的数据**。
+- 许可看每个文件的文件头，汇总在主仓库的 [LICENSES.md](https://github.com/yishisanren/wuji-macos/blob/main/LICENSES.md)。
+
+下面是上游原来的说明，写的是在这台平板上启动 iPadOS。
+
+---
+
 # UniXNU-wuji
 
 UniXNU Format 2 device repository for **Lenovo Legion Y700 AI Infinite 5G** (`TB324ZC`, codename `wuji`, Qualcomm `SM8850-AC` / Kaanapali / Canoe).
