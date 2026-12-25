@@ -29,9 +29,9 @@ inline unsigned cciLength(uint32_t cci) {return cci >> 8 & 0xff;}
 inline unsigned ucsiPorts(unsigned connector) {return connector == 1 || connector == 2 ? connector : 3;}
 inline unsigned cciPorts(uint32_t cci) {return cci & kCciReset ? 3 : cciChange(cci) ? ucsiPorts(cciChange(cci)) : 0;}
 // As Android asks this tablet's for (its driver's own log): a command's end and an error first, everything once the ports have been read, with bit 16
-// too. There is no PPM_RESET here, and no step that leads to one.
+// too. PPM_RESET is for kern.wuji_typec=3 alone (Ucsi::reset), with what Android sends after it.
 constexpr uint64_t kAckCommand = 0x04 | 1ull << 17, kAckChange = 1ull << 16, kNotices = 0x05, kNoticesFirst = kNotices | 0x8001ull << 16,
-                   kNoticesAll = kNotices | 0x1dbe7ull << 16, kGetCapability = 0x06, kGetPdos = 0x10, kGetStatus = 0x12;
+                   kNoticesAll = kNotices | 0x1dbe7ull << 16, kGetCapability = 0x06, kGetPdos = 0x10, kGetStatus = 0x12, kPpmReset = 0x01, kGetConnector = 0x07;
 constexpr uint32_t kHasAltModes = 1u << 2, kHasPdos = 1u << 4, kHasExternalSupply = 1u << 6, kHasPdReset = 1u << 7;   // of the capabilities
 constexpr unsigned kPorts = 2;
 // The versions whose layout is known, and the bytes of the buffer that goes with each.
@@ -48,15 +48,17 @@ inline uint64_t ucsiNotices(uint32_t has) {
 }
 // How a round ended; WujiPmicGlink.cpp has the words for the log.
 enum Why : uint8_t {WhyRunning, WhyGood, WhyTimeout, WhyDown, WhyUnsent, WhyReturned, WhyError, WhyUnsupported,
-                    WhyCancelled, WhyReset, WhyLength, WhyPorts, WhyLeft, WhyFlags, WhyLost, WhyCount};
+                    WhyCancelled, WhyReset, WhyLength, WhyPorts, WhyLeft, WhyFlags, WhyLost, WhyChange, WhyCount};
 // From StepMore on: what the capabilities allow besides. Both ports have been read then, and how it goes changes nothing for them.
 enum Step : uint8_t {StepNone, StepLook, StepFirst, StepLeftAck, StepEnable, StepEnableAck, StepCap, StepCapAck, StepStatus, StepStatusAck,
-                     StepMore, StepMoreAck, StepPdos, StepPdosAck};
+                     StepMore, StepMoreAck, StepPdos, StepPdosAck, StepReset, StepConn, StepConnAck};   // the last three: Ucsi::reset; the log has the numbers
+enum Reset : uint8_t {ResetNo, ResetAsked, ResetSent, ResetFound};   // Found: it was reset already, and nobody has told it anything since
 struct UcsiPort {uint32_t status, rdo, pdo[4]; uint8_t pdos; bool read;};
 struct Ucsi {
     Step step;
     Why why, more;                // the ports, and what came after them (WhyRunning: did not come to that)
     bool full, brief, poll, looked;   // brief: see ucsiStart; poll: ask for the buffer again before long; looked: what is below is of a look
+    Reset reset;
     uint8_t ports, port, changed; // connectors the PPM has; the one being asked, from 1; those that may have changed since they were asked for
     uint16_t version;
     uint32_t bytes, has;          // of the PPM's buffer, 0 before the first good look; capability bits
@@ -67,10 +69,11 @@ struct Ucsi {
 
 // known: of a full round that was good on this connection. Then the PPM has been told what to tell, and what it can do is known: only the ports are
 // asked for, as Linux does.
-inline uint32_t ucsiStart(Ucsi &u, bool full, const Ucsi *known, uint8_t *out) {
+inline uint32_t ucsiStart(Ucsi &u, bool full, const Ucsi *known, uint8_t *out, bool reset = false) {
     const Ucsi was = known ? *known : Ucsi{};
     memset(&u, 0, sizeof u);
     u.full = full;
+    u.reset = reset ? ResetAsked : ResetNo;
     if ((u.brief = known != nullptr)) {u.ports = was.ports; u.has = was.has; u.version = was.version; u.bytes = was.bytes;}
     u.step = full ? StepFirst : StepLook;
     return header(out, kOwnerUcsi, kRead);
@@ -80,7 +83,9 @@ inline void ucsiEnd(Ucsi &u, Why why) {
     if (!ucsiRunning(u)) return;
     u.poll = false;
     // A PPM that has reset itself, or messages that got lost, take the ports with them at any time.
-    const bool after = u.step >= StepMore && why != WhyReset && why != WhyDown && why != WhyLost;
+    // After our own reset the notifications are off until StepMoreAck, and nobody would hear of a plug: that is not good.
+    const bool more = (u.step == StepMore || u.step == StepMoreAck) && (!u.reset || why == WhyGood);
+    const bool after = (more || u.step == StepPdos || u.step == StepPdosAck) && why != WhyReset && why != WhyDown && why != WhyLost;
     if (after) u.more = why;
     u.why = after ? WhyGood : why;
 }
@@ -98,6 +103,12 @@ inline uint32_t ucsiStatus(Ucsi &u, unsigned port, uint8_t *out) {
     u.changed &= (uint8_t)~ucsiPorts(port);   // from here on: what the answer says may be from before a change that comes before the answer
     return ucsiIssue(u, StepStatus, kGetStatus | (uint64_t)port << 16, out);
 }
+// The next port's status; after a reset what the connector can do comes first, as with Android.
+inline uint32_t ucsiPort(Ucsi &u, unsigned port, uint8_t *out) {
+    if (!u.reset) return ucsiStatus(u, port, out);
+    u.port = (uint8_t)port;
+    return ucsiIssue(u, StepConn, kGetConnector | (uint64_t)port << 16, out);
+}
 // The next port with a PD contract, for the other side's PDOs: what a source offers us, or what a sink takes from us.
 inline uint32_t ucsiPdos(Ucsi &u, unsigned after, uint8_t *out) {
     for (unsigned p = after + 1; (u.has & kHasPdos) && p <= kPorts; ++p) {
@@ -109,7 +120,13 @@ inline uint32_t ucsiPdos(Ucsi &u, unsigned after, uint8_t *out) {
     ucsiEnd(u, WhyGood);
     return 0;
 }
-inline uint32_t ucsiFirst(Ucsi &u, uint8_t *out) {return u.brief ? ucsiStatus(u, 1, out) : ucsiIssue(u, StepEnable, kNoticesFirst, out);}
+inline uint32_t ucsiFirst(Ucsi &u, uint8_t *out) {
+    // A change that is still to be told of: something was plugged or pulled, and what the caller knew of the ports is old. A reset found counts as one in `changed`.
+    if (u.reset && (cciChange(u.cci) || (u.changed && !(u.cci & kCciReset)))) {ucsiEnd(u, WhyChange); return 0;}
+    if (u.reset) u.reset = u.cci & kCciReset ? ResetFound : ResetSent;
+    if (u.reset == ResetSent) return ucsiIssue(u, StepReset, kPpmReset, out);
+    return u.brief ? ucsiStatus(u, 1, out) : ucsiIssue(u, StepEnable, kNoticesFirst, out);
+}
 // One look at the PPM's buffer in a full round: what to send next (0: nothing now). Every command is acknowledged before the next one, and
 // the completion it waits for is never the one of the step before, so what the PPM has not replaced yet is not taken for an answer. Two
 // completions at once, or one with an error, are none, and BUSY and a reset come alone (UCSI 1.2, CCI).
@@ -117,7 +134,7 @@ inline uint32_t ucsiAdvance(Ucsi &u, uint8_t *out) {
     const uint32_t cci = u.cci, flags = cci & kCciFlags;
     u.poll = true;
     if (flags == kCciBusy) return 0;
-    if (u.step > StepEnable && (flags & kCciReset)) {ucsiEnd(u, WhyReset); return 0;}
+    if ((flags & kCciReset) && u.step != StepFirst && u.step != StepLeftAck && u.step != StepReset && u.step != StepEnable) {ucsiEnd(u, WhyReset); return 0;}
     if (u.step == StepFirst) {
         // An old completion would be taken for ours, so it is acknowledged first: a round that broke off leaves one, and every later one would
         // find it there. Old acknowledgements and resets are never taken for ours.
@@ -131,8 +148,9 @@ inline uint32_t ucsiAdvance(Ucsi &u, uint8_t *out) {
         if (flags != kCciAck) {ucsiEnd(u, WhyLeft); return 0;}
         return ucsiFirst(u, out);
     }
-    const bool ack = u.step == StepEnableAck || u.step == StepCapAck || u.step == StepStatusAck || u.step == StepMoreAck || u.step == StepPdosAck;
-    const uint32_t wanted = ack ? kCciAck : kCciDone;
+    const bool ack = u.step == StepEnableAck || u.step == StepCapAck || u.step == StepStatusAck || u.step == StepMoreAck || u.step == StepPdosAck ||
+                     u.step == StepConnAck;
+    const uint32_t wanted = ack ? kCciAck : u.step == StepReset ? kCciReset : kCciDone;
     if (flags != wanted) {
         // Not replaced yet: a command still finds the acknowledgement before it, the first one also the reset of long ago; an
         // acknowledgement still finds the completion it is for.
@@ -140,12 +158,14 @@ inline uint32_t ucsiAdvance(Ucsi &u, uint8_t *out) {
         ucsiEnd(u, flags & kCciError ? WhyError : flags & kCciUnsupported ? WhyUnsupported : flags & kCciCancelled ? WhyCancelled : WhyFlags);
         return 0;
     }
-    // UCSI 1.2: 16 bytes of capabilities, 9 of a status (more since), 4 of each PDO, none of anything else; MESSAGE_IN has 16 in 1.x.
+    // UCSI 1.2: 16 bytes of capabilities, 2 of a connector's (4 since), 9 of a status (more since), 4 of each PDO, none of anything else; MESSAGE_IN has
+    // 16 in 1.x.
     const unsigned length = cciLength(cci);
     if (u.step == StepCap ? length != 16 : u.step == StepStatus ? length < 9 || (u.bytes == 48 && length > 16) :
-        u.step == StepPdos ? length > 16 || length % 4 : length != 0) {ucsiEnd(u, WhyLength); return 0;}
+        u.step == StepPdos ? length > 16 || length % 4 : u.step == StepConn ? length < 2 || length > 4 : length != 0) {ucsiEnd(u, WhyLength); return 0;}
     UcsiPort *at = u.port ? &u.at[u.port - 1] : nullptr;
     switch (u.step) {
+    case StepReset: return ucsiIssue(u, StepEnable, kNoticesFirst, out);
     case StepEnable: return ucsiIssue(u, StepEnableAck, kAckCommand, out);
     case StepEnableAck: return ucsiIssue(u, StepCap, kGetCapability, out);
     case StepCap:
@@ -153,14 +173,16 @@ inline uint32_t ucsiAdvance(Ucsi &u, uint8_t *out) {
         u.has = u.message[1] >> 8 & 0xffff;
         if (!u.ports) {ucsiEnd(u, WhyPorts); return 0;}
         return ucsiIssue(u, StepCapAck, kAckCommand, out);
-    case StepCapAck: return ucsiStatus(u, 1, out);
+    case StepCapAck: return ucsiPort(u, 1, out);
+    case StepConn: return ucsiIssue(u, StepConnAck, kAckCommand, out);
+    case StepConnAck: return ucsiStatus(u, u.port, out);
     case StepStatus:
         *at = UcsiPort{u.message[0], u.message[1], {}, 0, true};
         // Only a change the CCI tells of is acknowledged, as Linux does, and only as its own port's: with another port there it is not said whose
         // it would be, and that waits for the next round.
         return ucsiIssue(u, StepStatusAck, kAckCommand | (cciChange(cci) == u.port ? kAckChange : 0), out);
     case StepStatusAck:
-        if (u.port < kPorts && u.port < u.ports) return ucsiStatus(u, u.port + 1u, out);
+        if (u.port < kPorts && u.port < u.ports) return ucsiPort(u, u.port + 1u, out);
         return u.brief ? ucsiPdos(u, 0, out) : ucsiIssue(u, StepMore, ucsiNotices(u.has), out);
     case StepMore: return ucsiIssue(u, StepMoreAck, kAckCommand, out);
     case StepMoreAck: return ucsiPdos(u, 0, out);
@@ -186,6 +208,7 @@ inline uint32_t ucsiAnswer(Ucsi &u, const uint8_t *m, uint32_t length, uint8_t *
     if (!ucsiRunning(u)) return 0;
     if (get32(m + 8) == kWrite) {
         if ((u.returned = get32(m + 12))) {ucsiEnd(u, WhyReturned); return 0;}
+        if (u.step == StepReset) {u.poll = true; return 0;}   // it takes its time (Linux: 20 ms before the first look)
         return header(out, kOwnerUcsi, kRead);
     }
     u.returned = get32(m + length - 4);
