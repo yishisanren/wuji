@@ -3565,7 +3565,7 @@ pandora_gpu_open(void)
 	const int pid = proc_selfpid();
 	int window = -1;
 	for (unsigned w = 0; w < clients && window < 0; w++) {
-		if (gpu_windows[w].pid == pid) {
+		if (pid && gpu_windows[w].pid == pid) {   /* the kernel's own clients are all 0, which is also a window nobody had */
 			window = (int)w;
 		}
 	}
