@@ -353,14 +353,15 @@ extern int wuji_kmem_text(char *, size_t);
 static int wuji_kmem SYSCTL_HANDLER_ARGS {
 #pragma unused(oidp, arg1, arg2)
   if (req->newptr) return EPERM;
+  if (!req->oldptr) return SYSCTL_OUT(req, NULL, WUJI_KMEM_TEXT);  // how much to have ready: the text may be longer the next moment
   char *text = IOMallocData(WUJI_KMEM_TEXT);
   if (!text) return ENOMEM;
   const int length = wuji_kmem_text(text, WUJI_KMEM_TEXT);
-  const int error = SYSCTL_OUT(req, text, (size_t)length + 1);
+  const int error = length ? SYSCTL_OUT(req, text, (size_t)length + 1) : EAGAIN;
   IOFreeData(text, WUJI_KMEM_TEXT);
   return error;
 }
-SNS_TEXT(d_kmem, "The kernel map's ranges: size, taken, largest hole, tags");
+SNS_TEXT(d_kmem, "The kernel map's ranges: size, taken, widest gap, tags");
 SYSCTL_PROC(_kern, OID_AUTO, wuji_kmem, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, wuji_kmem, "A", d_kmem);
 #endif
 // kern.wuji_usbhost: USB host mode and the single steps towards it (WujiUsb.h). Root writes a word, anybody reads how it stands.
