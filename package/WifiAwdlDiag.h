@@ -16,7 +16,7 @@ enum { SHENG_AWDL_DID_ADD, SHENG_AWDL_DID_DEL, SHENG_AWDL_DID_CLEAR, SHENG_AWDL_
 
 struct sheng_awdl_budget { uint32_t left, held; uint64_t refill_ms; };
 
-/* svc: looked for, offered, other (sheng_awdl_svc_kinds) */
+/* svc: looked for, offered, other, passive (sheng_awdl_svc_kinds) */
 struct sheng_awdl_counts { uint32_t svc[SHENG_AWDL_KIND_N], expl, opp, adv, user, sync, mode, want; };
 
 struct sheng_awdl_notes {
@@ -154,7 +154,7 @@ static inline SHENG_AWDL_NOINLINE size_t sheng_awdl_notes_text(const struct shen
                  c.svc[2], c.expl, c.opp, c.adv, c.user, c.sync, c.mode);
   SHENG_AWDL_OUT("runs for 0x%x left out 0x%x of", sheng_awdl_in_use(st), st->use_left_out);
   for (int i = 0; i < SHENG_AWDL_BY_N; i++) SHENG_AWDL_OUT(" %s", kShengAwdlUse[i].name);
-  SHENG_AWDL_OUT("\nservices look/offer/other; requests %u, lines held %u; type add/del/clear/peer/fail\n", t->seq, t->req_budget.held);
+  SHENG_AWDL_OUT("\nservices look/offer/other, passive %u; requests %u, lines held %u; type add/del/clear/peer/fail\n", c.svc[3], t->seq, t->req_budget.held);
   for (int i = 0; i < SHENG_AWDL_Q_N; i++)
     SHENG_AWDL_OUT("%u %u/%u/%u/%u/%u last by %s %llu ms ago\n", (unsigned)kShengAwdlNoteType[i], t->n[i][0], t->n[i][1], t->n[i][2],
                    t->n[i][3], t->n[i][4], t->last_ms[i] ? kShengAwdlWho[t->last_who[i]] : "nobody",

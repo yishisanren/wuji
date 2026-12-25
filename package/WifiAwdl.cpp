@@ -49,6 +49,7 @@ extern "C" void sheng_bt_set_awdl_coex(int active) __attribute__((weak_import));
 extern "C" size_t nw_wifi_awdl_diag_text(char *out, size_t cap);   // patches/Ath12kWifi/src-0001
 extern "C" void nw_wifi_awdl_admin(int up);                         // patches/Ath12kWifi/src-0002
 extern "C" int nw_awdl_diag_try(int set, int value);                // patches/Ath12kWifi/src-0003
+extern "C" void nw_wifi_awdl_country_get(char cc[2]);              // patches/Ath12kWifi/src-0005
 SYSCTL_DECL(_kern);
 extern "C" void proc_selfname(char *buf, int size);
 // KERNEL_PRIVATE in <net/kpi_interface.h>; signatures as in bsd/net/kpi_interface.c.
@@ -156,30 +157,10 @@ int opsSetChanseq(void *, const uint16_t *freqs, size_t count) {
 void opsStatusGet(void *, struct nw_wifi_awdl_status *out) {
   nw_wifi_awdl_status_get(out);
 }
+// The country awdl0 tells on air: that of the Apple device it follows, else the driver's. en0's own is WifiNet.cpp's country().
 void opsCountryGet(void *, char cc[3]) {
-  // Match WifiNet.cpp country(): inspect cached AP beacons' 802.11d Country IE (id 7)
-  // first so CN social channels (ch 6 + ch 149) take effect immediately on boot even
-  // before firmware regulatory convergence.
-  cc[0] = 'X';
-  cc[1] = 'X';
   cc[2] = '\0';
-  int best = -200;
-  nw_bss_info b;
-  for (int i = 0, n = nw_wifi_bss_count(); i < n; ++i) {
-    if (nw_wifi_bss_get(i, &b) || b.signal_dbm <= best) continue;
-    for (unsigned o = 0; o + 2u <= b.ie_len && o + 2u + b.ie[o + 1] <= b.ie_len; o += 2u + b.ie[o + 1]) {
-      if (b.ie[o] == 7u && b.ie[o + 1] >= 2u &&
-          b.ie[o + 2] >= 'A' && b.ie[o + 2] <= 'Z' &&
-          b.ie[o + 3] >= 'A' && b.ie[o + 3] <= 'Z') {
-        cc[0] = static_cast<char>(b.ie[o + 2]);
-        cc[1] = static_cast<char>(b.ie[o + 3]);
-        best = b.signal_dbm;
-        break;
-      }
-    }
-  }
-  // wuji: no fall back to nw_wifi_country_get(), which our Ath12kWifi (1846d2d) does not have yet. "XX" gives the global social
-  // channels; the driver's AWDL side learns the firmware's own country by itself (nw_wifi.c sync_awdl_country).
+  nw_wifi_awdl_country_get(cc);
 }
 void opsSleepQuiesce(void *) {
   nw_wifi_awdl_sleep_quiesce();

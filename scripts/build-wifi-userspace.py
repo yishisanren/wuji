@@ -63,6 +63,7 @@ for name in ("bin", "etc/wifi", "daemons"):
 binary = out / "bin/unixnu-wpa_supplicant"
 shutil.copy2(component / f"out/wpa-{supplicant_target}/bin/wpa_supplicant", binary)
 binary.chmod(0o755)
+subprocess.run(["strip", "-S", binary], check=True)      # the debug map names every object file where it lay on this computer
 entitlements = out / "entitlements.plist"
 # iOS puts a daemon without this entitlement in a container; macOS has no containers for root daemons.
 entitlements.write_bytes(plistlib.dumps({} if macos else {"com.apple.private.security.no-container": True}))
