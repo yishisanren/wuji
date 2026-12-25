@@ -13,6 +13,7 @@ what the kernel does with the Wi-Fi (its boot arguments, AWDL's, the sleep, the 
 checks or, with --fast, optimized without them: each state of the component times each event. --mutate breaks one place at a time and expects the case
 named with it to fail. Under a minute; --mutate two, two processes; --case takes a part of either."""
 import argparse
+import builtins
 import hashlib
 import json
 import multiprocessing
@@ -129,11 +130,11 @@ def build(top, macos, name, video=None, wifi=False):
         os.environ['ATH12K_WIFI_DIR'] = str(root / 'module')
         space.update(json=json, subprocess=types.SimpleNamespace(check_output=lambda cmd, text: module(top, root, flags, *cmd[1:])))
         exec(between(script, "WUJI_DEVICE = (ROOT / 'kits/wuji')", '\n# wuji sensors') + between(script, "\nDEVICE = Path(os.environ.get('UNIXNU_DEVICE')", "\n# The audio service iOS's"), space)
-        return types.SimpleNamespace(**{k: space.get(k) for k in ('input_objects', 'bt_src', 'data_const_strings')}, compiled=compiled, out=out, root=root)
+        return types.SimpleNamespace(**{k: space.get(k) for k in ('input_objects', 'bt_src', 'data_const_strings', 'components')}, compiled=compiled, out=out, root=root)
     os.environ['WUJI_VIDEO'] = video or ''
     exec(between(script, "WUJI_DEVICE = (ROOT / 'kits/wuji')", '\n# wuji sensors') + (between(script, 'qbt_flags = [', "# UniXNU-sheng's touch core") if video is None else
                                                                                    between(script, '\nVIDEO = ', '\nqbt_flags = [')), space)
-    return types.SimpleNamespace(**{k: space.get(k) for k in ('input_objects', 'bt_src', 'data_const_strings')}, compiled=compiled, out=out, root=root)
+    return types.SimpleNamespace(**{k: space.get(k) for k in ('input_objects', 'bt_src', 'data_const_strings', 'components')}, compiled=compiled, out=out, root=root)
 
 
 CASES = {}
@@ -198,12 +199,12 @@ def hashes(b, names=('WujiBtComponent.o', 'WujiBtKext.o')):
 
 MORE = '\nstruct wuji_more {int more;};\n'   # what another version of a header has
 FLAGS, CPP = "recipe, flags = 'bsd/DEVELOPMENT/wuji_ufs.o.json', [*flags, ", "compile_cpp, ROOT / 'kits/wuji/WujiBt.cpp', ['-I', "
-SHADOWS = {   # where else a compiler finds a header of ours: that part of the build script changed, and where. The build stops: the kernel's callers have other ones
-    "beside the component's source": ('', '', 'components/bluetooth/WujiBtComponent.h'),
-    'joined -I': (FLAGS, FLAGS.replace('[', "[f'-I{WUJI_DEVICE}/other', "), 'other/qbt.h'),
-    '-iquote': (FLAGS, FLAGS + "'-iquote', str(WUJI_DEVICE / 'other'), ", 'other/qbt.h'),
-    'kits/ArmSmmu4K before qbt': ('', '', 'macos/kits/ArmSmmu4K/qbt.h'),
-    "WujiBt.cpp's path": (CPP, CPP.replace("['-I', ", "['-I', str(WUJI_DEVICE / 'other'), '-I', "), 'other/qbt.h'),
+SHADOWS = {   # where else a compiler finds a header of ours: that part of the build script changed, and where, and who has other headers than the component's side. The build stops
+    "beside the component's source": ('', '', 'components/bluetooth/WujiBtComponent.h', 'WujiBtComponent.c'),
+    'joined -I': (FLAGS, FLAGS.replace('[', "[f'-I{WUJI_DEVICE}/other', "), 'other/qbt.h', 'WujiBtComponent.c'),
+    '-iquote': (FLAGS, FLAGS + "'-iquote', str(WUJI_DEVICE / 'other'), ", 'other/qbt.h', 'WujiBtComponent.c'),
+    'kits/ArmSmmu4K before qbt': ('', '', 'macos/kits/ArmSmmu4K/qbt.h', 'WujiBt.cpp'),
+    "WujiBt.cpp's path": (CPP, CPP.replace("['-I', ", "['-I', str(WUJI_DEVICE / 'other'), '-I', "), 'other/qbt.h', 'WujiBt.cpp'),
 }
 
 
@@ -219,7 +220,7 @@ for _at, _shadow in SHADOWS.items():
     @case(f'other header: {_at}', ('构建，两边头文件不同', _at))
     def _(top, at=_at, shadow=_shadow):
         """The compiler takes another header there; so must the hash."""
-        old, new, path = shadow
+        old, new, path, other = shadow
         own = copy(top, 'shadow-' + re.sub(r'\W+', '-', at))
         for left in (own / 'macos/kits/ArmSmmu4K/qbt.h', own / 'components/bluetooth/WujiBtComponent.h'):   # an earlier run's
             if left.exists():
@@ -236,8 +237,59 @@ for _at, _shadow in SHADOWS.items():
         try:
             build(own, True, 'macos')
         except SystemExit as stop:
-            return None if 'WujiBt.cpp is compiled with other headers than ' in str(stop) else f'stops: {stop}'
+            return None if str(stop) == f'{other} is compiled with other headers than WujiBtKext.c' else f'stops: {stop}'
         return 'the build goes on'
+
+
+for _name, _block, _how, _shims in (('bluetooth', 'Bt', {}, lambda b: [b.bt_src / 'shim']), ('video', 'Video', {'video': ''}, lambda b: [b.root / 'kits/wuji/qcom_iris/shim']),
+                                    ('wifi', 'Wifi', {'wifi': True}, lambda b: [b.root / 'module/shim' / n for n in ('', 'libc', 'include')])):
+    @case(f'{_name}: stand-ins', ('构建，组件的 shim 里有同名的头', {'bluetooth': '蓝牙', 'video': '视频', 'wifi': 'Wi-Fi'}[_name]))
+    def _(top, name=_name, block=_block, how=_how, shims=_shims):
+        """Headers named as the kernel's are among the component's own. Its side takes them; no source of ours that goes into the kernel does, though its options come first here."""
+        own = copy(top, f'stand-ins-{name}')
+        b = build(own, True, 'macos', **how)
+        folders = [f.resolve() for f in (*shims(b), own / 'components')]
+        for folder in folders:
+            for header in ('string.h', 'sys/errno.h', 'WujiLog.h'):
+                write(folder / header, '\n')
+
+        def taken(obj):
+            source, extra = b.compiled[obj.with_name(obj.name.replace('.late.', '.'))]
+            if b.bt_src in source.parents or not source.exists():   # QcaBluetooth's own; not in this tree
+                return []
+            opened = subprocess.check_output(['clang', '-target', 'arm64e-apple-macosx27.0', '-M', '-MG', '-DKERNEL', '-DXNU_TARGET_OS_OSX=1', *extra,
+                                              *(f'-I{d}' for d in (own / 'kernel', b.root / 'kits/wuji', b.root / 'kits/ArmSmmu4K')), source], text=True).replace('\\\n', ' ').split()[1:]
+            return [p for p in opened if {*folders} & {*Path(p).resolve().parents}]
+        wrong = {p.name: taken(p) for p in b.input_objects if taken(p)}
+        if wrong or not taken(b.bt_src / f'out/Wuji{block}Kext.o') or b.out / f'Wuji{block}Component.o' not in b.input_objects:
+            return f"the kernel's side takes {wrong}, the component's {taken(b.bt_src / f'out/Wuji{block}Kext.o')}"
+        if b.components != {name: hashlib.sha256((b.bt_src / f'out/Wuji{name.title()}.a').read_bytes()).hexdigest()}:
+            return f'the report has {b.components}'
+
+
+@case('source table', ('构建', '源码表'))
+def _(top):
+    """The report has every source of the components and the shared headers, whatever the build's options are: the kernel is not linked with an archive that is older."""
+    script = (top / 'scripts/build-wuji-legacy-display-27.py').read_text()
+
+    class Other(dict):   # what else the table names
+        def __missing__(self, name):
+            if name in known or hasattr(builtins, name):
+                raise KeyError(name)
+            return Path('/nowhere')
+    shared = {f'/root/kits/wuji/{n}' for n in ('WujiComponent.h', 'WujiBtComponent.h', 'WujiVideoComponent.h', 'WujiVideoMedia.h', 'WujiWifiComponent.h', 'WujiKernel.h', 'WujiMemory.h')}
+    own = {'/device/components/WujiKext.h', *(f'/device/components/{n}/Wuji{b}Kext.c' for n, b in (('bluetooth', 'Bt'), ('video', 'Video'), ('wifi', 'Wifi')))}
+    for macos in (False, True):
+        known, names = dict(ROOT=Path('/root'), WUJI_DEVICE=Path('/device'), MACOS=macos, BUILD='', Path=Path, __file__='/nowhere/x'), Other(video_sources=[])
+        exec('sources = [' + between(script, '\nsources = [', "\n(OUT / 'build-report.json')").split('sources = [', 1)[1], known, names)
+        table = {str(p) for p in names['sources']}
+        if not shared <= table or own & table != (own if macos else set()):
+            return f'macOS {macos}: without {(shared | own) - table}'
+        gone = [p for p in table for at, real in (('/root/kits/wuji/', 'package/'), ('/device/', '')) if p.startswith(at) and not (REPO / (real + p[len(at):])).exists()]
+        if gone:
+            return f'no such files: {gone}'
+    if 'component_sha256=components,' not in between(script, "(OUT / 'build-report.json')", ", indent=2)"):
+        return "the archives' hashes are not in the report"
 
 
 @case('interface hash', ('构建', 'macOS'))
@@ -1446,7 +1498,12 @@ MUTATIONS = [
     ('build: the hash without the text', S, "(name.encode(), len(text)) + text", "(name.encode(), len(text))", 'interface hash'),
     ('build: the compiler asked without its options', S, "[*flags, '-E', '-MD'", "['-I', str(bt_src / 'include'), '-I', str(WUJI_DEVICE / 'components'), '-E', '-MD'", 'other header: joined -I'),
     ("build: the callers' headers not compared", S, 'require(shared == interface(', 'require(True or shared == interface(', "other header: WujiBt.cpp's path"),
-    ('build: the callers compared with one side only', S, "        for compiler, *what, options in callers:\n", "        for compiler, *what, options in callers if 'Kext' not in src.name else ():\n", "other header: beside the component's source"),
+    ('build: the two sides not compared', S, "((compile_c, kernel, recipe, kernel_flags), *callers)", "callers", "other header: beside the component's source"),
+    ("build: the component's options on the kernel's side", S, "[*kernel_flags, shared])", "[*flags, shared])", 'bluetooth: stand-ins'),
+    ("build: a header left out of the table", S, "ROOT / 'kits/wuji/WujiVideoMedia.h', ROOT", 'ROOT', 'source table'),
+    ("build: a component's source left out of the table", S, "'video/WujiVideoKext.c', ", '', 'source table'),
+    ("build: the archives' hashes not in the report", S, "    component_sha256=components,\n", '', 'source table'),
+    ("build: another hash in the report", S, "components[name] = sha(archive)", "components[name] = sha(OUT / f'Wuji{block}Component.o')", 'bluetooth: stand-ins'),
     ('build: conditions allowed', S, "require(re.fullmatch(", "require(True or re.fullmatch(", 'condition: a macro of the build'),
     ('build: a condition on two lines not seen', S, r"text.replace(b'\\\n', b'')", 'text', 'condition: on the next line'),
     ('build: elif not seen', S, "(?:el)?if", "if", 'condition: elif'),
@@ -1473,6 +1530,7 @@ MUTATIONS = [
     ('video build: a component on iPadOS', S, "    if MACOS:\n        component('Video'", "    if True:\n        component('Video'", 'video: iPadOS build'),
     ('video build: an object left out of the archive', S, "for src in video_sources], iris_flags,", "for src in video_sources[:5]], iris_flags,", 'video: macOS build'),
     ("video build: the channel's headers not compared", S, "(compile_cpp, channel[0], ['-fno-jump-tables']),", '', "video: the caller's own header"),
+    ("video build: the component's options on the kernel's side", S, "[*kernel_flags, shared])", "[*flags, shared])", 'video: stand-ins'),
     ('video exports: a function missing', 'components/exports.txt', '_wuji_video_seal ', '', 'video: macOS build'),
     ('video exports: a name of the kernel missing', 'components/exports.txt', '_crc32 ', '', 'video: macOS build'),
     ('video exports: a name that is not there', 'components/exports.txt', '_wuji_video_seal ', '_wuji_video_seal _wuji_video_seals ', 'video: macOS build'),
@@ -1515,6 +1573,8 @@ MUTATIONS = [
     ('wifi build: the unpatched headers', S, "wifi_flags = ['-I', str(WIFI / 'out/wuji-src/include'),", "wifi_flags = ['-I', str(WIFI / 'include'),", 'wifi: macOS build'),
     ("wifi build: the callers' headers not compared", S, "*((compile_cpp, src, wifi_flags) for src in wifi_users)", "*((compile_cpp, src, wifi_flags) for src in wifi_users[:2])", 'wifi: other header: WifiAwdl.cpp'),
     ("wifi build: the module's headers not looked at", S, "    require(opened == {", "    require(True or opened == {", "wifi: the module's own header"),
+    ("wifi build: the component's options on the kernel's side", S, "[*kernel_flags, shared])", "[*flags, shared])", 'wifi: stand-ins'),
+    ("wifi build: the module's shim for everybody", S, "str(ROOT / 'kits/ArmSmmu4K')]   # the patched", "str(ROOT / 'kits/ArmSmmu4K'), '-I', str(WIFI / 'shim/libc')]   # the patched", 'wifi: stand-ins'),
     ('wifi build: a second copy not seen', S, " and not (ROOT / 'kits/wuji' / name).exists()", '', "wifi: the module's own header"),
     ('wifi exports: a name missing', 'components/exports.txt', '_wuji_memory_clean ', '', 'wifi: macOS build'),
     ('wifi exports: the registration missing', 'components/exports.txt', ' _wuji_wifi_register', '', 'hook'),
