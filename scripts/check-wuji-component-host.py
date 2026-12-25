@@ -131,7 +131,7 @@ def assemble(prelink, objects, before=None, between=None):
     if between:
         between(emit)
     emit.rebuild_linkedit()
-    if emit.starts_at != S.starts_at:
+    if emit.starts_at != S.starts_at and not between:   # between: for the self-check only
         raise RuntimeError('the shortcut does not hold for this component: the fixup table grew')
     emit.patch_headers()
     return bytes(emit.data)
@@ -157,7 +157,8 @@ __asm__(".text\n.p2align 2\n.globl _uses\n_uses:\n"
 	"bl _far+4\nb _printf\n"
 	".section __DATA,__data\n.p2align 4\n_wide: .quad 1, 2\n.quad _numbers-8\n.quad (_numbers-8)@AUTH(da,1234,addr)\n.quad _version@AUTH(ib,7)\n"
 	".long _uses-_wide-4\n.long _wide-_uses\n.quad _wide-_uses+16\n"
-	".section __DATA,__const\n.p2align 3\n.globl _delta\n_delta: .quad _near-_far\n.long _far-_delta\n.long _near-_delta+4\n");
+	".section __DATA,__const\n.p2align 3\n.globl _delta\n_delta: .quad _near-_far\n.long _far-_delta\n.long _near-_delta+4\n"
+	".section __TEXT,__const\n.p2align 3\n.quad _far-_near\n.long _near-_far+8\n");
 '''
 SECOND = SAMPLE.replace('wuji.component.sample", "1.0"', 'wuji.test.second", "2.1.3"') + MORE
 UNSIGNED, SUBTRACTOR, BRANCH, PAGE, PAGEOFF, GOT_PAGE, GOT_PAGEOFF, POINTER_TO_GOT, TLVP, TLVP_OFF, ADDEND, AUTHENTICATED = range(12)
@@ -612,15 +613,15 @@ def refusals():
         emit.native.data = bytes(data)
     refused('ambiguous symbol', row, WORK / 'sample.o', '_printf has more than one definition', before=twice)
     refused('common symbol', row, compiled('common', SAMPLE.replace('static int starts;', 'int starts;'), [("'-fno-common'", "'-fcommon'")]),
-            'refers to _starts, a common')
+            r'common\.o: _starts is a weak or common symbol')
 
     def debug(name, source='sample'):   # the same symbol as an entry for debuggers (N_STAB)
         def apply(o):
             at = o.symbols[o.number(name)][4] + 4
-            o.raw[at] = o.raw[at] & 0x0e | 0x20
+            o.raw[at], o.raw[at + 2] = o.raw[at] & 0x0e | 0x20, 0xc0   # its n_desc is no sign of a weak one
         return spoiled('stab' + name, apply, source)
-    refused('debug symbol', row, debug('_say'), 'refers to _say, a common, absolute or debug symbol')
-    refused('debug symbol without a value', row, debug('_printf'), 'refers to _printf, a common, absolute or debug symbol')
+    refused('debug symbol', row, debug('_say'), 'refers to _say, an absolute or debug symbol')
+    refused('debug symbol without a value', row, debug('_printf'), 'refers to _printf, an absolute or debug symbol')
 
     row = '段、重定位、r_extern 不支持'
     refused('section', row, compiled('section', SAMPLE.replace('static int starts;', '__attribute__((section("__DATA,__odd"))) static int starts = 1;')),
@@ -631,6 +632,14 @@ def refusals():
 
     def change(name, which, pattern, n=0, **fields):
         refused(name, row, spoiled('r-' + re.sub(r'\W+', '-', name), lambda o: o.rewrite(o.record(which, None, n), **fields)), pattern)
+    row = '指针不在可写段'
+    for name, extra in (('authenticated pointer', 'int (*const table[1])(const char *, ...) __attribute__((used, section("__TEXT,__const"))) = {printf};'),
+                        ('plain pointer', 'const char *const text[1] __attribute__((used, section("__TEXT,__const"))) = {version};'),
+                        ('pointer in the code', '__asm__(".text\\n.p2align 3\\n.quad _version");'),
+                        ('pointer to its own data', 'const void *const own[1] __attribute__((used, section("__TEXT,__const"))) = {&starts};')):
+        refused(name + ' among constants' * ('code' not in name), row, compiled('p-' + name.replace(' ', '-'), SAMPLE + 'extern const char version[];' + extra),
+                r'__TEXT,__(const|text)\+0x[0-9a-f]+: a pointer in memory that is not for data')
+    row = '段、重定位、r_extern 不支持'
     change('section-relative relocation', PAGE, say(PAGE), external=0)
     change('external addend', ADDEND, say(ADDEND), external=1)
     for kind in (POINTER_TO_GOT, TLVP, TLVP_OFF, 12):
@@ -769,13 +778,6 @@ def _(s):
     return '\n'.join(verify(assemble(s.prelink, [objects]), [objects])) or None
 
 
-@case('sections of two kinds', (SEVERAL, ONE))
-def _(s):
-    """Constants marked S_ATTR_NO_DEAD_STRIP in the last object only: a section of their own."""
-    objects = [*S.several[:2], WORK / 'kinds.o']
-    return '\n'.join(verify(assemble(s.prelink, [objects]), [objects])) or None
-
-
 @case('archive', (SEVERAL, ONE))
 def _(s):
     return '\n'.join(verify(assemble(s.prelink, [S.archive]), [S.several])) or None
@@ -812,13 +814,14 @@ def several():
 
     def kinds(o):
         o.raw[next(x[8] for x in o.sections if x[:2] == ('__DATA', '__const')) + 67] |= 0x10
-    spoiled('kinds', kinds, 'last')
+    refused('sections of two kinds', '段、重定位、r_extern 不支持', [first, middle, spoiled('kinds', kinds, 'last')], r'kinds\.o: section __DATA,__const has flags 0x10000000, unlike')
     compiled('last2', LAST + 'int more(void) {return 5;}')
     aligned = {o.sections[[x[1] for x in o.sections].index('__data')][5] for o in map(Object, S.several[:2])}
     if len(aligned) != 2:
         raise SystemExit('the objects have the same alignment')
     row = '多个 .o：重名'
     both = lambda a, b, name: rf'{name} is in \S*{a}\.o\)? and in \S*{b}\.o'
+    unclear = lambda a, name='_third': rf'{a}\.o: {name} is a weak or common symbol'
     twice = compiled('twice', 'int third(int x) {return x;}')
     weak = compiled('weak', '__attribute__((weak)) int third(int x) {return x + 1;}')
     weak2 = compiled('weak2', '__attribute__((weak)) int third(int x) {return x + 2;}')
@@ -826,15 +829,27 @@ def several():
     common2 = compiled('common2', 'int third[8];', [("'-fno-common'", "'-fcommon'")])
     refused('two definitions', row, [first, middle, last, twice], both('last', 'twice', '_third'))
     refused('two definitions in an archive', row, [archived('twice', first, middle, last, twice)], both('last', 'twice', '_third'))
-    refused('strong and weak', row, [first, middle, last, weak], both('last', 'weak', '_third'))
-    refused('weak and strong', row, [weak, first, middle, last], both('weak', 'last', '_third'))
-    refused('weak and weak', row, [first, middle, weak, weak2], both('weak', 'weak2', '_third'))
-    refused('strong and common', row, [first, middle, last, common], both('last', 'common1', '_third'))
-    refused('common and common', row, [first, middle, common, common2], both('common1', 'common2', '_third'))
+    refused('strong and weak', row, [first, middle, last, weak], unclear('weak'))
+    refused('weak and strong', row, [weak, first, middle, last], unclear('weak'))
+    refused('weak and weak', row, [first, middle, weak, weak2], unclear('weak'))
+    refused('strong and common', row, [first, middle, last, common], unclear('common1'))
+    refused('common and common', row, [first, middle, common, common2], unclear('common1'))
     refused('two kmod_info', row, [first, middle, last, WORK / 'sample.o'], both('first', 'sample', '_kmod_info'))
-    refused('one common', row, [first, middle, common], r'first\.o: \S* refers to _third, a common')
+    refused('one common', row, [first, middle, common], unclear('common1'))
+    row = '弱符号、公共符号'
+    refused('one weak', row, [first, middle, weak], unclear('weak'))
+    refused('weak in an archive', row, [archived('withweak', first, middle, weak)], r'withweak\.a\(weak\.o\): _third is a weak or common symbol')
+    refused('weak, the name of a kernel function', row, [WORK / 'sample.o', compiled('weakprintf', '__attribute__((weak)) int printf(const char *f, ...) {return !f;}')],
+            unclear('weakprintf', '_printf'))
+    refused('weak data', row, [first, middle, last, compiled('weakdata', '__attribute__((weak)) int more[2] = {1, 2};')], unclear('weakdata', '_more'))
+    refused('weak and hidden', row, [first, middle, last, compiled('weakhidden', '__attribute__((weak, visibility("hidden"))) int more(void) {return 1;}')], unclear('weakhidden', '_more'))
+    refused('common that nothing uses', row, [first, middle, last, compiled('unused', 'int more;', [("'-fno-common'", "'-fcommon'")])], unclear('unused', '_more'))
+    refused('weak reference', row, compiled('weakref', SAMPLE.replace('extern int printf(', 'extern __attribute__((weak_import)) int printf(')), unclear('weakref', '_printf'))
+    refused('weak reference to another object', row, [compiled('weakref2', FIRST.replace('extern int third(int);', 'extern __attribute__((weak_import)) int third(int);')), middle, last],
+            unclear('weakref2', '_third'))
+    row = '多个 .o：重名'
     absolute = compiled('absolute', '__asm__(".globl _third\\n.set _third, 0x1000");')
-    refused('absolute symbol', row, [first, middle, absolute], r'first\.o: \S* refers to _third, a common, absolute')
+    refused('absolute symbol', row, [first, middle, absolute], r'first\.o: \S* refers to _third, an absolute')
 
     row = '多个 .o：名字找不到'
     refused('one object missing', row, [first, middle], '_third does not exist')
@@ -842,11 +857,11 @@ def several():
     refused('static in another object', row, [first, middle, hidden], '_third does not exist')
 
     row = '名字不在公开清单'
-    public = native_name(lambda t, h: '_IOSleep' if len(t['_IOSleep']) == 1 else None)
-    refused('not in exports.txt', row, compiled('private', SAMPLE.replace('extern int printf', 'extern void IOSleep(unsigned); extern int printf').replace('current(++starts);', 'IOSleep(1); current(++starts);')),
+    public = native_name(lambda t, h: '_IODelay' if len(t['_IODelay']) == 1 else None)
+    refused('not in exports.txt', row, compiled('private', SAMPLE.replace('extern int printf', 'extern void IODelay(unsigned); extern int printf').replace('current(++starts);', 'IODelay(1); current(++starts);')),
             f'{public} is not in exports.txt')
-    refused('commented out in exports.txt', row, compiled('comment', SAMPLE.replace('extern int printf', 'extern void IOLog(const char *, ...); extern int printf').replace('current(++starts);', 'IOLog("x"); current(++starts);')),
-            '_IOLog is not in exports.txt')
+    refused('commented out in exports.txt', row, compiled('comment', SAMPLE.replace('extern int printf', 'extern void IOPause(unsigned); extern int printf').replace('current(++starts);', 'IOPause(1); current(++starts);')),
+            '_IOPause is not in exports.txt')
 
     row = '归档坏了'
     whole = S.archive.read_bytes()
@@ -1108,6 +1123,21 @@ def _(s):
             return f'+{site} accepted'
 
 
+@case('坏/pointer outside the data', ('自检抓到改坏的成品', ONE))
+def _(s):
+    for name, at in (('__TEXT', lambda c, size: c.header_size + 7 & ~7), ('__TEXT', lambda c, size: size - 8 & ~7), ('__TEXT_EXEC', lambda c, size: 4), ('__TEXT_EXEC', lambda c, size: size - 8 & ~7)):
+        def add(emit):
+            component = emit.components[-1]
+            emit.native_pointers[component.va[name] + at(component, component.sizes[name])] = (component.va['__DATA'], 0, None, None, None)
+        try:
+            assemble(s.prelink, [WORK / 'sample.o'], between=add)
+        except SystemExit as error:
+            if f'a pointer in {name}\n' not in f'{error}\n'.replace(';', '\n'):
+                return str(error)
+        else:
+            return f'{name}: accepted'
+
+
 def tight():
     """The sample, with zero-fill data that takes the rest of a hole whose end is not on a page."""
     layout, component = S.emit.layout, scripts().prelink.Component([WORK / 'sample.o'])
@@ -1147,7 +1177,7 @@ def prepare():
         print('  this kernel is not one that ran on the tablet: "none" compares with emit_prelink.py only')
     (WORK / 'MacOSX.sdk').mkdir(exist_ok=True)
     (WORK / 'MacOSX.sdk/SDKSettings.json').write_text('{"CanonicalName": "macosx27.0", "Version": "27.0", "MaximumDeploymentTarget": "27.0.99"}')
-    (WORK / 'exports.txt').write_text((REPO / 'components/exports.txt').read_text() + '_version  # _IOLog\n')
+    (WORK / 'exports.txt').write_text((REPO / 'components/exports.txt').read_text() + '_version  # _IOPause\n')
     compiled('sample', SAMPLE)
     compiled('second', SECOND)
     spoiled('second', negative)
@@ -1260,7 +1290,7 @@ MUTATIONS = [
     ('4 hdr_size', 'prelink', "start, self.sizes['__TEXT'], 0)", "start, self.sizes['__TEXT'], self.header_size)", 'one'),
     ('4 kmod_info in constants', 'prelink', "if section['segment'] == '__DATA' else -1", "if section['segment'] else -1", 'read-only kmod_info/带一个'),
     ('4 kmod_info cut short', 'prelink', "section['size'] - KMOD_SIZE", "section['size']", 'short kmod_info/带一个'),
-    ('4 kmod_info static', 'prelink', 'if kind & 0xe1 == 1 and (', 'if kind & 0xe0 == 0 and (', 'static kmod_info/带一个'),
+    ('4 kmod_info static', 'prelink', 'if kind & 0xe1 == 1 and kind', 'if kind & 0xe0 == 0 and kind', 'static kmod_info/带一个'),
     ('4 kmod_info not there', 'prelink', 'if kind & 0x0e == 0x0e else', 'if True else', 'no kmod_info/带一个'),
     ('4 self-check: next', 'check', '(next_, version, number_,', '(0, version, number_,', '坏/kmod_info: next'),
     ('4 self-check: version', 'check', '(next_, version, number_,', '(next_, 1, number_,', '坏/kmod_info: info_version'),
@@ -1346,8 +1376,8 @@ MUTATIONS = [
     ('8 alignment', 'prelink', 'if power > 14:', 'if power > 15:', 'alignment/带一个'),
     ('8 one byte of the file type', 'prelink', "('<2IB3xI', self.raw)", "('<2IB3xB', self.raw)", 'file type 0x101/带一个'),
     ('8 debug symbol', 'prelink', 'if kind & 0xee == 0x0e and home', 'if kind & 0x0e == 0x0e and home', 'debug symbol/带一个'),
-    ('8 debug symbol without a value', 'prelink', 'if kind & 0xee == 0 and not value', 'if kind & 0x0e == 0 and not value', 'debug symbol without a value/带一个'),
-    ('8 debug kmod_info', 'prelink', 'if kind & 0xe1 == 1 and (', 'if kind & 1 and (', 'kmod_info for debuggers/带一个'),
+    ('8 debug symbol without a value', 'prelink', 'return kernel[name] if kind & 0xee == 0', 'return kernel[name] if kind & 0x0e == 0', 'debug symbol without a value/带一个'),
+    ('8 debug kmod_info', 'prelink', 'if kind & 0xe1 == 1 and kind', 'if kind & 1 and kind', 'kmod_info for debuggers/带一个'),
     ('8 two relocations in one place', 'prelink', 'if any(b[0] < a[1] for', 'if any(a[0] < b[0] < a[1] for', 'two pointers in one place/带一个'),
     ('8 only pointers may not overlap', 'prelink', '                places.append((site, site + width))\n',
      '                places += [(site, site + width)] * (length == 3)\n', 'difference inside a pointer/带一个'),
@@ -1357,7 +1387,8 @@ MUTATIONS = [
     ('0 static', 'prelink', 'bool(kind & 0x11)', 'True', 'static symbol/带一个'),
     ('0 ambiguous', 'prelink', "if len(shared) == 1 and s['va'] <= shared[0]", "if shared and s['va'] <= shared[0]", 'ambiguous symbol/带一个'),
     ('0 boot segment', 'prelink', 'if home and home[0] in SEGMENTS and name', 'if home and name', 'boot symbol/带一个'),
-    ('0 common', 'prelink', 'kind & 0xee == 0 and not value', 'kind & 0xee == 0', 'common symbol/带一个'),
+    ('0 common', 'prelink', ' or kind & 0x0f == 1 and value)', ')', 'common symbol/带一个'),
+    ('0 absolute', 'prelink', 'return kernel[name] if kind & 0xee == 0 else', 'return kernel.get(name, 0) if True else', 'absolute symbol/带一个'),
     ('0 unknown section', 'prelink', "if size and not place and segment != '__LD' and not flags & 0x02000000:", 'if False:', 'section/带一个'),
     ('0 arm64 object', 'prelink', "('<2IB3xI', self.raw) != (0xfeedfacf, 0x100000c, 2, 1)", "('<2I4xI', self.raw) != (0xfeedfacf, 0x100000c, 1)", 'arm64 object/带一个'),
     ('0 not an object', 'prelink', "('<2IB3xI', self.raw) != (0xfeedfacf, 0x100000c, 2, 1)", "('<2IB', self.raw) != (0xfeedfacf, 0x100000c, 2)", 'kext bundle/带一个'),
@@ -1385,17 +1416,26 @@ MUTATIONS = [
     ('9 the first object only', 'prelink', 'for path in paths for o in objects(path)]', 'for path in paths[:1] for o in objects(path)]', 'several objects'),
     ('9 the first member only', 'prelink', "            yield Object(f'{path}({name})', body)\n", "            yield Object(f'{path}({name})', body)\n            return\n", 'archive'),
     ('9 the second definition taken', 'prelink', "stop(f'{name} is in {self.shared[name][0].path} and in {member.path}')", 'pass', 'two definitions/带一个'),
-    ('9 the first definition of common ones', 'prelink', '(kind & 0x0e or value)', 'kind & 0x0e', 'common and common/带一个'),
-    ('9 weak definitions left out', 'prelink', 'for name, kind, section, value in member.symbols:\n                if kind', 'for name, kind, section, value in member.symbols:\n                if name != "_third" and kind', 'weak and weak/带一个'),
-    ('9 statics shared', 'prelink', 'if kind & 0xe1 == 1 and (', 'if kind & 0xe0 == 0 and (', 'several objects'),
+    ('10 weak definitions', 'prelink', 'about & 0xc0', 'about & 0x40', 'one weak/带一个'),
+    ('10 weak definitions that hide the kernel', 'prelink', 'about & 0xc0', 'about & 0x40', 'weak, the name of a kernel function/带一个'),
+    ('10 weak references', 'prelink', 'about & 0xc0', 'about & 0x80', 'weak reference/带一个'),
+    ('10 common that nothing uses', 'prelink', ' or kind & 0x0f == 1 and value)', ')', 'common that nothing uses/带一个'),
+    ('10 symbols for debuggers taken for weak', 'prelink', 'if not kind & 0xe0 and (about', 'if (about', 'debug symbol/带一个'),
+    ('10 authenticated pointer among constants', 'prelink', 'if kind in (UNSIGNED, AUTHENTICATED) and not held', 'if kind == UNSIGNED and not held', 'authenticated pointer among constants/带一个'),
+    ('10 plain pointer among constants', 'prelink', 'if kind in (UNSIGNED, AUTHENTICATED) and not held', 'if kind == AUTHENTICATED and not held', 'plain pointer among constants/带一个'),
+    ('10 pointer in the code', 'prelink', "not in ('__DATA', '__DATA_CONST'):\n                    stop", "not in ('__DATA', '__DATA_CONST', '__TEXT_EXEC'):\n                    stop", 'pointer in the code/带一个'),
+    ('10 differences refused', 'prelink', 'AUTHENTICATED) and not held and', 'AUTHENTICATED) and', 'two'),
+    ('10 self-check: pointer outside the data', 'check', "s['name'] not in ('__DATA', '__DATA_CONST') and any(", 'False and any(', '坏/pointer outside the data'),
+    ('10 self-check: pointer in the code', 'check', "s['name'] not in ('__DATA', '__DATA_CONST') and any(", "s['name'] == '__TEXT' and any(", '坏/pointer outside the data'),
+    ('10 self-check: the first instruction only', 'check', "range(s['va'], s['va'] + s['size'], 4))]", "range(s['va'], s['va'] + s['size'], 16))]", '坏/pointer outside the data'),
+    ('9 statics shared', 'prelink', 'if kind & 0xe1 == 1 and kind', 'if kind & 0xe0 == 0 and kind', 'several objects'),
     ('9 a static of another object', 'prelink', 'if kind & 0xee == 0 and name in self.shared else', 'if name in self.shared else', 'several objects'),
-    ('9 the kernel before the component', 'prelink', "and not value and name not in c.shared}", 'and not value}', 'several objects'),
-    ('9 every section by itself', 'prelink', "(s['segment'], s['name'], s['flags'])", "(s['segment'], s['name'], s['flags'], id(s))", 'several objects'),
-    ('9 sections of other flags together', 'prelink', "(s['segment'], s['name'], s['flags'])", "(s['segment'], s['name'])", 'sections of two kinds'),
+    ('9 the kernel before the component', 'prelink', 'and name not in c.shared}', '}', 'several objects'),
+    ('9 sections of other flags together', 'prelink', "if s['flags'] != found", "if False and s['flags'] != found", 'sections of two kinds/带一个'),
     ('9 alignment of the first only', 'prelink', "max(s['align'] for s in part)", "part[0]['align']", 'several objects'),
     ('9 no alignment between objects', 'prelink', "s['offset'] = align(size, 1 << s['align'])", "s['offset'] = align(size, 1 << (s['align'] if s is part[0] else 0))", 'several objects'),
     ('9 size of the first part', 'prelink', "last['va'] + last['size'] - s['va']", "s['size']", 'several objects'),
-    ('9 names not of an object', 'prelink', "where, site, width = f\"{member.path}: ", "where, site, width = f\"{self.path}: ", 'one common/带一个'),
+    ('9 names not of an object', 'prelink', "where, site, width = f\"{member.path}: ", "where, site, width = f\"{self.path}: ", 'absolute symbol/带一个'),
     ('9 UUID of the first object', 'prelink', "b''.join(m.raw for m in self.members)", 'self.members[0].raw', 'UUID of all objects'),
     ('9 archive: names in front not taken off', 'prelink', "if name[:3] == '#1/':", 'if False:', 'archive'),
     ('9 archive: odd length', 'prelink', '+ int(size) % 2', '', 'archive and object'),

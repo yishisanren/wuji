@@ -84,12 +84,17 @@ def build(top, macos, name):
     (out / 'qca-bluetooth').mkdir(parents=True, exist_ok=True)
     flags = eval(between(options, "['-target'", '\n\n').split(']   #')[0] + ']', {'os': os})
 
-    def compile_c(src, dst, recipe='', extra=()):
+    def compile_c(src, dst, recipe='', extra=(), cc_only=True):
         extra = [str(x) for x in extra]
-        compiled[Path(dst)] = Path(src), extra
-        if Path(src).name not in ('qbt_core.c', 'qbt_linux.c', 'btqca.c', 'WujiBtComponent.c', 'WujiBtKext.c'):
-            src = top / 'empty.c'   # needs XNU's headers
-        subprocess.run(['clang', *flags, '-DKERNEL', '-I', str(top / 'kernel'), '-I', str(root / 'kits/wuji'), *extra, '-c', str(src), '-o', str(dst)], check=True)
+        if Path(dst) != Path('/dev/null'):
+            compiled[Path(dst)] = Path(src), extra
+        if Path(src).name not in ('qbt_core.c', 'qbt_linux.c', 'btqca.c', 'WujiBtComponent.c', 'WujiBtKext.c'):   # needs XNU's headers
+            if '-MD' in extra:   # which it opens can be said without them
+                extra = [*extra[:extra.index('-E')], '-M', '-MG', '-Wno-unused-command-line-argument']
+            else:
+                src = top / 'empty.c'
+        return subprocess.check_output(['clang', *flags, '-DKERNEL', '-I', str(top / 'kernel'), '-I', str(root / 'kits/wuji'),
+                                        *(['-I', str(root / 'kits/ArmSmmu4K')] if cc_only else []), *extra, '-c', str(src), '-o', '-' if '-MG' in extra else str(dst)])
 
     def run(cmd, **kw):
         cmd = [str(x) for x in cmd]
@@ -98,8 +103,8 @@ def build(top, macos, name):
     def require(value, why):
         if not value:
             raise SystemExit(why)
-    space = dict(ROOT=root, OUT=out, MACOS=macos, Path=Path, os=os, sys=sys, struct=struct, shutil=shutil, hashlib=hashlib, compile_c=compile_c, run=run, require=require,
-                 compile_cpp=compile_c, input_objects=[], print=lambda *_: None, sha=lambda p: hashlib.sha256(Path(p).read_bytes()).hexdigest())
+    space = dict(ROOT=root, OUT=out, MACOS=macos, Path=Path, os=os, sys=sys, re=re, struct=struct, shutil=shutil, hashlib=hashlib, compile_c=compile_c, run=run, require=require,
+                 compile_cpp=lambda src, dst, extra=(): compile_c(src, dst, '', extra, False), input_objects=[], print=lambda *_: None, sha=lambda p: hashlib.sha256(Path(p).read_bytes()).hexdigest())
     os.environ['QCA_BLUETOOTH_DIR'] = str(OPTIONS.qca)
     exec(between(script, "WUJI_DEVICE = (ROOT / 'kits/wuji')", '\n# wuji sensors') + between(script, 'qbt_flags = [', "# UniXNU-sheng's touch core"), space)
     return types.SimpleNamespace(**{k: space.get(k) for k in ('input_objects', 'bt_src', 'bt_archive', 'interface', 'data_const_strings')}, compiled=compiled, out=out, root=root)
@@ -161,36 +166,98 @@ def _(top):
         return f'the kernel gets {linked}'
 
 
+def hashes(b):
+    return [next(x for x in b.compiled[b.out / name][1] if 'INTERFACE' in x) for name in ('WujiBtComponent.o', 'qca-bluetooth/WujiBtKext.o')]
+
+
+MORE = '\nstruct wuji_more {int more;};\n'   # what another version of a header has
+KEXT_PATH, SIDE_PATH, CPP_PATH = "[*qbt_flags, '-I', ", "OUT / 'WujiBtComponent.o', ['-I', ", "kits/wuji/WujiBt.cpp', OUT / 'WujiBt.o', ['-I', "
+SHADOWS = {   # where else a compiler finds a header of ours: that part of the build script changed, where, and whether the build stops or only the two hashes differ
+    "beside the component's source": ('', '', 'components/bluetooth/WujiBtComponent.h', True),
+    'joined -I': (KEXT_PATH, "[f'-I{WUJI_DEVICE}/other', *qbt_flags, '-I', ", 'other/qbt.h', True),
+    '-iquote': (KEXT_PATH, "['-iquote', str(WUJI_DEVICE / 'other'), *qbt_flags, '-I', ", 'other/qbt.h', True),
+    'kits/ArmSmmu4K before qbt': ('', '', 'macos/kits/ArmSmmu4K/qbt.h', True),
+    "WujiBt.cpp's path": (CPP_PATH, CPP_PATH.replace("['-I', ", "['-I', str(WUJI_DEVICE / 'other'), '-I', "), 'other/qbt.h', True),
+    "the kernel side's path": (SIDE_PATH, SIDE_PATH.replace("['-I', ", "[f'-I{WUJI_DEVICE}/other', '-I', "), 'other/qbt.h', False),
+}
+
+
+def copy(top, name):
+    own = top / name
+    for part in ('package', 'components', 'patches', 'scripts', 'kernel'):   # headers are changed below
+        shutil.copytree(top / part, own / part, dirs_exist_ok=True)
+    write(own / 'empty.c', '')
+    return own
+
+
+for _at, _shadow in SHADOWS.items():
+    @case(f'other header: {_at}', ('构建，两边头文件不同', _at))
+    def _(top, at=_at, shadow=_shadow):
+        """The compiler takes another header there; so must the hash."""
+        old, new, path, stops = shadow
+        own = copy(top, 'shadow-' + re.sub(r'\W+', '-', at))
+        for left in (own / 'macos/kits/ArmSmmu4K/qbt.h', own / 'components/bluetooth/WujiBtComponent.h'):   # an earlier run's
+            if left.exists():
+                left.rename(left.with_suffix('.old'))
+        plain = build(own, True, 'macos')
+        script = own / 'scripts/build-wuji-legacy-display-27.py'
+        text = script.read_text()
+        if text.count(old) != 1 and old:
+            return f'the build script has {text.count(old)} times {old}'
+        text = text.replace(old, new) if old else text
+        if old == CPP_PATH:   # the compiler is asked with the options of the compilation
+            text = text.replace("kits/wuji/WujiBt.cpp', flags=['-I', ", "kits/wuji/WujiBt.cpp', flags=['-I', str(WUJI_DEVICE / 'other'), '-I', ")
+        script.write_text(text)
+        real = plain.bt_src / 'include/qbt.h' if path.endswith('qbt.h') else own / 'package/WujiBtComponent.h'
+        write(own / path, real.read_text().replace('#define QBT_H\n', '#define QBT_H' + MORE).replace('#include "qbt.h"\n', '#include "qbt.h"' + MORE))
+        try:
+            pair = hashes(build(own, True, 'macos'))
+        except SystemExit as stop:
+            return None if stops and 'WujiBt.cpp is compiled with other headers' in str(stop) else f'stops: {stop}'
+        return 'the build goes on' + ', both sides have one hash' * (pair[0] == pair[1]) if stops or pair[0] == pair[1] else None
+
+
 @case('interface hash', ('构建', 'macOS'))
 def _(top):
-    """Another header behind either side's include path gives another hash; a header of this name that is not reached does not."""
-    own = top / 'hash'
-    for name in ('package', 'components', 'patches', 'scripts', 'kernel'):   # headers are changed below
-        shutil.copytree(top / name, own / name, dirs_exist_ok=True)
-    top = own
-    write(top / 'empty.c', '')
-    b = build(top, True, 'macos')
-    names, seen = [n for n in ('WujiComponent.h', 'WujiBtComponent.h', 'qbt.h')], {}
-    include = b.bt_src / 'include'
-    want = next(x for x in b.compiled[b.out / 'WujiBtComponent.o'][1] if 'INTERFACE' in x)
-    for name in names:
-        folder = b.root / 'patched'
-        shutil.copytree(include, folder / 'include', dirs_exist_ok=True)
-        for old in (folder / 'include').iterdir():
-            old.write_bytes((include / old.name).read_bytes() if (include / old.name).exists() else (top / 'package' / old.name).read_bytes())
-        real = include / name if (include / name).exists() else top / 'package' / name
-        text = real.read_text()
-        if name == 'qbt.h':
-            (folder / 'include' / name).write_text(text + '\n')
-            seen[name] = b.interface('BT', names, ['-I', str(folder / 'include')])
-            if b.interface('BT', names, ['-I', str(include), '-I', str(folder / 'include')]) != want:
-                return 'a header that the compiler does not take changes the hash'
+    """A change in any shared header, or in one that it includes, changes the hash; one in a header that is not shared does not."""
+    own = copy(top, 'hash')
+    first = hashes(build(own, True, 'macos'))
+    if first[0] != first[1]:
+        return f'{first}'
+    seen = {}
+    script, beside = own / 'scripts/build-wuji-legacy-display-27.py', own / 'package/WujiBtMore.h'
+    for name in ('WujiComponent.h', 'WujiBtComponent.h', 'WujiKext.h', 'WujiBtMore.h', 'WujiBtMore.h again'):
+        path = own / ('components' if name == 'WujiKext.h' else 'package') / ('WujiBtComponent.h' if name.startswith('WujiBtMore.h') else name)
+        text = path.read_text()
+        if name.startswith('WujiBtMore.h'):
+            path.write_text(text.replace('#include "qbt.h"', '#include "qbt.h"\n#include "WujiBtMore.h"'))
+            beside.write_text('#pragma once\nstruct wuji_bt_more {int  more;};\n' if name == 'WujiBtMore.h' else '#pragma once\nstruct wuji_bt_more {long more;};\n')
         else:
-            real.write_text(text + '\n')
-            seen[name] = b.interface('BT', names, ['-I', str(include)])
-            real.write_text(text)
-    if want in seen.values() or len(set(seen.values())) != 3:
-        return f'{want}: {seen}'
+            path.write_text(text.replace('#pragma once', '#pragma once' + MORE) if '#pragma once' in text else text.replace('#ifdef __cplusplus', MORE + '#ifdef __cplusplus') if name == 'WujiComponent.h' else text + MORE)
+        pair = hashes(build(own, True, 'macos'))
+        path.write_text(text)
+        if pair[0] != pair[1]:
+            return f'{name}: {pair}'
+        seen[name] = pair[0]
+    if seen.pop('WujiKext.h') != first[0]:
+        return 'WujiKext.h is not shared, and changes the hash'
+    if first[0] in seen.values() or len(set(seen.values())) != 4:
+        return f'{first[0]}: {seen}'
+
+
+for _name, _line, _said in (('a macro of the build', '#if WUJI_BT_FAST\n#endif\n', 'depends on a macro'), ('ifdef', '# ifdef XNU_KERNEL_PRIVATE\n#endif\n', 'depends on a macro'),
+                            ('elif', '#ifdef __cplusplus\n#elif WUJI_BT_FAST\n#endif\n', 'depends on a macro'),
+                            ('on the next line', '#if defined(__cplusplus) || \\\n    WUJI_BT_FAST\n#endif\n', 'depends on a macro'), ('its own', '#if defined(__cplusplus) || !defined(WUJI_COMPONENT_H)\n#endif\n', None)):
+    @case(f'condition: {_name}', ('构建，头文件里有条件编译', _name))
+    def _(top, name=_name, line=_line, said=_said):
+        own = copy(top, 'condition-' + name.replace(' ', '-'))
+        path = own / 'package/WujiBtComponent.h'
+        path.write_text(path.read_text().replace('#include "qbt.h"\n', '#include "qbt.h"\n' + line))
+        try:
+            build(own, True, 'macos')
+        except SystemExit as stop:
+            return None if said and said in str(stop) else f'stops: {stop}'
+        return 'the build goes on' if said else None
 
 
 @case('hook', ('构建', 'macOS'))
@@ -480,8 +547,13 @@ MUTATIONS = [
     ('build: iPadOS split too', S, "if MACOS and 'GPL' in", "if 'GPL' in", 'iPadOS build'),
     ('build: literals of the component moved', S, '        bt_component.append(obj)\n', '        bt_component.append(obj)\n        data_const_strings(obj)\n', 'macOS build'),
     ('build: an object left out of the archive', S, "BT_OUT / 'WujiBtKext.o', *bt_component]", "BT_OUT / 'WujiBtKext.o', *bt_component[:2]]", 'macOS build'),
-    ('build: a header left out of the hash', S, "('WujiComponent.h', 'WujiBtComponent.h', 'qbt.h'), flags)", "('WujiComponent.h', 'WujiBtComponent.h'), flags)", 'interface hash'),
-    ('build: the hash of the last header found', S, 'next(f / name for f in folders if', 'next(f / name for f in folders[::-1] if', 'interface hash'),
+    ('build: what a shared header includes left out', S, 'names += sorted(', 'sorted(', 'interface hash'),
+    ('build: the hash without the text', S, "(name.encode(), len(text)) + text", "(name.encode(), len(text))", 'interface hash'),
+    ('build: the compiler asked without its options', S, "[*flags, '-E', '-MD'", "['-I', str(bt_src / 'include'), '-I', str(WUJI_DEVICE / 'components'), '-E', '-MD'", 'other header: joined -I'),
+    ("build: WujiBt.cpp's headers not compared", S, 'require(not MACOS or bt_interface == ', 'require(True or bt_interface == ', "other header: WujiBt.cpp's path"),
+    ('build: conditions allowed', S, "require(re.fullmatch(", "require(True or re.fullmatch(", 'condition: a macro of the build'),
+    ('build: a condition on two lines not seen', S, r"text.replace(b'\\\n', b'')", 'text', 'condition: on the next line'),
+    ('build: elif not seen', S, "(?:el)?if", "if", 'condition: elif'),
     ('build: the kernel side not linked', S, "    input_objects.append(OUT / 'WujiBtComponent.o')\n", '', 'macOS build'),
     ('exports: a name missing', 'components/exports.txt', '_strrchr ', '', 'macOS build'),
     ('exports: the registration missing', 'components/exports.txt', '\n_wuji_bt_register', '\n# _wuji_bt_register', 'macOS build'),

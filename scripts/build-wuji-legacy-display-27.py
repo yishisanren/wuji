@@ -10,6 +10,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import struct
 import subprocess
@@ -316,7 +317,7 @@ def compile_cpp(src, dst, extra=()):
         i += 1
     cmd += ['-Wall', '-Wextra', '-Werror', '-Wno-unused-parameter', '-Wno-unnecessary-virtual-specifier', '-Wno-c99-designator',
             '-Wno-reorder-init-list', '-Wno-deprecated-enum-enum-conversion', '-I', str(ROOT / '.cache/xnu-work/osfmk'), *extra]
-    run(cmd, cwd=r['directory'])
+    return run(cmd, cwd=r['directory'])
 
 
 def compile_c(src, dst, recipe='osfmk/DEVELOPMENT/startup.o.json', extra=()):
@@ -338,7 +339,7 @@ def compile_c(src, dst, recipe='osfmk/DEVELOPMENT/startup.o.json', extra=()):
         i += 1
     cmd += ['-Wall', '-Wextra', '-Werror', '-mgeneral-regs-only', '-I', str(ROOT / '.cache/xnu-work/osfmk'), '-I', str(ROOT / 'kits/wuji'),
             '-I', str(ROOT / 'kits/ArmSmmu4K'), *extra]
-    run(cmd, cwd=rc['directory'])
+    return run(cmd, cwd=rc['directory'])
 
 
 compile_cpp(source, OUT / 'LegacyDisplayProbe.o', ['-I', str(OUT)] if MACOS else [])
@@ -749,11 +750,19 @@ def data_const_strings(obj):
     Path(obj).write_bytes(b)
 
 
-def interface(block, headers, flags):
-    """A hash of the headers that the kernel and a component share, as the include path of this side finds them (package/WujiComponent.h)."""
-    folders = [ROOT / 'kits/wuji', *(Path(b) for a, b in zip(flags, flags[1:]) if a == '-I')]
-    found = [next(f / name for f in folders if (f / name).is_file()) for name in headers]
-    return f"-DWUJI_{block}_INTERFACE=0x{hashlib.sha256(b''.join(p.read_bytes() for p in found)).hexdigest()[:16]}ull"
+def interface(block, compiler, src, *recipe, flags):
+    """A hash of a component's header (package/WujiComponent.h) and of all that it includes of ours, which the kernel and the component share: as the
+    compiler names the files it opens (-MD) for this very source with the options of its real compilation, so wherever it finds them."""
+    opened = compiler(src, '/dev/null', *recipe, [*flags, '-E', '-MD', '-MF', '-', '-Wno-unused-command-line-argument']).decode()
+    files, names, found = [Path(f.replace('\\ ', ' ')) for f in re.findall(r'(?:\\ |[^\s\\])+', opened)][1:], [f'Wuji{block}Component.h'], b''
+    require(names[0] in [f.name for f in files], f'{src} does not include {names[0]}')
+    for name in names:
+        for text in [f.read_bytes() for f in files if f.name == name]:
+            conditions = b' '.join(re.findall(rb'^\s*#\s*(?:el)?if\w*(.*)', text.replace(b'\\\n', b''), re.M))
+            require(re.fullmatch(rb'(\W|\b(defined|__cplusplus|\w+_H)\b)*', conditions), f'{name} depends on a macro, which the hash does not show')
+            found += b'%s %d\n' % (name.encode(), len(text)) + text
+            names += sorted({Path(i.decode()).name for i in re.findall(rb'^\s*#\s*include\s*"([^"]+)"', text, re.M)}.difference(names))
+    return f'-DWUJI_{block.upper()}_INTERFACE=0x{hashlib.sha256(found).hexdigest()[:16]}ull'
 
 
 # wuji sensors (kits/wuji/WujiSensors*.c, WujiSns*.c, QcomQrtr.c, wuji-f 0x40): the ADSP's IPC router and FastRPC file service on
@@ -832,7 +841,7 @@ if MACOS:
     require(len(bt_component) == 3, 'three files of QcaBluetooth under the GPL')
     for src, obj, flags in ((ROOT / 'kits/wuji/WujiBtComponent.c', OUT / 'WujiBtComponent.o', ['-I', str(bt_src / 'include')]),
                             (WUJI_DEVICE / 'components/bluetooth/WujiBtKext.c', BT_OUT / 'WujiBtKext.o', [*qbt_flags, '-I', str(WUJI_DEVICE / 'components')])):
-        compile_c(src, obj, 'bsd/DEVELOPMENT/wuji_ufs.o.json', [*flags, interface('BT', ('WujiComponent.h', 'WujiBtComponent.h', 'qbt.h'), flags)])
+        compile_c(src, obj, 'bsd/DEVELOPMENT/wuji_ufs.o.json', [*flags, bt_interface := interface('Bt', compile_c, src, 'bsd/DEVELOPMENT/wuji_ufs.o.json', flags=flags)])
     data_const_strings(OUT / 'WujiBtComponent.o')
     input_objects.append(OUT / 'WujiBtComponent.o')
     bt_archive = bt_src / 'out/WujiBluetooth.a'   # bt_src is new in every build, so no member of an earlier one stays
@@ -844,6 +853,7 @@ for stem in ('Sm8850GeniUart', 'Sm8850Gcc'):
 compile_c(ROOT / 'kits/wuji/WujiBtCore.c', OUT / 'WujiBtCore.o')
 compile_c(ROOT / 'kits/wuji/QcaBtFirmware.c', OUT / 'QcaBtFirmware.o', 'bsd/DEVELOPMENT/wuji_ufs.o.json')
 compile_cpp(ROOT / 'kits/wuji/WujiBt.cpp', OUT / 'WujiBt.o', ['-I', str(bt_src / 'include')])
+require(not MACOS or bt_interface == interface('Bt', compile_cpp, ROOT / 'kits/wuji/WujiBt.cpp', flags=['-I', str(bt_src / 'include')]), 'WujiBt.cpp is compiled with other headers')
 input_objects += [OUT / 'WujiBtCore.o', OUT / 'QcaBtFirmware.o', OUT / 'WujiBt.o']
 # UniXNU-sheng's touch core (NvtTouchCore.c) on the GT9976N grid: TouchProbe.cpp's fingers.
 compile_c(ROOT / 'kits/wuji/WujiTouchCore.c', OUT / 'WujiTouchCore.o')
@@ -1250,14 +1260,14 @@ sources = [
     ROOT / 'kits/wuji/WujiCamera.c', ROOT / 'kits/wuji/WujiCameraCore.h',
     ROOT / 'kits/wuji/WujiIpa.c', ROOT / 'kits/wuji/WujiIpa.h', ROOT / 'kits/wuji/WujiIpaCore.h',
     ROOT / 'kits/wuji/WujiIpaQmi.h', ROOT / 'kits/wuji/WujiIpaData.h', ROOT / 'kits/wuji/WujiCellQmi.h', ROOT / 'kits/wuji/WujiCell.h', ROOT / 'kits/wuji/WujiCellPing.h',
-    ROOT / 'kits/wuji/WujiVideo.c', ROOT / 'kits/wuji/WujiVideoCore.h', ROOT / 'kits/wuji/WujiVideo.h', *video_sources, ROOT / 'kits/wuji/WujiAudioPas.c', ROOT / 'kits/wuji/WujiAudio.h',
+    ROOT / 'kits/wuji/WujiComponent.h', ROOT / 'kits/wuji/WujiBtComponent.h', ROOT / 'kits/wuji/WujiVideo.c', ROOT / 'kits/wuji/WujiVideoCore.h', ROOT / 'kits/wuji/WujiVideo.h', *video_sources, ROOT / 'kits/wuji/WujiAudioPas.c', ROOT / 'kits/wuji/WujiAudio.h',
     ROOT / 'kits/wuji/WujiCameraIsp.c', ROOT / 'kits/wuji/WujiCameraIsp.h', ROOT / 'kits/wuji/WujiCameraRear.h',
     ROOT / 'kits/wuji/WujiCameraStream.c', ROOT / 'kits/wuji/WujiCameraService.cpp', ROOT / 'kits/wuji/WujiCameraProto.h',
     ROOT / 'kits/wuji/QcomRpmh.c', ROOT / 'kits/wuji/Sm8850Platform/Sm8850Rpmh.c', ROOT / 'kits/wuji/WujiWcnPower.c',
     WIFI / 'tools/source-lock.json', *sorted(WIFI_PATCHES.glob('*.patch')),
 ]
 if MACOS:
-    sources += [ROOT / f'kits/wuji/{name}' for name in ('WujiComponent.h', 'WujiBtComponent.h', 'WujiBtComponent.c', 'WujiPmicGlink.cpp', 'WujiPmicGlink.h', 'WujiPmicGlinkCore.h', 'WujiDp.cpp', 'WujiDp.h', 'WujiDpHw.h', 'WujiDpProto.h', 'WujiMdpClock.c', 'WujiMdpClock.h', 'WujiDsiLink.c', 'WujiDsiLink.h')]
+    sources += [ROOT / f'kits/wuji/{name}' for name in ('WujiBtComponent.c', 'WujiPmicGlink.cpp', 'WujiPmicGlink.h', 'WujiPmicGlinkCore.h', 'WujiDp.cpp', 'WujiDp.h', 'WujiDpHw.h', 'WujiDpProto.h', 'WujiMdpClock.c', 'WujiMdpClock.h', 'WujiDsiLink.c', 'WujiDsiLink.h')]
     sources += [*(ROOT / f'kits/wuji/{name}' for name in ('WujiSleep.cpp', 'WujiSleep.h', 'WujiSleepCore.h', 'WujiPark.h', 'WujiTorch.c', 'WujiHaptic.c', 'WujiDpAudio.c')),
                 ROOT / 'kits/wuji/ShengEthernet.cpp', ROOT / 'kits/wuji/WifiAwdlIoucRing.h',
                 ROOT / 'kits/wuji/WifiAwdl.cpp', ROOT / 'kits/wuji/WifiAwdl.h', ROOT / 'kits/wuji/WifiAwdlCore.h', ROOT / 'kits/wuji/WifiAwdlDiag.h',

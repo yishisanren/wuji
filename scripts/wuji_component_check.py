@@ -96,6 +96,8 @@ def check(data, names):
             if rule != {ours}:
                 problems.append(f"{name}: {fact} is {ours}, Apple's kexts have {' or '.join(sorted(rule)[:3]) or 'no such thing'}")
     problems += [f'{name}: no entry' for name in names if name not in [i['CFBundleIdentifier'] for i in listed]]
+    problems += [f"{name}: a pointer in {s['name']}" for name in names if name in table for s in Image(data, entries[name][1]).segments
+                 if s['name'] not in ('__DATA', '__DATA_CONST') and any(at in pointers for at in range(s['va'], s['va'] + s['size'], 4))]
     spans.sort()
     return problems + [f'{b[2]} overlaps {a[2]}' for a, b in zip(spans, spans[1:]) if b[0] < a[1]]
 

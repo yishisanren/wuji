@@ -75,8 +75,11 @@ class Object:
                 self.sections += [self.section(s) for s in range(at + 72, at + length, 80)]
             elif command == LC_SYMTAB:
                 symbols, count, strings, _ = struct.unpack_from('<4I', self.raw, at + 8)
-                self.symbols = [(text(self.raw[strings + name:self.raw.index(b'\0', strings + name)]), kind, section, value)
-                                for name, kind, section, _, value in struct.iter_unpack('<IBBHQ', self.raw[symbols:symbols + 16 * count])]
+                for name, kind, section, about, value in struct.iter_unpack('<IBBHQ', self.raw[symbols:symbols + 16 * count]):
+                    name = text(self.raw[strings + name:self.raw.index(b'\0', strings + name)])
+                    if not kind & 0xe0 and (about & 0xc0 or kind & 0x0f == 1 and value):   # N_WEAK_REF, N_WEAK_DEF
+                        stop(f'{path}: {name} is a weak or common symbol: which definition is meant?')
+                    self.symbols.append((name, kind, section, value))
             at += length
 
     def section(self, at):
@@ -100,14 +103,16 @@ class Component:
         self.shared, found = {}, {}   # name -> object, kind, section, value: what one object has for the others
         for member in self.members:
             for name, kind, section, value in member.symbols:
-                if kind & 0xe1 == 1 and (kind & 0x0e or value):
+                if kind & 0xe1 == 1 and kind & 0x0e:
                     if name in self.shared:
                         stop(f'{name} is in {self.shared[name][0].path} and in {member.path}')
                     self.shared[name] = member, kind, section, value
             for s in member.sections:
                 if s['segment']:
-                    found.setdefault((s['segment'], s['name'], s['flags']), []).append(s)
-        parts = {name: [part for (segment, *_), part in found.items() if segment == name] for name in SEGMENTS}
+                    found.setdefault((s['segment'], s['name']), []).append(s)
+                    if s['flags'] != found[s['segment'], s['name']][0]['flags']:
+                        stop(f"{member.path}: section {s['old']},{s['name']} has flags {s['flags']:#x}, unlike the one before")
+        parts = {name: [part for (segment, _), part in found.items() if segment == name] for name in SEGMENTS}
         self.parts = {name: found for name, found in parts.items() if found or name == '__TEXT'}
         self.header_size = 32 + sum(72 + 80 * len(parts) for parts in self.parts.values()) + 24
         self.sizes, self.va = {}, {}
@@ -139,7 +144,7 @@ class Component:
             home, kind, section, value = self.shared[name] if kind & 0xee == 0 and name in self.shared else (member, kind, section, value)
             if kind & 0xee == 0x0e and home.sections[section - 1]['segment']:
                 return home.sections[section - 1]['va'] + value - home.sections[section - 1]['address']
-            return kernel[name] if kind & 0xee == 0 and not value else stop(f'{where} refers to {name}, a common, absolute or debug symbol')
+            return kernel[name] if kind & 0xee == 0 else stop(f'{where} refers to {name}, an absolute or debug symbol')
 
         for member, s in [(member, s) for member in self.members for s in member.sections if s['segment']]:
             held = None   # an ADDEND or SUBTRACTOR, which belongs to the record right behind it
@@ -155,6 +160,8 @@ class Component:
                 if kind in (ADDEND, SUBTRACTOR):
                     held = kind, at, length, signed(number, 24) if kind == ADDEND else resolve(number, where)
                     continue
+                if kind in (UNSIGNED, AUTHENTICATED) and not held and s['segment'] not in ('__DATA', '__DATA_CONST'):
+                    stop(f'{where}: a pointer in memory that is not for data')
                 target, previous, held = resolve(number, where), held, None
                 places.append((site, site + width))
                 here = slice(site - base, site - base + width)
@@ -258,7 +265,7 @@ class Emit(fileset_segmented.SegmentedEmit):
         # hole() knows Apple's kexts only; what it must not hand out is also the kernel itself and each component placed before.
         layout.occupied += [(layout.placements[s['name']], layout.end(s['name'])) for s in layout.native.segments if s['size']]
         kernel = kernel_symbols(self, {name for c in self.components for m in c.members for name, kind, _, value in m.symbols
-                                       if not kind & 0xee and not value and name not in c.shared})
+                                       if not kind & 0xee and name not in c.shared})
         where = slice(info['fileoff'], info['fileoff'] + info['filesize'])
         metadata = plistlib.loads(bytes(self.data[where]).split(b'\0', 1)[0])
         for component in self.components:
