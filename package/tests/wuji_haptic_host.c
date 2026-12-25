@@ -24,6 +24,7 @@ struct sysctl_oid {void *oid_parent; int oid_number; unsigned oid_kind; const ch
 	int (*oid_handler)(struct sysctl_oid *, void *, int, struct sysctl_req *); const char *oid_fmt, *oid_descr; int oid_version;};
 #define SYSCTL_DECL(p) static int sysctl_##p##_children
 #define CTLFLAG_RW 0xc0000000u
+#define CTLFLAG_ANYBODY 0x10000000u
 enum {OID_AUTO = -1, CTLTYPE_STRING = 3, CTLFLAG_LOCKED = 0x800000, CTLFLAG_OID2 = 0x400000, SYSCTL_OID_VERSION = 1, KERN_SUCCESS = 0, VM_WIMG_IO = 7,
 	LCK_SLEEP_DEFAULT = 0, THREAD_UNINT = 0};
 #undef __unused
@@ -386,7 +387,9 @@ static int sys(const char *value, size_t n)
 	struct sysctl_req r = {value ? NULL : text, (void *)(uintptr_t)value, value ? 0 : sizeof text, n, 0};
 	const bool first = W.woke && now_in() == New && !wuji_sleep_hold, is_dark = dark(), good = first && all_good();
 	if (!value) memset(text, 0, sizeof text);
-	const int err = oid->oid_handler(oid, NULL, 0, &r);
+	const uint64_t at = W.us;
+	const int err = value && W.noRoot && !(oid->oid_kind & CTLFLAG_ANYBODY) ? EPERM : oid->oid_handler(oid, NULL, 0, &r);       /* sysctl_root */
+	CHECK(!value || W.us == at);                    /* whoever writes never waits */
 	if (first && !err && (!value || *value != '0' || opened)) {hits[good ? WakeGood : WakeBad][New][0][is_dark]++; W.woke = false;}
 	return err;
 }
@@ -402,6 +405,7 @@ static int put(unsigned v)                              /* with its NUL, or with
 static const char *get(void) {hit(Look_); CHECK(!sys(NULL, 0)); CHECK(strstr(text, " rxfifo=")); return text;}
 static bool says(const char *what) {return strstr(get(), what) != NULL;}
 static void settle(void) {while (under_way()) delay(1000);}
+static void rest(void) {if (W.us < h.next) delay((unsigned)(h.next - W.us));}       /* another tap may come */
 static bool quiet(void) {return W.us >= W.chip[0].until && W.us >= W.chip[1].until;}
 static unsigned goes(void) {return W.chip[0].goes + W.chip[1].goes;}
 /* Off for good, for this reason: silent, and no access any more, whatever is asked. The resets are low, or nobody has touched anything */
@@ -468,7 +472,6 @@ static void closed(void)
 		CHECK(!oid && !wuji_haptic_busy() && !W.reads && !W.writes && !W.maps);
 	}
 	boot("who and what", 0, 0); start();
-	W.noRoot = true; CHECK(sys(NULL, 0) == EPERM && sys("1", 1) == EPERM && sys("0", 1) == EPERM); W.noRoot = false;
 	static const struct {const char *s; size_t n;} bad[] = {{"", 0}, {"", 1}, {"4", 1}, {"/", 1}, {"-1", 2}, {"10", 2}, {"1\n", 2}, {"01", 2}, {"1\0\0", 3}, {"3 28", 4}, {"9", 2}};
 	for (unsigned i = 0; i < sizeof bad / sizeof bad[0]; i++) CHECK(sys(bad[i].s, bad[i].n) == EINVAL);
 	CHECK(!W.reads && !W.writes && h.state == Unchecked && !h.asked && !h.off);
@@ -561,7 +564,7 @@ static void clock_stops(void)
 		CHECK(!put(3)); settle();
 		if (h.state == Off) {is_off("se6", Low); continue;}
 		if (W.us < W.dead) delay((unsigned)(W.dead - W.us));                           /* it was over already: the next one sees it */
-		const unsigned writes = W.writes; CHECK(!put(1)); settle(); CHECK(W.writes == writes); is_off("se6", Untouched);
+		rest(); const unsigned writes = W.writes; CHECK(!put(1)); settle(); CHECK(W.writes == writes); is_off("se6", Untouched);
 	}
 }
 /* The chips: another one, one that was not reset, a register that does not take its value */
@@ -650,7 +653,7 @@ static void screen(void)
 		CHECK(h.state == Ready && !h.why && h.seen.plays == plays + !dropped && dropped == (W.darkFrom <= W.go) && (dropped || goes() == before + 2));
 		if (W.us < W.darkFrom + 1000) IOSleep(60);
 		const unsigned r = W.reads; if (!blink) {CHECK(put(1) == EBUSY && W.reads == r); W.darkTo = W.us;}
-		W.gone = false; taps(1);
+		W.gone = false; rest(); taps(1);
 	}
 	CHECK(none > 100 && all > 20);
 }
@@ -659,7 +662,7 @@ static void others(void)
 {
 	for (unsigned later = 0; later < 2; later++) for (unsigned what = 0; what < 7; what++) for (unsigned at = 0; at < 54000; at += at < 13000 || at > 32000 ? 90 : 700) {
 		boot("others", at, what + 10 * later); start(); if (later) taps(1);
-		CHECK(!put(3)); delay(at);
+		CHECK(!put(3)); const uint64_t asked = W.us; delay(at);
 		const bool on = under_way(); const unsigned n = goes();
 		if (what > 4) {
 			hold_on(); CHECK(busy() == on && h.state == (on ? later ? Ready : Unchecked : Unchecked));
@@ -673,7 +676,8 @@ static void others(void)
 			taps(3); CHECK(W.resets == resets + 2 && strstr(W.order, " gpio216=0 gpio215=0 gpio216=1 gpio215=1 "));
 			continue;
 		}
-		if (what == 4) {CHECK(!strncmp(get(), "state=ready", 11)); taps(1); continue;}
+		if (what == 4) {CHECK(!strncmp(get(), "state=ready", 11)); rest(); taps(1); continue;}
+		if (what && !on && W.us < asked + 40000) {CHECK(put(what) == EAGAIN && !under_way()); delay((unsigned)(asked + 40000 - W.us));}
 		CHECK(put(what) == (what && on ? EBUSY : 0));
 		if (what && on) {CHECK(says("state=ready ")); IOSleep(100); CHECK(goes() == 2 + 2 * later); continue;}       /* nothing is kept for later */
 		if (what) {CHECK(says("state=ready ") && goes() == n + 2); continue;}
@@ -788,6 +792,67 @@ static void cells(void)
 		}
 }
 
+/* Who asks, for what, in which state, with and without a hold, lit and dark, with the taps used up or not. Whatever is refused changes nothing at all, and
+ * wakes nobody; nobody but root is told anything */
+enum {Tap, Zero, Read, Size, Garbage, Asks};
+static unsigned long asks[2][Asks][States][2][2];
+static void who(void)
+{
+	static const struct {const char *s; size_t n; unsigned what;} say[] = {{"1", 1, Tap}, {"1", 2, Tap}, {"2", 1, Tap}, {"2", 2, Tap}, {"3", 1, Tap}, {"3", 2, Tap}, {"0", 1, Zero}, {"0", 2, Zero},
+		{NULL, 1, Read}, {NULL, 0, Size}, {"", 1, Garbage}, {"4", 1, Garbage}, {"/", 1, Garbage}, {"-1", 2, Garbage}, {"10", 2, Garbage}, {"1\n", 2, Garbage}, {"01", 2, Garbage}, {" 1", 2, Garbage},
+		{"1\0\0", 3, Garbage}, {"3 28", 4, Garbage}, {"off", 3, Garbage}, {"off", 4, Garbage}, {"check", 5, Garbage}, {"\1", 1, Garbage}};
+	for (unsigned s = 0; s < States; s++) for (unsigned way = 0; way < ways[s]; way++) for (unsigned i = 0; i < 64; i++) for (unsigned k = 0; k < sizeof say / sizeof say[0]; k++) {
+		const unsigned user = i & 1, hold = i >> 1 & 1, is_dark = i >> 2 & 1, used = i >> 3 & 3, both_ = i >> 5, what = say[k].what;
+		if (both_ && what > Zero && what != Garbage) continue;                               /* a write that would like to read, too */
+		boot("who", 1000 * s + 100 * way + k, i);
+		build(s, way);
+		if (is_dark) go_dark();
+		if (hold) hold_on();
+		CHECK(now_in() == s);
+		h.next = W.us + (used == 1); h.again[h.oldest] = W.us + (used == 2);               /* 3: as 0 */
+		const int want = what == Garbage ? EINVAL : user && what != Tap ? EPERM : what == Read || what == Size ? 0 : what == Zero ? s < Ending && hold ? EBUSY : 0 :
+		    s >= Ending ? ENXIO : s >= Waiting || hold || is_dark ? EBUSY : used == 1 || used == 2 ? EAGAIN : 0;
+		static typeof(h) was; memcpy(&was, &h, sizeof h);
+		const unsigned w = W.writes, r = W.reads, n = goes(); const uint64_t at = W.us, sleeps_to = wake[1];
+		memset(text, 0, sizeof text); W.log[0] = 0; W.noRoot = user;
+		struct sysctl_req q = {what == Size || (!both_ && say[k].s) ? NULL : text, (void *)(uintptr_t)say[k].s, what == Size ? 0 : sizeof text, say[k].s ? say[k].n : 0, 0};
+		const int err = say[k].s && user && !(oid->oid_kind & CTLFLAG_ANYBODY) ? EPERM : oid->oid_handler(oid, NULL, 0, &q);
+		CHECK(err == want && !text[0] == (err || what != Read) && (q.out == 0) == (err || what < Read));
+		asks[user][what][s][hold][is_dark]++;
+		if (what != Read || err) CHECK(W.us == at && W.reads == r && W.writes == w);
+		if (err || what == Size) CHECK(!memcmp(&was, &h, sizeof h) && wake[1] == sleeps_to && !W.log[0]);
+		else if (what == Tap) CHECK(h.asked == (unsigned)(say[k].s[0] - '0') && !h.off && h.at == at && h.next == at + 40000);
+		else if (what == Read) CHECK(!memcmp(&was.next, &h.next, sizeof h - offsetof(typeof(h), next)));                       /* not a tap */
+		if (!err && what == Read) CHECK(strstr(text, s < Waiting && !hold ? " looked=now " : " looked=before "));
+		if (!err && what == Tap) {W.gone = false; settle(); CHECK(goes() == n + 2 && now_in() == Open);}
+	}
+}
+/* Somebody writes all the time, for 25 s, root, others, or both in turn: there is a tap whenever there may be one, counted here, and no other */
+static void limit(void)
+{
+	static const unsigned every[] = {500, 1000, 7000, 10000, 13000, 39999, 40000, 40001, 99999, 166000, 166667, 167000, 250000};
+	for (unsigned e = 0; e < sizeof every / sizeof every[0]; e++) for (unsigned by = 0; by < 3; by++) {
+		boot("limit", every[e], by); start();
+		static uint64_t taps_[4000]; unsigned n = 0, answers[2][3] = {{0}};
+		const uint64_t from = W.us;
+		for (unsigned i = 0; W.us < from + 25000000; i++, delay(every[e])) {
+			const bool on = under_way(); unsigned recent = 0;
+			for (unsigned k = n; k-- && W.us - taps_[k] < 10000000;) recent++;
+			const bool may = (!n || W.us - taps_[n - 1] >= 40000) && recent < 60;
+			CHECK(recent <= 60);
+			W.noRoot = by == 1 || (by == 2 && i % 2);
+			const int err = put(1 + i % 3);
+			CHECK(err == (on ? EBUSY : may ? 0 : EAGAIN));
+			if (!err) taps_[n++] = W.us;
+			answers[W.us >= from + 10000000][!err ? 0 : err == EBUSY ? 1 : 2]++;
+		}
+		settle();
+		CHECK(goes() == 2 * n && h.seen.plays == n && h.state == Ready && !W.log[0] && (every[e] > 40001 || n == 180) && (every[e] < 167000 || n == 25000000 / every[e] + !!(25000000 % every[e])));
+		if (every[e] == 10000) {CHECK(answers[0][0] == 60 && answers[0][0] + answers[0][1] + answers[0][2] == 1000);
+			if (!by) printf("1000 writes in 10 s: %u taps, %u EBUSY, %u EAGAIN\n", answers[0][0], answers[0][1], answers[0][2]);}
+	}
+}
+
 /* What kern.wuji_haptic says, for whoever has to read it: a name, a tab and the text */
 static void say(const char *name) {printf("%s\t%s\n", name, get());}
 static void texts(void)
@@ -813,7 +878,7 @@ int main(int argc, char **argv)
 	if (argc > 1 && !strcmp(argv[1], "texts")) {texts(); return 0;}
 	const bool table = argc > 1 && !strcmp(argv[1], "hits"); if (table) argc = 1;
 	static const struct {const char *name; void (*f)(void);} parts[] = {{"normal", normal}, {"closed", closed}, {"values", values}, {"pins", pins}, {"transfers", transfers}, {"clock", clock_stops},
-		{"chips", chips}, {"deadline", deadline}, {"faults", chip_faults}, {"screen", screen}, {"others", others}, {"cells", cells}};
+		{"chips", chips}, {"deadline", deadline}, {"faults", chip_faults}, {"screen", screen}, {"others", others}, {"cells", cells}, {"who", who}, {"limit", limit}};
 	setvbuf(stdout, NULL, _IOLBF, 0);
 	for (unsigned i = 0; i < sizeof parts / sizeof parts[0]; i++) if (argc < 2 || !strcmp(argv[1], parts[i].name)) {
 		const unsigned long s = scenarios, c = checks; parts[i].f(); if (!table) printf("%-9s %lu scenarios, %lu checks\n", parts[i].name, scenarios - s, checks - c);
@@ -829,9 +894,19 @@ int main(int argc, char **argv)
 		}
 		putchar('\n');
 	}
+	static const char *const what[] = {"1-3", "0", "read", "size", "else"};
+	for (unsigned i = 0; i < 2 * Asks; i++) {
+		printf(table ? "%s %s" : "%-5s%-7s", i < Asks ? "root" : "user", what[i % Asks]);
+		for (unsigned s = 0; s < States; s++) {
+			const unsigned long (*n)[2] = asks[i / Asks][i % Asks][s];
+			char t[60]; snprintf(t, sizeof t, "%lu/%lu/%lu/%lu", n[0][0], n[0][1], n[1][0], n[1][1]); printf(table ? "\t%s" : " %-19s", t);
+			for (unsigned k = 0; k < 4; k++) if (!n[k / 2][k % 2]) {wrong++; printf("<-");}
+		}
+		putchar('\n');
+	}
 	unsigned met = 0, none = 0;
 	for (unsigned i = 0; i < Events * States * 4; i++) if (can_be((enum event)(i / (States * 4)), i / 4 % States, i / 2 % 2)) met++; else none++;
 	if (wrong) {printf("FAIL %u cells were never met, or cannot be and were\n", wrong); return 1;}
-	if (!table) printf("%u cells met, %u cannot be and were not; still playing, in time: %lu\nPASS %lu scenarios, %lu checks\n", met, none, still, scenarios, checks);
+	if (!table) printf("%u cells met, %u cannot be and were not, %u of who asks met; still playing, in time: %lu\nPASS %lu scenarios, %lu checks\n", met, none, 2 * Asks * States * 4, still, scenarios, checks);
 	return 0;
 }

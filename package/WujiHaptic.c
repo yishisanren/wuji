@@ -1,9 +1,11 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 /*
- * wuji's key-press haptics, step 1, macOS only: two Awinic AW86937, left 0x5a (reset GPIO 216) and right 0x5b (215), alone on QUPv3 wrapper 1's
- * SE6. Without the boot-arg wuji-haptic=1 there is no kern.wuji_haptic, no thread and no access. With it, root alone:
+ * wuji's key-press haptics, macOS only: two Awinic AW86937, left 0x5a (reset GPIO 216) and right 0x5b (215), alone on QUPv3 wrapper 1's
+ * SE6. Without the boot-arg wuji-haptic=1 there is no kern.wuji_haptic, no thread and no access. With it anybody may write 1, 2 or 3, the rest is root's:
  *   read         while nothing is under way it looks at the clocks, the engine and the pins, and writes nothing (looked=now); then the state and every value
  *   1, 2, 3      one tap, weak, medium, strong; returns at once, and a read waits for its end. A screen that is dark, or goes dark before it: no tap
+ *                Whatever is refused is dropped, not kept for later: EBUSY one is under way, the screen is dark, a sleep has begun; EAGAIN less than 40 ms
+ *                after the last one, or 60 of them in 10 s, whoever has asked; ENXIO off
  *   0            off until the tablet restarts
  * Never the boost converter, never a drive level above 28 of 127 (0.97 V at 4.45 V). The chip counts the half cycles of its resonance (CONT mode) and
  * stops by itself: 6 of drive, 4 of brake, 29 ms. Before every use everything is looked at again: a value that is not known to be good, and nothing is
@@ -44,6 +46,7 @@ static const struct { char name[8]; uint8_t window; uint16_t offset; uint32_t ma
 static const uint8_t address[2] = {0x5a, 0x5b};             /* left, right */
 static const uint8_t levels[3] = {14, 20, 28};              /* 3 dB apart; 28 is the most there may be */
 #define LIMIT_US 60000u                                      /* from before the first GO until both are known to have stopped */
+enum { GAP_US = 40000, MOST = 60, MOST_US = 10000000 };      /* one tap to the next, and so many in any such time, from request to request */
 enum { SYSINT = 0x02, GO = 0x09, LEVEL1 = 0x1d, LEVEL2 = 0x1e, STATE = 0x3f, ID = 0x57 };
 static const struct { uint8_t reg, mask, value; bool ours; } setup[] = {
 	{STATE, 0x0f, 0, false}, {0x06, 0x60, 0, false}, {0x4c, 0x40, 0, false}, {0x18, 0xe0, 0, false},    /* standby, no boost: else it was not reset */
@@ -75,6 +78,8 @@ static struct {
 	uint64_t at;                         /* when, and how often the screen had been switched off by then */
 	uint32_t offs;
 	const char *why, *resets;            /* once off: why, and what has become of the resets */
+	uint64_t next, again[MOST];          /* no tap before that; and when each of the last ones no longer counts */
+	unsigned oldest;                     /* of those */
 } h;
 
 static uint64_t now_us(void) {uint64_t ns; absolutetime_to_nanoseconds(mach_absolute_time(), &ns); return ns / 1000;}
@@ -279,20 +284,29 @@ static int haptic_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, 
 	unsigned what = Look;
 	uint32_t offs = 0;
 	int err = 0;
-	if (!kauth_cred_issuser(kauth_cred_get())) return EPERM;
 	if (req->newptr) {
 		err = req->newlen < 1 || req->newlen > 2 ? EINVAL : SYSCTL_IN(req, text, req->newlen);
 		if (err || text[0] < '0' || text[0] > '3' || text[1]) return err ? err : EINVAL;
 		what = (unsigned)(text[0] - '0');
-	} else if (!req->oldptr) return SYSCTL_OUT(req, NULL, sizeof(text));
-	const bool lit = !what || what == Look || wuji_display_lit(&offs);
+	}
+	const bool tap = what && what != Look;
+	if (!tap && !kauth_cred_issuser(kauth_cred_get())) return EPERM;       /* a read looks at the hardware, and tells what is in it */
+	if (!req->newptr && !req->oldptr) return SYSCTL_OUT(req, NULL, sizeof(text));
+	const bool lit = !tap || wuji_display_lit(&offs);
 	lck_mtx_lock(&haptic_lock);
+	const uint64_t at = now_us();
 	if (h.state == Off || h.off) err = what ? ENXIO : 0;
 	else if (!lit || wuji_sleep_holds() || (what && h.asked)) err = EBUSY;       /* a sleep has begun: 0 would touch the hardware, too */
+	else if (tap && (at < h.next || at < h.again[h.oldest])) err = EAGAIN;
 	else {
+		if (tap) {
+			h.next = at + GAP_US;
+			h.again[h.oldest] = at + MOST_US;
+			h.oldest = (h.oldest + 1) % MOST;
+		}
 		if (what) {
 			h.asked = what;
-			h.at = now_us();
+			h.at = at;
 			h.offs = offs;
 		} else h.off = true;                 /* behind the tap that is under way, if any */
 		thread_wakeup(&h);
@@ -327,7 +341,7 @@ bool wuji_haptic_busy(void)
 
 SYSCTL_DECL(_kern);
 static struct sysctl_oid haptic_oid = {
-	.oid_parent = &sysctl__kern_children, .oid_number = OID_AUTO, .oid_kind = CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2,
+	.oid_parent = &sysctl__kern_children, .oid_number = OID_AUTO, .oid_kind = CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED | CTLFLAG_OID2,
 	.oid_name = "wuji_haptic", .oid_handler = haptic_sysctl, .oid_fmt = "A", .oid_descr = "Key-press haptics: 1, 2, 3 a tap, 0 off; read the state",
 	.oid_version = SYSCTL_OID_VERSION,
 };

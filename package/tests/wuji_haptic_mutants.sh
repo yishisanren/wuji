@@ -7,7 +7,7 @@ mutant '{"se6", Source, 0x644,' '{"se6", Source, 0x3cc,'
 mutant '{"level0", Source, 0x670, 0x371e, 0}' '{"level0", Source, 0x670, 0, 0}'
 mutant '{"ifdis", Engine, GENI_IF_DISABLE, 1, 0}' '{"ifdis", Engine, GENI_IF_DISABLE, 0, 0}'
 mutant '{"status", Engine, 0x40, 0x1001, 0}' '{"status", Engine, 0x40, 0x1000, 0}'
-mutant 'GENI_CLK_CFG, ~0u, 0x11}' 'GENI_CLK_CFG, 1, 1}'
+mutant 'GENI_CLK_CFG, ~0u, 0x21}' 'GENI_CLK_CFG, 1, 1}'
 mutant 'GENI_SCL_COUNTERS, ~0u, 0x302c16}' 'GENI_SCL_COUNTERS, 0, 0}'
 mutant '{"gsi", Engine, 0xe18, 0xf, 0}' '{"gsi", Engine, 0xe18, 0, 0}'
 mutant '{"sda", Sda, 0, 0x38, 0}' '{"sda", Sda, 0, 0x3c, 0}'
@@ -151,7 +151,12 @@ mutant 'asked == Look && state != Ready ? Checked : Ready' 'Ready'
 mutant 'h.state = why ? Off :' 'h.state = why ? Unchecked :'
 mutant '		h.seen = now;' ''
 mutant '		h.resets = resets;' '		h.resets = "low";'
-mutant 'if (!kauth_cred_issuser(kauth_cred_get())) return EPERM;' ''
+mutant 'if (!tap && !kauth_cred_issuser(kauth_cred_get())) return EPERM;' ''
+mutant '!tap && !kauth_cred_issuser' '!kauth_cred_issuser'
+mutant '!tap && !kauth_cred_issuser' '!what && !kauth_cred_issuser'
+mutant '!tap && !kauth_cred_issuser' 'what == Look && !kauth_cred_issuser'
+mutant '!tap && !kauth_cred_issuser' '!tap && req->oldptr && !kauth_cred_issuser'
+mutant ' | CTLFLAG_ANYBODY' ''
 mutant 'req->newlen > 2 ? EINVAL' 'req->newlen > 8 ? EINVAL'
 mutant "text[0] > '3' ||" "text[0] > '4' ||"
 mutant ' || text[1]) return' ') return'
@@ -163,8 +168,35 @@ mutant '!lit || wuji_sleep_holds() ||' '!lit ||'
 mutant '!lit || wuji_sleep_holds() ||' '!lit || (what && wuji_sleep_holds()) ||'
 mutant '(what && h.asked)) err' '0) err'
 mutant '(what && h.asked)) err' 'h.asked) err'
-mutant 'const bool lit = !what || what == Look ||' 'const bool lit = what == Look ||'
-mutant 'const bool lit = !what || what == Look ||' 'const bool lit = !what ||'
+mutant 'const bool lit = !tap ||' 'const bool lit = what == Look ||'
+mutant 'const bool lit = !tap ||' 'const bool lit = !what ||'
+# how often
+mutant 'GAP_US = 40000' 'GAP_US = 39000'
+mutant 'GAP_US = 40000' 'GAP_US = 41000'
+mutant 'MOST = 60' 'MOST = 61'
+mutant 'MOST = 60' 'MOST = 59'
+mutant 'MOST_US = 10000000' 'MOST_US = 9900000'
+mutant 'MOST_US = 10000000' 'MOST_US = 10100000'
+mutant '(at < h.next || at < h.again[h.oldest])' 'at < h.again[h.oldest]'
+mutant '(at < h.next || at < h.again[h.oldest])' 'at < h.next'
+mutant '(at < h.next || at < h.again[h.oldest])' '(at <= h.next || at < h.again[h.oldest])'
+mutant '(at < h.next || at < h.again[h.oldest])' '(at < h.next || at <= h.again[h.oldest])'
+mutant 'else if (tap && (at' 'else if (what && (at'
+mutant 'else if (tap && (at' 'else if (tap && !kauth_cred_issuser(0) && (at'
+mutant ')) err = EAGAIN;' ')) err = 0;'
+mutant '		if (tap) {
+			h.next' '		if (what) {
+			h.next'
+mutant '	else if (tap && (at < h.next || at < h.again[h.oldest])) err = EAGAIN;
+	else {
+		if (tap) {
+			h.next = at + GAP_US;
+' '	else if (tap && (at < h.next || at < h.again[h.oldest])) {err = EAGAIN; h.next = at + GAP_US;}
+	else {
+		if (tap) {
+			h.next = at + GAP_US;
+'
+mutant 'h.oldest = (h.oldest + 1) % MOST;' 'h.oldest = MIN(h.oldest + 1, MOST - 1);'
 mutant '		} else h.off = true;' '		} else h.off = true, h.offs = offs;'
 mutant '		} else h.off = true;' '		} else if (!h.asked) h.off = true;'
 mutant 'err || under_way() ? "before"' 'under_way() ? "before"'
