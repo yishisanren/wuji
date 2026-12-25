@@ -9,7 +9,7 @@ extern "C" {
 #endif
 enum wuji_mdp_user { MdpPanel, MdpExternal, MdpUsers };
 /*
- * At least kHz while `who` is using it; 0 takes that back. 337000 as the boot loader left it, 404400 or 505500. Sleeps: no lock may be held.
+ * At least kHz while `who` is using it; 0 takes that back. 337000 as the boot loader left it, 404400, 505500, 600000 or 650000. Sleeps: no lock may be held.
  * 0: it runs that fast, and does until this user takes it back or asks for less. Else an errno: it runs no slower than before, what `who` had asked for
  * before still holds, and a vote for the voltage may be left over. ERANGE: more than there is. EAGAIN: not now, ask again: the panel is dark, or the
  * boot's survey is not over, or its transfers did not stop, or (MdpPanel) the external display is on. Others: the clock is not as it should be;

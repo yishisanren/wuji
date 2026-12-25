@@ -18,8 +18,9 @@
 //   33  after a 32: such copies at the pace of 4K at 60 and at 100 Hz, 5K at 60 and 4K at 160, 10 s each, and how long they took. It judges nothing
 //   6   automatic, until 0: whatever is plugged in lights up at once with macOS' desktop, whatever is pulled goes
 //   0   end what is under way, the normal way back
-//   70 to 73   the desktop's modes in two halves, as far as the picture memory goes: only 56 insists on wuji-dp-low=1. 71: up to 4K at 60 Hz; 72: what 56
-//       is for; 73: both; 70: none. wuji-dp-big=1 to 3 is a 71 to 73 from the beginning
+//   70 to 77   the desktop's modes in more than one pipe, as far as the picture memory goes: only 56 insists on wuji-dp-low=1. 1 of it: up to 4K at 60 Hz in two
+//       halves; 2: what 56 is for; 4: 4K at more than 100 Hz, in four pipes and compressed, and the monitor begins with the most it can show; 70: none.
+//       wuji-dp-big=0 to 7 is a 70 to 77 from the beginning; without it wuji-dp-low=1 has all of them, and else there are none
 // 1 to 3, 30 and 31 answer when they are through. 4 needs 1 and 2, 5, 46, 47 and 56 need 3 too, and 46 and 47 an MDP clock that is fast enough as it is. A reading tells the state, the levels passed and the first
 // error of what failed last.
 //
@@ -38,7 +39,10 @@
 // not come to rest between the two, there is one unplug: the display comes back with the mode that works as its only one. With 71 to 73 it has all the modes
 // that the monitor and we can do (Out::every), and comes back without those that did not hold; first with the one that held before.
 //
-// What 56 is for takes a faster MDP clock, which the built-in display runs from too: wuji_mdp_clock() is asked before the stream begins, and told once it
+// What takes four pipes (Out::dense) is tried once each, and three of them for one plug: then it is as if there were no such modes. It counts as lit when the
+// monitor says that it is in step and its decoder has no complaint (decodes). One that has held for 10 s has four tries like any other. It has no sound.
+//
+// What 56 is for, and that, takes a faster MDP clock, which the built-in display runs from too: wuji_mdp_clock() is asked before the stream begins, and told once it
 // has ended (clocked, letClock).
 //
 // USB may use the same port at the same time, as host of what else is on a dock. Only while the PHY and the AUX switch are turned over is the port
@@ -103,6 +107,7 @@ enum : uint32_t {
     kTries = 4, kTriesNew = 2,                                     // at the mode that has held, and at one that has not
     kLater = 3, kLaterMs = 3000,                                   // everything has failed: from the beginning again, so often, after so long, each mode once
     kHeldMs = 10000,                                               // a mode that was on for so long, with a picture, has held
+    kDense = 3, kDenseMs = 600000, kShorts = 10,                   // of those in four pipes: tries for one plug; once on for so long its breaks count anew; looks in a row with an underrun
     kInRow = 30,                                                   // frames refused with none taken in between: macOS does not draw for the mode it has
     kSettleMs = 300,                                               // macOS wants another mode, and then maybe the first one again: the last word counts
     kChanges = 24, kChangesMs = 60000,                             // more of those in so long are nobody's hand
@@ -142,6 +147,7 @@ struct Told {                                    // for the reader
     uint16_t product;
     uint32_t modes, pll, wrong;                  // pll: rates locked, two lanes in bits 0-3, four in 4-7
     uint32_t width, height, mhz, bytes, khz, streamLanes, tps, swing, pre;
+    uint8_t slices, step, dsc, fec;              // slices: 0, or it is compressed; then the monitor's 0x205, 0x20f and 0x280 as of the last look
     uint32_t underruns, relights, plugs;       // underruns: the desktop's
     struct {uint32_t pages, wrong, unrestored;} picture[2];   // kLow: pages written, words that were not what had been written, or what had been there before
     uint32_t runs;                               // of level 3 with it, in this boot
@@ -592,8 +598,11 @@ bool plain() {
         if (wuji_dp_link(&now) || now.connection != gOut->squeezed.connection) gOut->squeezed.hpd = false;   // that plug is out, and this is no word for another monitor
         return gOut->squeezed.hpd && now.hpd && o.controller && !o.auxOnce(true, read, false, at, byte, 1);
     };
-    for (unsigned i = 0; i < 3 && gOut->squeezed.hpd; ++i, pause(2000))
-        if (word(false, 0x00160, &no) && word(false, 0x00120, &no) && word(true, 0x00160, is) && word(true, 0x00120, is + 1) && !(is[0] & 1) && !is[1]) gOut->squeezed.hpd = false;
+    for (unsigned i = 0; i < 3 && gOut->squeezed.hpd; ++i, pause(2000)) {
+        (void)word(false, 0x00160, &no);         // one that takes neither has never waited: what counts is what it has then
+        (void)word(false, 0x00120, &no);
+        if (word(true, 0x00160, is) && word(true, 0x00120, is + 1) && !(is[0] & 1) && !is[1]) gOut->squeezed.hpd = false;
+    }
     if (!gOut->squeezed.hpd) return true;
     WUJI_LOG("wuji dp: out: the monitor still waits for a compressed stream (%02x %02x): it is told again before the next one\n", is[0], is[1]);
     return o.fail("the monitor still waits for a compressed stream", is[0], is[1]);
@@ -796,7 +805,7 @@ struct ext_mode other(const struct ext_mode &good, const struct ext_mode *given,
     for (unsigned i = 0; i < gOut->modes; ++i) {
         if (find(gOut->shown[i], given, gave) < gave) continue;
         if (same(gOut->shown[i], good)) return good;
-        if (best == gOut->modes || dpModeScore(gOut->mode[i], false) > dpModeScore(gOut->mode[best], false)) best = i;
+        if (best == gOut->modes || Out::score(gOut->mode[i], gOut->out.big) > Out::score(gOut->mode[best], gOut->out.big)) best = i;
     }
     if (best == gOut->modes) return {};
     return gOut->shown[best];
@@ -842,7 +851,7 @@ bool clocked(const DpTimingMode &m) {
              o.why ? ": " : "", o.why ? o.why : "");
     letClock();
     o.why = nullptr;
-    o.most = need - 1;
+    o.most = error == EAGAIN && Out::dense(m) ? 337000 : need - 1;   // nor what takes less of a faster one, each after as long again
     if (error != EAGAIN) gOut->most = o.most;
     else if (gOut->agains++ < kAgains) gOut->again = nowMs() + kAgainMs;
     return false;
@@ -869,6 +878,27 @@ int mdpUp() {
     WUJI_LOG("wuji dp: out: MDP clock: %u kHz after 2 s\n", khz);
     return 0;
 }
+// What the monitor says of a compressed stream, for the reader too.
+void verdict() {
+    Out &o = gOut->out;
+    uint8_t is[2] = {0xff, 0xff};                // not read
+    (void)o.dpcdRead(0x0020f, is, 1);
+    (void)o.dpcdRead(0x00280, is + 1, 1);
+    told([&](Told &t) { t.step = o.status[5]; t.dsc = is[0]; t.fec = is[1]; });
+}
+// Whether it shows it: nobody else would tell. In step within 4 s, and nothing wrong with its decoder (0x20f) from then on for half a second.
+bool decodes() {
+    Out &o = gOut->out;
+    for (unsigned i = 0; i < 8; ++i) {
+        const bool step = o.status[5] & 1;
+        if (step) (void)o.dpcdWrite(0x0020f, 0x07);
+        rest(500);
+        if (!stay() || !o.linkGood()) return false;
+        verdict();
+        if (step && (o.status[5] & 1) && !(gOut->told.dsc & 7 & ~o.stale[0])) return true;
+    }
+    return o.fail("the monitor does not show the compressed stream", o.status[5], gOut->told.dsc, gOut->told.fec);
+}
 // From nothing to the test pattern (4) and on to the display controller's picture (5), in the mode `lit`; if the monitor does not have it now, in `good`,
 // else in the one it prefers, and lit is that. `first`: with the levels' pictures and their verdicts. Gives the port back.
 bool light(uint32_t level, struct ext_mode &lit, const struct ext_mode &good, bool first) {
@@ -892,16 +922,18 @@ bool light(uint32_t level, struct ext_mode &lit, const struct ext_mode &good, bo
     }
     lit = gOut->shown[index];
     const DpTimingMode &m = gOut->mode[index];
-    const bool two = Out::halved(m);
-    if (!o.train(pickMinRateIdxForMode(m.pclkKhz, o.fastest(), o.mostLanes()), o.fastest(), o.mostLanes())) return false;
+    const bool two = Out::halved(m), dense = Out::dense(m);
+    const int slowest = dense ? Out::denseRate(m, kDpPllRates[o.fastest()].bwCode) : pickMinRateIdxForMode(m.pclkKhz, o.fastest(), o.mostLanes());
+    if (dense) gOut->squeezed = gOut->link;      // from here on it may have heard so
+    if (!o.train(slowest, dense ? slowest : o.fastest(), o.mostLanes(), dense)) return false;
     // A link that came down in training carries less.
     if (!o.usable(m, kDpPllRates[o.rate].bwCode, o.lanes, room())) return o.fail("the link is too slow for the mode", static_cast<uint32_t>(o.rate) << 8 | o.lanes, m.pclkKhz);
-    if (!(two ? o.stream(m, 2, 2) : o.stream(m))) return false;
+    if (!(dense ? o.stream(m, 4, 4, Out::slicesOf(m)) : two ? o.stream(m, 2, 2) : o.stream(m))) return false;
     WUJI_LOG("wuji dp: out: %ux%u at %u.%03u Hz over %u lanes at %u Mbit/s, TPS%u, swing %u, pre-emphasis %u, try %u%s\n", m.hdisplay, m.vdisplay, m.vrefreshMhz / 1000, m.vrefreshMhz % 1000, o.lanes,
-             kDpPllRates[o.rate].linkKhz / 100, o.tps, o.swing, o.pre, o.tries, two ? ", in two halves" : "");
+             kDpPllRates[o.rate].linkKhz / 100, o.tps, o.swing, o.pre, o.tries, dense ? ", in four pipes and compressed" : two ? ", in two halves" : "");
     told([&](Told &t) {
         t.width = m.hdisplay; t.height = m.vdisplay; t.mhz = m.vrefreshMhz;
-        t.khz = kDpPllRates[o.rate].linkKhz; t.streamLanes = o.lanes; t.tps = o.tps; t.swing = o.swing; t.pre = o.pre;
+        t.khz = kDpPllRates[o.rate].linkKhz; t.streamLanes = o.lanes; t.tps = o.tps; t.swing = o.swing; t.pre = o.pre; t.slices = o.slices;
     });
     if (first && !two) {                         // two halves have no test pattern: 4 is not passed with them
         state("level 4: test pattern");
@@ -924,10 +956,10 @@ bool light(uint32_t level, struct ext_mode &lit, const struct ext_mode &good, bo
     gOut->flying = false;
     gOut->underruns = 0;
     gOut->phase = Start;
-    const bool on = o.pipeOn(pageAt(0), o.bytes, 0, two ? m.hdisplay / 2 : 0);
+    const bool on = o.pipeOn(pageAt(0), o.bytes, 0, two ? m.hdisplay / o.pipes() : 0);
     // What pipeOff() has flushed behind the last frame stays there, for want of another one, until this start: that much is as it should be.
-    if (o.unflushed && o.unflushed != Out::FlushAll && o.unflushed != Out::FlushTwin && o.unflushed != Out::FlushDsc) WUJI_LOG("wuji dp: out: CTL_1 had something else to take before this start: flush %#x\n", o.unflushed);
-    if (!on) return false;
+    if (o.unflushed && o.unflushed != Out::FlushAll && o.unflushed != Out::FlushTwin && o.unflushed != Out::FlushDsc && o.unflushed != Out::FlushQuad) WUJI_LOG("wuji dp: out: CTL_1 had something else to take before this start: flush %#x\n", o.unflushed);
+    if (!on || (dense && !decodes())) return false;
     told([&](Told &t) { t.bytes = o.bytes; });
     (void)underrun();
     gOut->phase = first ? Still : Desktop;
@@ -1031,7 +1063,7 @@ bool halves(uint32_t what) {
     if (!landed()) return o.fail("log");
     if (!(dsc ? o.stream(*m, 2, 4, 4) : o.stream(*m, 2, 2))) return false;
     told([&](Told &t) {
-        t.width = m->hdisplay; t.height = m->vdisplay; t.mhz = m->vrefreshMhz; t.bytes = 4;
+        t.width = m->hdisplay; t.height = m->vdisplay; t.mhz = m->vrefreshMhz; t.bytes = 4; t.slices = 0;
         t.khz = kDpPllRates[o.rate].linkKhz; t.streamLanes = o.lanes; t.tps = o.tps; t.swing = o.swing; t.pre = o.pre;
     });
     paintStill(wide, m->vdisplay);
@@ -1076,7 +1108,7 @@ End watch(unsigned want, unsigned offers, bool &drew) {
     Out &o = gOut->out;
     uint32_t heard = gOut->link.interrupts, frame = rd(Mdss, Out::Intf0 + Out::IntfFrame), refused = 0;
     uint64_t moved = nowMs(), asked = moved;
-    unsigned bad = 0, refusing = 0;
+    unsigned bad = 0, refusing = 0, shorts = 0;
     for (;;) {
         rest(kWatchMs);
         if (!stay()) return whyNot();
@@ -1117,6 +1149,8 @@ End watch(unsigned want, unsigned offers, bool &drew) {
         if (f != frame) { frame = f; moved = now; }
         if (pending || now - moved > kStuckMs) { o.why = nullptr; o.fail(pending ? "a flip is not taken" : "no frames", f, flush, age); return Failed; }
         if (!sound()) return Failed;
+        shorts = under ? shorts + 1 : 0;
+        if (o.slices && shorts == kShorts) { o.why = nullptr; o.fail("the display controller is always short of data", shorts); return Failed; }
 
         struct wuji_dp_link l;
         if (wuji_dp_link(&l) || (l.interrupts == heard && now - asked < kLinkMs)) continue;   // unplugged: the next round says so
@@ -1125,6 +1159,7 @@ End watch(unsigned want, unsigned offers, bool &drew) {
         o.why = nullptr;
         if (o.linkGood()) bad = 0;
         else if (++bad == 2) return Lost;
+        if (o.slices) verdict();
     }
 }
 int plug(const struct ext_mode *list, unsigned modes, unsigned want) {
@@ -1174,6 +1209,7 @@ bool returns() {
 // failures         every failure          of aim, not of gOut->missed; since macOS asked, a mode held or was given up
 // given, gave      a mode given up        those, since macOS asked or everything began anew; with Out::big what macOS asks for does not bring them back
 // rounds           a wait                 everything has failed so often since a mode held
+// spent            a dense mode given up  so many since one of them held; kDense: there are none any more
 // plugs            a plug                 of macOS' display, for one of the cable
 // drops            HPD away               so often before there was a picture, since the last one
 // gOut->again      no MDP clock in time   when gOut->missed, which was wanted, is lit instead of aim, unless macOS asks before, also for what is on
@@ -1182,7 +1218,7 @@ int session(uint32_t level, bool first) {
     struct ext_mode aim = {}, good = {};
     enum {Both, Alone, Settled} list = Both;
     struct ext_mode given[WUJI_EXT_MODES] = {};
-    unsigned offers = 0, plugs = 0, failures = 0, rounds = 0, drops = 0, gave = 0;
+    unsigned offers = 0, plugs = 0, failures = 0, rounds = 0, drops = 0, gave = 0, spent = 0;
     bool theirs = false;
     int error = 0;
     gOut->modes = 0;
@@ -1204,7 +1240,7 @@ int session(uint32_t level, bool first) {
         if (gOut->cancel || gOut->sealed || timeUp()) break;
         if (!here() && (!offers || !returns())) break;
         fresh();
-        if (level > 4) gOut->out.big = static_cast<uint8_t>(gOut->big);
+        if (level > 4) gOut->out.big = static_cast<uint8_t>(spent < kDense ? gOut->big : gOut->big & 3);
         gOut->out.most = gOut->most;
         if (const char *why = enter()) {
             state(why);
@@ -1235,7 +1271,9 @@ int session(uint32_t level, bool first) {
         struct ext_mode lit = extra ? gOut->missed : aim;
         if (extra || asked) gOut->again = 0;
         const bool up = light(level, lit, good, first);
-        if (extra && !up && !gOut->again && gOut->agains++ < kAgains) gOut->again = nowMs() + kAgainMs;
+        const unsigned at = find(lit);
+        const bool dense = at < gOut->modes && Out::dense(gOut->mode[at]) && gOut->out.rate;   // and it came as far as training
+        if (extra && !up && !dense && !gOut->again && gOut->agains++ < kAgains) gOut->again = nowMs() + kAgainMs;
         const uint64_t from = nowMs();
         (void)shield(false);                     // from here on others are waited for
         if (!up) {
@@ -1278,19 +1316,24 @@ int session(uint32_t level, bool first) {
             if (offers) told([](Told &t) { t.state = "desktop"; if (gOut->always) t.error = nullptr; });   // what it took to get here is in the log
             if (offers) {
                 const uint8_t *id = gOut->out.edidRaw + 8;   // the maker and the product; what follows is the serial number, which stays here
-                wuji_dpaudio_present(gOut->out.edid.name, static_cast<uint32_t>(id[0]) << 24 | id[1] << 16 | id[3] << 8 | id[2], gOut->out.edid.basicAudio);
+                wuji_dpaudio_present(gOut->out.edid.name, static_cast<uint32_t>(id[0]) << 24 | id[1] << 16 | id[3] << 8 | id[2], gOut->out.edid.basicAudio && !gOut->out.slices);
                 end = watch(want, offers, drew);
             }
         }
         const bool held = drew && nowMs() - from > kHeldMs;
-        if (held || (drew && !good.w)) good = lit;
-        if (held) { failures = rounds = 0; theirs = false; }
+        if (held || (drew && !good.w && !dense)) good = lit;
+        if (held) {
+            if (!dense || nowMs() - from > kDenseMs) failures = 0;
+            if (dense) spent = 0;
+            rounds = 0;
+            theirs = false;
+        }
         IOLockLock(gOut->lock);
         if ((end == Failed || end == Lost) && offers > 1 && gOut->restless) end = Restless;
         const bool stale = offers && gOut->asked;   // macOS wants something else by now: what became of aim does not matter to that
         IOLockUnlock(gOut->lock);
         const bool bad = end == Failed || end == Lost || end == Refused, only = offers == 1;
-        const bool over = bad && !stale && ((extra ? 0 : ++failures) >= (!offers && rounds ? 1 : same(lit, good) ? kTries : kTriesNew) || out || end == Refused);
+        const bool over = bad && !stale && ((extra && !dense ? 0 : ++failures) >= (!offers && rounds ? 1 : same(lit, good) ? kTries : dense ? 1 : kTriesNew) || out || end == Refused);
         // No picture any more, macOS told if it is to know, then the display controller stopped and everything under it.
         scan(false);
         if (drew) drops = 0;
@@ -1301,6 +1344,7 @@ int session(uint32_t level, bool first) {
         }
         const bool undone = down(&offers, gOut->out.twin || gOut->out.after == 2);   // one pipe on top of what is left of two halves may hang the whole display controller
         if (bad || !undone) failed(gOut->doing);
+        if (bad && dense) rest(1000);            // its tries are short: a link that is away for a moment is not to cost all of them
         error = bad || !undone ? EIO : 0;
         if (gOut->sealed) break;
         if (end == Mode) WUJI_LOG("wuji dp: out: %s\n", stale || !gOut->again ? "macOS wants another mode" : "another try with a faster MDP clock");
@@ -1322,6 +1366,7 @@ int session(uint32_t level, bool first) {
         if (bad && !out) {
             const bool again = gave && (!gOut->big || gave == WUJI_EXT_MODES);
             if (gave < WUJI_EXT_MODES && find(lit, given, gave) == gave) given[gave++] = lit;
+            spent += dense;
             const struct ext_mode next = gOut->big ? other(good, given, gave) : other(lit);
             const bool refused = end == Refused, last = again || !next.w;
             if (gOut->big) WUJI_LOG("wuji dp: out: %u x %u is given up\n", lit.w, lit.h);
@@ -1339,6 +1384,7 @@ int session(uint32_t level, bool first) {
                 WUJI_LOG("wuji dp: out: from the beginning again in %u s, %u of %u\n", kLaterMs / 1000, rounds, kLater);
                 state("failed: another try in a moment");
                 gave = 0;
+                spent = kDense;
                 if (list == Alone) list = Both;  // it was not the one mode's fault
                 aim = good;
                 for (const uint64_t until = nowMs() + kLaterMs; nowMs() < until && stay() && !timeUp(); ) rest(kWatchMs);
@@ -1712,7 +1758,7 @@ void outThread(void *, wait_result_t) {
 }
 
 int command(uint32_t what) {
-    const bool sets = what >= kBig && what <= kBig + 3;
+    const bool sets = what >= kBig && what <= kBig + 7;
     const uint32_t need = what == 4 ? L1 | L2a : what == 5 || stills(what) ? L1 | L2a | L3 : what == 24 ? L2a : 0;
     if (what > 6 && what != 24 && (what < 30 || what > 33) && !stills(what) && !sets) return EINVAL;
     uint64_t deadline;
@@ -1771,9 +1817,11 @@ size_t text(char *to, size_t room) {
     if (t.mdp) add("mdp_khz=%u\n", t.mdp);
     if (big) add("big=%u\n", big);
     if (t.plugs) add("plug=%u pins=%c lanes=%u %s\nmonitor=%s %04x '%s' modes=%u\n", t.plugs, t.pins + 'A' - 1, t.lanes, t.reversed ? "reversed" : "normal", t.maker, t.product, t.name, t.modes);
-    if (t.khz) add("stream=%ux%u@%u.%03u lanes=%u mbps=%u tps=%u swing=%u pre=%u bytes=%u underruns=%u relights=%u copy_us=%u underruns_start=%u underruns_still=%u\n", t.width, t.height, t.mhz / 1000, t.mhz % 1000, t.streamLanes, t.khz / 100, t.tps, t.swing,
+    if (t.khz) add("stream=%ux%u@%u.%03u lanes=%u mbps=%u tps=%u swing=%u pre=%u bytes=%u underruns=%u relights=%u copy_us=%u underruns_start=%u underruns_still=%u", t.width, t.height, t.mhz / 1000, t.mhz % 1000, t.streamLanes, t.khz / 100, t.tps, t.swing,
                    t.pre, t.bytes, t.underruns, t.relights, __atomic_load_n(&gOut->copyUs, __ATOMIC_RELAXED), __atomic_load_n(&gOut->early[Start], __ATOMIC_RELAXED),
                    __atomic_load_n(&gOut->early[Still], __ATOMIC_RELAXED));
+    if (t.khz && t.slices) add(" slices=%u in_step=%u decoder=%02x corrects=%02x", t.slices, t.step & 1, t.dsc, t.fec);
+    if (t.khz) add("%s", "\n");
     if (t.sounds) add("sound engine=%x status=%x rate=%x packets=%x levels=%x source=%x\n", t.sound[0], t.sound[1], t.sound[2], t.sound[3], t.sound[4], t.sound[5]);
     for (unsigned i = 0; t.runs && i < 2; ++i)
         add("picture=%#x bytes=%u pages=%u wrong=%u unrestored=%u run=%u\n", kLow[i], uint32_t(kLowBytes), t.picture[i].pages, t.picture[i].wrong, t.picture[i].unrestored, t.runs);
@@ -1886,7 +1934,7 @@ extern "C" void wuji_dpout_start(bool automatic) {
     uint32_t low = 0;
     d->low = PE_parse_boot_argn("wuji-dp-low", &low, sizeof low) && low == 1;
     uint32_t big = 0;
-    d->big = PE_parse_boot_argn("wuji-dp-big", &big, sizeof big) && big <= 3 ? big : 0;
+    d->big = !PE_parse_boot_argn("wuji-dp-big", &big, sizeof big) ? d->low ? 7 : 0 : big <= 7 ? big : 0;
     if (d->low) for (unsigned i = 0; i < 2; ++i) d->block[i] = {kLow[i], kLowBytes, 0};
     else d->block[0] = {kTail, kTailBytes, 0};
     __atomic_store_n(&gOut, d, __ATOMIC_RELEASE);   // the standby's worker may be asking already

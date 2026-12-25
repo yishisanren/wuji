@@ -1202,7 +1202,7 @@ static inline DpoIntfTiming computeDpoIntfTiming(uint16_t hdisplay, uint16_t hfp
 }
 
 // ---------------------------------------------------------------------------
-// 11. Compressed (DSC 1.2a) with error correction: 3840 x 2160 at 60 Hz, 8 bits a component in and a pixel out, four slices of 960 x 108 over four lanes of 5.4 Gbit/s
+// 11. Compressed (DSC 1.2a) with error correction: 3840 x 2160, 8 bits a component in and a pixel out, slices of 960 x 108 or 480 x 108 over four lanes
 // ---------------------------------------------------------------------------
 // The parameter set is what VESA's algorithm gives (Linux' drm_dsc_helper.c works it out, the test compares), with 15 bits more for a slice's first line, as Android has it.
 constexpr uint32_t kDscPps[22] = {0x89000012u, 0x70088030u, 0x6c00000fu, 0xc003c003u, 0x58030002u, 0xaf0b2000u, 0x0f000d00u, 0x88002001u, 0xf0100018u, 0x00200c03u, 0x330b0b06u,
@@ -1214,6 +1214,10 @@ constexpr uint32_t kDscEncoder[][2] = {
     {0x50u, 0x00880120u}, {0x54u, 0x10f01800u}, {0x58u, 0x00000000u}, {0x5cu, 0x00000983u}, {0x60u, 0x00002000u}, {0x64u, 0x03316b06u}, {0x68u, 0x382a1c0eu}, {0x6cu, 0x69625446u}, {0x70u, 0x7b797770u},
     {0x74u, 0x00007e7du}, {0x78u, 0x00308400u}, {0x7cu, 0x00318c63u}, {0x80u, 0x00c494a5u}, {0x84u, 0x00731484u}, {0x88u, 0x00a4a0e7u}, {0x8cu, 0x00d62d6au}, {0x90u, 0x3cf80002u}, {0x94u, 0x36e38e3au},
     {0x98u, 0x34d34d36u}};
+// Eight slices of 480 have these instead, in the set from its fourth word on; and an encoder of four, each with two of the eight or with one of four: offset, value for four, for eight.
+constexpr uint32_t kDscPps8[5] = {0xe001e001u, 0x2c020002u, 0xd9082000u, 0x0f000600u, 0x10012001u}, kDscPpsParity8[2] = {0x33c9c8dfu, 0x305cd32cu};
+constexpr uint32_t kDscQuad[][3] = {{0x00u, 0x12bc0202u, 0x095c0204u}, {0x34u, 0x08700780u, 0x08700780u}, {0x38u, 0x006c03c0u, 0x006c01e0u}, {0x3cu, 0x000003c0u, 0x000001e0u},
+                                    {0x40u, 0x03580200u, 0x022c0200u}, {0x48u, 0x000d0bafu, 0x000608d9u}, {0x50u, 0x00880120u, 0x01100120u}};
 constexpr struct { uint32_t from, to; uint16_t htot, vtot; DpTuResult tu; } kDscTu[] = {   // Android's own function gives these for these clocks (kHz), this line and link, error correction included: no others are known to be good
     {533250u, 533280u, 4000u, 2222u, {0x1fu, 0x00300009u, 0x00d20011u, true}},   // CVT with reduced blanking; QSN-CBB
     {594000u, 594000u, 4400u, 2250u, {0x34u, 0x0034000fu, 0u, true}},            // CTA's 97
@@ -1228,11 +1232,25 @@ static inline const DpTuResult *dpDscTu(const DpTimingMode &m) {   // nullptr: n
         if (m.pclkKhz >= r.from && m.pclkKhz <= r.to && m.hdisplay == 3840u && m.vdisplay == 2160u && m.hdisplay + porches + m.hsync == r.htot && m.vdisplay + m.vfp + m.vsync + m.vbp == r.vtot && !((porches | m.hsync) & 3u)) return &r.tu;
     return nullptr;
 }
-// d: DPCD 0x60 to 0x6f, fec: 0x90. In this order: it decompresses, takes corrected streams, version 1.2, four slices a line, a line buffer of 9 bits, block prediction, RGB, 8 bits a
-// component, 340 Mpixel/s a slice, slices so wide, and a buffer for one of a slice's 1368 bytes.
-static inline bool dpDscSink(const uint8_t d[16], uint8_t fec) {
-    return (d[0] & 1u) && (fec & 1u) && d[1] == 0x21u && (d[4] & 8u) && (d[5] & 15u) <= 7u && (d[6] & 1u) && (d[9] & 1u) && (d[10] & 2u) && (d[11] & 15u) && d[12] * 320u >= 960u &&
-           (d[3] + 1u) * (1024u << 2u * (d[2] & 3u)) >= 1368u;
+// For any timing, worked out: the unit of 32 to 64 symbols whose whole number of valid ones is the least above what the stream takes, error correction's 2.4 % included, and the delay Android's
+// function has with it. That one gives the same units (468 timings of 4K at 100 to 240 Hz compared, work/t441/tu); for some it changes between two lengths besides, here never. tuReg 0: the
+// link does not carry it.
+static inline DpTuResult calcDscTu(const DpTimingMode &m, int rate, uint32_t slices) {
+    const uint64_t khz = kDpPllRates[rate].linkKhz, num = (m.hdisplay / 4u + slices) * 1000ull * m.pclkKhz, den = m.hdisplay * 976ull * khz;   // each slice's line ends with a symbol more in each lane
+    uint64_t unit = 0, valid = 0, over = ~0ull;
+    if (num * 100u > den * 95u) return {};
+    for (uint64_t t = 32; t <= 64; ++t) {
+        const uint64_t v = (t * num + den - 1u) / den, more = v * den - t * num;
+        if (more < over) { unit = t; valid = v; over = more; }
+    }
+    const uint64_t behind = 4096u + over * (m.hdisplay / 4u / valid) * 1024u / den, delay = unit - valid + ((behind * 4u * khz / m.pclkKhz + 512u) >> 10);   // symbols, by 1024
+    return {static_cast<uint32_t>(unit - 1u), static_cast<uint32_t>(valid | delay << 16), 0u, false};
+}
+// d: DPCD 0x60 to 0x6f, fec: 0x90. In this order: it decompresses, takes corrected streams, version 1.2, so many slices a line, a line buffer of 9 bits, block prediction, RGB, 8 bits a
+// component, 340 Mpixel/s a slice (15: only 170), slices so wide, and a buffer for one of a slice's 1368 bytes, which one half as wide does not fill.
+static inline bool dpDscSink(const uint8_t d[16], uint8_t fec, uint32_t slices = 4, uint32_t pclkKhz = 0) {
+    return (d[0] & 1u) && (fec & 1u) && d[1] == 0x21u && (d[4] & (slices == 8u ? 0x20u : 8u)) && (d[5] & 15u) <= 7u && (d[6] & 1u) && (d[9] & 1u) && (d[10] & 2u) && (d[11] & 15u) &&
+           ((d[11] & 15u) < 15u || pclkKhz <= slices * 170000u) && d[12] * 320u >= 3840u / slices && (d[3] + 1u) * (1024u << 2u * (d[2] & 3u)) >= 1368u;
 }
 
 } // namespace wuji_dp_proto
