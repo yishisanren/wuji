@@ -152,6 +152,8 @@ MP_STR(kHomeApn, "the home network's");
 MP_STR(kNotAsked, "not asked");
 MP_STR(kNotData, ": NOT DATA");
 MP_STR(kNetworkEnd, "the network has ended it");
+MP_STR(kModemEnd, "the modem has ended it by itself");
+MP_STR(kEnded, "it has ended, by whom is not told");
 MP_STR(kServiceGone, "a service has gone");
 MP_STR(kOtherCard, "the card is not the wanted one any more, or not ready");
 MP_STR(kNo4G, "no network with 4G alone");
@@ -476,7 +478,7 @@ struct mp_run {
 		uint16_t own;                   /* the radios that were allowed before Cell4G; 0: not told, and nothing is changed */
 		bool only, giving, widened;     /* CellOwn is owed; cell.said is about it; it is done, and 5G was not seen since */
 		uint8_t way;                    /* WayOpen, ...: how this try dials, once that is settled (cell_way()) */
-		bool flip;                      /* this try, or the next one, dials with own; never with Way4G */
+		bool flip;                      /* this try, or the next one, goes the card's second way: own, but with the eSIM 4G alone (cell_way()) */
 		uint32_t own_due, net_from;     /* CellOwn not before; since when this try waits for a network that lets us dial, 0: it does not */
 		uint32_t received;
 		uint32_t moved, moved_at, sent_seen;    /* cell_pace() */
@@ -1954,6 +1956,8 @@ ipa_turn(struct mp_run *m)
  * Before a dial on 5G it is told to use 4G alone (Cell4G), as many of them are not answered in time: only once the network lets us dial, for going
  * online brings back what was allowed before within a second. Once the session is the interface's, or that try has failed, what it was allowed before
  * holds again (CellOwn). After a try that failed, or a session of less than a minute, the next one goes the other way. All of that is cell_way()'s.
+ * The eSIM has it the other way round, for its session does not outlive the way back (logs/macos-boot/usb-220.txt): it is dialled with all of them,
+ * at once, and with 4G alone only behind a dial that has failed. When that session has gone, too, it is all of them again.
  *
  * Beside the steps NAS is asked four more questions at every look at the network (cell_beside()), for the log and for one decision: whether a
  * network that is not our own is one of the card's own country. Its home country is asked right before the look and counts for that look only: the
@@ -1987,7 +1991,8 @@ ipa_turn(struct mp_run *m)
  *   country               the next answer about the network                                                            -
  *   own; only             never, as first said; CellOwn done, beside the steps (cell_gives_back()), or online: true again if 4G alone holds yet     -
  *   way                   the first end of the try, so that it counts once for flip; online; Cell4G does not hold, twice     cell_way()
- *   flip                  the end of the next try; a session of a minute, or a minute's wait for the network           cell_way()
+ *   flip                  the end of the next try (the eSIM's: true only with a dial of WayOwn that failed); a session of a minute, or a minute's wait
+ *                         for the network                                                                            cell_way()
  *   net_from              a network that lets us dial; no card; online; the next try; Cell4G does not hold, twice. With Cell4G a refused look begins it, too     -
  *   settled, up_at, look, look_net, open, pinged     the session's: it begins or ends                                -
  *   look_gen              the next look: it tells whether something has happened since that one began                -
@@ -2051,6 +2056,13 @@ cell_aloud(void)
 {
 	mp_quiet = false;
 	LAND();
+}
+
+/* The card that is used is the eSIM; not while none is chosen. */
+static bool
+cell_esim(const struct mp_run *m)
+{
+	return m->cell.card_at == CellWant2;
 }
 
 /* How long until the next one of what is counted there. */
@@ -2149,7 +2161,8 @@ cell_redial(struct mp_run *m)
 	m->cell.looks = m->cell.lost == kNo4G ? 0 : m->cell.looks;      /* with the other radios it is another look, and no failure */
 	m->cell.pause = cell_pause(m->cell.lost == kNo4G ? &m->cell.looks : &m->cell.tries);
 	if (m->cell.way != WayOpen) {           /* else it has counted */
-		m->cell.flip = m->cell.way >= Way4G && lasted < MP_CELL_LONG_MS;
+		m->cell.flip = cell_esim(m) ? m->cell.way == WayOwn && m->cell.lost == cell_asks[CellStart].name :
+		    m->cell.way >= Way4G && lasted < MP_CELL_LONG_MS;
 	}
 	m->cell.way = m->cell.dial.at = m->cell.net_from = 0;
 	if (up) {
@@ -2277,14 +2290,14 @@ cell_use_told(struct mp_run *m)
 }
 
 /* The network lets us dial: how, settled at each such look and nowhere else. On 5G with 4G alone, asked for first; the other way with what the modem is
- * allowed, on 5G not before MP_CELL_OWN_MS. */
+ * allowed, on 5G not before MP_CELL_OWN_MS. The eSIM goes the other way first, and never waits for that. */
 static void
 cell_way(struct mp_run *m)
 {
-	const bool wide = m->cell.way < Way4G && m->cell.radio == 12;
-	if (wide && !m->cell.flip && (m->cell.own & 0x50) == 0x50) {    /* 4G and 5G both; =7 is not told */
+	const bool wide = m->cell.way < Way4G && m->cell.radio == 12, esim = cell_esim(m);
+	if (wide && m->cell.flip == esim && (m->cell.own & 0x50) == 0x50) {    /* 4G and 5G both; =7 is not told */
 		cell_step(m, Cell4G, 0);
-	} else if (wide && m->cell.flip && ms_since(m->started) - m->cell.online_at < MP_CELL_OWN_MS) {
+	} else if (wide && m->cell.flip && !esim && ms_since(m->started) - m->cell.online_at < MP_CELL_OWN_MS) {
 		cell_again(m, MP_CELL_LOOK_MS);
 	} else {
 		m->cell.way = MAX(m->cell.way, WayOwn);
@@ -2313,7 +2326,7 @@ cell_4g_holds(struct mp_run *m)
 	if (m->cell.way == Way4G) {
 		cell_step(m, Cell4G, 0);
 	} else {
-		m->cell.flip = true;
+		m->cell.flip = !cell_esim(m);
 		m->cell.way = m->cell.net_from = 0;
 		cell_again(m, 0);
 	}
@@ -2676,6 +2689,9 @@ cell_serving_told(struct mp_run *m, const QcomQmiMessage *msg)
 	}
 	m->cell.look_open = m->cell.stays;
 	cell_looked(m, false);
+	/* The eSIM, just behind Cell4G, which its flip does not tell (that is true only behind a dial with own): 5G was not seen since, nor is it a minute */
+	const bool behind = cell_esim(m) && m->cell.widened &&
+	    (!m->cell.net_from || ms_since(m->started) - m->cell.net_from <= MP_CELL_LONG_MS);
 	if (m->cell.widened && s.registration == 1 && s.attached == 1 && s.radio == 12) {
 		m->cell.widened = false;
 		TELL("cell: BACK ON 5G");
@@ -2703,7 +2719,7 @@ cell_serving_told(struct mp_run *m, const QcomQmiMessage *msg)
 		m->cell.looks = 0;
 		if (m->cell.why >= WhyNoSignal && m->cell.why <= WhyRoaming) {
 			m->cell.why = WhyNone;          /* and with Cell4G, or just behind it, that alone may have kept the network away */
-			m->cell.tries = m->cell.way < Way4G && !m->cell.flip ? 0 : m->cell.tries;
+			m->cell.tries = m->cell.way < Way4G && !m->cell.flip && !behind ? 0 : m->cell.tries;
 		}
 		mp_quiet &= m->cell.settled || m->cell.redials > 2;     /* the first tries to dial are told of in full, however late */
 		cell_way(m);
@@ -2940,6 +2956,23 @@ cell_dial_over(struct mp_run *m)
 	return over;
 }
 
+/* Who has ended a session, by the reason that came with it (libqmi's qmi-enums-wds.h). Its numbers from 114 to 127 of 3GPP's are not in 3GPP's list, and
+ * their names do not tell. */
+static const char *
+cell_ended_by(struct cell_end end)
+{
+	const unsigned detail = end.detail;
+	switch (end.type) {
+	case 2:                                 /* the modem's own causes, but 206: "network initiated", and 204: "unknown" */
+		return detail == 206 ? kNetworkEnd : detail == 204 ? kEnded : kModemEnd;
+	case 3:                                 /* 1067, 1068: a detach the network has asked for; 1028 to 1030: not attached to 4G */
+		return detail == 1067 || detail == 1068 ? kNetworkEnd : detail >= 1028 && detail <= 1030 ? kModemEnd : kEnded;
+	case 6:                                 /* 3GPP's, but 128: a detach or a hang-up of our own */
+		return detail < 114 ? kNetworkEnd : detail == 128 ? kModemEnd : kEnded;
+	}
+	return kEnded;
+}
+
 static void
 cell_answered(struct mp_run *m, uint32_t node, uint32_t port, const uint8_t *data, uint32_t length)
 {
@@ -2960,13 +2993,14 @@ cell_answered(struct mp_run *m, uint32_t node, uint32_t port, const uint8_t *dat
 		if (msg.message == CELL_DISCONNECT && v && size && v[0] == 1 && m->cell.handle && !m->cell.leaving &&
 		    node == m->cell.at[CellWds].node && port == m->cell.at[CellWds].port) {
 			m->cell.end = cell_end_read(&msg);
+			const char *const by = cell_ended_by(m->cell.end);
 			if (!m->cell.stays) {
-				TELL("cell: THE NETWORK HAS ENDED THE SESSION");
+				TELL("cell: THE SESSION IS OVER: %s", by);
 				m->cell.err = ENETDOWN;
 			} else {
 				m->cell.handle = 0;
 				if (m->cell.step != CellStop) {         /* else we are hanging it up */
-					m->cell.lost = m->cell.lost ? m->cell.lost : kNetworkEnd;
+					m->cell.lost = m->cell.lost ? m->cell.lost : by;
 				}
 			}
 		}
