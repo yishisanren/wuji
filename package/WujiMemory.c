@@ -6,6 +6,7 @@
 #include "WujiMemory.h"
 extern ppnum_t pmap_find_phys(pmap_t, addr64_t);
 extern void pmap_set_cache_attributes(ppnum_t, unsigned int);
+extern void flush_dcache64(addr64_t, unsigned, int);    /* caches_internal.h has it for MACH_KERNEL_PRIVATE only */
 extern vm_offset_t ml_io_map_unmappable(vm_offset_t, vm_size_t, unsigned int);
 
 void *
