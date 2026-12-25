@@ -759,7 +759,7 @@ void readMonitor() {
              o.mostLanes(), o.dpcd.maxLanes, kDpPllRates[o.fastest()].linkKhz / 100, gOut->modes, o.edid.modeCount);
     for (uint32_t i = 0; i < o.edid.modeCount; ++i) {   // for whoever works out what comes next, with nothing in it that tells whose monitor it is
         const DpTimingMode &m = o.edid.modes[i];
-        if (m.hdisplay >= 3840 && m.vrefreshMhz >= 99000)
+        if (m.hdisplay >= 3840 && m.vrefreshMhz >= 59000)
             WUJI_LOG("wuji dp: out: it has %ux%u@%u.%03u, in all %ux%u, front/sync/back %u/%u/%u and %u/%u/%u, %u kHz, from block %u\n", m.hdisplay, m.vdisplay, m.vrefreshMhz / 1000,
                      m.vrefreshMhz % 1000, Out::htotal(m), Out::vtotal(m), m.hfp, m.hsync, m.hbp, m.vfp, m.vsync, m.vbp, m.pclkKhz, m.block);
     }
@@ -950,8 +950,8 @@ bool light(uint32_t level, struct ext_mode &lit, const struct ext_mode &good, bo
     return true;
 }
 // 47: what both ends say of the compressed stream, in two lines, and at the end of them the part that is to be looked at; nullptr: none of them says that anything is
-// wrong. What is not read is said to be so, and never taken for a fault that is known. errors: the blocks that could not be corrected, as the look before had them, ~0
-// if it had none.
+// wrong. What is not read is said to be so, and never taken for a fault that is known; what was so before the picture, or is no count, is neither a
+// fault nor a proof. errors: the blocks that could not be corrected, as the look before had them, ~0 if it had none.
 const char *look(const char *when, uint32_t (&errors)[4]) {
     Out &o = gOut->out;
     uint8_t link[4] = {}, dsc = 0, fec = 0;
@@ -978,23 +978,23 @@ const char *look(const char *when, uint32_t (&errors)[4]) {
     }
     const bool runs = o.readable() && o.linkRuns(), known = o.stale[1] != 0xff && (o.stale[0] != 0xff || !(dsc & 7));   // what was there before the picture
     if (runs) (void)underrun();
+    const bool wasDsc = dsc & o.stale[0] & 7, wasFec = fec & o.stale[1] & 3;
     dsc &= ~o.stale[0];
-    fec &= ~o.stale[1];
     const char *const part = !runs ? "compressed: a clock has stopped"
         : !linked || !decodes || !corrects ? "compressed: AUX does not answer"
         : !dpEqOk(link, o.lanes) ? "compressed: the link is not up"
         : !known ? "compressed: 20f or 280 was not read before the picture"
-        : (fec & 3) != 1 ? "compressed: the monitor sees no error correction"
+        : !(fec & 1) || (fec & ~o.stale[1] & 2) ? "compressed: the monitor sees no error correction"
         : !(link[3] & 1) ? dsc & 4 ? "compressed: not in step, blocks of another length" : "compressed: not in step"
         : dsc & 7 ? "compressed: in step, and its decoder is not content"
         : unread ? "compressed: the errors that are not corrected are not read (120, 281)"
-        : none ? "compressed: 281 says that its count is none"
         : more ? "compressed: in step, and errors that are not corrected" : nullptr;
     WUJI_LOG("wuji dp: out: 47 %s: 202:%s, 20f:%s, 280:%s (before: %02x %02x), not corrected:%s\n", when, said[0], said[1], said[2], o.stale[0], o.stale[1], counts ? said[3] : " no count");
     if (!runs) WUJI_LOG("wuji dp: out: 47 %s: no register is read: %s\n", when, part);
-    else WUJI_LOG("wuji dp: out: 47 %s: frame %u, %u underruns, the pipes fetch at %#x and %#x, encoder +0 %08x, link +0 %08x, +40 %x: %s\n", when, rd(Mdss, Out::Intf0 + Out::IntfFrame),
+    else WUJI_LOG("wuji dp: out: 47 %s: frame %u, %u underruns, the pipes fetch at %#x and %#x, encoder +0 %08x, link +0 %08x, +40 %x: %s%s%s%s\n", when, rd(Mdss, Out::Intf0 + Out::IntfFrame),
              gOut->underruns, rd(Mdss, Out::Rec0 + Out::Fetched), rd(Mdss, Out::Rec0 + Out::NextPipe + Out::Fetched), rd(Mdss, Out::Dsc + 0x100), rd(Dp, kDpOffLink + kLinkMainlinkCtrl),
-             rd(Dp, kDpOffLink + kLinkMainlinkReady), part ? part : "all good; if it does not look so: the compressors");
+             rd(Dp, kDpOffLink + kLinkMainlinkReady), part ? part : wasDsc || wasFec || none ? "nothing is wrong, the picture is for the eye; no proof:" : "all good; if it does not look so: the compressors",
+             !part && wasDsc ? " 20f (so before the picture)" : "", !part && wasFec ? " 280 (so before the picture)" : "", !part && none ? " 281 (no valid count)" : "");
     return part;
 }
 // 46, 47 and 56, as light(): from nothing to the picture in two halves, and that for a while.
