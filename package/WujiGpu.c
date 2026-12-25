@@ -4574,6 +4574,10 @@ gpu_level15(void)
 	    br_gmemp, gr(0x62), gr(0x8b6), gr(0xe01), gr(0x3c00));
 }
 
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+static bool gpu_full;   /* level 15 was done and the self-test passed: what gpu_ready does not say */
+#endif
+
 /* Level 14: hold OOB GPU_SET, open the user interface, and use it once from the kernel the way
  * the user client will: a buffer, mapped at the window start, an IB in it, submit, wait, free.
  * With level 15 asked for, the rest of hw_init comes first, before any client can open. */
@@ -4633,6 +4637,9 @@ gpu_level14(bool rest)
 		printf("[PUGPU]: self-test free -> %d\n", f);
 		pandora_gpu_close(c);
 	}
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+	gpu_full = rest && good;
+#endif
 	return good;
 }
 
@@ -5961,3 +5968,143 @@ wuji_gpu_woke(void)
 {
 	return !gpu_ready || !gpu_fault_seen();
 }
+
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+/*
+ * The external display's two blocks (WujiDp.cpp, kern.wuji_dpout=32 and 33), for a client of the kernel's own: a page of commands, the first block 64 KiB
+ * into its window, the second one right behind. Set up once in a boot and never taken down. One thread, one submission at a time, each waited for: 0, or
+ * the error of one that never got on the ring, or ETIMEDOUT: the GPU may write the blocks at any time, and nothing here is called again.
+ */
+#define GPU_DP_BLOCKS 0x10000ull
+#define GPU_DP_BEGUN  0x800u    /* in that page, away from the commands' cache lines: the time before a copy, and after it */
+#define GPU_DP_ENDED  0x880u
+static struct {
+	bool open;
+	int client;
+	uint64_t base, off, bytes;      /* its window; the commands in the pool; one block's */
+	vm_offset_t va;                 /* the commands */
+} gpu_dp;
+
+/* ENOTSUP, EPERM: not on this machine as it is, *WHY. Whatever fails, all of it is given back. */
+int wuji_gpu_blocks(const uint64_t pa[2], uint64_t bytes, const char **why);
+int
+wuji_gpu_blocks(const uint64_t pa[2], uint64_t bytes, const char **why)
+{
+	int ctxsw = 1, c = -1;
+	(void)PE_parse_boot_argn("pandora_gpu_ctxsw", &ctxsw, sizeof(ctxsw));
+	*why = !gpu_full ? "the GPU's start or its self-test is not complete" : gpu_fault_seen() ? "the GPU has reported a fault" :
+	    gpu_chip_id != 0x44050a31u ? "another GPU than the A840 with three slices" : !ctxsw ? "pandora_gpu_ctxsw is off" :
+	    gpu_hw_coherent ? "wuji-gpu-hwcoh is on" : NULL;
+	if (*why || gpu_dp.open) {
+		return *why ? ENOTSUP : 0;
+	}
+	*why = "the GPU does not take the blocks";
+	const uint32_t n = (uint32_t)(bytes >> 12);
+	uint64_t *page = kalloc_data(2 * n * sizeof(uint64_t), Z_WAITOK), h, size = 0;
+	int err = page ? 0 : ENOMEM;
+	for (uint32_t i = 0; !err && i < 2 * n; i++) {
+		page[i] = pa[i / n] + ((uint64_t)(i % n) << 12);
+		if (pmap_valid_address(page[i])) {      /* pandora_gpu_submit would flush it, by an address the blocks do not have */
+			*why = "a page of the blocks is xnu's";
+			err = EPERM;
+		}
+	}
+	if (!err && (c = pandora_gpu_open()) < 0) {
+		err = ENOSPC;
+	}
+	if (!err) {
+		pandora_gpu_window(c, &gpu_dp.base, &size);
+		if (size < GPU_DP_BLOCKS + 2 * bytes) {
+			*why = "the client's window is too small";
+			err = ENOTSUP;
+		}
+	}
+	for (unsigned i = 0; !err && i < 3; i++) {      /* the commands, the blocks */
+		err = i ? pandora_gpu_bo_import(c, page + (i - 1) * n, n, NULL, false, &h) : pandora_gpu_bo_alloc(c, 0x10000, 12, true, &h);
+		if (!err) {
+			err = pandora_gpu_bo_map(c, h, gpu_dp.base + (i ? GPU_DP_BLOCKS + (i - 1) * bytes : 0), 3);
+			gpu_dp.off = i ? gpu_dp.off : gpu_bos[(uint32_t)h - 1].off;
+		}
+	}
+	kfree_data(page, 2 * n * sizeof(uint64_t));
+	if (!err && !(gpu_dp.va = gpu_pool_map(gpu_dp.off, 0x1000))) {
+		*why = "the commands are not mapped for the CPU";
+		err = ENOTSUP;
+	}
+	if (err && c >= 0) {
+		pandora_gpu_close(c);
+	}
+	gpu_dp.client = c;
+	gpu_dp.bytes = bytes;
+	gpu_dp.open = !err;
+	return err;
+}
+
+static int
+gpu_dp_run(const uint32_t *ib, uint32_t n)
+{
+	volatile uint32_t *to = (volatile uint32_t *)gpu_dp.va;
+	const uint64_t bytes = n * sizeof(uint32_t);
+	uint64_t fence;
+	for (uint32_t i = 0; i < n; i++) {
+		to[i] = ib[i];
+	}
+	*(volatile uint64_t *)(gpu_dp.va + GPU_DP_BEGUN) = *(volatile uint64_t *)(gpu_dp.va + GPU_DP_ENDED) = ~0ull;
+	gpu_pool_sync(gpu_dp.off, 0x1000, true);
+	const int err = pandora_gpu_submit(gpu_dp.client, &gpu_dp.base, &bytes, NULL, 1, NULL, 0, &fence);
+	return err ? err : pandora_gpu_wait(fence, 5 * NSEC_PER_SEC) ? ETIMEDOUT : 0;
+}
+
+/* VALUE[i] to AT[i], in bytes from the first block's beginning; at most 8. */
+int wuji_gpu_words(const uint64_t at[], const uint32_t value[], uint32_t n);
+int
+wuji_gpu_words(const uint64_t at[], const uint32_t value[], uint32_t n)
+{
+	uint32_t ib[8 * 4 + 1];
+	for (uint32_t i = 0; i < n; i++) {
+		const uint64_t to = gpu_dp.base + GPU_DP_BLOCKS + at[i];
+		const uint32_t write[4] = { pkt7(0x3d, 3), (uint32_t)to, (uint32_t)(to >> 32), value[i] };      /* CP_MEM_WRITE */
+		memcpy(ib + 4 * i, write, sizeof(write));
+	}
+	ib[4 * n] = pkt7(0x12, 0);                      /* CP_WAIT_MEM_WRITES */
+	return gpu_dp_run(ib, 4 * n + 1);
+}
+
+/* W x H pixels of four bytes, no gap between the lines, from the first block to the second. As Turnip: tu_init_hw but for what only shaders read, then
+ * r2d_setup, r2d_run and the write-back of the colour cache, between two readings of the always-on counter (tu_CmdWriteTimestamp2).
+ * US: how long it took; 0: the GPU has not said so. */
+int wuji_gpu_copy(uint32_t w, uint32_t h, uint32_t *us);
+int
+wuji_gpu_copy(uint32_t w, uint32_t h, uint32_t *us)
+{
+	const uint64_t from = gpu_dp.base + GPU_DP_BLOCKS, to = from + gpu_dp.bytes, t0 = gpu_dp.base + GPU_DP_BEGUN, t1 = gpu_dp.base + GPU_DP_ENDED;
+	const uint32_t ib[] = {
+		pkt7(0x17, 1), 3,                       /* CP_THREAD_CONTROL: both; first of all, pandora_gpu_submit looks for it */
+		pkt7(0x46, 1), 0x19, pkt7(0x46, 1), 0x18, pkt7(0x46, 1), 0x28, pkt7(0x46, 1), 0x33, pkt7(0x26, 0),  /* CCU colour, depth, LRZ, UCHE: invalid */
+		pkt4(0x9313, 1), 0,                     /* VPC_UNKNOWN_CNTL */
+		pkt4(0x8c34, 1), 0,                     /* RB_A2D_DEST_BUFFER_ARRAY_PITCH */
+		pkt4(0x88e5, 1), 0xced00ff0,            /* RB_CCU_CACHE_CNTL, for sysmem with 18 MiB of GMEM and six CCUs, as all of the next */
+		pkt7(0x5c, 18), 0x9314, 0x20000, 0x9315, 0x1110000, 0x9b16, 0x20000, 0x9316, 0x10000, 0x9317, 0x10b0000, 0x9b17, 0x10000,
+		0x9319, 0x11d0000, 0x9318, 0x8000, 0x9b18, 0x8000,      /* CP_CONTEXT_REG_BUNCH: {VPC,PC}_{ATTR,POS,BV_POS}_BUF_GMEM_{SIZE,BASE} */
+		pkt7(0x43, 3), 0x40000, 0, 0,           /* CP_SET_DRAW_STATE: none */
+		pkt7(0x17, 1), 0x08000001,              /* BR alone from here on */
+		pkt4(0x8c00, 2), 0x00f03000, 0,         /* RB_A2D_BLT_CNTL: 8_8_8_8_UNORM, all four channels; PIXEL_CNTL */
+		pkt4(0x8500, 7), 0x00f03000, 0, (w - 1) << 8, 0, (h - 1) << 8, 0, (h - 1) << 16 | (w - 1),      /* GRAS_A2D: the same, the source, the target */
+		pkt4(0xb2d2, 1), 0x20000000,            /* TPL1_A2D_BLT_CNTL: 2D */
+		pkt4(0xa9bf, 1), 0xf180,                /* SP_A2D_OUTPUT_INFO */
+		pkt4(0xb2c0, 5), 0x00500430, h << 15 | w, (uint32_t)from, (uint32_t)(from >> 32), w * 4 << 3,   /* TPL1_A2D_SRC_TEXTURE: linear, BGRA */
+		pkt4(0x8c17, 4), 0x430, (uint32_t)to, (uint32_t)(to >> 32), w * 4 >> 6,                         /* RB_A2D_DEST_BUFFER */
+		pkt7(0x26, 0), pkt7(0x59, 1), 1, pkt7(0x3e, 3), 0x400808e7, (uint32_t)t0, (uint32_t)(t0 >> 32), /* idle, CP_BARRIER, CP_REG_TO_MEM */
+		pkt7(0x2c, 1), 3,                       /* CP_BLIT: scale */
+		pkt7(0x46, 1), 0x21,                    /* CCU_CLEAN_COLOR: gpu_submit invalidates it, and does not write it back */
+		pkt7(0x26, 0), pkt7(0x59, 1), 1, pkt7(0x3e, 3), 0x400808e7, (uint32_t)t1, (uint32_t)(t1 >> 32),
+		pkt7(0x12, 0),
+	};
+	const int err = gpu_dp_run(ib, sizeof(ib) / sizeof(ib[0]));
+	gpu_pool_sync(gpu_dp.off, 0x1000, true);
+	const uint64_t begun = *(const volatile uint64_t *)(gpu_dp.va + GPU_DP_BEGUN), ended = *(const volatile uint64_t *)(gpu_dp.va + GPU_DP_ENDED);
+	const uint64_t ticks = (ended - begun) & 0xffffffffffffull;     /* of 19.2 MHz, 48 bits */
+	*us = begun == ~0ull || ended == ~0ull || ticks > 5ull * 19200000 ? 0 : (uint32_t)(ticks * 5 / 96);
+	return err;
+}
+#endif

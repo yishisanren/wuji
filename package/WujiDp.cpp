@@ -13,6 +13,8 @@
 //   56  reserve: the same with the most the monitor has beyond that, 5120 x 2880 at 60 Hz or 3840 x 2160 at 100, and the MDP clock raised for it meanwhile
 //   30  read what the display controller's own clock runs at
 //   31  raise it for 2 s to what 5120 x 2880 at 60 Hz takes, as 56 does, and back: without a monitor
+//   32  with wuji-dp-low=1: 3, then the GPU writes a few words of both pages and copies one to the other, 4K and 5K, every pixel compared: without a monitor
+//   33  after a 32: such copies at the pace of 4K at 60 and at 100 Hz, 5K at 60 and 4K at 160, 10 s each, and how long they took. It judges nothing
 //   6   automatic, until 0: whatever is plugged in lights up at once with macOS' desktop, whatever is pulled goes
 //   0   end what is under way, the normal way back
 //   70 to 73   the desktop's modes in two halves, as far as the picture memory goes: only 56 insists on wuji-dp-low=1. 71: up to 4K at 60 Hz; 72: what 56
@@ -78,6 +80,10 @@ boolean_t pmap_valid_page(ppnum_t);                                   // also me
 uint64_t arm_vm_dp_low(uint64_t *) __attribute__((weak_import));      // arm_vm_init.c, macos-0113: where kLow is and its bytes, or 0 and 0
 bool wuji_dpu_ready(void) __attribute__((weak_import));               // WujiDpu.c, which is not in a build without the GPU's firmware
 int wuji_mdp_clock(enum wuji_mdp_user, uint32_t) __attribute__((weak_import));
+int wuji_gpu_blocks(const uint64_t [2], uint64_t, const char **) __attribute__((weak_import));   // WujiGpu.c, as the next two: a build has all of them or none
+int wuji_gpu_words(const uint64_t *, const uint32_t *, uint32_t) __attribute__((weak_import));
+int wuji_gpu_copy(uint32_t, uint32_t, uint32_t *) __attribute__((weak_import));
+void qsort(void *, size_t, size_t, int (*)(const void *, const void *));
 extern volatile uint32_t wuji_sleep_hold __attribute__((weak_import)); // WujiSleep.h, once it is there: a round of the machine's sleep is on
 }
 
@@ -1473,12 +1479,121 @@ int always() {
     }
     return error;
 }
+
+// ---- 32 and 33: the GPU copies the first page to the second ----
+// It may write both of them until it says that it is through. If it does not, nothing is put back, nothing given up and nobody waited for, and `held` keeps
+// every command but 0 away until the next boot; the built-in screen goes off and on as ever.
+struct {
+    bool passed, held;                           // 32 has, in this boot; held: under the lock, as the text
+    uint32_t seed;
+    size_t at;
+    char said[1000];                             // a line for each size, or pace
+} gCopy;
+int stop(int error, const char *why, uint32_t a = 0, uint32_t b = 0) { gOut->out.fail(why, static_cast<uint32_t>(error), a, b); return error; }
+int through(int error) {
+    drained();
+    if (error == ETIMEDOUT) told([](Told &) { gCopy.held = true; });
+    return !error ? 0 : stop(error, gCopy.held ? "the GPU is not through with the picture memory: no output in this boot any more" : "the GPU did not take the commands");
+}
+// Three words of each page. All of them are kept, then written, before one is read again, as in blocks().
+int probe() {
+    uint64_t at[6];
+    uint32_t was[6], mark[6], wrong = 0, left = 0;
+    auto word = [&at](unsigned i) -> volatile uint32_t & { return reinterpret_cast<volatile uint32_t *>(gOut->block[i / 3].to)[at[i] % kLowBytes / 4]; };
+    for (unsigned i = 0; i < 6; ++i) {
+        at[i] = i / 3 * static_cast<uint64_t>(kLowBytes) + (i % 3 == 2 ? kLowBytes - 4 : i % 3 * (kLowBytes / 2));
+        was[i] = word(i);
+        mark[i] = was[i] ^ (i + 1) * 0x9e3779b1u;
+    }
+    const int error = through(wuji_gpu_words(at, mark, 6));
+    if (gCopy.held) return error;
+    for (unsigned i = 0; i < 6; ++i) wrong += word(i) != mark[i];
+    for (unsigned i = 0; i < 6; ++i) word(i) = was[i];
+    drained();
+    for (unsigned i = 0; i < 6; ++i) left += word(i) != was[i];
+    return error ? error : wrong || left ? stop(EIO, "not every word came from the GPU, or went back", wrong, left) : 0;
+}
+// The first BYTES of the first page and all of the second. Before a copy: a pattern in which no two pixels are the same, another one each time, and its
+// opposite in the second page. After it: the pattern in both, and the opposite still there behind it. false: called off.
+bool pages(bool write, uint32_t bytes, uint32_t &wrong, uint32_t &first) {
+    for (unsigned page = 0; page < 2; ++page) for (uint32_t i = 0; i < (page ? kLowBytes : bytes) / 8; ++i) {
+        if (!(i & 0x3ffff) && !stay()) return false;   // every 2 MiB
+        volatile uint64_t &m = reinterpret_cast<volatile uint64_t *>(gOut->block[page].to)[i];
+        const uint64_t is = (i * 2 * 0x9e3779b1u ^ gCopy.seed) | static_cast<uint64_t>((i * 2 + 1) * 0x9e3779b1u ^ gCopy.seed) << 32;
+        const uint64_t want = page && (write || i >= bytes / 8) ? ~is : is;
+        if (write) m = want;
+        else if (m != want && !wrong++) first = gOut->block[page].at + i * 8;
+    }
+    drained();
+    return true;
+}
+uint64_t nowUs() { uint64_t ns; absolutetime_to_nanoseconds(mach_absolute_time(), &ns); return ns / 1000; }
+int less(const void *a, const void *b) { return static_cast<int>(*static_cast<const uint32_t *>(a) - *static_cast<const uint32_t *>(b)); }
+// HZ turns a second for 10 s, or one. A turn whose time is over before the one before it is done is left out, not made up for.
+int round(uint32_t w, uint32_t h, uint32_t hz) {
+    const uint32_t turns = hz ? hz * 10 : 1;
+    uint32_t done = 0, missed = 0, wrong = 0, first = 0;
+    uint32_t *const us = static_cast<uint32_t *>(IOMallocData(3 * turns * sizeof(uint32_t)));   // on the GPU; from the submission until it is through; from the turn
+    if (!us) return stop(ENOMEM, "no memory for the times");
+    int error = 0;
+    gCopy.seed += 0x6b43a9b5;
+    bool go = pages(true, w * h * 4, wrong, first);
+    const uint64_t begun = nowUs();
+    for (uint32_t n = 0; go && !error && n < turns; ++n) {
+        const uint64_t due = begun + (hz ? (n + 1) * 1000000ull / hz : 0), now = nowUs();
+        if (done && now > due) { ++missed; continue; }
+        uint64_t deadline;
+        clock_interval_to_deadline(static_cast<uint32_t>(due > now ? due - now : 0), NSEC_PER_USEC, &deadline);
+        clock_delay_until(deadline);
+        if (!(go = stay())) break;
+        const uint64_t from = nowUs();
+        if ((error = through(wuji_gpu_copy(w, h, us + done)))) break;
+        if (!us[done]) error = stop(EIO, "the GPU has not said how long it took", n);
+        us[turns + done] = static_cast<uint32_t>(nowUs() - from);
+        us[2 * turns + done++] = static_cast<uint32_t>(nowUs() - due);
+    }
+    if (!error && (!go || !pages(false, w * h * 4, wrong, first))) error = stop(EAGAIN, "called off, or the screen is dark");
+    if (!error && wrong) error = stop(EIO, "the second page is not the first one", wrong, first);
+    if (!error) {
+        for (unsigned i = 0; i < 3; ++i) qsort(us + i * turns, done, sizeof *us, less);
+        auto of = [=](unsigned i, uint32_t percent) { return us[i * turns + (done * percent + 99) / 100 - 1]; };
+        char *const line = gCopy.said + gCopy.at;
+        told([&](Told &) { gCopy.at += static_cast<size_t>(scnprintf(line, sizeof gCopy.said - gCopy.at, "copy=%ux%u@%u from_ms=%u turns=%u missed=%u done=%u gpu_us=%u/%u/%u fence_us=%u/%u/%u turn_us=%u\n",
+            w, h, hz, static_cast<uint32_t>(begun / 1000), turns, missed, done, of(0, 50), of(0, 95), of(0, 100), of(1, 50), of(1, 95), of(1, 100), of(2, 95))); });
+        WUJI_LOG("wuji dp: out: %s", line);
+    }
+    IOFreeData(us, 3 * turns * sizeof(uint32_t));
+    return error;
+}
+int copies(uint32_t what) {
+    static const uint32_t todo[2][4][3] = {{{3840, 2160, 0}, {5120, 2880, 0}}, {{3840, 2160, 60}, {3840, 2160, 100}, {5120, 2880, 60}, {3840, 2160, 160}}};
+    static const uint64_t at[2] = {kLow[0], kLow[1]};
+    const char *why = nullptr;
+    const bool may = what == 32 || gCopy.passed;
+    told([](Told &) { gCopy.at = 0; });
+    fresh();
+    int error = !gOut->low || !&wuji_gpu_blocks ? stop(ENOTSUP, "only with wuji-dp-low=1 and the GPU's driver") : !may ? stop(EPERM, "32 comes first") : level(3);
+    if (!error) told([&error](Told &t) { for (const auto &p : t.picture) if (p.pages != 3 || p.wrong || p.unrestored) error = EIO; });
+    if (error) stop(error, "level 3");
+    state("the GPU copies");
+    if (!error) WUJI_LOG("wuji dp: out: next: the GPU writes the picture memory\n");
+    if (!error && !landed()) error = stop(EIO, "the log is not on the disk");
+    if (!error && (error = wuji_gpu_blocks(at, kLowBytes, &why))) stop(error, why);
+    if (!error && !stay()) error = stop(EAGAIN, "called off, or the screen is dark");
+    if (!error && what == 32) error = probe();
+    for (const auto &t : todo[what == 33]) if (!error && t[0]) error = round(t[0], t[1], t[2]);
+    if (what == 32) gCopy.passed = !error;
+    if (error) failed(what == 32 ? "32" : "33");
+    else WUJI_LOG("wuji dp: out: level %u: good\n", what);
+    return error;
+}
+
 int run(uint32_t what) {
     gOut->linked = gOut->reserved = gOut->always = false;
     gOut->marks = 0;
     told([](Told &t) { t.error = nullptr; t.mdp = 0; });
     if (stills(what)) told(unpassed);
-    return what == 6 ? always() : what < 4 || what == 30 || what == 31 ? level(what) : reserve(what);
+    return what == 6 ? always() : what == 32 || what == 33 ? copies(what) : what < 4 || what == 30 || what == 31 ? level(what) : reserve(what);
 }
 void outThread(void *, wait_result_t) {
     thread_set_thread_name(current_thread(), "wuji dp out");
@@ -1504,7 +1619,7 @@ void outThread(void *, wait_result_t) {
 int command(uint32_t what) {
     const bool sets = what >= kBig && what <= kBig + 3;
     const uint32_t need = what == 4 ? L1 | L2a : what == 5 || stills(what) ? L1 | L2a | L3 : what == 24 ? L2a : 0;
-    if (what > 6 && what != 24 && what != 30 && what != 31 && !stills(what) && !sets) return EINVAL;
+    if (what > 6 && what != 24 && (what < 30 || what > 33) && !stills(what) && !sets) return EINVAL;
     uint64_t deadline;
     clock_interval_to_deadline(what ? 60000 : 15000, NSEC_PER_MSEC, &deadline);
     IOLockLock(gOut->lock);
@@ -1514,7 +1629,7 @@ int command(uint32_t what) {
         IOLockWakeup(gOut->lock, &gOut->ask, false);
         while (!error && gOut->working && !gOut->parked)
             if (IOLockSleepDeadline(gOut->lock, &gOut->result, deadline, THREAD_UNINT) == THREAD_TIMED_OUT) error = ETIMEDOUT;
-    } else if (gOut->sealed) {
+    } else if (gOut->sealed || gCopy.held) {
         error = EIO;
     } else if (gOut->working || machineSleeps()) {
         error = EBUSY;
@@ -1548,6 +1663,7 @@ size_t text(char *to, size_t room) {
     IOLockLock(gOut->lock);
     const Told t = gOut->told;
     const uint32_t big = gOut->big;
+    const int copied = static_cast<int>(gCopy.at);   // whole lines: more only go behind them
     IOLockUnlock(gOut->lock);
     size_t at = 0;
     const uint32_t p = t.passed;
@@ -1566,11 +1682,12 @@ size_t text(char *to, size_t room) {
     if (t.sounds) add("sound engine=%x status=%x rate=%x packets=%x levels=%x source=%x\n", t.sound[0], t.sound[1], t.sound[2], t.sound[3], t.sound[4], t.sound[5]);
     for (unsigned i = 0; t.runs && i < 2; ++i)
         add("picture=%#x bytes=%u pages=%u wrong=%u unrestored=%u run=%u\n", kLow[i], uint32_t(kLowBytes), t.picture[i].pages, t.picture[i].wrong, t.picture[i].unrestored, t.runs);
+    add("%.*s", copied, gCopy.said);
     return at + 1;
 }
 int handler(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
     if (!kauth_cred_issuser(kauth_cred_get())) return EPERM;
-    char line[1024];
+    char line[2048];
     if (!req->newptr) return SYSCTL_OUT(req, line, text(line, sizeof line));
     if (!req->newlen || req->newlen > 3) return EINVAL;
     bzero(line, 4);
