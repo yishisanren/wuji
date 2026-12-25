@@ -460,7 +460,8 @@ static void testRouter(void)
 /* ---- orientation, through the sensor client as the DSP drives it ---- */
 static uint8_t gRequest[256];
 static uint32_t gRequestCount;
-static int qmiSend(void *c, const uint8_t *m, uint32_t n) {(void)c; memcpy(gRequest, m, n); gRequestCount++; return 0;}
+static int gFull;                                               /* the owner's queue has no room */
+static int qmiSend(void *c, const uint8_t *m, uint32_t n) {(void)c; if (gFull) return -1; memcpy(gRequest, m, n); gRequestCount++; return 0;}
 static uint32_t field(uint8_t *p, uint32_t at, uint8_t key, const void *d, uint32_t n) {p[at++] = key; if ((key & 7) == 2) p[at++] = (uint8_t)n; memcpy(p + at, d, n); return at + n;}
 /* A report from sensor suid with one event. */
 static void report(const uint64_t suid[2], uint32_t id, const uint8_t *payload, uint32_t length)
@@ -520,6 +521,13 @@ static void testQuiet(void)
     assert(!wuji_sensors_quiet() && !wuji_sensors_quieted());
     wuji_sensors_detach(); assert(!wuji_sensors_quieted());
     assert(!wuji_sensors_attach(qmiSend, 0) && wuji_sensors_quieted());
+    /* the light sensor found after it: not started, but known. Asked for with nothing attached, it holds back nothing of the next attach */
+    findAccel(); assert(!wuji_sensors_quiet());
+    const uint32_t late = gRequestCount;
+    find("ambient_light", kLux); light(5, 5); assert(gRequestCount == late && gS.known[kLight] && !gS.streaming[kLight]);
+    wuji_sensors_detach(); assert(!wuji_sensors_quiet() && !wuji_sensors_attach(qmiSend, 0));
+    find("ambient_light", kLux); assert(gRequestCount == late + 3 && gS.streaming[kLight]);
+    wuji_sensors_detach(); assert(!wuji_sensors_attach(qmiSend, 0));
     PASS("quiet: the DSP's yes to the request to stop, not to another one, not a no");
 }
 /* The dark: the direction is unknown at once, whatever still comes, and the first sample after the next attach says it. */
@@ -536,6 +544,17 @@ static void testRest(void)
     assert(!wuji_sensors_attach(qmiSend, 0)); findAccel(); assert(wuji_sensors_degrees() == -1);
     samples(1, 9.8f, 0, 0); assert(wuji_sensors_degrees() == 270);
     samples(2, 0, 9.8f, 0); assert(wuji_sensors_degrees() == 270);
+    /* at rest no answer starts a stream: not the first one, not one that comes again after a start for which there was no room */
+    for (int again = 0; again < 2; ++again) {
+        wuji_sensors_detach(); assert(!wuji_sensors_attach(qmiSend, 0)); findAccel();
+        gFull = 1; if (again) find("ambient_light", kLux);
+        gFull = 0; assert(!wuji_sensors_rest());
+        const uint32_t asked = gRequestCount;
+        find("ambient_light", kLux); find("ambient_light", kLux); findAccel(); assert(gRequestCount == asked && gS.known[kLight] && !gS.streaming[kLight]);
+    }
+    wuji_sensors_detach(); assert(!wuji_sensors_attach(qmiSend, 0)); findAccel();
+    const uint32_t lit = gRequestCount;
+    find("ambient_light", kLux); assert(gRequestCount == lit + 1 && gS.streaming[kLight]);
     PASS("rest: unknown at once, late samples say nothing, the first one after the next attach does");
 }
 static void testOrientation(void)

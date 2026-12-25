@@ -102,7 +102,7 @@ static void table() {
 
 // ---- the end of BootLog.c's round, and what watches it (SourceStorage.cpp boot_log_check: 20 s)
 namespace bootlog {
-static uint32_t log_asked, autoreset, diag_at, diag, hci_reserve, boot_log_rounds; static struct {int bufx;} msg_stream; static struct {int msg_bufx;} gMsgbuf, *msgbufp = &gMsgbuf;
+static uint32_t log_asked, autoreset, diag_at, diag, hci_reserve, boot_log_rounds; static struct {int bufx;} msg_stream; static struct {int msg_bufx;} gMsgbuf, *msgbufp = &gMsgbuf; static uint8_t gRing, *boot_log_msg_ring = &gRing;
 enum {LogPeriodMs = 2000}; static bool ok; static unsigned gWrites; static uint64_t gUntil, gWritten, gLate, gCounted, gStill; static uint32_t gLast;
 static void *current_thread() {return nullptr;} static void clear_wait(void *, int) {gWoken = true;}
 static void assert_wait_timeout(event_t, int, uint64_t n, uint64_t scale) {gUntil = gNow + n * scale;}
@@ -124,6 +124,8 @@ static void table() {
     fresh(); for (int i = 0; i < 10; i++) at(5000 + 9000 * i, says); const unsigned ten = play_(100000); CHECK(ten == 11 && gLate <= 2010 * MS);                  // a message: its round within 2 s
     fresh(); at(5500, [] {++log_asked; gWoken = true;}); const unsigned asked = play_(100000); CHECK(asked == 2);                                             // a flush somebody waits for: at once
     fresh(); ok = false; CHECK(play_(100000) == lit);                                                                                                      // what could not be written is tried again
+    fresh(); boot_log_msg_ring = nullptr; CHECK(play_(100000) == lit); boot_log_msg_ring = &gRing;                                                        // no ring: nobody knows what is new
+    fresh(); msgbufp = nullptr; CHECK(play_(100000) == lit); msgbufp = &gMsgbuf;                                                                           // nor without the kernel's buffer
     for (uint32_t *p : {&autoreset, &diag_at, &diag, &hci_reserve}) {fresh(); *p = 1; CHECK(play_(100000) == lit);}                                        // boots with one of these need every round
     fresh(); at(50500, [] {gDark = false;}); const unsigned light = play_(100000); CHECK(light >= 25 && light <= 26 && gStill <= 2010 * MS);
     printf("ok  BootLog: rounds written in 100 s: lit %u, dark %u, switch off %u, dark with ten messages %u (at most %.1f s later), asked for once %u, light half way %u; a round is counted every 2 s at least\n", lit, quiet, off, ten, 2.0, asked, light);
