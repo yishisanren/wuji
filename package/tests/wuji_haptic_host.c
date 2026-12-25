@@ -332,7 +332,7 @@ static void mmio_write(uintptr_t a, uint32_t v)
 static const struct {const char *name; unsigned pin; int gcc, se; uint32_t mask, good;} from[] = {{"sda", 56, -1, 0, 0x38, 0}, {"scl", 57, -1, 0, 0x38, 0}, {"rst_r", 215, -1, 0, 0x3c, 0},
 	{"rst_l", 216, -1, 0, 0x3c, 0}, {"vote", 0, Vote_, 0, 0x103c0000, 0x103c0000}, {"core2x", 0, Core2x, 0, 1u << 31, 0}, {"core", 0, Core_, 0, 1u << 31, 0}, {"m_ahb", 0, Mahb, 0, 1u << 31, 0},
 	{"s_ahb", 0, Sahb, 0, 1u << 31, 0}, {"se6", 0, Se6, 0, 1u << 31, 0}, {"dfs", 0, Dfs, 0, 1, 1}, {"level0", 0, Level0, 0, 0x371e, 0}, {"sel", 0, -1, 0x7c, 7, 0}, {"fw", 0, -1, 0x68, 0xff00, 0x300},
-	{"ifdis", 0, -1, 0x64, 1, 0}, {"status", 0, -1, 0x40, 0x1001, 0}, {"div", 0, -1, 0x48, ~0u, 0x11}, {"timing", 0, -1, 0x278, ~0u, 0x130ec62}, {"gsi", 0, -1, 0xe18, 0xf, 0}};
+	{"ifdis", 0, -1, 0x64, 1, 0}, {"status", 0, -1, 0x40, 0x1001, 0}, {"div", 0, -1, 0x48, ~0u, 0x21}, {"timing", 0, -1, 0x278, ~0u, 0x302c16}, {"gsi", 0, -1, 0xe18, 0xf, 0}};
 enum {From = sizeof from / sizeof from[0]};
 static uint32_t *value_of(unsigned i) {return from[i].pin ? &W.pin[from[i].pin] : from[i].gcc >= 0 ? &W.gcc[from[i].gcc] : &W.se[from[i].se / 4];}
 static bool all_good(void) {(void)clocked(); for (unsigned i = 0; i < From; i++) if ((*value_of(i) & from[i].mask) != from[i].good) return false; return true;}
@@ -363,7 +363,7 @@ static void boot(const char *name, uint64_t a, uint64_t b)
 	W.us = 1000000; W.arg = 1; W.offs = 5; W.darkFrom = W.darkTo = UINT64_MAX;
 	W.gcc[Vote_] = 0x5a3c0200; W.gcc[Cfg] = 0x100000; W.gcc[Dfs] = 0x21;
 	W.pin[56] = W.pin[57] = 3; W.pin[215] = W.pin[216] = 0x3c3; W.out[215] = W.out[216] = 2;
-	W.se[0x68 / 4] = 0x301; W.se[0x48 / 4] = 0x11; W.se[0x278 / 4] = 0x130ec62; W.se[0xe24 / 4] = 0x202029e4; W.se[0xe28 / 4] = 0x20204800;
+	W.se[0x68 / 4] = 0x301; W.se[0x48 / 4] = 0x21; W.se[0x278 / 4] = 0x302c16; W.se[0xe24 / 4] = 0x202029e4; W.se[0xe28 / 4] = 0x20204800;
 	for (unsigned i = 0; i < 2; i++) {fresh(&W.chip[i]); W.chip[i].r[0x06] = 0x2f; W.chip[i].r[0x4c] = 0x40; W.chip[i].high = true;}      /* as Android leaves them */
 }
 static void start(void) {wuji_haptic_init(); IOSleep(1);}
@@ -437,7 +437,7 @@ static void normal(void)
 {
 	boot("normal", 0, 0); start();
 	CHECK(oid && !W.writes && !W.reads && !W.maps);                                   /* nothing at the start */
-	CHECK(says("state=checked resets=- looked=now why=- ") && says(" div=11 ") && says(" timing=130ec62 ") && says(" vote=5a3c0200 ") && says(" txfifo=202029e4 ") && !W.writes);
+	CHECK(says("state=checked resets=- looked=now why=- ") && says(" div=21 ") && says(" timing=302c16 ") && says(" vote=5a3c0200 ") && says(" txfifo=202029e4 ") && !W.writes);
 	const unsigned reads = W.reads;
 	CHECK(says(" looked=now ") && W.reads > reads && !W.writes);                      /* every time */
 	taps(3);
