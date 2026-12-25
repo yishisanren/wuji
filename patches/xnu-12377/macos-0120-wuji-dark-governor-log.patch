@@ -1,0 +1,62 @@
+wuji: slower looks in the dark
+
+With kern.wuji_idle's bits (package/WujiIdle.h: wuji_dark, wuji_nap), only while the panel is dark:
+- 16, the CPU governor (wuji_cpu.c): a look every 100 ms instead of 16 while both domains are at their lowest level. Each such look reads the
+  temperatures, so they are as fresh as while it is lit. The first activity above that level brings the 16 ms back; light, or the switch,
+  ends the wait at once. No level is capped.
+- 32, the log on UFS (wuji_ufs.c): no write when the console has nothing new. wuji_log_hdr.seq still counts every look: the autoreset thread
+  and the stall check take a number that stands still for a hang. The last write, before a reset, is made in any case.
+Not for iPadOS, which has none of the macos- patches.
+
+--- a/bsd/dev/wuji_cpu.c
++++ b/bsd/dev/wuji_cpu.c
+@@ -740,6 +740,8 @@
+ int32_t wuji_smooth;
+ extern volatile uint32_t native_legacy_transfer_good;   /* package/LegacyDisplayProbe.cpp: one more when a picture's copy has arrived */
+ extern volatile uint32_t wuji_display_turns;            /* package/WujiDisplayStandby.cpp: one more when the panel is to go dark or light: odd, dark */
++extern bool wuji_dark(int32_t bit);                     /* package/WujiIdle.h; 16 of kern.wuji_idle is this file's */
++extern void wuji_nap(int32_t bit, unsigned lit, unsigned dark);
+ static struct {
+ 	struct { uint64_t at; uint32_t shown; } look[8];
+ 	uint32_t looks;                   /* since the history began */
+@@ -928,7 +930,9 @@
+ 		cpu_dom[d].fw_low = ~0u;
+ 	}
+ 	for (uint64_t round = 0;; round++) {
+-		IOSleep(16);
++		/* wuji: dark, and neither domain above its lowest level: a look every 100 ms, each with the temperatures */
++		const bool slow = !cpu_dom[0].level && !cpu_dom[1].level && wuji_dark(16);
++		wuji_nap(slow ? 16 : 0, 16, 100);
+ 		now = mach_absolute_time();
+ 		const uint64_t span = now - stamp;
+ 		stamp = now;
+@@ -943,7 +947,7 @@
+ 			cpu_pic.looks = 0;   /* the clock stood still: the pictures before it would look new */
+ 			continue;
+ 		}
+-		if (round % 6 == 0) {
++		if (slow || round % 6 == 0) {
+ 			cpu_thermal();   /* 0213: every ~100 ms */
+ 		}
+ 		const uint32_t act = cpu_activity(now);   /* wuji B1 (P4) */
+--- a/bsd/dev/wuji_ufs.c
++++ b/bsd/dev/wuji_ufs.c
+@@ -3013,6 +3013,7 @@
+ }
+ 
+ static void wuji_log_flush_body(boolean_t final);
++extern bool wuji_dark(int32_t bit);         /* package/WujiIdle.h */
+ 
+ static void
+ wuji_log_flush(boolean_t final)
+@@ -3029,6 +3030,10 @@
+ 	const uint64_t ring = WUJI_LOG_RING_BLOCKS * WUJI_UFS_BLOCK;
+ 	uint64_t total = os_atomic_load(&wuji_log_ring_total, relaxed);
+ 	uint64_t from = wuji_log_flushed & ~(uint64_t)(WUJI_UFS_BLOCK - 1);
++	if (!final && total == wuji_log_flushed && wuji_dark(32)) {
++		wuji_log_hdr.seq++;                 /* nothing new, nothing written; the stall checks count the looks */
++		return;
++	}
+ 	uint64_t oldest = total > WUJI_LOG_MEM_SAFE ? total - WUJI_LOG_MEM_SAFE : 0;
+ 	oldest = (oldest + WUJI_UFS_BLOCK - 1) & ~(uint64_t)(WUJI_UFS_BLOCK - 1);
+ 	if (from < oldest) {

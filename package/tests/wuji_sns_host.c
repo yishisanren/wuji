@@ -522,6 +522,22 @@ static void testQuiet(void)
     assert(!wuji_sensors_attach(qmiSend, 0) && wuji_sensors_quieted());
     PASS("quiet: the DSP's yes to the request to stop, not to another one, not a no");
 }
+/* The dark: the direction is unknown at once, whatever still comes, and the first sample after the next attach says it. */
+static void testRest(void)
+{
+    findAccel(); samples(1, 0, 9.8f, 0); assert(wuji_sensors_degrees() == 0 && !wuji_sensors_resting());
+    const uint32_t before = gRequestCount, seen = (uint32_t)wuji_sensors_accel[3];
+    assert(!wuji_sensors_rest() && gRequestCount == before + 1 && wuji_sensors_resting() && !wuji_sensors_quieted() && wuji_sensors_degrees() == -1);
+    samples(5, 9.8f, 0, 0); assert(wuji_sensors_degrees() == -1 && (uint32_t)wuji_sensors_accel[3] == seen + 5);
+    response((uint16_t)(gRequest[1] | gRequest[2] << 8), 0); assert(wuji_sensors_quieted());
+    samples(5, 9.8f, 0, 0); assert(wuji_sensors_degrees() == -1);
+    wuji_sensors_detach(); assert(!wuji_sensors_resting());
+    samples(1, 9.8f, 0, 0); assert(wuji_sensors_degrees() == -1);
+    assert(!wuji_sensors_attach(qmiSend, 0)); findAccel(); assert(wuji_sensors_degrees() == -1);
+    samples(1, 9.8f, 0, 0); assert(wuji_sensors_degrees() == 270);
+    samples(2, 0, 9.8f, 0); assert(wuji_sensors_degrees() == 270);
+    PASS("rest: unknown at once, late samples say nothing, the first one after the next attach does");
+}
 static void testOrientation(void)
 {
     assert(wuji_sensors_degrees() == -1 && !wuji_sensors_streaming());
@@ -538,18 +554,19 @@ static void testOrientation(void)
     light(0, 0); assert(!wuji_sensors_lux[0] && wuji_sensors_lux[1] == 2);
     wuji_sensors_lookup();
     assert(gRequestCount == 7);                                             /* found: nothing more to ask */
-    /* flat since the start: unknown; then three upright samples in a row, not two */
+    /* flat since the start: unknown; then the first upright sample. From one direction to another it takes three in a row, not two */
     samples(10, 0.1f, 0.2f, 9.8f); assert(wuji_sensors_degrees() == -1);
-    samples(2, 0, 9.8f, 0.5f); assert(wuji_sensors_degrees() == -1);
     samples(1, 0, 9.8f, 0.5f); assert(wuji_sensors_degrees() == 0 && wuji_sensors_accel[1] == 9800);
-    samples(3, 9.8f, 0, 0); assert(wuji_sensors_degrees() == 270);
+    samples(2, 9.8f, 0, 0); assert(wuji_sensors_degrees() == 0);
+    samples(1, 9.8f, 0, 0); assert(wuji_sensors_degrees() == 270);
     /* laid flat, either side up: the last orientation stays */
     samples(20, 0, 0.3f, 9.8f); assert(wuji_sensors_degrees() == 270);
     samples(20, 0, 0.3f, -9.8f); assert(wuji_sensors_degrees() == 270);
     /* flat, a diagonal and shaking break a run of samples */
     samples(2, 0, -9.8f, 0); samples(1, 0, 0, 9.8f); samples(2, 0, -9.8f, 0); assert(wuji_sensors_degrees() == 270);
     samples(1, 30, 0, 0); samples(2, 0, -9.8f, 0); samples(1, 7, -7, 0); samples(2, 0, -9.8f, 0); assert(wuji_sensors_degrees() == 270);
-    samples(1, 0, -9.8f, 0); assert(wuji_sensors_degrees() == 180);
+    samples(2, -9.8f, 0, 0); assert(wuji_sensors_degrees() == 270);         /* each direction has its own run */
+    samples(3, 0, -9.8f, 0); assert(wuji_sensors_degrees() == 180);
     samples(3, -9.8f, 0, 2); assert(wuji_sensors_degrees() == 90);
     /* other axes: decided anew */
     wuji_sensors_set_axes(WUJI_AXES_SWAP_XY | WUJI_AXES_NEGATE_Y); assert(wuji_sensors_degrees() == -1);
@@ -573,7 +590,7 @@ static void testOrientation(void)
 int main(int argc, char **argv)
 {
     verbose = getenv("VERBOSE") != 0;
-    testRing(); testRpc(); testLookup(); testCalls(); testSmmu(); testRouter(); testOrientation(); testQuiet();
+    testRing(); testRpc(); testLookup(); testCalls(); testSmmu(); testRouter(); testOrientation(); testQuiet(); testRest();
     if (argc > 1) testRealArchive(argv[1]);
     printf("all passed\n");
     return 0;

@@ -29,6 +29,7 @@
 #include <kern/clock.h>
 #include <pexpert/pexpert.h>
 #include "WujiLog.h"
+#include "WujiIdle.h"
 #include <sys/errno.h>
 #include <sys/sysctl.h>
 #include "Sm8850Platform/Sm8850Rpmh.h"
@@ -888,7 +889,7 @@ void touchLoop() {
             o += plen;
         }
         const uint64_t now = mach_absolute_time();
-        if (now - lastLog >= twoSeconds) {
+        if (now - lastLog >= twoSeconds && !wuji_dark(32)) {
             lastLog = now;
             IOLog("wuji touch: %d frames, %d bad, raw %d..%d, delta %d..%d, %d contacts, %d publishes, sink %s\n", wuji_touch_frames[0],
                   wuji_touch_frames[1], wuji_touch_frames[6], wuji_touch_frames[7], wuji_touch_frames[2], wuji_touch_frames[3],

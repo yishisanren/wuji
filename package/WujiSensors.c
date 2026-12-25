@@ -52,6 +52,7 @@ static volatile uint32_t gAxes = 0;
 
 static struct {
     uint8_t gate_read, enabled, attached, known[kSensors], streaming[kSensors];
+    uint8_t rest;            /* since wuji_sensors_rest */
     uint16_t transaction, stopping[kSensors];   /* stopping: the word to stop that has no good answer yet, 0 none */
     WsnSuid suid[kSensors];
     WsnOrientState orient;
@@ -136,6 +137,7 @@ static void accelSample(const WsnEvent *e)
     if (wuji_sensors_stats[7] == 1)
         WUJI_LOG("sns: first accel sample %d %d %d mm/s^2 (raw %d %d %d) status %u\n", v[0], v[1], v[2], raw[0], raw[1], raw[2],
                  status);
+    if (gS.rest) return;
     const uint8_t changed = wsn_orientation_update(&gS.orient, v[0], v[1], v[2]);
     if (!changed) return;
     wuji_sensors_orientation = changed;
@@ -222,6 +224,13 @@ int wuji_sensors_quieted(void)
         if (__atomic_load_n(&gS.stopping[k], __ATOMIC_ACQUIRE)) return 0;
     return 1;
 }
+int wuji_sensors_rest(void)
+{
+    __atomic_store_n(&gS.rest, (uint8_t)1, __ATOMIC_RELEASE);
+    forgetOrientation();
+    return wuji_sensors_quiet();
+}
+int wuji_sensors_resting(void) {return __atomic_load_n(&gS.rest, __ATOMIC_ACQUIRE);}
 int32_t wuji_sensors_degrees(void) {return wsn_orientation_degrees(wuji_sensors_orientation);}
 void wuji_sensors_set_axes(uint32_t axes)
 {
@@ -234,6 +243,7 @@ void wuji_sensors_detach(void)
 {
     if (!gS.attached) return;
     gS.attached = 0;
+    gS.rest = 0;
     for (unsigned k = 0; k < kSensors; ++k) gS.streaming[k] = 0;
     forgetOrientation();
     __atomic_store_n(&gS.send, (WujiSensorsSend)0, __ATOMIC_RELEASE);

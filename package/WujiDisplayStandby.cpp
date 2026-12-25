@@ -41,6 +41,7 @@
 #include <pexpert/pexpert.h>
 #include <libkern/libkern.h>
 #include "WujiLog.h"
+#include "WujiIdle.h"
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
 #include "WujiPmicGlink.h"
 #include "WujiDp.h"
@@ -82,8 +83,8 @@ void wuji_cam_stream_dark(bool dark);   // WujiCameraStream.c
 void sheng_wifi_wake(void);       // WujiWifiProbe.cpp: its thread looks at wuji_wifi_save now
 // kern.wuji_idle: what stops when nothing needs it. 1: the DPU's transfers while the panel sleeps, 2: the Wi-Fi receiver between beacons
 // (power save) while it sleeps, 4: the DPU's transfers while the picture stays the same, 8: the Wi-Fi chip's PCIe link (ASPM L1)
-// while the panel sleeps.
-int32_t wuji_idle = 6;
+// while the panel sleeps, 16: the CPU governor's looks in the dark, 32: the other drivers' looks, the motion sensors and the counts in the log.
+int32_t wuji_idle = 54;
 volatile uint32_t wuji_wifi_save;
 void wuji_display_frame(void);
 // GopFramebuffer NativeLegacyDisplay.cpp: [8] counts the compositor's blank frames (the blank transfer calls notify(true) right after).
@@ -261,7 +262,9 @@ StandbyState *volatile gState;
 // After every change of one of these four. Caller holds st->lock.
 __attribute__((noinline)) void turnLocked(const StandbyState *st) {
     const bool dark = st->wantOff || st->inSystemSleep || st->held || (st->hints & 2u);
-    if (dark != (wuji_display_turns & 1u)) __atomic_store_n(&wuji_display_turns, wuji_display_turns + 1u, __ATOMIC_RELEASE);
+    if (dark == (wuji_display_turns & 1u)) return;
+    __atomic_store_n(&wuji_display_turns, wuji_display_turns + 1u, __ATOMIC_RELEASE);
+    wuji_idle_look();
 }
 #else
 void turnLocked(const StandbyState *) {}
@@ -1587,3 +1590,21 @@ extern "C" size_t wuji_panel_rate_text(char *text, size_t size) {
     return n > 0 && (size_t)n < size ? (size_t)n + 1u : 0;
 }
 #endif
+// WujiIdle.h
+__attribute__((noinline)) bool wuji_dark(int32_t bit) {
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+    return (__atomic_load_n(&wuji_display_turns, __ATOMIC_ACQUIRE) & 1u) && (__atomic_load_n(&wuji_idle, __ATOMIC_ACQUIRE) & bit);
+#else
+    return false;
+#endif
+}
+void wuji_nap(int32_t bit, unsigned lit, unsigned dark) {
+    if (!wuji_dark(bit)) {IOSleep(lit); return;}
+    assert_wait_timeout((event_t)&wuji_idle, THREAD_UNINT, dark, NSEC_PER_MSEC);
+    if (!wuji_dark(bit)) clear_wait(current_thread(), THREAD_AWAKENED);   // over since the look above
+    thread_block(THREAD_CONTINUE_NULL);
+}
+__attribute__((noinline)) void wuji_idle_look(void) {
+    thread_wakeup((event_t)&wuji_idle);
+    wuji_sns_look();
+}

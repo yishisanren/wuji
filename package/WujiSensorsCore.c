@@ -320,8 +320,8 @@ uint8_t wsn_orientation_update(WsnOrientState *state, int32_t x, int32_t y, int3
         return 0;
     }
     if (candidate == state->current) {state->count = 0; return 0;}
-    if (candidate != state->candidate) {state->candidate = candidate; state->count = 1; return 0;}
-    if (++state->count < 3) return 0;
+    if (candidate != state->candidate) {state->candidate = candidate; state->count = 0;}
+    if (++state->count < 3 && state->current) return 0;   /* the first one after "unknown" is taken at once: the screen has just been lit */
     state->current = candidate;
     state->count = 0;
     return candidate;

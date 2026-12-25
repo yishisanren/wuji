@@ -17,8 +17,8 @@ void wuji_sns_serving(void);
 /* Sends what the sensor thread queued, at most 2 messages a channel. gone: the DSP is dead (its fatal bit now, or a broken
  * link), or the audio thread ends; the sensor thread then ends too. */
 void wuji_sns_service(QcomGlink *glink, int gone);
-/* How long an idle audio thread may sleep: 2 ms while the DSP reads files (60 s at most), else 20; 250 without a registry (step -5) and
- * once the sensors are off. */
+/* How long an idle audio thread may sleep: 2 ms while the DSP reads files (60 s at most), else 20; 250 without a registry (step -5), once the
+ * sensors are off, and while they rest in the dark. */
 uint32_t wuji_sns_idle_ms(void);
 /* WujiAudio.cpp: wakes the audio thread to run wuji_sns_service. */
 void wuji_audio_wake(void);

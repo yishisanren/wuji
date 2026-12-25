@@ -15,6 +15,7 @@
 #include <kern/startup.h>
 #include "BootLatencyFiles.h"
 #include "BootTime.h"
+#include "WujiIdle.h"
 #include <kern/thread.h>
 #include <kern/clock.h>
 #include <mach/mach_time.h>
@@ -3146,9 +3147,9 @@ static void writer(void *arg, wait_result_t result) {
       else boot_diag_status = -10;
     }
     h.uptime_s = now; h.rounds = ++boot_log_rounds; h.state = boot_log_state;
-    // Every 30 rounds the GPT is read back; any change stops the writer for good.
+    // Every 30 slots the GPT is read back; any change stops the writer for good.
     LOG_AT("gpt check");
-    if (&native_ufs_store_gpt_check && !(h.rounds % 30)) h.gpt_last = native_ufs_store_gpt_check();
+    if (&native_ufs_store_gpt_check && !(h.slots_written % 30)) h.gpt_last = native_ufs_store_gpt_check();
     if (boot_log_panicked) return;
     memset(boot_log_buffer, 0, LogBlock);
     memcpy(boot_log_buffer, &h, sizeof h);
@@ -3193,9 +3194,12 @@ static void writer(void *arg, wait_result_t result) {
       if (took > 4 * f) ++rounds_slow;
     }
     log_round_began = 0;
-    assert_wait_timeout((event_t)&log_asked, THREAD_UNINT, LogPeriodMs, NSEC_PER_MSEC);
-    if (log_asked != asked) clear_wait(current_thread(), THREAD_AWAKENED);   // asked for since the round began
-    thread_block(THREAD_CONTINUE_NULL);
+    // In the dark a round without a new message writes nothing. It counts all the same: SourceStorage.cpp panics when no round comes for 20 s.
+    do {
+      assert_wait_timeout((event_t)&log_asked, THREAD_UNINT, LogPeriodMs, NSEC_PER_MSEC);
+      if (log_asked != asked) clear_wait(current_thread(), THREAD_AWAKENED);   // asked for since the round began
+      thread_block(THREAD_CONTINUE_NULL);
+    } while (ok && log_asked == asked && msgbufp->msg_bufx == msg_stream.bufx && !(autoreset | diag_at | diag | hci_reserve) && wuji_dark(32) && ++boot_log_rounds);
   }
 }
 
