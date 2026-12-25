@@ -213,6 +213,9 @@ int main() {
   CHECK(sheng_awdl_handle_ioctl(&st, &ops, &err, 0, SHENG_A80211_COUNTRY_CODE, &val, &len, buf, sizeof(buf)) == 0);
   CHECK(buf[0] == 'C' && buf[1] == 'N' && buf[2] == 0);
   CHECK(st.master_chan == 149u && st.sec_master_chan == 6u);
+  drv.country[0] = drv.country[1] = 'X';      // the radio went off, and the driver knows none: nothing of CN is kept
+  CHECK(sheng_awdl_handle_ioctl(&st, &ops, &err, 0, SHENG_A80211_COUNTRY_CODE, &val, &len, buf, sizeof(buf)) == 0 && buf[0] == 'X' && buf[1] == 'X' && st.chanseq[2] == 44u);
+  drv.country[0] = 'C'; drv.country[1] = 'N'; CHECK(sheng_awdl_handle_ioctl(&st, &ops, &err, 0, SHENG_A80211_COUNTRY_CODE, &val, &len, buf, sizeof(buf)) == 0 && buf[0] == 'C' && st.chanseq[2] == 149u);
 
   // GET PREF_CHANNELS (244, 12 B) must succeed (NOT blocked as NAN!) and report CN (149, 6).
   len = 12;
@@ -1533,8 +1536,8 @@ def main():
         raise SystemExit("FAIL: WifiAwdl.cpp must include <net/bpf.h> and call bpf_tap_in before mbuf_adj(m, 14)")
     if "ifnet_stat_increment_in(ifp, 1," not in awdl_src:
         raise SystemExit("FAIL: WifiAwdl.cpp must increment RX ifnet stats on successful ifnet_input")
-    if "nw_wifi_bss_count()" not in awdl_src:
-        raise SystemExit("FAIL: WifiAwdl.cpp opsCountryGet must inspect 802.11d Country IEs from cached BSSes")
+    if "  nw_wifi_awdl_country_get(cc);\n" not in awdl_src or "nw_wifi_bss_count()" in awdl_src:
+        raise SystemExit("FAIL: WifiAwdl.cpp opsCountryGet must tell the country awdl0 has on air, nothing else")
     if "sheng_ethernet_awdl_post_event(code, payload, length);" not in awdl_src:
         raise SystemExit("FAIL: WifiAwdl.cpp postAwdlEvent must push events to the awdl0 IOUC event pipe")
     # what opsTxAction() answers for each refusal is run in scripts/check-awdl-bridge-host.py, case "asked"

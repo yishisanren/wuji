@@ -998,17 +998,99 @@ static void tells(int dbm, const uint8_t *who) { g_rssi = (int8_t)dbm; send(1, 0
 static void case_signal(void) {            /* a frame of AWDL's tells how strong it was, or does not, and nobody makes a number up: who is followed then */
   static const uint8_t other[6] = { 2, 0xaa, 0xbb, 0xcc, 0xdd, 2 }; static char t[32 * 1024]; uint8_t f[NW_AWDL_MAX_FRAME_LEN];
   (void)peer_frame(f, false); g_peer.election.self_metric = g_peer.election.master_metric = 200; g_rssi = 0; listening();
-  /* it never has: a peer takes part as one does whose signal will do, as always so far on the tablet */
   EQ(g_awdl_rt->proto.peer_count, 1); EQ(g_awdl_rt->proto.peers[0].rssi_dbm, 0); CHECK(follows()); struct nw_wifi_awdl_status st; nw_wifi_awdl_status_get(&st); EQ(st.peers[0].rssi_dbm, -50); CHECK(nw_wifi_awdl_diag_text(t, sizeof(t)) && strstr(t, "; signal known 0 unknown 1\n"));
-  tells(-40, kMac); tells(0, NULL); CHECK(follows()); EQ(g_awdl_diag->signal[1], 0);           /* its own echo tells nothing of the others */
-  /* once it has, for anybody, one without a signal is not followed any more. Too weak is too weak */
-  tells(-80, other); EQ(g_awdl_rt->proto.peer_count, 2); tells(0, NULL); CHECK(!follows()); CHECK(nw_awdl_proto_is_master(&g_awdl_rt->proto));
-  tells(-66, NULL); CHECK(!follows()); tells(-65, NULL); CHECK(follows());
-  /* its own last one stands for five seconds, and no one else's */
-  for (unsigned i = 0; i < 4u; i++) { run(1200); tells(0, NULL); CHECK(follows()); } EQ(g_awdl_rt->proto.peers[0].rssi_dbm, -65); tells(-40, other); CHECK(follows()); run(300); tells(-40, other); CHECK(!follows()); tells(0, NULL); CHECK(!follows()); EQ(g_awdl_rt->proto.peers[0].rssi_dbm, 0);
-  /* and what is known of the radio outlives a runtime */
-  stop_it(1); worker(); start_it(1); run(500); tells(0, NULL); CHECK(!follows()); tells(-50, NULL); CHECK(follows());
-  CHECK(nw_wifi_awdl_diag_text(t, sizeof(t)) && strstr(t, "; signal known 6 unknown 9\n"));
+  tells(-40, kMac); EQ(g_awdl_diag->signal[1], 0);           /* its own echo tells nothing of the others */
+  /* a signal of anybody says nothing about the ones without. Too weak is too weak, for five seconds */
+  tells(-80, other); EQ(g_awdl_rt->proto.peer_count, 2); tells(0, NULL); CHECK(follows());
+  tells(-66, NULL); CHECK(!follows()); for (unsigned i = 0; i < 4u; i++) { run(1200); tells(0, NULL); CHECK(!follows()); } run(300); tells(-80, other); CHECK(follows()); EQ(g_awdl_rt->proto.peers[0].rssi_dbm, 0);
+  tells(-65, NULL); CHECK(follows()); EQ(g_awdl_rt->proto.peers[0].rssi_dbm, -65); CHECK(nw_wifi_awdl_diag_text(t, sizeof(t)) && strstr(t, "; signal known 4 unknown 6\n"));
+}
+/* ---- work/t426: every cell of its tables ---- */
+static struct nw_awdl_peer *stands(struct nw_awdl_proto *p, unsigned at, uint32_t metric, int dbm, uint64_t seen) {      /* a peer in the table, its own master */
+  struct nw_awdl_peer *q = &p->peers[at]; if (!q->in_use) p->peer_count++; memset(q, 0, sizeof(*q)); memcpy(q->mac, kPeer, 6); q->mac[5] = (uint8_t)(0x10u + at); q->in_use = q->has_election = true; q->rssi_dbm = (int8_t)dbm; q->rssi_ms = q->last_seen_ms = seen;
+  memcpy(q->election.master_addr, q->mac, 6); q->election.master_metric = metric; return q;
+}
+static void case_aim(void) {               /* what we know of the peer's schedule x the channel, in four countries, in every slot, at its begin and 5 ms before its end */
+  static const char *const cc[] = { "CN", "DE", "US", "XX" }; static const uint8_t chan[] = { 6, 44, 149, 165, 40 }, share[16] = { 149, 149, 149, 0, 0, 0, 0, 0, 6, 149, 149 }, none[16] = { 165, 165, 165, 165, 149, 149, 44, 44, 165, 165, 165, 165, 6, 6, 40, 40 };
+  static struct nw_awdl_proto p; unsigned hit[5][2][2] = { 0 };
+  for (unsigned c = 0; c < 4u; c++) for (unsigned s = 0; s < 5u; s++) for (unsigned i = 0; i < 5u * 32u; i++) {      /* s: not there, no schedule, an old one, one with a slot in common, one without */
+    const unsigned ch = chan[i / 32u], slot = i / 2u % 16u; const uint64_t us = 100000000u + (160u + slot) * NW_AWDL_SLOT_US + (i & 1u) * (NW_AWDL_SLOT_US - 5000u); const uint8_t *seq = s == 4u ? none : share;
+    CHECK(nw_awdl_proto_init(&p, kMac, 100000u) == 0); nw_awdl_proto_set_country(&p, cc[c]); EQ(nw_awdl_proto_slot_at(&p, us), slot);
+    struct nw_awdl_peer *q = stands(&p, 2, 500, 0, us / 1000u); bool common = false; for (unsigned k = 0; k < 16u; k++) common |= seq[k] && (seq[k] == p.active_chanseq[k] || seq[k] == p.idle_chanseq[k]);
+    CHECK(common == (s != 4u)); q->in_use = s != 0u; q->has_chanseq = s != 1u; memcpy(q->chanseq, seq, 16); q->last_chanseq_ms = us / 1000u - (s == 2u ? 5000u : 4999u);
+    const bool social = ch == 6u || (ch == 149u && c != 1u) || (ch == 44u && c != 0u), want = s < 3u ? social : seq[slot] == ch && seq[(slot + (i & 1u)) % 16u] == ch;
+    if (nw_awdl_proto_peer_ready_on_chan(&p, q->mac, nw_awdl_chan_to_freq((uint8_t)ch), us) != want) FAIL("%s, peer %u, channel %u, slot %u+%u: not %d", cc[c], s, ch, slot, i & 1u, want);
+    EQ(nw_awdl_proto_peer_chan_at(&p, q->mac, us), s < 3u ? 0u : seq[slot]); CHECK(nw_awdl_proto_peer_ready_on_chan(&p, kEth, nw_awdl_chan_to_freq((uint8_t)ch), us)); CHECK(!nw_awdl_proto_peer_ready_on_chan(&p, q->mac, 0, us)); hit[s][social][want]++;
+  }
+  for (unsigned s = 0; s < 5u; s++) printf("table 2: %s: social channel held %u sent %u, another held %u sent %u\n", ((const char *[]){ "not there", "no schedule", "old", "in common", "nothing in common" })[s], hit[s][1][0], hit[s][1][1], hit[s][0][0], hit[s][0][1]);
+  nw_awdl_bridge_notify_country("CN"); g_rssi = 0; listening(); const struct nw_awdl_ua_stats *is = &g_awdl_rt->ua;      /* through the bridge: how many went out blind */
+  EQ(data(true), 0); run(1500); EQ(is->txd_uc, 1); EQ(is->txd_uc_peer_on, 1); uint8_t e[sizeof(kEth)]; memcpy(e, kEth, sizeof(e)); memcpy(e, kPeer, 6); e[5] = 0x99; EQ(nw_wifi_awdl_tx(e, sizeof(e)), 0); run(1500); EQ(is->txd_uc, 2); EQ(is->txd_uc_peer_on, 1);
+}
+static void heard(const uint8_t *who, uint32_t metric, const char *cc, int dbm) {      /* one frame of a device that is its own master */
+  uint8_t f[NW_AWDL_MAX_FRAME_LEN]; if (!g_peer.enabled) (void)peer_frame(f, false);
+  g_peer.election.self_metric = g_peer.election.master_metric = metric; memcpy(g_peer.election.master_addr, who, 6); g_peer.country_code[0] = cc[0]; g_peer.country_code[1] = cc[1]; tells(dbm, who);
+}
+static uint8_t *talk(uint8_t *e, const uint8_t *to, const uint8_t *from) { memcpy(e, kEth, sizeof(kEth)); e[14] = 0x60; memcpy(e, to, 6); memcpy(e + 6, from, 6); return e; }
+static void case_follow(void) {            /* P beats A and us. Its signal x whom we follow (nobody, A, P, P with A there) x silent for 5 s x data with it 30 s ago */
+  static struct nw_awdl_proto p; static const int dbm[] = { 0, -65, -66 }; enum { P = 3, A = 7 }; const uint64_t now = g_now;
+  for (unsigned c = 0; c < 48u; c++) {
+    const unsigned s = c % 3u, m = c / 3u % 4u, a = m & 1u ? 0x10u + A : kMac[5]; const bool silent = c / 12u & 1u, had = c >= 24u;
+    CHECK(nw_awdl_proto_init(&p, kMac, now) == 0); nw_awdl_proto_set_enabled(&p, true, 1, now); if (m & 1u) stands(&p, A, 300, 0, now); if (m & 2u) stands(&p, P, 500, 0, now);
+    nw_awdl_proto_recompute_election(&p, now); EQ(p.election.sync_addr[5], m & 2u ? 0x10u + P : a);
+    struct nw_awdl_peer *q = stands(&p, P, 500, dbm[s], silent ? now - 5000u : now - 4999u); q->last_data_ms = had ? now - 29999u : now - 30000u;
+    const unsigned gone = nw_awdl_proto_expire_peers(&p, now); if (!silent) nw_awdl_proto_recompute_election(&p, now);      /* as its frame does */
+    if (p.election.sync_addr[5] != (!silent && s < 2u ? 0x10u + P : a) || q->in_use != (!silent || had) || gone != !q->in_use) FAIL("table 1, cell %u: signal %d, following %u, silent %d, data %d", c, dbm[s], m, silent, had);
+  }
+  /* who stays in a full table, and who stays though silent */
+  uint8_t who[6], f[NW_AWDL_MAX_DOT11_DATA_FRAME], e[sizeof(kEth)]; size_t n = 0; memcpy(who, kPeer, 6); g_rssi = 0; listening(); run(6000); const struct nw_awdl_proto *is = &g_awdl_rt->proto; EQ(is->peer_count, 0);
+  heard(kPeer, 500, "CN", 0); run(20); for (unsigned i = 2; i <= 16u; i++) { who[5] = (uint8_t)i; heard(who, 100, "CN", 0); run(20); } EQ(is->peer_count, 16);
+  who[5] = 2; EQ(nw_wifi_awdl_tx(talk(e, kPeer, kMac), sizeof(e)), 0); EQ(nw_wifi_awdl_tx(talk(e, who, kMac), sizeof(e)), 0);         /* 1, the oldest, is followed and has data; 2 has data */
+  #define HAS(x) ({ bool y = false; for (unsigned i_ = 0; i_ < 16u; i_++) y |= is->peers[i_].in_use && is->peers[i_].mac[5] == (x); y; })
+  for (unsigned i = 17; i < 45u; i++) { who[5] = (uint8_t)i; heard(who, 100, "CN", 0); run(20); CHECK(HAS(1) && HAS(2) && !HAS(i - 14u) && HAS(i - 13u)); }        /* of the rest the oldest */
+  for (unsigned i = 0; i < 16u; i++) g_awdl_rt->proto.peers[i].last_data_ms = g_now - (is->peers[i].mac[5] == 1 ? 30000u : 0u); who[5] = 45; heard(who, 100, "CN", 0); CHECK(HAS(1) && !HAS(2) && HAS(31));     /* all others have: not the one we follow */
+  run(6000); EQ(is->peer_count, 14); CHECK(!HAS(1) && !HAS(45)); CHECK(nw_awdl_proto_is_master(is)); run(25000); EQ(is->peer_count, 0);
+  for (unsigned way = 0; way < 3u; way++) {        /* one frame each: to it, from it, and from it to all */
+    heard(kPeer, 500, "CN", 0); run(20); const uint64_t t = g_now; talk(e, way == 2u ? kEth : way ? kMac : kPeer, way ? kPeer : kMac);
+    if (!way) EQ(nw_wifi_awdl_tx(e, sizeof(e)), 0); else { CHECK(nw_awdl_data_encap(&g_peer, e, sizeof(e), f, sizeof(f), &n) == 0); f[22] = (uint8_t)(way << 4); EQ(nw_awdl_data_rx_hook(f, n, 5745, 0), 1); }
+    run(5100); EQ(HAS(1), way < 2u); CHECK(!follows()); if (way < 2u) { run((unsigned)(t + 29900u - g_now)); CHECK(HAS(1)); run(200); CHECK(!HAS(1)); }
+  }
+}
+static void in(const char *cc, int line) {        /* what the system is told, and what goes on air */
+  char is[3] = { 0 }; uint8_t f[NW_AWDL_MAX_FRAME_LEN]; size_t n = 0; struct nw_awdl_rx_meta m; nw_wifi_awdl_country_get(is); if (strcmp(is, cc)) FAIL("asked in line %d: the country is %s, not %s", line, is, cc); if (!g_awdl_rt) return;
+  CHECK(nw_awdl_proto_build_psf(&g_awdl_rt->proto, g_now * 1000u, f, sizeof(f), &n) == 0); (void)nw_awdl_classify_rx_frame(f, n, 5745, 0, 0, &m); size_t at = m.tlv_offset; while (at + 5u < n && f[at] != 0x0cu) at += 3u + f[at + 1u];
+  if (at + 7u > n || memcmp(f + at + 5u, cc, 2)) FAIL("asked in line %d: another country on air than %s", line, cc);
+}
+#define IN(cc) in(cc, __LINE__)
+static bool g_us; static void says(const char *cc, unsigned ms) { for (unsigned i = 0; i < ms; i += 100u) { if (g_us) nw_awdl_bridge_notify_country("US"); if (cc) heard(kPeer, 500, cc, 0); run(100); } }
+static unsigned g_asked; static void asked_kr(void) { IN("KR"); g_asked++; }      /* another thread, while ath12k makes the interface of the next runtime */
+static void waits_cn(void) { heard(kPeer, 500, "CN", 0); send(1, 0, NULL); }      /* it has told CN, and its next frame is not looked at yet */
+static void case_country(void) {
+  static char t[32 * 1024];
+  IN("XX"); listening(); IN("XX"); says("CN", 100); IN("CN"); CHECK(!g_awdl_rt->proto.idle_chanseq[3]); power(false); IN("XX"); run(1000); IN("XX"); const struct nw_awdl_proto *p = &g_awdl_rt->proto;      /* nobody else knows one: none, and its schedule */
+  static struct nw_awdl_proto x; CHECK(nw_awdl_proto_init(&x, kMac, g_now) == 0); EQ(memcmp(p->active_chanseq, x.active_chanseq, 16), 0); EQ(memcmp(p->idle_chanseq, x.idle_chanseq, 16), 0); power(true); joined(); run(6000); IN("XX");
+  g_us = true; says(NULL, 1000); IN("US"); says("XX", 3000); IN("US"); says("CN", 200); IN("CN"); says(NULL, 20000); IN("CN"); CHECK(!g_awdl_rt->proto.active_chanseq[3] && g_awdl_rt->proto.active_chanseq[2] == 149);
+  says("JP", 29800); IN("CN"); says("CN", 200); says("JP", 29800); IN("CN"); says("KR", 25100); IN("CN"); says(NULL, 6000); IN("CN"); says("KR", 29800); IN("CN"); says("XX", 200); says("KR", 29800); IN("CN"); says("KR", 400); IN("KR");
+  /* the next runtime has it from its first moment on, and has nothing to say about it */
+  unsigned synced = logged("country synced to"); stop_it(1); worker(); CHECK(!g_awdl_rt); IN("KR"); hw.vdev = asked_kr; start_it(1); worker(); hw.vdev = NULL; EQ(g_asked, 1); says(NULL, 1000); IN("KR"); EQ(logged("country synced to"), synced);
+  /* the radio is told to go off: nothing is learned any more, though it has told another one for long enough by then */
+  says("CN", 29800); IN("KR"); radio.enabled = false; run(500); IN("KR"); radio.enabled = true;
+  /* it goes off: a frame that waits, and one that comes on the way off, tell nothing. So when only the interface goes, as the control session ends */
+  for (unsigned how = 0; how < 3u; how++) {
+    says("CN", 30200); IN("CN"); synced = logged("country synced to"); waits_cn(); if (how) power(false); else nw_awdl_bridge_quiesce_p2p_device(NW_ROC_END_PREEMPT_SLEEP); IN("US"); if (how == 2u) send(1, 0, NULL);
+    run(100); IN("US"); CHECK(!g_awdl_radio.cc[0]); EQ(logged("country synced to"), synced); CHECK(nw_wifi_awdl_diag_text(t, sizeof(t)) && strstr(t, "\ncountry US, driver US\n")); if (how) { power(true); joined(); } says(NULL, 1000); IN("US");
+  }
+  says("CN", 200); IN("CN"); CHECK(nw_wifi_awdl_diag_text(t, sizeof(t)) && strstr(t, "\ncountry CN, driver US\n"));
+}
+static void case_seen(void) {              /* the order of things in usb-203.txt: from 180 s on three frames had a signal, and the tablet followed nobody any more */
+  static const uint8_t by[6] = { 2, 0xaa, 0xbb, 0xcc, 0xdd, 7 }; static const uint16_t mac[16] = { 5745, 5745, 5745, 0, 0, 0, 0, 0, 2437, 5745, 5745 }; uint8_t f[NW_AWDL_MAX_FRAME_LEN]; unsigned with = 0, without = 0, own = 0; uint64_t seq = 0;
+  (void)peer_frame(f, false); EQ(nw_awdl_proto_set_chanseq_mhz(&g_peer, mac, 16), 0); g_rssi = 0; nw_awdl_bridge_notify_country("US"); status.freq_mhz = 5220; listening(); g_us = true;
+  for (unsigned s = 66; s < 336u; s++) {
+    const bool there = s < 119u || s > 126u; for (unsigned i = 0; i < 4u && there; i++) heard(kPeer, 500, "CN", 0);      /* at 126 s the table was empty */
+    if (there) heard(by, 100, "CN", s == 180u || s == 250u || s == 300u ? -60 : 0); says(NULL, 1000);
+    const struct nw_awdl_proto *p = &g_awdl_rt->proto; IN("CN"); for (unsigned k = 0; k < 16u; k++) CHECK(p->active_chanseq[k] != 44 && p->idle_chanseq[k] != 44);
+    if (there) { CHECK(follows()); CHECK(p->last_diff_sync_seq > seq); seq = p->last_diff_sync_seq; with++; } else if (s > 123u) { CHECK(nw_awdl_proto_is_master(p)); own++; } else without++;
+  }
+  printf("seen: %u s with the master, %u s until it was gone, %u s alone, all in CN\n", with, without, own); EQ(g_awdl_diag->signal[1], 3);
 }
 static void case_nomem(void) {             /* no memory for the diagnostics, without which nobody would notice what goes wrong: no AWDL at all */
   boot(); g_no_memory = true; nw_wifi_awdl_set_events(&kEvents); g_no_memory = false; CHECK(!g_awdl_diag); EQ(logged("AWDL stays off"), 1); g_beacons = g_data = true;
@@ -1230,6 +1312,10 @@ int main(int argc, char **argv) {
   else if (!strcmp(argv[1], "rate")) case_rate();
   else if (!strcmp(argv[1], "filters")) case_filters();
   else if (!strcmp(argv[1], "signal")) case_signal();
+  else if (!strcmp(argv[1], "follow")) case_follow();
+  else if (!strcmp(argv[1], "aim")) case_aim();
+  else if (!strcmp(argv[1], "country")) case_country();
+  else if (!strcmp(argv[1], "seen")) case_seen();
   else if (!strcmp(argv[1], "nomem")) case_nomem();
 #ifdef WUJI_RIG
   else if (!strcmp(argv[1], "flood")) case_flood();

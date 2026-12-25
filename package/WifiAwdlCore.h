@@ -570,8 +570,8 @@ struct sheng_awdl_ops {
  * to the stack, withdrawn while the driver's peer table no longer lists it (only after the table has listed it once),
  * announced again when it comes back, and forgotten when AWDL goes down or the system sleeps.
  * Pure state: the caller takes the events and calls the KPIs outside its locks. */
-#define SHENG_AWDL_MAX_NODES       16u
-#define SHENG_AWDL_MAX_NODE_EVENTS 32u
+#define SHENG_AWDL_MAX_NODES       32u   /* 27 seen around us at once: with 16 a passer-by pushed out the peer we had data with */
+#define SHENG_AWDL_MAX_NODE_EVENTS 64u   /* all of them withdrawn at once, and as many before that */
 enum { SHENG_AWDL_NODE_PRESENT = 1, SHENG_AWDL_NODE_ABSENT = 2 };
 
 struct sheng_awdl_node_event {
@@ -860,6 +860,8 @@ static const struct sheng_awdl_svc_label kShengAwdlD2dLabels[] SHENG_AWDL_DC = {
   {0xc01cu, 11u, kShengAwdlLblUdpLocal}, {0xc011u, 6u, kShengAwdlLblLocal},
 };
 
+#define SHENG_AWDL_RR_A 0x01u
+#define SHENG_AWDL_RR_AAAA 0x1cu
 #define SHENG_AWDL_RR_PTR 0x0cu
 #define SHENG_AWDL_RR_TXT 0x10u
 #define SHENG_AWDL_RR_SRV 0x21u
@@ -1039,9 +1041,11 @@ static inline SHENG_AWDL_NOINLINE int sheng_awdl_svc_allowed(const uint8_t *name
   return 0;
 }
 
-/* What the stored 120 records are: somebody here looks for a service (0x01), offers one whose name goes on air (0x02), or
- * neither. Together they are active_service_count. Uses st->svc_name. */
-enum { SHENG_AWDL_KIND_LOOK, SHENG_AWDL_KIND_OFFER, SHENG_AWDL_KIND_OTHER, SHENG_AWDL_KIND_N };
+/* What the stored 120 records are: somebody here looks for a service (0x01), offers one whose name goes on air (0x02), or offers
+ * something else. Passive: nobody uses AWDL for it. The system has these out from boot on: this host's address both ways and rapportd's
+ * two pairing services, which AirDrop needs only once something else runs AWDL; nor does what cannot be read count. What goes on air
+ * is not decided here (sheng_awdl_svc_allowed). Together they are active_service_count. Uses st->svc_name. */
+enum { SHENG_AWDL_KIND_LOOK, SHENG_AWDL_KIND_OFFER, SHENG_AWDL_KIND_OTHER, SHENG_AWDL_KIND_PASSIVE, SHENG_AWDL_KIND_N };
 static inline SHENG_AWDL_NOINLINE void sheng_awdl_svc_kinds(struct sheng_awdl_ioctl_state *st,
                                                             uint32_t n[SHENG_AWDL_KIND_N]) {
   memset(n, 0, SHENG_AWDL_KIND_N * sizeof(n[0]));
@@ -1053,11 +1057,13 @@ static inline SHENG_AWDL_NOINLINE void sheng_awdl_svc_kinds(struct sheng_awdl_io
     if (cur + rl > st->service_tlvs_len) break;
     if (tlv[0] == 0x01u) {
       n[SHENG_AWDL_KIND_LOOK]++;
-    } else if (sheng_awdl_svc_classify(st, tlv, &r, &name_len) == SHENG_AWDL_SVC_QUEUED &&
-               sheng_awdl_svc_allowed(st->svc_name, name_len)) {
-      n[SHENG_AWDL_KIND_OFFER]++;
+    } else if (sheng_awdl_svc_classify(st, tlv, &r, &name_len) != SHENG_AWDL_SVC_QUEUED ||
+               r.rr == SHENG_AWDL_RR_A || r.rr == SHENG_AWDL_RR_AAAA ||
+               sheng_awdl_contains_ci((const char *)st->svc_name, name_len - 1u, "appsvcprepair") ||
+               sheng_awdl_contains_ci((const char *)st->svc_name, name_len - 1u, "applicationservicepairing")) {
+      n[SHENG_AWDL_KIND_PASSIVE]++;
     } else {
-      n[SHENG_AWDL_KIND_OTHER]++;
+      n[sheng_awdl_svc_allowed(st->svc_name, name_len) ? SHENG_AWDL_KIND_OFFER : SHENG_AWDL_KIND_OTHER]++;
     }
     cur += rl;
   }
@@ -1288,7 +1294,7 @@ struct sheng_awdl_use { uint16_t type; uint8_t verdict, despite_airplay; char na
 static const struct sheng_awdl_use kShengAwdlUse[SHENG_AWDL_BY_N] SHENG_AWDL_DC = {
   { SHENG_A80211_AWDL_SYNC_ENABLED,     SHENG_AWDL_USE_YES,    1u, "sync" },
   { SHENG_A80211_AWDL_PEER_TRAFFIC,     SHENG_AWDL_USE_YES,    1u, "transfer" },  /* explicit: AirDrop, Sidecar, Rapport */
-  { SHENG_A80211_AWDL_PEER_SVC_REQ,     SHENG_AWDL_USE_UNSURE, 1u, "look" },      /* the three kinds of sheng_awdl_svc_kinds */
+  { SHENG_A80211_AWDL_PEER_SVC_REQ,     SHENG_AWDL_USE_UNSURE, 1u, "look" },      /* the first three kinds of sheng_awdl_svc_kinds */
   { SHENG_A80211_AWDL_PEER_SVC_REQ,     SHENG_AWDL_USE_UNSURE, 1u, "offer" },
   { SHENG_A80211_AWDL_PEER_SVC_REQ,     SHENG_AWDL_USE_UNSURE, 1u, "other" },
   { SHENG_A80211_AWDL_UPDATE_SVC_COUNT, SHENG_AWDL_USE_UNSURE, 1u, "count" },
