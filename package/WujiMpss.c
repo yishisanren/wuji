@@ -2689,6 +2689,9 @@ cell_serving_told(struct mp_run *m, const QcomQmiMessage *msg)
 	}
 	m->cell.look_open = m->cell.stays;
 	cell_looked(m, false);
+	/* The eSIM, just behind Cell4G, which its flip does not tell (that is true only behind a dial with own): 5G was not seen since, nor is it a minute */
+	const bool behind = cell_esim(m) && m->cell.widened &&
+	    (!m->cell.net_from || ms_since(m->started) - m->cell.net_from <= MP_CELL_LONG_MS);
 	if (m->cell.widened && s.registration == 1 && s.attached == 1 && s.radio == 12) {
 		m->cell.widened = false;
 		TELL("cell: BACK ON 5G");
@@ -2716,7 +2719,7 @@ cell_serving_told(struct mp_run *m, const QcomQmiMessage *msg)
 		m->cell.looks = 0;
 		if (m->cell.why >= WhyNoSignal && m->cell.why <= WhyRoaming) {
 			m->cell.why = WhyNone;          /* and with Cell4G, or just behind it, that alone may have kept the network away */
-			m->cell.tries = m->cell.way < Way4G && !m->cell.flip ? 0 : m->cell.tries;
+			m->cell.tries = m->cell.way < Way4G && !m->cell.flip && !behind ? 0 : m->cell.tries;
 		}
 		mp_quiet &= m->cell.settled || m->cell.redials > 2;     /* the first tries to dial are told of in full, however late */
 		cell_way(m);
@@ -2953,13 +2956,21 @@ cell_dial_over(struct mp_run *m)
 	return over;
 }
 
-/* Who has ended a session, by the reason that came with it (libqmi's numbers): a cause of 3GPP's, or a detach the network has asked for; a cause of the
- * modem's own, or that it is not attached to 4G any more. Of any other nobody knows. */
+/* Who has ended a session, by the reason that came with it (libqmi's qmi-enums-wds.h). Its numbers from 114 to 127 of 3GPP's are not in 3GPP's list, and
+ * their names do not tell. */
 static const char *
 cell_ended_by(struct cell_end end)
 {
-	const unsigned detail = end.type == 3 ? end.detail : 0;
-	return end.type == 6 || detail == 1067 || detail == 1068 ? kNetworkEnd : end.type == 2 || (detail >= 1028 && detail <= 1030) ? kModemEnd : kEnded;
+	const unsigned detail = end.detail;
+	switch (end.type) {
+	case 2:                                 /* the modem's own causes, but 206: "network initiated", and 204: "unknown" */
+		return detail == 206 ? kNetworkEnd : detail == 204 ? kEnded : kModemEnd;
+	case 3:                                 /* 1067, 1068: a detach the network has asked for; 1028 to 1030: not attached to 4G */
+		return detail == 1067 || detail == 1068 ? kNetworkEnd : detail >= 1028 && detail <= 1030 ? kModemEnd : kEnded;
+	case 6:                                 /* 3GPP's, but 128: a detach or a hang-up of our own */
+		return detail < 114 ? kNetworkEnd : detail == 128 ? kModemEnd : kEnded;
+	}
+	return kEnded;
 }
 
 static void
