@@ -705,6 +705,7 @@ extern "C" void wuji_ipa_init(void);              // WujiIpa.c (boot-arg wuji-mp
 extern "C" void wuji_cell_init(void);             // WujiCell.cpp (macOS, boot-arg wuji-mpss): registers kern.wuji_cell_loop only; no thread, no interface
 extern "C" void wuji_extdisp_start(void);         // WujiExtDisplay.cpp (macOS, boot-arg wuji-dp=2): a second display, unplugged; nothing else without it
 extern "C" void wuji_torch_init(void);            // WujiTorch.c (macOS): registers kern.wuji_torch; no hardware without the boot-arg wuji-torch=1
+extern "C" void wuji_haptic_init(void);           // WujiHaptic.c (macOS): nothing at all without the boot-arg wuji-haptic=1; with it kern.wuji_haptic and a thread, no hardware yet
 extern "C" void wuji_video_init(void);            // WujiVideo.c: registers kern.wuji_video only; no thread, no hardware
 // New features start late and one at a time, each named first (WUJI_LOG): apfs-103 and apfs-105 hung within a second of the
 // late probe, before the disk log or the USB serial console (wuji-f 0x1) could show which one. By 40 s the console is live, so the
@@ -867,6 +868,7 @@ void native_legacy_display_late_probe(void) {
     sheng_display_standby_probe();   // after the backlight (its DSI0 FIFO); sheng PR #183 order: after the DPU, before HID input
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
     wuji_torch_init();
+    wuji_haptic_init();
     wuji_sleep_probe();   // kern.wuji_sleep, with wuji-sleep=1; after everything it stops and starts
 #endif
     native_hid_input_probe();

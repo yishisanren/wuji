@@ -119,7 +119,7 @@ extern volatile uint64_t native_audio_requests[17];
 void wuji_gpu_hold(bool on);
 bool wuji_gpu_quiet(void), wuji_gpu_woke(void), wuji_gpu_up(void), wuji_gpu_worked(void);
 void wuji_gpu_slept(void);
-bool wuji_video_busy(void), wuji_cam_busy(void), wuji_torch_busy(void);
+bool wuji_video_busy(void), wuji_cam_busy(void), wuji_torch_busy(void), wuji_haptic_busy(void);
 bool wuji_mpss_runs(void), wuji_mpss_idle(void), wuji_mpss_still(void);
 int wuji_mpss_sleep(uint32_t limit), wuji_mpss_woke(void);     // WujiMpss.c
 void wuji_mpss_wake(void);
@@ -694,7 +694,7 @@ struct Need {char name[8]; bool (*on)();};
 constexpr Need kNeeds[] SL_CONST = {{"modem", needModem}, {"camera", wuji_cam_busy}, {"video", wuji_video_busy}, {"audio", needAudio},
                                     {"usbhost", needUsbHost}, {"screen2", wuji_ext_busy}, {"dpout", wuji_dpout_busy}, {"wifi", needWifi},
                                     {"awdl", wuji_awdl_there}, {"typec", needTypec}, {"sensors", needSensors}, {"scanout", wuji_dpu_scanout_on},
-                                    {"torch", wuji_torch_busy}};
+                                    {"torch", wuji_torch_busy}, {"haptic", wuji_haptic_busy}};    // last: its no means that it looks at everything anew after the sleep
 const char *needed() {
     for (const Need &n : kNeeds) if (n.on()) return n.name;
     return nullptr;
