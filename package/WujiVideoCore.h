@@ -145,7 +145,7 @@ static const struct vid_op vid_hw_on[] VID_CONST = {
  * clk_rcg2_shared_force_enable_clear): forced on, seen on, the new divider, the update seen done, no longer forced. An update from before
  * has to be over first; the divider is read back, and at last that neither an update nor the force is left.
  * Not from there: 480 MHz. Linux halves its PLLs and runs these two at 533 with the controller at 800; ours stays at 360. */
-#if WUJI_VIDEO && WUJI_VIDEO_FAST
+#if WUJI_VIDEO
 #define V_RCG_LIVE(r, div) \
 	{VidWait, 0, 500, VID_CC + (r), 1, 0}, V_SET(0, VID_CC + (r), 2), {VidWait, 0, 500, VID_CC + (r), V_BIT31, 0}, \
 	V_WRITE(0, VID_CC + (r) + 4, 1u << 20 | 1u << 8 | (div)), V_SET(0, VID_CC + (r), 1), {VidWait, 0, 500, VID_CC + (r), 1, 0}, \

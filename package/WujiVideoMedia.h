@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
-/* Decoding sessions on wuji's video core (WujiVideoMedia.c, WUJI_VIDEO=1 only) for VideoToolbox's channel (WujiVtHost.cpp): H.264 and
+/* Decoding sessions on wuji's video core (WujiVideoMedia.c) for VideoToolbox's channel (WujiVtHost.cpp): H.264 and
  * HEVC, 8 or 10 bits, 4:2:0, access units in, pictures out in the order they went in.
  *
  * Up to four at once (WUJI_VIDEO_SESSIONS). One thread has a session, from open to close, and makes every call; a call may wait for the

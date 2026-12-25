@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// VideoToolbox's channel to the video core (WUJI_VIDEO=1 only), between its two halves: WujiVtParavirt.cpp, the IOKit service, its
+// VideoToolbox's channel to the video core (macOS, or WUJI_VIDEO=1), between its two halves: WujiVtParavirt.cpp, the IOKit service, its
 // buffers and IOSurface, and WujiVtHost.cpp, the decoders behind it. Which locks and in what order: WujiVideo.h.
 #pragma once
 #include <stdint.h>

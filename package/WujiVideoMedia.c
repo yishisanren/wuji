@@ -20,19 +20,9 @@
  * once, for all of them. Lost: nothing is returned, and nothing runs on it until the reboot. A message that names nobody who is there is
  * counted and dropped, whatever is in it.
  */
-#include <sys/param.h>
-#include <sys/systm.h>
-#include <sys/errno.h>
-#include <kern/clock.h>
-#include <kern/thread.h>
-#include <mach/mach_time.h>
-#undef ALIGN                                    /* of the BSD headers; the shim below them has Linux's */
-#include <IOKit/IOLib.h>   // before the iris headers: their linux/types.h defines min and max only if nobody has
 #include "QcomIrisSession.h"
-#include "WujiVideo.h"
-#include "WujiVideoMedia.h"
-
-extern kern_return_t thread_terminate(thread_t);
+#include "WujiKernel.h"
+#include "WujiVideoComponent.h"
 
 #define VM_CONST __attribute__((section("__DATA_CONST,__const")))
 #define VM_SESSIONS     WUJI_VIDEO_SESSIONS
@@ -91,14 +81,6 @@ static bool prepared;                           /* the firmware has its system_p
 static bool several;                            /* there were two or more, or would have been, and somebody is still there: the log tells */
 static uint32_t strays, firmware_lines;         /* messages for nobody; lines of the firmware's log */
 static struct {uint64_t slot, pixels[8], most, told; uint32_t tells;} rate;     /* what was decoded in the last second, by eighths of one */
-
-static uint64_t
-now_ns(void)
-{
-	uint64_t ns;
-	absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
-	return ns;
-}
 
 static void
 failed(struct wuji_media *m, int err)
@@ -160,7 +142,6 @@ static int
 balance(void)
 {
 	several |= sessions() > 1;
-#if WUJI_VIDEO_FAST
 	for (unsigned told = 0, failures = 0; failures < 3;) {
 		uint64_t pixels = 0, traffic = 0;
 		for (unsigned i = 0; i < VM_SESSIONS; i++) {
@@ -185,14 +166,13 @@ balance(void)
 		IOSleep(r ? 20 : 1);
 		wuji_video_lock();
 	}
-#endif
 	return 0;
 }
 
 static uint64_t
 rate_add(uint64_t pixels)
 {
-	const uint64_t slot = now_ns() / (NSEC_PER_SEC / 8);
+	const uint64_t slot = wuji_video_now() / (NSEC_PER_SEC / 8);
 	uint64_t sum = 0;
 	for (uint64_t k = MIN(slot - rate.slot, 8); k; k--) {
 		rate.pixels[(slot - k + 1) % 8] = 0;
@@ -212,7 +192,7 @@ rate_tell(void)
 	const uint64_t sum = rate_add(0);
 	VLOG("load: %u sessions, %llu million pixels in the last second, %llu at most", sessions() + leaving, sum / 1000000, rate.most / 1000000);
 	rate.most = 0;
-	rate.told = now_ns();
+	rate.told = wuji_video_now();
 }
 
 /* ---- the session's plumbing (struct qcom_iris_session_ops), with the core lock held ---- */
@@ -292,8 +272,8 @@ static void op_release(void *context, void *handle) {buffer_free(context, handle
 static bool
 op_wait(void *context, struct qcom_iris_session *s, unsigned milliseconds)
 {
-	const uint64_t until = now_ns() + milliseconds * 1000000ull;
-	while (!s->responded && !gone(context) && now_ns() < until) {
+	const uint64_t until = wuji_video_now() + milliseconds * 1000000ull;
+	while (!s->responded && !gone(context) && wuji_video_now() < until) {
 		wuji_video_unlock();
 		IOSleep(1);
 		wuji_video_lock();
@@ -418,7 +398,7 @@ hear(const uint32_t *w)
 		firmware_log();
 		lost(system);
 	} else if (m) {
-		m->heard = now_ns();
+		m->heard = wuji_video_now();
 		qcom_iris_session_handle(&m->s, w);
 	} else if (h->session_id) {
 		strays++;                       /* late, for a session that is closed; 0 is the firmware's own */
@@ -462,13 +442,13 @@ pump(void)
 /* Started by the first session, gone after the last. Whoever finds nobody there says so with the lock held and touches nothing after it:
  * a session that comes then starts another. */
 static void
-receiver(__unused void *parameter, __unused wait_result_t result)
+receiver(void)
 {
 	wuji_video_lock();
 	for (;;) {
 		bool awaited = false, any = false;
 		pump();
-		if (sessions() > 1 && rate.tells < VM_TELLS && now_ns() - rate.told >= VM_TELL_NS) {
+		if (sessions() > 1 && rate.tells < VM_TELLS && wuji_video_now() - rate.told >= VM_TELL_NS) {
 			rate.tells++;
 			rate_tell();
 		}
@@ -506,7 +486,6 @@ receiver(__unused void *parameter, __unused wait_result_t result)
 	}
 	listening = false;
 	wuji_video_unlock();
-	(void)thread_terminate(current_thread());
 }
 
 /* ---- the session's own thread ---- */
@@ -607,7 +586,6 @@ wuji_media_open(const struct wuji_media_format *f, uint64_t deadline, void (*wak
 	q.src_width = (f->width + align) & ~align;
 	q.src_height = (f->height + align) & ~align;
 	struct wuji_media *m;
-	thread_t thread;
 	unsigned slot;
 	uint32_t id;
 	int r;
@@ -625,7 +603,7 @@ wuji_media_open(const struct wuji_media_format *f, uint64_t deadline, void (*wak
 		    (r = wuji_video_room(21ull * qcom_iris_buffer_size(&q, QcomIrisBufOutput)) ? 0 : ENOMEM))) {
 			wuji_video_unclaim(slot);
 		}
-		if ((r != EBUSY && r != ENOMEM && r != ENOSPC) || !wait || now_ns() >= deadline) {
+		if ((r != EBUSY && r != ENOMEM && r != ENOSPC) || !wait || wuji_video_now() >= deadline) {
 			break;
 		}
 		wuji_video_unlock();
@@ -659,25 +637,24 @@ wuji_media_open(const struct wuji_media_format *f, uint64_t deadline, void (*wak
 	qcom_iris_session_init(&m->s, &m->ops, &header_id, &packet_id, id, false, q.codec, VM_PIPES);
 	firmware_lines = 0;
 	if (sessions() < 3) {
-		rate.told = now_ns();
+		rate.told = wuji_video_now();
 		rate.most = 0;
 	}
 	if (!listening) {
 		listening = true;
 		prepared = false;
 		strays = 0;
-		if (kernel_thread_start(receiver, NULL, &thread) != KERN_SUCCESS) {
+		if (wuji_video_thread(receiver)) {
 			m->used = listening = false;
 			wuji_video_unclaim(slot);
 			wuji_video_unlock();
 			return ENOMEM;
 		}
-		thread_deallocate(thread);
 	}
 	r = start(m, f, &seen);
-	const uint64_t until = MIN(deadline, now_ns() + VM_START_MS * 1000000ull);
+	const uint64_t until = MIN(deadline, wuji_video_now() + VM_START_MS * 1000000ull);
 	while (!r && !(r = m->err) && !m->started) {
-		if (now_ns() >= until) {
+		if (wuji_video_now() >= until) {
 			VLOG("NO ANSWER to START");
 			r = ETIMEDOUT;
 			break;
@@ -862,7 +839,7 @@ wuji_media_step(struct wuji_media *m, uint32_t *news, struct wuji_media_format *
 			} else {
 				*news = WujiMediaResized;
 			}
-			m->heard = now_ns();
+			m->heard = wuji_video_now();
 		} else if (m->last) {
 			m->last = m->draining = false;
 			*news = WujiMediaDrained;
@@ -944,7 +921,7 @@ wuji_media_input(struct wuji_media *m, uint32_t index, uint32_t bytes, uint64_t 
 	int r = gone(m) ? EIO : m->err;
 	if (!r) {
 		m->in_turn[index] = Theirs;
-		m->heard = now_ns();
+		m->heard = wuji_video_now();
 		r = qcom_iris_session_queue_input(&m->s, index, m->in[index]->iova, m->in[index]->bytes, 0, bytes, tag, 0);
 	}
 	if (r) {
@@ -965,7 +942,7 @@ wuji_media_drain(struct wuji_media *m)
 	}
 	if (!r) {
 		m->draining = true;
-		m->heard = now_ns();
+		m->heard = wuji_video_now();
 		if ((r = -qcom_iris_decoder_drain(&m->s))) {
 			failed(m, r);
 		}
@@ -980,5 +957,5 @@ wuji_media_quiet(struct wuji_media *m)
 	wuji_video_lock();
 	const uint64_t heard = m->heard;
 	wuji_video_unlock();
-	return (now_ns() - heard) / 1000000;
+	return (wuji_video_now() - heard) / 1000000;
 }

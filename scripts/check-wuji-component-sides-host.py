@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
-"""Host check of the Bluetooth component: package/WujiComponent.h, WujiBtComponent.[ch], components/, WujiBt.cpp's start and the build script.
+"""Host check of our components: package/WujiComponent.h, the two sides of each (WujiBtComponent, WujiVideoComponent), the kernel's callers and the build script.
 
-usage: check-wuji-bt-component-host.py QCA_BLUETOOTH WORK [--fast] [--case REGEX] [--mutate]
+usage: check-wuji-component-sides-host.py QCA_BLUETOOTH WORK [--fast] [--case REGEX] [--mutate]
        (WORK: a directory for the objects, not /tmp; llvm-ar, clang and binutils' objcopy are needed)
 
-Runs the Bluetooth part of build-wuji-legacy-display-27.py itself, for macOS and for iPadOS, with the local clang for arm64e. Then the kernel's side,
-the component and wuji_bt_early/wuji_bt_start as they stand in WujiBt.cpp run here against QcaBluetooth's model of the controller, with address and
-undefined behaviour checks or, with --fast, optimized without them: each state of the component times each event. --mutate breaks one place at a time
-and expects the case named with it to fail. Half a minute; --mutate one and a half, two processes."""
+Runs the Bluetooth and the video part of build-wuji-legacy-display-27.py itself, for macOS and for iPadOS, with the local clang for arm64e. Then the
+kernel's side, the component and wuji_bt_early/wuji_bt_start as they stand in WujiBt.cpp run here against QcaBluetooth's model of the controller, and
+kern.wuji_video and kern.vt_paravirt as they stand in WujiVideo.c against a decoder that notes what it is asked, with address and undefined behaviour
+checks or, with --fast, optimized without them: each state of the component times each event. --mutate breaks one place at a time and expects the case
+named with it to fail. Half a minute; --mutate one and a half, two processes."""
 import argparse
 import hashlib
 import multiprocessing
@@ -32,14 +33,19 @@ REPO, WORK = Path(__file__).resolve().parents[1], OPTIONS.work / ('fast' if OPTI
 GPL = ['btqca.o', 'qbt_core.o', 'qbt_linux.o']
 SOURCES = ['package/WujiComponent.h', 'package/WujiBtComponent.h', 'package/WujiBtComponent.c', 'package/WujiBt.h', 'package/WujiBt.cpp', 'package/WujiLog.h',
            'package/LegacyDisplayProbe.cpp', 'components/WujiKext.h', 'components/bluetooth/WujiBtKext.c', 'components/exports.txt',
-           'patches/QcaBluetooth/0001-qbt-board-variant-peach.patch', 'scripts/build-wuji-legacy-display-27.py', 'scripts/build-wuji-c.py']
+           'patches/QcaBluetooth/0001-qbt-board-variant-peach.patch', 'scripts/build-wuji-legacy-display-27.py', 'scripts/build-wuji-c.py',
+           *(f'package/{n}' for n in ('WujiVideoComponent.h', 'WujiVideoComponent.c', 'WujiKernel.h', 'WujiAudio.h', 'WujiVideo.h', 'WujiVideo.c', 'WujiVideoCore.h', 'WujiVideoMedia.h',
+                                      'WujiVideoMedia.c', 'WujiVideoDecode.c', 'WujiVt.h', 'WujiVtHost.cpp', 'WujiVtParavirt.cpp', 'WujiVtWire.h')), 'components/video/WujiVideoKext.c',
+           *(str(p.relative_to(REPO)) for p in sorted((REPO / 'package/qcom_iris').rglob('*.[ch]')))]
+GPL_VIDEO = ['IrisBuffers.o', 'IrisHfi.o', 'IrisSession.o', 'WujiVideoDecode.o', 'WujiVideoMedia.o', 'iris_vpu_buffer.o']
+HERE = ['qbt_core.c', 'qbt_linux.c', 'btqca.c', 'WujiBtComponent.c', 'WujiBtKext.c', 'WujiVideoComponent.c', 'WujiVideoKext.c', *(f'{n[:-2]}.c' for n in GPL_VIDEO)]   # no header of XNU but those below
 HEADERS = {   # what the sources take from XNU, for the arm64e objects; on the host only the first
     'IOKit/IOLib.h': '#pragma once\n#include <stdarg.h>\n#ifdef __cplusplus\nextern "C"\n#endif\nvoid IOLogv(const char *, va_list);\n',
     'string.h': '#pragma once\n#include <stddef.h>\nvoid *memcpy(void *, const void *, size_t); void *memset(void *, int, size_t); void *memmove(void *, const void *, size_t);\n'
                 'int memcmp(const void *, const void *, size_t); size_t strlen(const char *); int strcmp(const char *, const char *);\n'
                 'char *strchr(const char *, int); char *strrchr(const char *, int);\n',
     'sys/systm.h': '#pragma once\n#include <stdarg.h>\n#include <string.h>\nint snprintf(char *, size_t, const char *, ...); int vsnprintf(char *, size_t, const char *, va_list);\n',
-    'sys/errno.h': '#pragma once\n' + ''.join(f'#define {n} {v}\n' for n, v in dict(ENOENT=2, EIO=5, ENXIO=6, ENOMEM=12, EFAULT=14, EBUSY=16, ENODEV=19, EINVAL=22, ERANGE=34,
+    'sys/errno.h': '#pragma once\n' + ''.join(f'#define {n} {v}\n' for n, v in dict(ENOENT=2, EIO=5, ENXIO=6, ENOMEM=12, EFAULT=14, EBUSY=16, ENODEV=19, EINVAL=22, EFBIG=27, ENOSPC=28, ERANGE=34,
         EAGAIN=35, EALREADY=37, EMSGSIZE=40, ENOTSUP=45, ENETDOWN=50, ENOBUFS=55, ETIMEDOUT=60, ECANCELED=89, EILSEQ=92, EBADMSG=94, ENODATA=96, EPROTO=100, EOPNOTSUPP=102).items())}
 
 
@@ -73,8 +79,8 @@ def between(text, begin, end):
     return text[at:text.index(end, at)]
 
 
-def build(top, macos, name):
-    """The Bluetooth part of the build script, run with stand-ins for its compile helpers and for ar."""
+def build(top, macos, name, video=None):
+    """The Bluetooth part of the build script, or with video, which is WUJI_VIDEO on its command line, the video part; with stand-ins for its compile helpers and for ar."""
     script, options = ((top / 'scripts' / n).read_text() for n in ('build-wuji-legacy-display-27.py', 'build-wuji-c.py'))
     root = top / name
     (root / 'kits').mkdir(parents=True, exist_ok=True)
@@ -88,7 +94,7 @@ def build(top, macos, name):
         extra = [str(x) for x in extra]
         if Path(dst) != Path('/dev/null'):
             compiled[Path(dst)] = Path(src), extra
-        if Path(src).name not in ('qbt_core.c', 'qbt_linux.c', 'btqca.c', 'WujiBtComponent.c', 'WujiBtKext.c'):   # needs XNU's headers
+        if Path(src).name not in HERE:   # needs XNU's headers
             if '-MD' in extra:   # which it opens can be said without them
                 extra = [*extra[:extra.index('-E')], '-M', '-MG', '-Wno-unused-command-line-argument']
             else:
@@ -104,10 +110,12 @@ def build(top, macos, name):
         if not value:
             raise SystemExit(why)
     space = dict(ROOT=root, OUT=out, MACOS=macos, Path=Path, os=os, sys=sys, re=re, struct=struct, shutil=shutil, hashlib=hashlib, compile_c=compile_c, run=run, require=require,
-                 compile_cpp=lambda src, dst, extra=(): compile_c(src, dst, '', extra, False), input_objects=[], print=lambda *_: None, sha=lambda p: hashlib.sha256(Path(p).read_bytes()).hexdigest())
+                 llvm=Path('/usr/bin'), compile_cpp=lambda src, dst, extra=(): compile_c(src, dst, '', extra, False), input_objects=[], print=lambda *_: None, sha=lambda p: hashlib.sha256(Path(p).read_bytes()).hexdigest())
     os.environ['QCA_BLUETOOTH_DIR'] = str(OPTIONS.qca)
-    exec(between(script, "WUJI_DEVICE = (ROOT / 'kits/wuji')", '\n# wuji sensors') + between(script, 'qbt_flags = [', "# UniXNU-sheng's touch core"), space)
-    return types.SimpleNamespace(**{k: space.get(k) for k in ('input_objects', 'bt_src', 'bt_archive', 'interface', 'data_const_strings')}, compiled=compiled, out=out, root=root)
+    os.environ['WUJI_VIDEO'] = video or ''
+    exec(between(script, "WUJI_DEVICE = (ROOT / 'kits/wuji')", '\n# wuji sensors') + (between(script, 'qbt_flags = [', "# UniXNU-sheng's touch core") if video is None else
+                                                                                   between(script, '\nVIDEO = ', '\nqbt_flags = [')), space)
+    return types.SimpleNamespace(**{k: space.get(k) for k in ('input_objects', 'bt_src', 'data_const_strings')}, compiled=compiled, out=out, root=root)
 
 
 CASES = {}
@@ -135,8 +143,8 @@ def _(top):
             return f'{source.name} in the kernel: {line}'
     folder = b.out / 'members'
     folder.mkdir(exist_ok=True)
-    members = subprocess.check_output(['llvm-ar', 't', b.bt_archive], text=True).split()
-    subprocess.run(['llvm-ar', 'x', b.bt_archive], cwd=folder, check=True)
+    members = subprocess.check_output(['llvm-ar', 't', b.bt_src / 'out/WujiBluetooth.a'], text=True).split()
+    subprocess.run(['llvm-ar', 'x', b.bt_src / 'out/WujiBluetooth.a'], cwd=folder, check=True)
     if sorted(members) != sorted(['WujiBtKext.o', *GPL]):
         return f'the archive has {members}'
     for name in GPL:   # the objects of the kernel before the split, but for the move of their literals
@@ -162,23 +170,22 @@ def _(top):
 def _(top):
     b = build(top, False, 'ipados')
     linked = [p.name for p in b.input_objects]
-    if linked != ['qbt_core.o', 'qbt_linux.o', 'qbt_transport.o', 'btqca.o', 'Sm8850GeniUart.o', 'Sm8850Gcc.o', 'WujiBtCore.o', 'QcaBtFirmware.o', 'WujiBt.o'] or b.bt_archive:
+    if linked != ['qbt_core.o', 'qbt_linux.o', 'qbt_transport.o', 'btqca.o', 'Sm8850GeniUart.o', 'Sm8850Gcc.o', 'WujiBtCore.o', 'QcaBtFirmware.o', 'WujiBt.o'] or list(b.bt_src.glob('out/*.a')):
         return f'the kernel gets {linked}'
 
 
-def hashes(b):
-    return [next(x for x in b.compiled[b.out / name][1] if 'INTERFACE' in x) for name in ('WujiBtComponent.o', 'qca-bluetooth/WujiBtKext.o')]
+def hashes(b, names=('WujiBtComponent.o', 'WujiBtKext.o')):
+    return [next(x for x in next(v for k, v in b.compiled.items() if k.name == name)[1] if 'INTERFACE' in x) for name in names]
 
 
 MORE = '\nstruct wuji_more {int more;};\n'   # what another version of a header has
-KEXT_PATH, SIDE_PATH, CPP_PATH = "[*qbt_flags, '-I', ", "OUT / 'WujiBtComponent.o', ['-I', ", "kits/wuji/WujiBt.cpp', OUT / 'WujiBt.o', ['-I', "
-SHADOWS = {   # where else a compiler finds a header of ours: that part of the build script changed, where, and whether the build stops or only the two hashes differ
-    "beside the component's source": ('', '', 'components/bluetooth/WujiBtComponent.h', True),
-    'joined -I': (KEXT_PATH, "[f'-I{WUJI_DEVICE}/other', *qbt_flags, '-I', ", 'other/qbt.h', True),
-    '-iquote': (KEXT_PATH, "['-iquote', str(WUJI_DEVICE / 'other'), *qbt_flags, '-I', ", 'other/qbt.h', True),
-    'kits/ArmSmmu4K before qbt': ('', '', 'macos/kits/ArmSmmu4K/qbt.h', True),
-    "WujiBt.cpp's path": (CPP_PATH, CPP_PATH.replace("['-I', ", "['-I', str(WUJI_DEVICE / 'other'), '-I', "), 'other/qbt.h', True),
-    "the kernel side's path": (SIDE_PATH, SIDE_PATH.replace("['-I', ", "[f'-I{WUJI_DEVICE}/other', '-I', "), 'other/qbt.h', False),
+FLAGS, CPP = "recipe, flags = 'bsd/DEVELOPMENT/wuji_ufs.o.json', [*flags, ", "compile_cpp, ROOT / 'kits/wuji/WujiBt.cpp', ['-I', "
+SHADOWS = {   # where else a compiler finds a header of ours: that part of the build script changed, and where. The build stops: the kernel's callers have other ones
+    "beside the component's source": ('', '', 'components/bluetooth/WujiBtComponent.h'),
+    'joined -I': (FLAGS, FLAGS.replace('[', "[f'-I{WUJI_DEVICE}/other', "), 'other/qbt.h'),
+    '-iquote': (FLAGS, FLAGS + "'-iquote', str(WUJI_DEVICE / 'other'), ", 'other/qbt.h'),
+    'kits/ArmSmmu4K before qbt': ('', '', 'macos/kits/ArmSmmu4K/qbt.h'),
+    "WujiBt.cpp's path": (CPP, CPP.replace("['-I', ", "['-I', str(WUJI_DEVICE / 'other'), '-I', "), 'other/qbt.h'),
 }
 
 
@@ -194,7 +201,7 @@ for _at, _shadow in SHADOWS.items():
     @case(f'other header: {_at}', ('构建，两边头文件不同', _at))
     def _(top, at=_at, shadow=_shadow):
         """The compiler takes another header there; so must the hash."""
-        old, new, path, stops = shadow
+        old, new, path = shadow
         own = copy(top, 'shadow-' + re.sub(r'\W+', '-', at))
         for left in (own / 'macos/kits/ArmSmmu4K/qbt.h', own / 'components/bluetooth/WujiBtComponent.h'):   # an earlier run's
             if left.exists():
@@ -205,16 +212,14 @@ for _at, _shadow in SHADOWS.items():
         if text.count(old) != 1 and old:
             return f'the build script has {text.count(old)} times {old}'
         text = text.replace(old, new) if old else text
-        if old == CPP_PATH:   # the compiler is asked with the options of the compilation
-            text = text.replace("kits/wuji/WujiBt.cpp', flags=['-I', ", "kits/wuji/WujiBt.cpp', flags=['-I', str(WUJI_DEVICE / 'other'), '-I', ")
         script.write_text(text)
         real = plain.bt_src / 'include/qbt.h' if path.endswith('qbt.h') else own / 'package/WujiBtComponent.h'
         write(own / path, real.read_text().replace('#define QBT_H\n', '#define QBT_H' + MORE).replace('#include "qbt.h"\n', '#include "qbt.h"' + MORE))
         try:
-            pair = hashes(build(own, True, 'macos'))
+            build(own, True, 'macos')
         except SystemExit as stop:
-            return None if stops and 'WujiBt.cpp is compiled with other headers' in str(stop) else f'stops: {stop}'
-        return 'the build goes on' + ', both sides have one hash' * (pair[0] == pair[1]) if stops or pair[0] == pair[1] else None
+            return None if 'WujiBt.cpp is compiled with other headers than ' in str(stop) else f'stops: {stop}'
+        return 'the build goes on'
 
 
 @case('interface hash', ('构建', 'macOS'))
@@ -260,17 +265,151 @@ for _name, _line, _said in (('a macro of the build', '#if WUJI_BT_FAST\n#endif\n
         return 'the build goes on' if said else None
 
 
+def licence(b, linked):
+    """Whatever goes into the kernel is not under the GPL, nor is a header of ours that its source opens."""
+    for p in linked:
+        source, extra = b.compiled[p.with_name(p.name.replace('.late.', '.'))]
+        opened = subprocess.check_output(['clang', '-target', 'arm64e-apple-ios27.0', '-M', '-MG', '-DKERNEL', '-I', str(b.root.parent / 'kernel'), '-I', str(source.parent), *extra, str(source)],
+                                         text=True).replace('\\\n', ' ').split()[1:] if source.exists() else []
+        for path in {source, *map(Path, opened)}:
+            here = REPO / 'package' / path.name if path.parent.name == 'wuji' or path.parent.name == 'package' else path
+            if here.exists() and str(b.root.parent) in str(path) and 'kernel' not in path.parts and 'GPL' in here.read_text().split('\n', 1)[0]:
+                return f'{source.name} in the kernel: {path} is under the GPL'
+
+
+VIDEO_SIDES = 'WujiVideoComponent.o', 'WujiVideoKext.o'
+
+
+@case('video: macOS build', ('构建', '视频，macOS'))
+def _(top):
+    b, other = build(top, True, 'video', ''), build(top, False, 'video-before', '1')
+    linked = [p.name for p in b.input_objects]
+    if set(linked) & {*GPL_VIDEO, 'WujiVideoKext.o'} or not {'WujiVideo.o', 'WujiVtHost.o', 'WujiVtParavirt.late.o', 'WujiVideoComponent.o'} <= set(linked):
+        return f'the kernel gets {linked}'
+    if licence(b, b.input_objects):
+        return licence(b, b.input_objects)
+    if '-DWUJI_VIDEO=1' not in b.compiled[b.out / 'WujiVideo.o'][1]:
+        return 'WujiVideo.c is without the channel'
+    archive, folder = b.bt_src / 'out/WujiVideo.a', b.out / 'members'
+    folder.mkdir(exist_ok=True)
+    members = subprocess.check_output(['llvm-ar', 't', archive], text=True).split()
+    subprocess.run(['llvm-ar', 'x', archive], cwd=folder, check=True)
+    if sorted(members) != sorted(['WujiVideoKext.o', *GPL_VIDEO]):
+        return f'the archive has {members}'
+    for name in GPL_VIDEO:   # the objects of a kernel with the decoder in it, but for the move of their literals
+        moved = folder / f'moved-{name}'
+        moved.write_bytes((folder / name).read_bytes())
+        b.data_const_strings(moved)
+        new, old = moved.read_bytes(), (other.out / name).read_bytes()
+        if new[:len(old)] != old or new[len(old):].strip(b'\n\0'):
+            return f'{name} is not the object that such a kernel had'
+    names = lambda option: {line.split()[-1] for m in members for line in subprocess.check_output(['llvm-nm', option, folder / m], text=True).splitlines() if line.strip()}
+    public = {w for line in (top / 'components/exports.txt').read_text().splitlines() for w in line.split('#')[0].split()}
+    missing = names('--undefined-only') - names('--defined-only') - public
+    if missing:
+        return f'not in exports.txt: {missing}'
+    kernel = (top / 'package/WujiVideo.c').read_text() + (top / 'package/WujiAudioPas.c').read_text() if (top / 'package/WujiAudioPas.c').exists() else (REPO / 'package/WujiAudioPas.c').read_text() + (top / 'package/WujiVideo.c').read_text()
+    nowhere = [n for n in public if re.match('_wuji_(video|audio)_', n) and not n.endswith('_register') and not re.search(rf'^(\w[\w *]* \*?)?{n[1:]}(\(|[,;])|^uint32_t .*\b{n[1:]}\b.*;', kernel, re.M)]
+    if nowhere:
+        return f'the kernel has no {nowhere}'
+    pair = hashes(b, VIDEO_SIDES)
+    if pair[0] != pair[1] or not re.fullmatch('-DWUJI_VIDEO_INTERFACE=0x[0-9a-f]{16}ull', pair[0]):
+        return f'the two sides have {pair}'
+
+
+@case('video: iPadOS build', ('构建', '视频，iPadOS，没写 WUJI_VIDEO'), ('构建', '视频，iPadOS，WUJI_VIDEO=1'))
+def _(top):
+    none, linked = build(top, False, 'video-none', ''), build(top, False, 'video-linked', '1')
+    if [p.name for p in none.input_objects if 'Video' in p.name or 'Vt' in p.name or p.name in GPL_VIDEO] != ['WujiVideo.o'] or '-DWUJI_VIDEO=0' not in none.compiled[none.out / 'WujiVideo.o'][1]:
+        return f'without the word: {[p.name for p in none.input_objects]}'
+    names = [p.name for p in linked.input_objects]
+    if not {*GPL_VIDEO, 'WujiVideo.o', 'WujiVtHost.o', 'WujiVtParavirt.late.o'} <= set(names) or {*VIDEO_SIDES} & set(names):
+        return f'with it: {names}'
+    if [*none.bt_src.glob('out/*.a'), *linked.bt_src.glob('out/*.a')]:
+        return 'a component on iPadOS'
+
+
+@case('video: interface hash', ('构建', '视频，macOS'))
+def _(top):
+    """A change in any header that the decoder and the kernel share changes the hash; none of them may depend on a macro of the build."""
+    own, seen = copy(top, 'video-hash'), {}
+    first = hashes(build(own, True, 'macos', ''), VIDEO_SIDES)[0]
+    for name in ('WujiVideo.h', 'WujiVideoMedia.h', 'WujiAudio.h', 'WujiComponent.h', 'WujiVideoComponent.h', 'WujiKernel.h', 'WujiVt.h'):
+        path = own / 'package' / name
+        text = path.read_text()
+        path.write_text(text + MORE.replace('wuji_more', f'wuji_more_{len(name)}'))
+        pair = hashes(build(own, True, 'macos', ''), VIDEO_SIDES)
+        path.write_text(text)
+        if pair[0] != pair[1]:
+            return f'{name}: {pair}'
+        seen[name] = pair[0]
+    if {seen.pop('WujiKernel.h'), seen.pop('WujiVt.h')} != {first} or first in seen.values() or len({*seen.values()}) != 5:
+        return f'{first}: {seen}'
+    (own / 'package/WujiVideo.h').write_text((own / 'package/WujiVideo.h').read_text().replace('#define VI_LINES', '#ifndef WUJI_VIDEO_FAST\n#endif\n#define VI_LINES'))
+    try:
+        build(own, True, 'macos', '')
+    except SystemExit as stop:
+        return None if 'WujiVideo.h depends on a macro' in str(stop) else str(stop)
+    return 'a switch in WujiVideo.h accepted'
+
+
+for _at, _path in (("beside the component's source", 'components/video/WujiVideoMedia.h'), ('in the calculator of Linux', 'package/qcom_iris/include/WujiVideo.h'),
+                   ('kits/ArmSmmu4K', 'macos/kits/ArmSmmu4K/WujiVideoMedia.h')):
+    @case(f'video: other header: {_at}', ('构建，两边头文件不同', f'视频，{_at}'))
+    def _(top, at=_at, path=_path):
+        """These places come after the source's own directory: only a header that the compiler takes there may stop the build."""
+        own = copy(top, 'video-shadow-' + re.sub(r'\W+', '-', at))
+        for left in (own / path,):
+            if left.exists():
+                left.rename(left.with_suffix('.old'))
+        first = hashes(build(own, True, 'macos', ''), VIDEO_SIDES)
+        write(own / path, (own / 'package' / Path(path).name).read_text() + MORE)
+        return None if hashes(build(own, True, 'macos', ''), VIDEO_SIDES) == first else 'a header that nobody takes changes the hash'
+
+
+@case("video: the caller's own header", ('构建，两边头文件不同', '视频，通道那一侧'))
+def _(top):
+    own = copy(top, 'video-caller')
+    host = own / 'package/WujiVtHost.cpp'
+    host.write_text((top / 'package/WujiVtHost.cpp').read_text().replace('#include "WujiVideoComponent.h"', '#include "other/WujiVideoComponent.h"'))
+    write(own / 'package/other/WujiVideoComponent.h', (own / 'package/WujiVideoComponent.h').read_text() + MORE)
+    try:
+        build(own, True, 'macos', '')
+    except SystemExit as stop:
+        return None if 'WujiVtHost.cpp is compiled with other headers than ' in str(stop) else str(stop)
+    return 'the build goes on'
+
+
+@case('video: kernel names', ('构建', '视频，macOS'))
+def _(top):
+    """WujiKernel.h beside the kernel's own headers: the same values and prototypes, or the compiler stops."""
+    text = (top / 'package/WujiKernel.h').read_text()
+    values = dict(re.findall(r'\b(E[A-Z]+) = (\d+)', text))
+    kernel = dict(re.findall(r'#define (E[A-Z]+) (\d+)', HEADERS['sys/errno.h']))
+    if len(values) < 10 or any(kernel.get(k) != v for k, v in values.items()):
+        return f'{values}'
+    used = {w for n in ('WujiVideoMedia.c', 'WujiVideoDecode.c') for w in re.findall(r'\bE[A-Z]{2,}\b', (top / 'package' / n).read_text())} - {'ENCODER'}
+    if used - set(values):
+        return f'without a value: {used - set(values)}'
+    for name in ('WujiVideoMedia.c', 'WujiVideoDecode.c'):
+        named = re.findall(r'#include [<"]([^>"]+)', (top / 'package' / name).read_text())
+        if named != ['QcomIrisSession.h', 'WujiKernel.h', 'WujiVideoComponent.h']:
+            return f'{name} includes {named}'
+
+
 @case('hook', ('构建', 'macOS'))
 def _(top):
     """The component starts before the first function that asks for it, under the name it has, and on macOS only."""
     probe = (top / 'package/LegacyDisplayProbe.cpp').read_text()
     body = between(probe, 'void native_legacy_display_late_probe(void) {', '\n}\n')
     name = re.search(r'WUJI_KEXT\("([^"]+)"', (top / 'components/bluetooth/WujiBtKext.c').read_text())[1]
-    at = [body.index(x) for x in (f'"{name}"', 'loadKextWithIdentifier(name, false)', '#endif', 'wuji_wifi_publish_mac();', 'wuji_bt_early();')]
-    if at != sorted(at) or probe.count(f'"{name}"') != 1 or '#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX\n' not in body[at[0] - 400:at[0]]:
+    at = [body.index(x) for x in (f'"{name}"', '"wuji.component.video"', 'loadKextWithIdentifier(name, false)', '#endif', 'wuji_wifi_publish_mac();', 'wuji_bt_early();', 'wuji_video_init();')]
+    if 'WUJI_KEXT("wuji.component.video", ' not in (top / 'components/video/WujiVideoKext.c').read_text():
+        return 'the hook asks for another name'
+    if at != sorted(at) or probe.count(f'"{name}"') != 1 or probe.count('"wuji.component.video"') != 1 or '#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX\n' not in body[at[0] - 400:at[0]]:
         return f'order {at}'
     listed = (top / 'components/exports.txt').read_text().split()
-    if '_wuji_bt_register' not in listed:
+    if not {'_wuji_bt_register', '_wuji_video_register'} <= set(listed):
         return 'the registration is not public'
 
 
@@ -455,8 +594,8 @@ def program(top, ipados=False):
     include = [x for d in (top / 'host', top / 'package', *(b.bt_src / d for d in ('include', 'src', 'shim', 'out/linux', '.')), top / 'components') for x in ('-I', str(d))]
     check = ['-O2'] if OPTIONS.fast else ['-O1', '-g', '-fsanitize=address,undefined', '-fno-sanitize-recover=all']
     common = [*check, '-Wall', '-Wextra', '-Werror', '-Wno-unused-parameter', '-Wno-sign-compare', '-Wno-shadow', '-Wno-unused-function', f'-DIPADOS={ipados:d}']
-    interface = next(x for x in b.compiled[b.out / 'WujiBtComponent.o'][1] if 'INTERFACE' in x)
-    theirs = next(x for x in b.compiled[b.out / 'qca-bluetooth/WujiBtKext.o'][1] if 'INTERFACE' in x)
+    interface = hashes(b)[0]
+    theirs = hashes(b)[1]
     objects = []
 
     def cc(name, source, *extra, rename=(), language='c11'):
@@ -501,6 +640,201 @@ def program(top, ipados=False):
     return done
 
 
+# ---- the video core's two switches and the decoder's functions, running here
+
+VIDEO_KERNEL = r'''
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <errno.h>
+#include "WujiLog.h"
+#include "WujiVideoComponent.h"
+#define VI_STR(id, text) static const char id[] = text
+VI_STR(kOidName, "wuji_video"); VI_STR(kOidFmt, "I"); VI_STR(kEmpty, ""); VI_STR(kVtOidName, "vt_paravirt"); VI_STR(kSystem, "26C5035r");
+struct sysctl_req {int *newptr;};
+struct sysctl_oid {void *oid_parent; int oid_number, oid_kind; const char *oid_name; int (*oid_handler)(struct sysctl_oid *, void *, int, struct sysctl_req *); const char *oid_fmt, *oid_descr; int oid_version;};
+enum {OID_AUTO, CTLTYPE_INT = 2, CTLFLAG_WR = 4, CTLFLAG_LOCKED = 8, CTLFLAG_OID2 = 16, SYSCTL_OID_VERSION = 1, Steps = 11};
+#define SYSCTL_DECL(name) static int sysctl__kern_children
+#define SYSCTL_IN(req, at, bytes) (memcpy(at, (req)->newptr, bytes), 0)
+#define __unused __attribute__((__unused__))
+#define lck_mtx_lock(l) (did.locks++)
+#define lck_mtx_unlock(l) ((void)0)
+/* what of the core and of the system was used */
+struct did {unsigned locks, starts, downs, votes, published, lines, oids; const char *names[4];} did;
+struct sysctl_oid *oids[4]; char osversion[16] = "26C5035r"; int start_result, vt_result; bool asleep;
+static struct {bool manual, stuck, on, ready; uint32_t users;} vi;
+uint32_t wuji_video_lines, wuji_video_runs;
+void IOLogv(const char *format, va_list ap) {char line[400]; vsnprintf(line, sizeof line, format, ap); did.lines++;}
+static void sysctl_register_oid(struct sysctl_oid *o) {oids[did.oids] = o; did.names[did.oids++] = o->oid_name;}
+static bool wuji_sleep_holds(void) {return asleep;}
+static int start(void) {did.starts++; vi.on = !start_result; return start_result;}
+static int take_down(unsigned n) {did.downs += n == Steps; return 0;}
+static int __unused votes_back(void) {did.votes++; return 0;}
+bool wuji_video_ready(void) {return vi.ready;}
+int wuji_vt_publish(void) {did.published++; return vt_result;}
+bool wuji_video_busy(void);
+void wuji_video_init(void), set_users(unsigned n);
+void set_users(unsigned n) {vi.users = n;}
+@source@
+'''
+VIDEO_TEST = r'''
+#undef NDEBUG
+#include <assert.h>
+#include <errno.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "WujiVideoComponent.h"
+#include "WujiKext.h"
+struct sysctl_req {int *newptr;};
+struct sysctl_oid {void *oid_parent; int oid_number, oid_kind; const char *oid_name; int (*oid_handler)(struct sysctl_oid *, void *, int, struct sysctl_req *);};
+extern struct did {unsigned locks, starts, downs, votes, published, lines, oids; const char *names[4];} did;
+extern struct sysctl_oid *oids[4]; extern char osversion[16]; extern int start_result, vt_result; extern bool asleep;
+void wuji_video_init(void), set_users(unsigned n); bool wuji_video_busy(void);
+/* The decoder: every argument and each result arrives as it was. */
+static unsigned called; static char clips[16]; static int clip_result[4];
+static struct wuji_media *const M = (struct wuji_media *)0x1230; static struct wuji_media_format format; static struct wuji_media_picture picture; static uint8_t bytes[4];
+static bool cancel; static struct wuji_media *opened; static uint32_t news, capacity; static uint8_t *cpu; static void wake(void *p) {called |= p == bytes ? 4096 : 0;}
+int core_wuji_media_open(const struct wuji_media_format *f, uint64_t deadline, void (*w)(void *), void *context, const bool *c, struct wuji_media **m) {
+    assert(f == &format && deadline == 0x123456789ull && w == wake && context == bytes && c == &cancel && m == &opened); w(context); *m = M; called |= 1; return -1;}
+void core_wuji_media_leave(struct wuji_media *m) {assert(m == M); called |= 2;}
+void core_wuji_media_close(struct wuji_media *m) {assert(m == M); called |= 4;}
+int core_wuji_media_step(struct wuji_media *m, uint32_t *n, struct wuji_media_format *f) {assert(m == M && n == &news && f == &format); called |= 8; return -2;}
+bool core_wuji_media_picture(struct wuji_media *m, struct wuji_media_picture *p) {assert(m == M && p == &picture); called |= 16; return true;}
+void core_wuji_media_picture_done(struct wuji_media *m, uint32_t i) {assert(m == M && i == 0x87654321u); called |= 32;}
+int core_wuji_media_input_space(struct wuji_media *m, uint8_t **c, uint32_t *n) {assert(m == M && c == &cpu && n == &capacity); called |= 64; return 3;}
+int core_wuji_media_input(struct wuji_media *m, uint32_t i, uint32_t n, uint64_t tag) {assert(m == M && i == 2 && n == 0x89abcdefu && tag == 0x223456789ull); called |= 128; return -3;}
+int core_wuji_media_drain(struct wuji_media *m) {assert(m == M); called |= 256; return -4;}
+uint64_t core_wuji_media_quiet(struct wuji_media *m) {assert(m == M); called |= 512; return 0x323456789ull;}
+int core_wuji_video_decode(unsigned clip) {assert(clip >= 1 && clip <= 3); clips[strlen(clips)] = (char)('0' + clip); called |= 1024; return clip_result[clip];}
+static void through(void) {
+    assert(wuji_media_open(&format, 0x123456789ull, wake, bytes, &cancel, &opened) == -1 && opened == M); wuji_media_leave(M); wuji_media_close(M);
+    assert(wuji_media_step(M, &news, &format) == -2 && wuji_media_picture(M, &picture)); wuji_media_picture_done(M, 0x87654321u);
+    assert(wuji_media_input_space(M, &cpu, &capacity) == 3 && wuji_media_input(M, 2, 0x89abcdefu, 0x223456789ull) == -3 && wuji_media_drain(M) == -4);
+    assert(wuji_media_quiet(M) == 0x323456789ull && wuji_video_decode(2) == 0 && called == 1024 + 4096 + 1023);
+}
+/* Without a table: nothing decodes, and nothing is written. */
+static void nothing(void) {
+    static struct wuji_media_picture none;
+    assert(wuji_media_open(&format, 1, wake, bytes, &cancel, &opened) == ENOTSUP && !opened); wuji_media_leave(M); wuji_media_close(M);
+    assert(wuji_media_step(M, &news, &format) == ENOTSUP && !news && !wuji_media_picture(M, &picture) && !memcmp(&picture, &none, sizeof none)); wuji_media_picture_done(M, 1);
+    assert(wuji_media_input_space(M, &cpu, &capacity) == -1 && !cpu && wuji_media_input(M, 0, 1, 1) == ENOTSUP && wuji_media_drain(M) == ENOTSUP);
+    assert(!wuji_media_quiet(M) && wuji_video_decode(1) == ENOTSUP && !called);
+}
+static int set(const char *name, int value) {   /* sysctl kern.NAME=value; -1: there is no such name */
+    struct sysctl_req req = {&value};
+    for (unsigned i = 0; i < did.oids; i++) if (!strcmp(did.names[i], name)) return oids[i]->oid_handler(oids[i], NULL, 0, &req);
+    return -1;
+}
+#define video(v) set("wuji_video", v)
+#if !LINKED
+extern kmod_info_t kmod_good, kmod_interface, kmod_failed, kmod_size0, kmod_size1, kmod_size2, kmod_size3;
+#endif
+int main(int argc, char **argv) {
+    assert(argc == 3); const char *state = argv[1], *event = argv[2]; bool decoder = LINKED;
+#if !LINKED && OSX
+    kmod_info_t *const all[] = {&kmod_good, &kmod_interface, &kmod_failed, &kmod_size0, &kmod_size1, &kmod_size2, &kmod_size3};
+    static const char *const names[] = {"good", "interface", "failed", "size0", "size1", "size2", "size3"};
+    bool known = !strcmp(state, "absent");
+    for (unsigned i = 0; i < 7; i++) if (!strcmp(state, names[i])) {
+        assert(!all[i]->start(all[i], NULL) == (i == 0) && did.lines == (i != 0 && i != 2)); known = true; decoder = !i;
+        assert(all[i]->stop(all[i], NULL));
+    }
+    assert(known && wuji_video_there() == decoder);
+#else
+    (void)state;
+#endif
+    did = (struct did){0};
+    wuji_video_init();
+    static const struct did none; struct did now = did;
+    assert(did.oids == 1u + decoder && !strcmp(did.names[0], "wuji_video")); now.oids = 0; memset(now.names, 0, sizeof now.names);
+    assert(!memcmp(&now, &none, sizeof none));      /* names only */
+    if (!strcmp(event, "boot")) {assert(!wuji_video_busy()); if (LINKED || !OSX) return 0; decoder ? through() : nothing(); return 0;}
+    if (!strcmp(event, "selftest")) {   /* the firmware by itself, the same with and without a decoder */
+        assert(video(0) == EINVAL && video(4) == EINVAL && video(30) == EINVAL && video(34) == EINVAL && !did.starts && !did.lines);
+        assert(!video(1) && did.starts == 1 && did.lines == 2 && video(1) == EALREADY && did.starts == 1 && wuji_video_runs == 1);
+        assert(!video(2) && did.downs == 1 && did.votes == (WITH ? 1 : 0) && video(2) == EALREADY && did.downs == 1);
+        start_result = EIO; assert(video(1) == EIO && did.starts == 2 && video(2) == EALREADY && !called); return 0;
+    }
+    if (!strcmp(event, "clips")) {
+        for (int on = 0; on < 2; on++) {
+            if (on) assert(!video(1));
+            for (unsigned i = 0; i < 4; i++) {
+                const struct did before = did; const int value = (int[]){3, 31, 32, 33}[i]; clips[0] = clips[1] = clips[2] = clips[3] = 0;
+                const int r = video(value);
+                if (!decoder) assert(r == ENOTSUP && !memcmp(&before, &did, sizeof did) && !called);     /* no lock, no line, nothing of the core */
+                else assert(on ? !r && !strcmp(clips, (const char *[]){"123", "1", "2", "3"}[i]) : r == ENXIO && !clips[0]);
+            }
+        }
+        if (decoder) {clip_result[2] = EIO; memset(clips, 0, sizeof clips); assert(video(3) == EIO && !strcmp(clips, "12"));}
+        assert(did.starts == 1); return 0;
+    }
+    if (!strcmp(event, "channel")) {   /* what the tablet's start does: the firmware, then the service; in software when either says no */
+        if (!decoder) {assert(set("vt_paravirt", 1) == -1 && !did.published && !video(1) && set("vt_paravirt", 1) == -1 && !did.published); return 0;}
+        assert(set("vt_paravirt", 1) == ENXIO && set("vt_paravirt", 0) == EINVAL && !did.published && !did.starts);
+        assert(!video(1) && !set("vt_paravirt", 1) && did.published == 1); vt_result = EEXIST; assert(set("vt_paravirt", 1) == EEXIST);
+        strcpy(osversion, "26C9999z"); assert(set("vt_paravirt", 1) == ENOTSUP && did.published == 2); set_users(1); assert(video(2) == EBUSY && wuji_video_busy()); return 0;
+    }
+    assert(!strcmp(event, "sleep"));   /* the machine wants to sleep, then wakes */
+    assert(!wuji_video_busy() && !video(1)); asleep = true; assert(video(2) == EBUSY && video(31) == (decoder ? EBUSY : ENOTSUP) && !wuji_video_busy() && !did.downs);
+    asleep = false; assert(!video(2) && did.downs == 1 && !called); return 0;
+}
+'''
+VIDEO_FUNCTIONS = [*(f'wuji_media_{n}' for n in 'open leave close step picture picture_done input_space input drain quiet'.split()), 'wuji_video_decode']
+VIDEO_EVENTS = {'boot': '开机', 'selftest': 'kern.wuji_video=1、=2', 'clips': 'kern.wuji_video=3、=31 到 33', 'channel': 'kern.vt_paravirt=1', 'sleep': '睡眠、醒来'}
+
+
+def video_program(top, system):
+    """system: 'macos', or iPadOS 'without' or 'with' WUJI_VIDEO=1 on the build command line."""
+    out = top / f'host-video-{system}'
+    done = out / 'test'
+    if done.exists():
+        return done
+    macos, linked = system == 'macos', system == 'with'
+    b = build(top, True, out.name + '-build', '')
+    out.mkdir(exist_ok=True)
+    interface, theirs = hashes(b, VIDEO_SIDES)
+    check = ['-O2'] if OPTIONS.fast else ['-O1', '-g', '-fsanitize=address,undefined', '-fno-sanitize-recover=all']
+    objects = []
+
+    def cc(name, source, *extra, rename=False):
+        obj = out / f'{name}.o'
+        subprocess.run(['clang', '-std=gnu11', *check, '-Wall', '-Wextra', '-Werror', '-Wno-unused-parameter', '-Wno-unused-function', '-Wno-missing-field-initializers', '-Wno-format', *extra,
+                        '-I', str(top / 'host'), '-I', str(top / 'package'), '-I', str(top / 'components'), '-c', str(source), '-o', str(obj)], check=True)
+        if rename:
+            subprocess.run(['objcopy', *(f'--redefine-sym={f}=core_{f}' for f in VIDEO_FUNCTIONS), str(obj)], check=True)
+        objects.append(str(obj))
+    text = (top / 'package/WujiVideo.c').read_text()
+    source = between(text, '#if defined(XNU_TARGET_OS_OSX)', '\n#define VI_STR') + '\n' + ('' if system == 'without' else between(text, 'static int\ndecode(int value)', '\n}\n') + '\n}\n') + between(
+        text, 'static int\nvideo(int value)', '\n}\n') + '\n}\n' + text[text.index('static int\nvideo_sysctl('):]
+    (out / 'kernel.c').write_text(VIDEO_KERNEL.replace('@source@', source))
+    word = [f'-DWUJI_VIDEO={system != "without":d}', f'-DXNU_TARGET_OS_OSX={macos:d}']
+    cc('kernel', out / 'kernel.c', *word, '-Wno-unused-const-variable')
+    if macos:
+        cc('side', top / 'package/WujiVideoComponent.c', interface)
+        for state in ('good', 'interface', 'failed', 'size0', 'size1', 'size2', 'size3'):
+            extra, body = [], '#include "video/WujiVideoKext.c"\n'
+            if state == 'failed':
+                body = 'WUJI_KEXT("wuji.component.video", "1.0", 5);\n'
+            elif state.startswith('size'):
+                structure = ('wuji_media_format', 'wuji_media_picture', 'wuji_video_need', 'wuji_video_buffer')[int(state[4])]
+                for header in ('WujiVideoComponent.h', 'WujiComponent.h', 'WujiAudio.h', 'WujiVideo.h', 'WujiVideoMedia.h'):
+                    write(out / state / header, (top / 'package' / header).read_text().replace(f'struct {structure} {{', f'struct {structure} {{ uint64_t more;'))
+                extra = ['-I', str(out / state)]
+            hashed = theirs if state != 'interface' else f"{theirs[:-4]}{int(theirs[-4], 16) ^ 1:x}ull"
+            (out / f'kext-{state}.c').write_text(f'#include "WujiKext.h"\n#define kmod_info kmod_{state}\n{body}')
+            cc(f'kext-{state}', out / f'kext-{state}.c', *extra, hashed, rename=True)
+    (out / 'test.c').write_text(VIDEO_TEST)
+    cc('test', out / 'test.c', f'-DOSX={macos:d}', f'-DLINKED={linked:d}', f'-DWITH={system != "without":d}', '-Wno-unused-variable', '-Wno-unused-const-variable')
+    if linked:   # the decoder itself is in the kernel, under its own names
+        subprocess.run(['objcopy', *(f'--redefine-sym=core_{f}={f}' for f in VIDEO_FUNCTIONS), objects[-1]], check=True)
+    subprocess.run(['clang', *check, *objects, '-Wl,--unresolved-symbols=ignore-all' if system == 'without' else '-g', '-o', str(done) + '.new'], check=True)
+    os.replace(str(done) + '.new', done)
+    return done
+
+
 def execute(path, *arguments):
     result = subprocess.run([str(path), *arguments], capture_output=True, text=True, timeout=60)
     return None if not result.returncode else f'exit {result.returncode}: {(result.stderr or result.stdout)[:500]}'
@@ -521,6 +855,17 @@ running("QcaBluetooth's own test", (('转接', '上游自带的控制器测试')
 running('stop', (('在', '卸载'),), 'stop', '', '1')
 running('kept', (('在', '又来一个装错的'),), 'kept', '', '1')
 
+def running_video(name, cells, system, state, event):
+    CASES[name] = cells, lambda top: execute(video_program(top, system), state, event)
+
+
+for _event, _column in VIDEO_EVENTS.items():
+    for _state, _row in STATES.items():
+        running_video(f'video: {_state} {_event}', ((f'视频，{_row}', _column),), 'macos', _state, _event)
+    running_video(f'video: iPadOS without {_event}', (('视频，iPadOS，没写 WUJI_VIDEO', _column),), 'without', 'absent', _event)
+    running_video(f'video: iPadOS with {_event}', (('视频，iPadOS，WUJI_VIDEO=1', _column),), 'with', 'absent', _event)
+
+V, H = 'package/WujiVideo.c', 'package/WujiVideoComponent.h'
 C, B, K, T, S = 'package/WujiComponent.h', 'package/WujiBtComponent.h', 'components/WujiKext.h', 'package/WujiBt.cpp', 'scripts/build-wuji-legacy-display-27.py'
 MUTATIONS = [
     ('no look for the table', C, 'if (!t) return otherwise; ', '', 'absent boot 1'),
@@ -546,19 +891,43 @@ MUTATIONS = [
     ('build: only one licence line counts', S, "if MACOS and 'GPL' in", "if MACOS and '// SPDX-License-Identifier: GPL' in", 'macOS build'),
     ('build: iPadOS split too', S, "if MACOS and 'GPL' in", "if 'GPL' in", 'iPadOS build'),
     ('build: literals of the component moved', S, '        bt_component.append(obj)\n', '        bt_component.append(obj)\n        data_const_strings(obj)\n', 'macOS build'),
-    ('build: an object left out of the archive', S, "BT_OUT / 'WujiBtKext.o', *bt_component]", "BT_OUT / 'WujiBtKext.o', *bt_component[:2]]", 'macOS build'),
+    ('build: an object left out of the archive', S, "Kext.o', *objects]", "Kext.o', *objects[:2]]", 'macOS build'),
     ('build: what a shared header includes left out', S, 'names += sorted(', 'sorted(', 'interface hash'),
     ('build: the hash without the text', S, "(name.encode(), len(text)) + text", "(name.encode(), len(text))", 'interface hash'),
     ('build: the compiler asked without its options', S, "[*flags, '-E', '-MD'", "['-I', str(bt_src / 'include'), '-I', str(WUJI_DEVICE / 'components'), '-E', '-MD'", 'other header: joined -I'),
-    ("build: WujiBt.cpp's headers not compared", S, 'require(not MACOS or bt_interface == ', 'require(True or bt_interface == ', "other header: WujiBt.cpp's path"),
+    ("build: the callers' headers not compared", S, 'require(shared == interface(', 'require(True or shared == interface(', "other header: WujiBt.cpp's path"),
+    ('build: the callers compared with one side only', S, "        for compiler, *what, options in callers:\n", "        for compiler, *what, options in callers if 'Kext' not in src.name else ():\n", "other header: beside the component's source"),
     ('build: conditions allowed', S, "require(re.fullmatch(", "require(True or re.fullmatch(", 'condition: a macro of the build'),
     ('build: a condition on two lines not seen', S, r"text.replace(b'\\\n', b'')", 'text', 'condition: on the next line'),
     ('build: elif not seen', S, "(?:el)?if", "if", 'condition: elif'),
-    ('build: the kernel side not linked', S, "    input_objects.append(OUT / 'WujiBtComponent.o')\n", '', 'macOS build'),
+    ('build: the kernel side not linked', S, "    input_objects.append(OUT / f'Wuji{block}Component.o')\n", '', 'macOS build'),
     ('exports: a name missing', 'components/exports.txt', '_strrchr ', '', 'macOS build'),
     ('exports: the registration missing', 'components/exports.txt', '\n_wuji_bt_register', '\n# _wuji_bt_register', 'macOS build'),
     ('hook asks for another name', 'package/LegacyDisplayProbe.cpp', '"wuji.component.bluetooth"', '"wuji.component.bt"', 'hook'),
     ('hook after the first use', 'package/LegacyDisplayProbe.cpp', '    wuji_usb_xdci_start();\n', '    wuji_usb_xdci_start();\n    wuji_wifi_publish_mac();\n    wuji_bt_early();\n', 'hook'),
+    ('video: clips without a look for the decoder', V, 'if (clip && !DECODER) {', 'if (false) {', 'video: absent clips'),
+    ('video: clips refused after the lock', V, '	if (clip && !DECODER) {\n		return ENOTSUP;\n	}\n	lck_mtx_lock(&vi_lock);\n', '	lck_mtx_lock(&vi_lock);\n	if (clip && !DECODER) {\n		return ENOTSUP;\n	}\n', 'video: absent clips'),
+    ('video: the channel offered without a decoder', V, '	if (DECODER) {\n		sysctl_register_oid', '	if (true) {\n		sysctl_register_oid', 'video: absent channel'),
+    ('video: a refused component counts', V, '#define DECODER wuji_video_there()', '#define DECODER true', 'video: interface channel'),
+    ('video: iPadOS without the decoder', V, '#define DECODER WUJI_VIDEO', '#define DECODER false', 'video: iPadOS with channel'),
+    ('video: the votes stay', V, 'const int kept = votes_back();', 'const int kept = 0;', 'video: good selftest'),
+    *((f'video: {n} not listed', H, f' S({n})', '', f'video: size{i} boot') for i, n in enumerate(('wuji_media_format', 'wuji_media_picture', 'wuji_video_need', 'wuji_video_buffer'))),
+    ('video: a result without the component', H, '(m, cpu, capacity), -1)', '(m, cpu, capacity), 0)', 'video: absent boot'),
+    ('video: arguments in another order', H, '(m, index, bytes, tag)', '(m, bytes, index, tag)', 'video: good boot'),
+    ('video: arguments mixed up', H, '(f, deadline, wake, context, cancel, m)', '(f, deadline + 1, wake, context, cancel, m)', 'video: good boot'),
+    ('video: hook asks for another name', 'package/LegacyDisplayProbe.cpp', '"wuji.component.video"', '"wuji.component.vid"', 'hook'),
+    ('video: the core first', 'package/LegacyDisplayProbe.cpp', '    wuji_usb_xdci_start();\n', '    wuji_usb_xdci_start();\n    wuji_video_init();\n', 'hook'),
+    ('video build: GPL files stay in the kernel', S, "        if not MACOS:\n            data_const_strings", "        if True:\n            data_const_strings", 'video: macOS build'),
+    ('video build: macOS without the channel', S, "VIDEO = MACOS or", "VIDEO =", 'video: macOS build'),
+    ('video build: iPadOS always with the decoder', S, "VIDEO = MACOS or os.environ.get('WUJI_VIDEO') == '1'", 'VIDEO = True', 'video: iPadOS build'),
+    ('video build: a component on iPadOS', S, "    if MACOS:\n        component('Video'", "    if True:\n        component('Video'", 'video: iPadOS build'),
+    ('video build: an object left out of the archive', S, "for src in video_sources], iris_flags,", "for src in video_sources[:5]], iris_flags,", 'video: macOS build'),
+    ("video build: the channel's headers not compared", S, "(compile_cpp, channel[0], ['-fno-jump-tables']),", '', "video: the caller's own header"),
+    ('video exports: a function missing', 'components/exports.txt', '_wuji_video_seal ', '', 'video: macOS build'),
+    ('video exports: a name of the kernel missing', 'components/exports.txt', '_crc32 ', '', 'video: macOS build'),
+    ('video exports: a name that is not there', 'components/exports.txt', '_wuji_video_seal ', '_wuji_video_seal _wuji_video_seals ', 'video: macOS build'),
+    ('video: an errno of another system', 'package/WujiKernel.h', 'EAGAIN = 35', 'EAGAIN = 11', 'video: kernel names'),
+    ('video: an XNU header in the decoder', 'package/WujiVideoDecode.c', '#include "WujiKernel.h"\n', '#include "WujiKernel.h"\n#include <string.h>\n', 'video: kernel names'),
 ]
 
 
@@ -583,7 +952,8 @@ def main():
             print(f'{len(tasks) - len(missed)} of {len(tasks)} breaks caught')
             return bool(missed)
         names = [n for n in CASES if re.search(OPTIONS.case, n)]
-        first = ['through', 'iPadOS bit']   # they build the two programs, the others only run them
+        first = [n for n in ('through', 'iPadOS bit', 'video: good boot', 'video: iPadOS without boot', 'video: iPadOS with boot') if any(  # they build the programs, the others only run them
+            n.startswith('video') == k.startswith('video') for k in names)]
         results = pool.map(run, [(n, ()) for n in first], chunksize=1)
         if any('CalledProcessError' in (wrong or '') for _, wrong in results):
             return print('\n'.join(f'{name}: {wrong}' for name, wrong in results if wrong)) or 1

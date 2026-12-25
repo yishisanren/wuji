@@ -6,8 +6,8 @@
  *   =1  power, the signed firmware (TrustZone's PAS service, id 9), its queues, SYS_INIT, and the version it answers, in the log
  *   =2  the firmware stopped, the core's power off
  *   =31, 32, 33  with the firmware on: a test clip decoded and every picture compared (WujiVideoDecode.c), =3 all of them, up to the
- *       first that fails. Only in a build with WUJI_VIDEO=1, which links GPL-2.0-only code; ENOTSUP in any other
- * kern.vt_paravirt, write-only, root only, in a build with WUJI_VIDEO=1 only: =1, with the firmware on, publishes the service through
+ *       first that fails. ENOTSUP without the decoder, which is GPL-2.0-only (WujiVideoComponent.h)
+ * kern.vt_paravirt, write-only, root only, with the decoder only: =1, with the firmware on, publishes the service through
  * which programs started from then on decode with this core (WujiVtParavirt.cpp). While one does, kern.wuji_video says EBUSY.
  * All run in the caller's thread and return its errno. Steps and the way back: docs/2026-12-23-video-step1.md and -step2.md of the
  * port's workspace.
@@ -21,7 +21,7 @@
  *
  * The votes: mmcx.lvl, mxc.lvl and MM1 are the application processor's one vote each, the last writer's wins, and there is no known way
  * to read what the boot loader left there for the display. So they are voted to the top of their range, which lowers nobody, and stay.
- * SH0 and MC0, the way to memory, are voted only with WUJI_VIDEO_FAST, while several sessions may need more than half of what the boot
+ * SH0 and MC0, the way to memory, are voted only while several sessions may need more than half of what the boot
  * loader left them (12 GB/s), and the vote is taken back (wuji_video_load): the arbiter then restores the boot loader's.
  *
  * The PAS code is WujiAudioPas.c's, the SMMU context WujiSns.c's (four streams here), the tables WujiVideoCore.h's.
@@ -32,6 +32,7 @@
 #include <sys/sysctl.h>
 #include <kern/clock.h>
 #include <kern/locks.h>
+#include <kern/thread.h>
 #include <vm/pmap.h>
 #include <vm/vm_kern.h>
 #include <vm/vm_kern_xnu.h>
@@ -45,7 +46,7 @@
 #include "WujiSleep.h"
 #include "WujiSnsCore.h"                        /* wsn_smmu_check_tables */
 #include "WujiVideoCore.h"
-#include "WujiVideo.h"
+#include "WujiVideoComponent.h"
 
 extern ppnum_t pmap_find_phys(pmap_t, addr64_t);
 extern void pmap_set_cache_attributes(ppnum_t, unsigned int);
@@ -53,7 +54,13 @@ extern boolean_t pmap_valid_address(uint64_t addr);
 extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
 extern unsigned int vm_page_free_count, vm_page_inactive_count;
 extern char osversion[];
+extern kern_return_t thread_terminate(thread_t);
 void wuji_video_init(void);
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+#define DECODER wuji_video_there()      /* a component, which may be missing */
+#else
+#define DECODER WUJI_VIDEO
+#endif
 
 #define VI_STR(id, text) static const char id[] VID_CONST = text
 VI_STR(kDir, "qcom/video");
@@ -62,15 +69,13 @@ VI_STR(kFile, "vpu40_2v.mbn");
 VI_STR(kMxc, "mxc.lvl");
 VI_STR(kMmcx, "mmcx.lvl");
 VI_STR(kMm1, "MM1");
-#if WUJI_VIDEO && WUJI_VIDEO_FAST
-VI_STR(kSh0, "SH0");
-VI_STR(kMc0, "MC0");
-VI_STR(kClocks, "the clocks for the sessions there are");
-#endif
 VI_STR(kOidName, "wuji_video");
 VI_STR(kOidFmt, "I");
 VI_STR(kEmpty, "");
 #if WUJI_VIDEO
+VI_STR(kSh0, "SH0");
+VI_STR(kMc0, "MC0");
+VI_STR(kClocks, "the clocks for the sessions there are");
 VI_STR(kVtOidName, "vt_paravirt");
 VI_STR(kSystem, "26C5035r");             /* whose VideoToolbox and IOSurface the channel was read from */
 #endif
@@ -130,14 +135,12 @@ static struct {
 	} share[WUJI_VIDEO_SESSIONS + 1];       /* the last: the self test's */
 	bool sealed;                    /* the firmware kept a session's memory: nobody comes in any more, the last one out loses the core */
 	uint64_t taking;                /* bytes for which wuji_video_allocate() is waiting without the lock */
-#if WUJI_VIDEO_FAST
 	/* What wuji_video_load() knows, not what it asked for. held, sure: bits, 1 SH0, 2 MC0 */
 	bool fast;                      /* both root clocks were seen at 480 MHz, else at 240 */
 	bool slow_only;                 /* they did not go up once: 240 MHz until the reboot */
 	uint8_t held;                   /* a vote is there, or may be: to be taken back */
 	uint8_t sure;                   /* it is */
 	uint8_t turn;                   /* the vote that was to go down last */
-#endif
 #endif
 } vi;
 #if WUJI_VIDEO
@@ -767,11 +770,7 @@ wuji_video_promise(unsigned slot, struct wuji_video_need need)
 	return 0;
 }
 
-#if WUJI_VIDEO_FAST
 #define VI_MOST_HZ (vi.slow_only ? VI_SLOW_HZ : VI_FAST_HZ)
-#else
-#define VI_MOST_HZ VI_SLOW_HZ
-#endif
 void
 wuji_video_account(const char *when)
 {
@@ -809,7 +808,6 @@ wuji_video_admit(unsigned slot, uint32_t macroblocks)
 	return 0;
 }
 
-#if WUJI_VIDEO_FAST
 /* A vote up or down. One that timed out on its way up may be there, and one that did not go down is: both stay to be taken back. */
 static int
 vote_wide(unsigned i, bool up)
@@ -900,7 +898,32 @@ votes_back(void)
 	}
 	return vi.held ? EBUSY : 0;
 }
-#endif
+
+uint64_t
+wuji_video_now(void)
+{
+	uint64_t ns;
+	absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+	return ns;
+}
+
+static void
+thread_main(void *work, __unused wait_result_t result)
+{
+	((void (*)(void))work)();
+	(void)thread_terminate(current_thread());
+}
+
+int
+wuji_video_thread(void (*work)(void))
+{
+	thread_t thread;
+	if (kernel_thread_start(thread_main, (void *)work, &thread) != KERN_SUCCESS) {
+		return ENOMEM;
+	}
+	thread_deallocate(thread);
+	return 0;
+}
 
 bool
 wuji_video_room(uint64_t bytes)
@@ -1195,7 +1218,7 @@ down(enum step step)
 		}
 		vi.ran = vi.clocks = false;
 		vi.units = 0;
-#if WUJI_VIDEO && WUJI_VIDEO_FAST
+#if WUJI_VIDEO
 		vi.fast = false;                /* the way up sets 240 MHz */
 #endif
 		return 0;
@@ -1249,11 +1272,9 @@ video(int value)
 	if (value != 1 && value != 2 && !clip) {
 		return EINVAL;
 	}
-#if !WUJI_VIDEO
-	if (clip) {
+	if (clip && !DECODER) {
 		return ENOTSUP;
 	}
-#endif
 	lck_mtx_lock(&vi_lock);
 	int err = vi.manual || vi.users || wuji_sleep_holds() ? EBUSY : vi.stuck ? EPERM : clip ? (vi.on ? 0 : ENXIO) : vi.on == (value == 1) ? EALREADY : 0;
 	vi.manual |= !err;
@@ -1274,7 +1295,7 @@ video(int value)
 	} else {
 		__atomic_store_n(&vi.ready, false, __ATOMIC_RELEASE);
 		vi.on = false;
-#if WUJI_VIDEO && WUJI_VIDEO_FAST
+#if WUJI_VIDEO
 		const int kept = votes_back();
 		err = take_down(Steps);
 		err = err ? err : kept;
@@ -1365,6 +1386,8 @@ wuji_video_init(void)
 {
 	sysctl_register_oid(&video_oid);
 #if WUJI_VIDEO
-	sysctl_register_oid(&paravirt_oid);
+	if (DECODER) {
+		sysctl_register_oid(&paravirt_oid);
+	}
 #endif
 }

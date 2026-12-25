@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Copyright (c) 2026, UniXNU contributors. All rights reserved.
 //
-// VideoToolbox's channel to the video core (WUJI_VIDEO=1 only): the service, a program's connection, IOSurface. The decoders are in
+// VideoToolbox's channel to the video core (macOS, or WUJI_VIDEO=1): the service, a program's connection, IOSurface. The decoders are in
 // WujiVtHost.cpp. From kernel/VtParavirt.cpp and the surface part of kernel/VtHost.cpp of the OPPO Pad Mini port v0.5.1
 // (UniXNU/QcomIris, BSD-2-Clause-Patent), with these differences: the message is copied before it is read, a program's calls run beside
 // its close, the queue is small and never waited for, a picture is only written where it fits, and nothing of the encoder is here.
@@ -29,6 +29,7 @@
 #include <libkern/c++/OSSymbol.h>
 #include <mach/kmod.h>
 #include <sys/errno.h>
+#include "WujiLog.h"
 #include "WujiVideo.h"
 #include "WujiVt.h"
 

@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
-/* What the video core's platform (WujiVideo.c) gives the two that decode on top of it, built with WUJI_VIDEO=1 only: the self test
+/* What the video core's platform (WujiVideo.c) gives the two that decode on top of it (WujiVideoComponent.h): the self test
  * (WujiVideoDecode.c) and the sessions of VideoToolbox's channel (WujiVideoMedia.c).
  *
  * The shapes follow QcomIrisDevice.h of the OPPO port: allocate / release are QcomIrisDeviceAllocate / Release (wired, zeroed, mapped for
@@ -17,23 +17,15 @@
  *   4  the transport's queue lock, a session's event lock   leaves: nothing is called with one held
  *   5  the core lock (here)                                 registers, queues, sessions, the core's memory; taken with none of the above
  *   6  the system SMMU's lock (sm8850_apps_smmu_lock)       only on the way up and down, never by a session
- *      the arbiter's (wuji_rpmh_vote)                       on the way up; with WUJI_VIDEO_FAST also in wuji_video_load()
+ *      the arbiter's (wuji_rpmh_vote)                       on the way up, and in wuji_video_load()
  * The thread that listens to the firmware takes 5, lets go of it, and then at most the event lock. Nobody waits with 5 held, for the
  * firmware, a thread or memory: it is dropped for each millisecond of it, or one session would hold up the others. */
 #ifndef WUJI_VIDEO_H
 #define WUJI_VIDEO_H
 #include <stdint.h>
 #include <stdbool.h>
-#include "WujiLog.h"
 #ifdef __cplusplus
 extern "C" {
-#endif
-
-/* 1: with more to do than fits 240 MHz the decoder's clock goes to 480 MHz while it works, and SH0 and MC0 are voted for (wuji_video_load).
- * 0, the default: none of that is compiled, nobody writes to the clock controller between the way up and the way down, and who does not
- * fit at 240 MHz is refused. WUJI_VIDEO_FAST=1 on the build command line, for a trial of its own. */
-#ifndef WUJI_VIDEO_FAST
-#define WUJI_VIDEO_FAST 0
 #endif
 
 #define VI_LINES        3000u           /* log lines a boot, 600 of them for "next:" */
@@ -78,13 +70,15 @@ int wuji_video_promise(unsigned slot, struct wuji_video_need);
 int wuji_video_admit(unsigned slot, uint32_t macroblocks);
 /* A line for the log: what there is, what may come, what is free. */
 void wuji_video_account(const char *when);
-#if WUJI_VIDEO_FAST
-/* The clock and the way to memory for so many macroblocks and at most so many bytes a second; 0 of both for one session or none.
+/* The clock (240 MHz, or 480 while the core works) and the way to memory for so many macroblocks and at most so many bytes a second; 0 of
+ * both for one session or none.
  * due: is anything not as it should be for that? load: one step towards it, a vote or the clock, so that the lock is free in between; what
  * is not confirmed counts as not done. 0; EIO: no more of it is to be had; EAGAIN: it did not come down, and may the next time. */
 bool wuji_video_load_due(uint64_t macroblocks, uint64_t traffic);
 int wuji_video_load(uint64_t macroblocks, uint64_t traffic);
-#endif
+/* For those who include no header of XNU: mach_absolute_time() in nanoseconds; a thread that does so much and ends, 0 or ENOMEM. */
+uint64_t wuji_video_now(void);
+int wuji_video_thread(void (*work)(void));
 /* On, and not lost: a claim may work. No lock, no register. */
 bool wuji_video_ready(void);
 void wuji_video_lock(void);

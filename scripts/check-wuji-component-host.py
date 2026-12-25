@@ -49,7 +49,8 @@ NATIVE_CHAINS, CHAIN_READER = BASE.rewrite_native_chains, fileset_segmented.Chai
 # Collections that ran on the tablet: LC_UUID of the native kernel -> SHA-256 of what emit_prelink.py made of it and macOS 27.3 (26C5035r).
 KNOWN = {'5f07b1cf-7c26-3a93-b781-656467ceae68': '223331beba217e4d97d97e792ff956ce72fa5b2af7b8c03cc4dd2c47aa9a0c41',   # 36i
          'bd2853e3-4f0b-3e68-af31-8d9ac51c5d9f': 'f620ec812245f25af1d4d323b2e92c13b17c0a4b93bcd427799040bf6603e00b'}   # 36m
-S = types.SimpleNamespace(alias={'_wuji_bt_register': '_native_legacy_display_late_probe'}, checked=0)   # the finished collection without components, and where the emitter stood; the workers inherit it
+S = types.SimpleNamespace(alias={'_wuji_bt_register': '_native_legacy_display_late_probe', '_wuji_video_register': '_native_legacy_set_refresh_properties',
+                                 '_wuji_video_now': '_native_legacy_default_surface_create', '_wuji_video_thread': '_native_legacy_relbufinfo_notify_dispatch'}, checked=0)   # the finished collection without components, and where the emitter stood; the workers inherit it
 
 
 # ---- running the scripts
