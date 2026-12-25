@@ -36,7 +36,7 @@ static const struct { char name[8]; uint8_t window; uint16_t offset; uint32_t ma
 	{"m_ahb", Branches, 0x140, 1u << 31, 0}, {"s_ahb", Branches, 0x144, 1u << 31, 0}, {"se6", Source, 0x644, 1u << 31, 0},
 	{"cfg", Source, 0x658, 0, 0}, {"dfs", Source, 0x668, 1, 1}, {"level0", Source, 0x670, 0x371e, 0}, {"sel", Engine, 0x7c, 7, 0},      /* 19.2 MHz */
 	{"fw", Engine, GENI_FW_REVISION, 0xff00, GENI_PROTO_I2C << 8}, {"ifdis", Engine, GENI_IF_DISABLE, 1, 0}, {"status", Engine, 0x40, 0x1001, 0},
-	{"div", Engine, GENI_CLK_CFG, ~0u, 0x11}, {"timing", Engine, GENI_SCL_COUNTERS, ~0u, 0x130ec62}, {"gsi", Engine, 0xe18, 0xf, 0},     /* SE4's, 196 kHz */
+	{"div", Engine, GENI_CLK_CFG, ~0u, 0x21}, {"timing", Engine, GENI_SCL_COUNTERS, ~0u, 0x302c16}, {"gsi", Engine, 0xe18, 0xf, 0},     /* as the boot loader leaves SE6, 436 kHz */
 	{"dma", Engine, GENI_DMA_MODE, 0, 0}, {"txfifo", Engine, GENI_HW_PARAM_0, 0, 0}, {"rxfifo", Engine, GENI_HW_PARAM_1, 0, 0},
 };
 #define COUNT(a) (sizeof(a) / sizeof((a)[0]))
