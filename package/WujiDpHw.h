@@ -414,7 +414,7 @@ struct Out {
         if (compressed && (dpcdRead(0x00060, takes, 16) || dpcdRead(0x00090, corrects, 2))) memset(takes, 0, 16);   // what does not say so does not do it
         if ((big & 2) || compressed) {           // what is more() says so in DisplayID, often in the third block
             if (edidLen == 256) parseDisplayIdInto(edidRaw + 128, &edid);
-            for (edid.block = 2; edid.block <= edidRaw[126] && edid.block < 4; ++edid.block) {   // nothing is lit from the fourth: only 47 reads it, for the log
+            for (edid.block = 2; edid.block <= edidRaw[126] && edid.block < 4; ++edid.block) {   // the fourth only for 47, which may light what it finds there
                 bool read = false;
                 for (unsigned i = 0; (edid.block == 2 || compressed) && !read && i < 3; ++i) read = edidThird(third, edid.block == 2 ? 0 : 128) && edidBlockChecksumOk(third);
                 if (read) parseDisplayIdInto(third, &edid);
@@ -718,6 +718,9 @@ struct Out {
         wr(Dp, kDpOffP0 + kP0TimingEngineEn, 0x100);   // of a compressed stream: testPattern() has it 0 again on the way down
         return true;
     }
+    // Read without its clock, the display controller or INTF_0 may stop the machine: asked before each reading of a compressed picture and before its way down. Of any
+    // other nothing more is read than ever.
+    bool readable() { return !slices || (displayOn() && (runs(kCcDptx0Pixel0Cbcr) || fail("pixel clock off", rd(Dispcc, kCcDptx0Pixel0Cbcr)))); }
     // Without them a write to the controller's link part may stop the machine: asked anew before the way down.
     bool linkRuns() const { return linkClocks && runs(kCcDptx0LinkCbcr) && runs(kCcDptx0LinkIntfCbcr); }
     // Back to where stage 1 left it: the link quiet, the pixel and link clocks at their old source, then the PLL. Also halfway up.
@@ -745,6 +748,7 @@ struct Out {
     }
     // Everything back as it was found. The last part is the PHY's.
     void quietOff() {
+        if (stages > 4 && !readable()) stuck = true;   // nobody can tell whether INTF_0 stops, and the pipeline cannot be given back
         if (pipe) pipeOff();
         linkOff();
     }
@@ -861,7 +865,8 @@ struct Out {
         if (!video(100)) return false;
         if (!wait(Mdss, Ctl1 + Flush, flushAll() | (unflushed & (FlushTwin | FlushDsc)), 0, 100000, 1000)) {
             const uint32_t left = rd(Mdss, Ctl1 + Flush);
-            if (after == 2 && (left & ~flushAll()) && !wrong++) { wrongAt = static_cast<uint32_t>(Mdss) << 24 | (Ctl1 + Flush); wrongIs = left; }   // 47's, and it does not go: not as it was
+            // Where the compressors have a part in it: a bit of ours was there before, and does not go. That is not as it was, also if this start has asked for it, too.
+            if ((slices || after == 2) && (left & unflushed & (FlushTwin | FlushDsc)) && !wrong++) { wrongAt = static_cast<uint32_t>(Mdss) << 24 | (Ctl1 + Flush); wrongIs = left; }
             return fail("the first frame is not taken", left);
         }
         // Two pipes, and either may still be at an address of before: the other page is written as soon as this one is on show. Not asked of one pipe.

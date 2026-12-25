@@ -186,7 +186,6 @@ struct Dpout {
     bool linked, turned;                         // turned: the AUX switch's pin is ours
     struct wuji_dp_link squeezed;                // with hpd: of this plug the monitor has been told to wait for a compressed stream, and not yet that it is over: plain()
     uint32_t underruns;                          // of this light, but for its start
-    bool looked;                                 // 47 has, at this one
     Phase phase;
     uint32_t early[Desktop];                     // underruns of Start and of Still since boot
     DpTimingMode mode[WUJI_EXT_MODES];
@@ -577,19 +576,19 @@ bool underrun() {
 }
 // 47 tells the monitor that the stream comes compressed and corrected, and it goes on waiting for that until it hears otherwise: what comes next would stay
 // black. Told once that stream has stopped, and else before the next one of the same plug. Not through Out::aux(), which does nothing any more once the output is
-// to go off. false: it has not said yes to it, which is remembered. Three times at most, and each ends with what is not answered, in 50 ms: 0.2 s.
+// to go off: so the plug is looked at before each word. false: it has not said yes to it, which is remembered. Three times four words at most, of 50 ms: 0.6 s.
 bool plain() {
     if (!gOut->squeezed.hpd || !gOut->turned) return true;
     Out &o = gOut->out;
     uint8_t no = 0, is[2] = {0xff, 0xff};
-    for (unsigned i = 0; i < 3; ++i, pause(2000)) {
+    const auto word = [&o](bool read, uint32_t at, uint8_t *byte) {
         struct wuji_dp_link now;
-        if (wuji_dp_link(&now) || now.connection != gOut->squeezed.connection) return !(gOut->squeezed.hpd = false);   // that plug is out, and this is no word for another monitor
-        if (!now.hpd || !o.controller) break;
-        if (o.auxOnce(true, false, false, 0x00160, &no, 1) || o.auxOnce(true, false, false, 0x00120, &no, 1) || o.auxOnce(true, true, false, 0x00160, is, 1) ||
-            o.auxOnce(true, true, false, 0x00120, is + 1, 1) || (is[0] & 1) || is[1]) continue;
-        return !(gOut->squeezed.hpd = false);
-    }
+        if (wuji_dp_link(&now) || now.connection != gOut->squeezed.connection) gOut->squeezed.hpd = false;   // that plug is out, and this is no word for another monitor
+        return gOut->squeezed.hpd && now.hpd && o.controller && !o.auxOnce(true, read, false, at, byte, 1);
+    };
+    for (unsigned i = 0; i < 3 && gOut->squeezed.hpd; ++i, pause(2000))
+        if (word(false, 0x00160, &no) && word(false, 0x00120, &no) && word(true, 0x00160, is) && word(true, 0x00120, is + 1) && !(is[0] & 1) && !is[1]) gOut->squeezed.hpd = false;
+    if (!gOut->squeezed.hpd) return true;
     WUJI_LOG("wuji dp: out: the monitor still waits for a compressed stream (%02x %02x): it is told again before the next one\n", is[0], is[1]);
     return o.fail("the monitor still waits for a compressed stream", is[0], is[1]);
 }
@@ -598,7 +597,7 @@ bool down(unsigned *offers = nullptr, bool strict = false) {
     Out &o = gOut->out;
     hush(offers);
     (void)shield(true);                          // without one it goes off all the same
-    if (o.twin && o.pipe && !o.stuck) (void)underrun();   // since the last look. With one pipe nothing more is read than ever
+    if (o.twin && o.pipe && !o.stuck && o.readable()) (void)underrun();   // since the last look. With one pipe nothing more is read than ever
     o.quietOff();
     if (!o.stuck) letClock();
     const bool heard = o.stuck || plain();
@@ -945,7 +944,8 @@ bool light(uint32_t level, struct ext_mode &lit, const struct ext_mode &good, bo
     return true;
 }
 // 47: what both ends say of the compressed stream, in two lines, and at the end of them the part that is to be looked at; nullptr: none of them says that anything is
-// wrong. What is not read is said to be so. errors: the blocks that could not be corrected, as the look before had them, ~0 if it had none.
+// wrong. What is not read is said to be so, and never taken for a fault that is known. errors: the blocks that could not be corrected, as the look before had them, ~0
+// if it had none.
 const char *look(const char *when, uint32_t (&errors)[4]) {
     Out &o = gOut->out;
     uint8_t link[4] = {}, dsc = 0, fec = 0;
@@ -958,30 +958,37 @@ const char *look(const char *when, uint32_t (&errors)[4]) {
     };
     const bool linked = ask(0, 0x00202, link, 4), decodes = ask(1, 0x0020f, &dsc, 1), corrects = ask(2, 0x00280, &fec, 1);
     const bool counts = o.corrects[0] & 2, all = o.corrects[1] & 1;   // of blocks that are not corrected; one for all lanes, asked for as the picture came, or one after the other
-    bool more = false;
+    bool unread = false, none = false, more = false;
     for (unsigned i = 0; counts && i < (all ? 1 : 4); ++i) {
-        uint8_t n[2];
-        const bool picked = all || !o.dpcdWrite(0x00120, static_cast<uint8_t>(0x03 | i << 4));
-        const uint32_t is = picked && !o.dpcdRead(0x00281, n, 2) && (n[1] & 0x80) ? (n[1] & 0x7fu) << 8 | n[0] : ~0u;
-        more = more || is != errors[i] || is >= 0x7fff;   // also when it does not tell, has come to its end or has begun anew
+        uint8_t n[2] = {};
+        const bool read = (all || !o.dpcdWrite(0x00120, static_cast<uint8_t>(0x03 | i << 4))) && !o.dpcdRead(0x00281, n, 2), good = read && (n[1] & 0x80);
+        const uint32_t is = good ? (n[1] & 0x7fu) << 8 | n[0] : ~0u;
+        unread = unread || !read;
+        none = none || (read && !good);
+        more = more || is == 0x7fff || (good && errors[i] != ~0u && is != errors[i]);   // also when it has come to its end or has begun anew
         errors[i] = is;
-        if (is == ~0u) strlcat(said[3], " -", sizeof said[3]);
-        else scnprintf(said[3] + strlen(said[3]), sizeof said[3] - strlen(said[3]), " %u", is);
+        if (good) scnprintf(said[3] + strlen(said[3]), sizeof said[3] - strlen(said[3]), " %u", is);
+        else strlcat(said[3], read ? " invalid" : " not read", sizeof said[3]);
     }
-    (void)underrun();
-    if (o.stale[0] != 0xff) dsc &= ~o.stale[0];  // not read then: it counts now. The other way round with correction, where the bit is a good one
+    const bool runs = o.readable() && o.linkRuns(), known = o.stale[1] != 0xff && (o.stale[0] != 0xff || !(dsc & 7));   // what was there before the picture
+    if (runs) (void)underrun();
+    dsc &= ~o.stale[0];
     fec &= ~o.stale[1];
-    const char *const part = !linked || !decodes || !corrects ? "compressed: AUX does not answer"
+    const char *const part = !runs ? "compressed: a clock has stopped"
+        : !linked || !decodes || !corrects ? "compressed: AUX does not answer"
         : !dpEqOk(link, o.lanes) ? "compressed: the link is not up"
+        : !known ? "compressed: 20f or 280 was not read before the picture"
         : (fec & 3) != 1 ? "compressed: the monitor sees no error correction"
         : !(link[3] & 1) ? dsc & 4 ? "compressed: not in step, blocks of another length" : "compressed: not in step"
         : dsc & 7 ? "compressed: in step, and its decoder is not content"
-        : gOut->looked && more ? "compressed: in step, and errors that are not corrected" : nullptr;
-    WUJI_LOG("wuji dp: out: 47 %s: 202:%s, 20f:%s, 280:%s (before: %02x %02x), not corrected:%s, link +0 %08x, +40 %x\n", when, said[0], said[1], said[2], o.stale[0], o.stale[1], counts ? said[3] : " no count",
-             rd(Dp, kDpOffLink + kLinkMainlinkCtrl), rd(Dp, kDpOffLink + kLinkMainlinkReady));
-    WUJI_LOG("wuji dp: out: 47 %s: frame %u, %u underruns, the pipes fetch at %#x and %#x, encoder +0 %08x: %s\n", when, rd(Mdss, Out::Intf0 + Out::IntfFrame), gOut->underruns,
-             rd(Mdss, Out::Rec0 + Out::Fetched), rd(Mdss, Out::Rec0 + Out::NextPipe + Out::Fetched), rd(Mdss, Out::Dsc + 0x100), part ? part : "all good; if it does not look so: the compressors");
-    gOut->looked = true;
+        : unread ? "compressed: the errors that are not corrected are not read (120, 281)"
+        : none ? "compressed: 281 says that its count is none"
+        : more ? "compressed: in step, and errors that are not corrected" : nullptr;
+    WUJI_LOG("wuji dp: out: 47 %s: 202:%s, 20f:%s, 280:%s (before: %02x %02x), not corrected:%s\n", when, said[0], said[1], said[2], o.stale[0], o.stale[1], counts ? said[3] : " no count");
+    if (!runs) WUJI_LOG("wuji dp: out: 47 %s: no register is read: %s\n", when, part);
+    else WUJI_LOG("wuji dp: out: 47 %s: frame %u, %u underruns, the pipes fetch at %#x and %#x, encoder +0 %08x, link +0 %08x, +40 %x: %s\n", when, rd(Mdss, Out::Intf0 + Out::IntfFrame),
+             gOut->underruns, rd(Mdss, Out::Rec0 + Out::Fetched), rd(Mdss, Out::Rec0 + Out::NextPipe + Out::Fetched), rd(Mdss, Out::Dsc + 0x100), rd(Dp, kDpOffLink + kLinkMainlinkCtrl),
+             rd(Dp, kDpOffLink + kLinkMainlinkReady), part ? part : "all good; if it does not look so: the compressors");
     return part;
 }
 // 46, 47 and 56, as light(): from nothing to the picture in two halves, and that for a while.
@@ -1025,23 +1032,23 @@ bool halves(uint32_t what) {
     gOut->underruns = 0;
     gOut->phase = Start;
     uint32_t errors[4] = {~0u, ~0u, ~0u, ~0u};
-    gOut->looked = false;
     const bool on = o.pipeOn(pageAt(0), 4, wide, kStillAside);
     if (dsc && !on && (gOut->marks >> MarkIntf & 1)) (void)look("without a picture", errors);
-    if (!on) return false;
-    if (dsc && (o.corrects[1] & 1)) (void)o.dpcdWrite(0x00120, 0x43);
+    if (dsc && on && (o.corrects[0] & 2) && (o.corrects[1] & 1) && o.dpcdWrite(0x00120, 0x43)) o.corrects[1] = 0;   // not taken: each lane by itself, asked for at each look
+    if (!on || !o.readable()) return false;
     (void)underrun();
     gOut->phase = Still;
     state(top ? "more than 4K60 in two halves: a picture that stands still" : dsc ? "4K compressed in two halves: a picture that stands still" : "4K in two halves: a picture that stands still");
     const uint32_t from = rd(Mdss, Out::Intf0 + Out::IntfFrame);
     const uint64_t began = nowMs();
+    const char *part = nullptr;                  // the first look's goes before the last one's
     bool held = hold(dsc ? kLookMs : kStillMs);
     if (dsc && held) {
-        (void)look("after 5 s", errors);
+        part = look("after 5 s", errors);
         held = hold(kStillMs - kLookMs);
     }
-    const char *const part = dsc ? look(held ? "after 30 s" : "as it ends", errors) : nullptr;
-    if (!held) return false;
+    if (const char *const last = dsc ? look(held ? "after 30 s" : "as it ends", errors) : nullptr; !part) part = last;
+    if (!held || !o.readable()) return false;
     const uint32_t frames = rd(Mdss, Out::Intf0 + Out::IntfFrame) - from, ms = static_cast<uint32_t>(nowMs() - began);
     const uint32_t left = rd(Mdss, Out::Rec0 + Out::Fetched), right = rd(Mdss, Out::Rec0 + Out::NextPipe + Out::Fetched), khz = Out::mdpClockNow().khz;
     WUJI_LOG("wuji dp: out: %u frames in %u ms, the pipes fetch at %#x and %#x, the monitor says %02x of the stream (1: in step), INTF_0 says %u (1: it runs), the MDP clock is %u kHz\n", frames, ms,
