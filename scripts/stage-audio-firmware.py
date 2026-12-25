@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: BSD-2-Clause-Patent
 """Stage the wuji audio firmware for the Data addon: the ADSP images and the two amplifier register scripts.
 
 usage: stage-audio-firmware.py OUT [--adsp DIR] [--audio DIR]
