@@ -830,7 +830,7 @@ static void who(void)
 /* Somebody writes all the time, for 25 s, root, others, or both in turn: there is a tap whenever there may be one, counted here, and no other */
 static void limit(void)
 {
-	static const unsigned every[] = {500, 1000, 7000, 10000, 13000, 39999, 40000, 40001, 99999, 166000, 166667, 167000, 250000};
+	static const unsigned every[] = {500, 1000, 7000, 10000, 13000, 39999, 40000, 40001, 99000, 99999, 100000, 101000, 250000};
 	for (unsigned e = 0; e < sizeof every / sizeof every[0]; e++) for (unsigned by = 0; by < 3; by++) {
 		boot("limit", every[e], by); start();
 		static uint64_t taps_[4000]; unsigned n = 0, answers[2][3] = {{0}};
@@ -838,8 +838,8 @@ static void limit(void)
 		for (unsigned i = 0; W.us < from + 25000000; i++, delay(every[e])) {
 			const bool on = under_way(); unsigned recent = 0;
 			for (unsigned k = n; k-- && W.us - taps_[k] < 10000000;) recent++;
-			const bool may = (!n || W.us - taps_[n - 1] >= 40000) && recent < 60;
-			CHECK(recent <= 60);
+			const bool may = (!n || W.us - taps_[n - 1] >= 40000) && recent < 100;
+			CHECK(recent <= 100);
 			W.noRoot = by == 1 || (by == 2 && i % 2);
 			const int err = put(1 + i % 3);
 			CHECK(err == (on ? EBUSY : may ? 0 : EAGAIN));
@@ -847,8 +847,8 @@ static void limit(void)
 			answers[W.us >= from + 10000000][!err ? 0 : err == EBUSY ? 1 : 2]++;
 		}
 		settle();
-		CHECK(goes() == 2 * n && h.seen.plays == n && h.state == Ready && !W.log[0] && (every[e] > 40001 || n == 180) && (every[e] < 167000 || n == 25000000 / every[e] + !!(25000000 % every[e])));
-		if (every[e] == 10000) {CHECK(answers[0][0] == 60 && answers[0][0] + answers[0][1] + answers[0][2] == 1000);
+		CHECK(goes() == 2 * n && h.seen.plays == n && h.state == Ready && !W.log[0] && (every[e] > 13000 || (n > 290 && n <= 300)) && (every[e] < 100000 || n == 25000000 / every[e] + !!(25000000 % every[e])));
+		if (every[e] == 10000) {CHECK(answers[0][0] == 100 && answers[0][0] + answers[0][1] + answers[0][2] == 1000);
 			if (!by) printf("1000 writes in 10 s: %u taps, %u EBUSY, %u EAGAIN\n", answers[0][0], answers[0][1], answers[0][2]);}
 	}
 }

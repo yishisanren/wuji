@@ -5,7 +5,7 @@
  *   read         while nothing is under way it looks at the clocks, the engine and the pins, and writes nothing (looked=now); then the state and every value
  *   1, 2, 3      one tap, weak, medium, strong; returns at once, and a read waits for its end. A screen that is dark, or goes dark before it: no tap
  *                Whatever is refused is dropped, not kept for later: EBUSY one is under way, the screen is dark, a sleep has begun; EAGAIN less than 40 ms
- *                after the last one, or 60 of them in 10 s, whoever has asked; ENXIO off
+ *                after the last one, or 100 of them in 10 s, whoever has asked; ENXIO off
  *   0            off until the tablet restarts
  * Never the boost converter, never a drive level above 28 of 127 (0.97 V at 4.45 V). The chip counts the half cycles of its resonance (CONT mode) and
  * stops by itself: 6 of drive, 4 of brake, 29 ms. Before every use everything is looked at again: a value that is not known to be good, and nothing is
@@ -46,7 +46,7 @@ static const struct { char name[8]; uint8_t window; uint16_t offset; uint32_t ma
 static const uint8_t address[2] = {0x5a, 0x5b};             /* left, right */
 static const uint8_t levels[3] = {14, 20, 28};              /* 3 dB apart; 28 is the most there may be */
 #define LIMIT_US 60000u                                      /* from before the first GO until both are known to have stopped */
-enum { GAP_US = 40000, MOST = 60, MOST_US = 10000000 };      /* one tap to the next, and so many in any such time, from request to request */
+enum { GAP_US = 40000, MOST = 100, MOST_US = 10000000 };      /* one tap to the next, and so many in any such time, from request to request */
 enum { SYSINT = 0x02, GO = 0x09, LEVEL1 = 0x1d, LEVEL2 = 0x1e, STATE = 0x3f, ID = 0x57 };
 static const struct { uint8_t reg, mask, value; bool ours; } setup[] = {
 	{STATE, 0x0f, 0, false}, {0x06, 0x60, 0, false}, {0x4c, 0x40, 0, false}, {0x18, 0xe0, 0, false},    /* standby, no boost: else it was not reset */
