@@ -5973,7 +5973,8 @@ wuji_gpu_woke(void)
 /*
  * The external display's two blocks (WujiDp.cpp, kern.wuji_dpout=32 and 33), for a client of the kernel's own: a page of commands, the first block 64 KiB
  * into its window, the second one right behind. Set up once in a boot and never taken down. One thread, one submission at a time, each waited for: 0, or
- * the error of one that never got on the ring, or ETIMEDOUT: the GPU may write the blocks at any time, and nothing here is called again.
+ * the error of one that never got on the ring, or EIO: it is through, and the GPU has reported a fault, or ETIMEDOUT: the GPU may write the blocks at any
+ * time, and nothing here is called again.
  */
 #define GPU_DP_BLOCKS 0x10000ull
 #define GPU_DP_BEGUN  0x800u    /* in that page, away from the commands' cache lines: the time before a copy, and after it */
@@ -6052,7 +6053,7 @@ gpu_dp_run(const uint32_t *ib, uint32_t n)
 	*(volatile uint64_t *)(gpu_dp.va + GPU_DP_BEGUN) = *(volatile uint64_t *)(gpu_dp.va + GPU_DP_ENDED) = ~0ull;
 	gpu_pool_sync(gpu_dp.off, 0x1000, true);
 	const int err = pandora_gpu_submit(gpu_dp.client, &gpu_dp.base, &bytes, NULL, 1, NULL, 0, &fence);
-	return err ? err : pandora_gpu_wait(fence, 5 * NSEC_PER_SEC) ? ETIMEDOUT : 0;
+	return err ? err : pandora_gpu_wait(fence, 5 * NSEC_PER_SEC) ? ETIMEDOUT : gpu_fault_seen() ? EIO : 0;
 }
 
 /* VALUE[i] to AT[i], in bytes from the first block's beginning; at most 8. */

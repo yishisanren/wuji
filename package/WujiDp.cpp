@@ -1493,7 +1493,7 @@ int stop(int error, const char *why, uint32_t a = 0, uint32_t b = 0) { gOut->out
 int through(int error) {
     drained();
     if (error == ETIMEDOUT) told([](Told &) { gCopy.held = true; });
-    return !error ? 0 : stop(error, gCopy.held ? "the GPU is not through with the picture memory: no output in this boot any more" : "the GPU did not take the commands");
+    return !error ? 0 : stop(error, gCopy.held ? "the GPU is not through with the picture memory: no output in this boot any more" : error == EIO ? "the GPU has reported a fault" : "the GPU did not take the commands");
 }
 // Three words of each page. All of them are kept, then written, before one is read again, as in blocks().
 int probe() {
@@ -1570,7 +1570,6 @@ int copies(uint32_t what) {
     static const uint64_t at[2] = {kLow[0], kLow[1]};
     const char *why = nullptr;
     const bool may = what == 32 || gCopy.passed;
-    told([](Told &) { gCopy.at = 0; });
     fresh();
     int error = !gOut->low || !&wuji_gpu_blocks ? stop(ENOTSUP, "only with wuji-dp-low=1 and the GPU's driver") : !may ? stop(EPERM, "32 comes first") : level(3);
     if (!error) told([&error](Told &t) { for (const auto &p : t.picture) if (p.pages != 3 || p.wrong || p.unrestored) error = EIO; });
@@ -1591,7 +1590,7 @@ int copies(uint32_t what) {
 int run(uint32_t what) {
     gOut->linked = gOut->reserved = gOut->always = false;
     gOut->marks = 0;
-    told([](Told &t) { t.error = nullptr; t.mdp = 0; });
+    told([](Told &t) { t.error = nullptr; t.mdp = 0; gCopy.at = 0; });
     if (stills(what)) told(unpassed);
     return what == 6 ? always() : what == 32 || what == 33 ? copies(what) : what < 4 || what == 30 || what == 31 ? level(what) : reserve(what);
 }
