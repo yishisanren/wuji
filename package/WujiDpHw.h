@@ -63,7 +63,8 @@ struct Out {
     DpTimingMode mode;
     uint32_t lineNs;                             // of the mode
     bool twin;                                   // the stream comes in two halves, each from a pipe and a mixer of its own, two pixels at a time
-    bool after;                                  // one pipe, just after two halves were tried (46)
+    uint8_t slices;                              // of a line in the compressed stream, two in each half; 0: it is not compressed
+    uint8_t after;                               // 1: one pipe, just after two halves were tried (46); 2: and CTL_1 has something of the compressors' still to take (47)
     uint8_t big;                                 // the modes that only two halves show are the monitor's too. 1: up to 4K at 60 Hz, 2: what is more()
     uint32_t most;                               // kHz: more than that the MDP clock does not run at, for them; 0: that has not shown
     bool pipe, statusBit;                        // statusBit: INTF_0's status word is known to tell that it runs
@@ -72,6 +73,8 @@ struct Out {
     uint32_t frame, flips, next;                 // the frame counter at the last flip, and the page it asked for
     bool sounds;                                 // the link carries the DSP's sound: its clock must not go while the DSP's port is open
     bool selects;                                // and the display controller's audio source was asked for with it
+    uint8_t takes[16], corrects[2];              // DPCD 0x60 and 0x90, what the monitor decompresses and corrects: only read for 47
+    uint8_t stale[2];                            // and its DPCD 0x20f and 0x280 as that stream began: what is told there does not go
     uint32_t unflushed;                          // what CTL_1 had not taken yet of the last stop, as the pipeline came up
 
     bool fail(const char *what, uint32_t a = 0, uint32_t b = 0, uint32_t c = 0) {
@@ -376,13 +379,15 @@ struct Out {
         return good;
     }
     // The first block of the second pair. This controller may end the transfer after any read, and with it the segment is 0 again: each read has its own.
-    bool edidThird(uint8_t *to) {
-        for (uint8_t at = 0, segment = 1; at < 128; at = static_cast<uint8_t>(at + 16))
-            if (aux(false, false, true, 0x30, &segment, 1, 8) || aux(false, false, true, 0x50, &at, 1, 8) || aux(false, true, false, 0x50, to + at, 16, 8)) return false;
+    bool edidThird(uint8_t *to, uint8_t from) {   // 128: the second
+        for (uint8_t i = 0, segment = 1; i < 128; i = static_cast<uint8_t>(i + 16)) {
+            uint8_t at = from + i;
+            if (aux(false, false, true, 0x30, &segment, 1, 8) || aux(false, false, true, 0x50, &at, 1, 8) || aux(false, true, false, 0x50, to + i, 16, 8)) return false;
+        }
         return true;
     }
     // Who is there: DPCD and EDID.
-    bool identify(bool two = false) {            // two: for two halves, also without `big`
+    bool identify(bool two = false, bool compressed = false) {   // two: for two halves, also without `big`
         dpcd = {};
         edid = {};
         edidLen = tmdsMaxKhz = 0;
@@ -405,12 +410,16 @@ struct Out {
         for (unsigned i = 0; edidRaw[126] && edidLen == 128 && i < (big ? 3u : 1u); ++i)   // read badly once, the larger modes would be missing until the next light
             if (edidBlock(0x80, edidRaw + 128) && edidBlockChecksumOk(edidRaw + 128)) edidLen = 256;
         parseEdidInto(edidRaw, edidLen, &edid, two || big);
-        if (big & 2) {                           // what is more() says so in DisplayID, often in the third block
-            uint8_t third[128];
-            bool read = false;
+        uint8_t third[128];
+        if (compressed && (dpcdRead(0x00060, takes, 16) || dpcdRead(0x00090, corrects, 2))) memset(takes, 0, 16);   // what does not say so does not do it
+        if ((big & 2) || compressed) {           // what is more() says so in DisplayID, often in the third block
             if (edidLen == 256) parseDisplayIdInto(edidRaw + 128, &edid);
-            for (unsigned i = 0; edidRaw[126] > 1 && !read && i < 3; ++i) read = edidThird(third) && edidBlockChecksumOk(third);
-            if (read) parseDisplayIdInto(third, &edid);
+            for (edid.block = 2; edid.block <= edidRaw[126] && edid.block < 4; ++edid.block) {   // the fourth only for 47, which may light what it finds there
+                bool read = false;
+                for (unsigned i = 0; (edid.block == 2 || compressed) && !read && i < 3; ++i) read = edidThird(third, edid.block == 2 ? 0 : 128) && edidBlockChecksumOk(third);
+                if (read) parseDisplayIdInto(third, &edid);
+                else edidStranger(&edid, 0xff);
+            }
         }
         const uint8_t unread = static_cast<uint8_t>(edidRaw[126] + 1 - edidLen / 128);   // macOS is given what was read, and told of no more
         edidRaw[126] = static_cast<uint8_t>(edidRaw[126] - unread);
@@ -544,10 +553,11 @@ struct Out {
     // The same rate again first, after a pause that grows: a dock that has just been left does not take the first training (T126h), and less than
     // this rate does not carry the mode. As amdgpu does (link_dp_training.c, perform_link_training_with_retries: 50 ms, 50 more each time); i915
     // has a second try at the same rate too (intel_dp_link_training.c, seq_train_failures).
-    bool train(int start, int most, uint8_t n) {
+    bool train(int start, int most, uint8_t n, bool compressed = false) {   // compressed: with error correction, and at this rate with so many lanes or not at all
         rate = start;
         lanes = n;
         (void)dpcdWrite(0x00600, 0x01);          // the sink awake
+        if (compressed && dpcdWrite(0x00120, 0x01)) return fail("the monitor does not take error correction", auxError);
         if (!begin()) return false;
         const uint32_t stage = stages;
         unsigned same = 0;                       // failed at this rate, with so many lanes
@@ -567,7 +577,7 @@ struct Out {
             pause(100);
             wr(Dp, kDpOffLink + kLinkMainlinkCtrl, 0);
             wr(Dp, kDpOffLink + kLinkMainlinkCtrl, 1u | 0x02000000u);
-            wr(Dp, kDpOffLink + kLinkMainlinkLevels, 0x0a08);
+            wr(Dp, kDpOffLink + kLinkMainlinkLevels, compressed ? 0x0a05 : 0x0a08);
             const bool alternate = dpcd.raw[13] & 1;   // eDP's scrambler seed
             wr(Dp, kDpOffLink + kLinkConfigCtrl, 2u << 13 | (lanes - 1u) << 4 | 0x107u | (dpcd.enhancedFrame ? 0x40u : 0) | (alternate ? 0x400u : 0));
             wr(Dp, kDpOffLink + kLinkLaneMap, 0xe4);
@@ -589,8 +599,8 @@ struct Out {
             untrained(*this, at);
             if (++same < kSameRate) { pause(same * 50000); continue; }
             same = 0;
-            if (!dpTrainFallback(stopped == 2, st, &rate, most, &lanes))
-                return fail(at, st[0] | st[1] << 8 | st[2] << 16, static_cast<uint32_t>(rate) << 8 | lanes);
+            if (compressed || !dpTrainFallback(stopped == 2, st, &rate, most, &lanes))
+                return fail(at, st[0] | st[1] * 0x100u | st[2] * 0x10000u, static_cast<uint32_t>(rate) << 8 | lanes);
             pause(2000);
         }
         return fail("training", static_cast<uint32_t>(rate) << 8 | lanes);
@@ -601,7 +611,7 @@ struct Out {
         if (dpcdRead(0x00200, st, 8)) return fail("link status", auxError);
         memcpy(status, st, 8);
         if (st[1]) (void)dpcdWrite(0x00201, st[1]);
-        return dpEqOk(st + 2, lanes) || fail("link lost", st[2] | st[3] << 8 | st[4] << 16);
+        return dpEqOk(st + 2, lanes) || fail("link lost", st[2] | st[3] * 0x100u | st[4] * 0x10000u);
     }
 
     // ---- the stream ----
@@ -613,18 +623,23 @@ struct Out {
         wr(Dp, kDpOffP0 + kP0BistEn, on);
         wr(Dp, kDpOffP0 + kP0TimingEngineEn, on);
     }
-    bool video(uint32_t ms) {
-        wr(Dp, kDpOffLink + kLinkStateCtrl, 0x80);
+    bool readies(uint32_t ms) {
         const bool seen = intr2(kDpIntr2ReadyVideo, ms), is = wait(Dp, kDpOffLink + kLinkMainlinkReady, 1, 1, 10000, 200);
-        ready = seen || is;
-        return ready || fail("the video is not ready", rd(Dp, kDpOffLink + kLinkMainlinkReady));
+        return ready = seen || is;
     }
-    // Stage 4: the pixel clock, the mode's numbers, and the controller's own test pattern. two: for two halves: the clock carries two pixels, the numbers
-    // the monitor gets stay the mode's own; and no test pattern, whose blanking the controller does not halve: the first picture is pipeOn()'s.
-    bool stream(const DpTimingMode &m, bool two = false) {
-        if (two && ((m.hdisplay & 3) || (m.hsync & 1) || ((m.hfp + m.hbp) & 1))) return fail("a line that cannot be halved", m.hdisplay, m.hsync, m.hfp + m.hbp);
+    bool video(uint32_t ms) {
+        if (!slices) wr(Dp, kDpOffLink + kLinkStateCtrl, 0x80);   // compress() has
+        return readies(ms) || fail("the video is not ready", rd(Dp, kDpOffLink + kLinkMainlinkReady));
+    }
+    // Stage 4: the pixel clock, the mode's numbers, and the controller's own test pattern. Two pipes: the clock carries `pack` pixels, two or, compressed in so
+    // many slices, four; the numbers the monitor gets stay the mode's own; and no test pattern, whose blanking the controller does not halve: the first
+    // picture is pipeOn()'s.
+    bool stream(const DpTimingMode &m, bool) = delete;   // which would be one pipe
+    bool stream(const DpTimingMode &m, unsigned pipes = 1, unsigned pack = 1, unsigned inSlices = 0) {
+        const bool two = pipes == 2;
+        if (two && ((m.hdisplay & (2 * pack - 1)) || (m.hsync & (pack - 1)) || ((m.hfp + m.hbp) & (pack - 1)))) return fail("a line that cannot be halved", m.hdisplay, m.hsync, m.hfp + m.hbp);
         const DpPllRateCfg &r = kDpPllRates[rate];
-        const Pixel0Mnd mnd = solvePixel0Mnd(two ? m.pclkKhz / 2 : m.pclkKhz, r.vcoDivKhz);
+        const Pixel0Mnd mnd = solvePixel0Mnd(m.pclkKhz / pack, r.vcoDivKhz);
         const uint32_t cfg = 2u << 8 | (mnd.useMnd ? 0x2000u : 0);
         if (!begin()) return false;
         // The divider too (OPPO's leaves what it finds): any but 0 and 1 would halve the clock and worse.
@@ -634,9 +649,11 @@ struct Out {
         pixelClock = true;
         mode = m;
         twin = two;
-        const DpTuResult tu = calcDpTu(m, r.bwCode, lanes);
+        slices = static_cast<uint8_t>(inSlices);
+        const DpTuResult tu = slices ? kDscTu : calcDpTu(m, r.bwCode, lanes);
         uint32_t mvid = 0, nvid = 0;
         computeDpMvidNvid(mnd.m, mnd.n, r.bwCode, two, &mvid, &nvid);
+        if (pack == 4) mvid *= 2;                // that was for two
         const uint32_t ht = htotal(m), vt = vtotal(m), hss = static_cast<uint32_t>(m.hdisplay) + m.hfp, vss = static_cast<uint32_t>(m.vdisplay) + m.vfp;
         lineNs = static_cast<uint32_t>(ht * 1000000ull / m.pclkKhz);
         const uint32_t l = kDpOffLink, p = kDpOffP0;
@@ -649,7 +666,15 @@ struct Out {
         wr(Dp, p + kP0IntfConfig, (rd(Dp, p + kP0IntfConfig) & ~0x10u) | (two ? 0x10 : 0));
         wr(Dp, l + kLinkMvid, mvid);
         wr(Dp, l + kLinkNvid, nvid);
-        wr(Dp, p + kP0CompressionDto, 0);
+        wr(Dp, p + kP0CompressionDto, slices ? 0x00030209 : 0);   // a third of the bits, two thirds of the beats
+        if (slices) {                            // the parameter set and what announces it: sent by compress()
+            wr(Dp, p + kP0DscBeats, m.hdisplay / kBeat - 1);
+            wr(Dp, p + kP0DscBeats + 4, 0);      // one stream
+            for (uint32_t i = 0; i < 2; ++i) wr(Dp, l + kLinkPps + 4 * i, kDscPpsHeader[i]);
+            for (uint32_t i = 0; i < 6; ++i) wr(Dp, l + kLinkPps + 0x08 + 4 * i, kDscPpsParity[i]);
+            for (uint32_t i = 0; i < 22; ++i) wr(Dp, l + kLinkPps + 0x24 + 4 * i, kDscPps[i]);
+            wr(Dp, l + kLinkDsc, static_cast<uint32_t>(m.hdisplay / slices) << 16 | 10u << 10 | (slices - 1u) << 5 | 1);   // bytes of a slice's line, which three divides
+        }
         wr(Dp, l + kLinkValidBoundary, tu.validBoundary);
         wr(Dp, l + kLinkTu, tu.tuReg);
         wr(Dp, l + kLinkValidBoundary2, tu.validBoundary2);
@@ -670,6 +695,32 @@ struct Out {
         testPattern(true);
         return video(200);
     }
+    // On a stream that is set up, before INTF_0 gives it anything, in the order of Android's driver: the link says that video comes, error correction, as the
+    // monitor sees it or not (that is for whoever looks at the picture), decompression, and the parameter set only once the monitor has said yes to that:
+    // before, it takes none. READY may not come without INTF_0, so it is asked for again after that.
+    bool compress() {
+        const uint32_t l = kDpOffLink;
+        wr(Dp, l + kLinkStateCtrl, 0x80);
+        (void)readies(100);
+        for (uint32_t i = 0; i < 2; ++i) {       // what there was before counts for nothing: written back it goes
+            (void)dpcdWrite(i ? 0x00280 : 0x0020f, i ? 0x03 : 0x07);
+            if (dpcdRead(i ? 0x00280 : 0x0020f, stale + i, 1)) stale[i] = 0xff;
+        }
+        uint8_t seen = 0;
+        for (uint32_t i = 0; i < 3 && !(seen & ~stale[1] & 1); ++i) {
+            wr(Dp, l + kLinkMainlinkCtrl, rd(Dp, l + kLinkMainlinkCtrl) | 0x03c01000);
+            pause(950);
+            if (dpcdRead(0x00280, &seen, 1, 1)) seen = 0;
+        }
+        if (dpcdWrite(0x00160, 0x01)) return fail("the monitor does not take a compressed stream", auxError);
+        wr(Dp, l + kLinkSdpFlush, (rd(Dp, l + kLinkSdpFlush) & ~4u) | 1);
+        testPattern(false);
+        wr(Dp, kDpOffP0 + kP0TimingEngineEn, 0x100);   // of a compressed stream: testPattern() has it 0 again on the way down
+        return true;
+    }
+    // Read without its clock, the display controller or INTF_0 may stop the machine: asked before each reading of a compressed picture and before its way down. Of any
+    // other nothing more is read than ever.
+    bool readable() { return !slices || (displayOn() && (runs(kCcDptx0Pixel0Cbcr) || fail("pixel clock off", rd(Dispcc, kCcDptx0Pixel0Cbcr)))); }
     // Without them a write to the controller's link part may stop the machine: asked anew before the way down.
     bool linkRuns() const { return linkClocks && runs(kCcDptx0LinkCbcr) && runs(kCcDptx0LinkIntfCbcr); }
     // Back to where stage 1 left it: the link quiet, the pixel and link clocks at their old source, then the PLL. Also halfway up.
@@ -697,6 +748,7 @@ struct Out {
     }
     // Everything back as it was found. The last part is the PHY's.
     void quietOff() {
+        if (stages > 4 && !readable()) stuck = true;   // nobody can tell whether INTF_0 stops, and the pipeline cannot be given back
         if (pipe) pipeOff();
         linkOff();
     }
@@ -711,8 +763,10 @@ struct Out {
                      Lm4 = 0x124000, Intf0 = 0x18e000, IntfFrame = 0xac, IntfLine = 0xb0, IntfStatus = 0x26c, Flush = 0x18, Address = 0x4c, Fetched = 0x64,
                      FlushDma0 = 1u << 11, FlushDma1 = 1u << 12, FlushAll = 1u << 11 | 1u << 10 | 1u << 17 | 1u << 31, Dpu = 0xd0000000,
                      // The right half's: DMA_1 and LM_5, the same registers so much further on; and what puts the halves side by side, 3D merge 2.
-                     NextPipe = 0x9000, NextLm = 0x8000, Merge = 0x166000, FlushTwin = FlushAll | FlushDma1 | 1u << 20 | 1u << 23, kTwinKhz = 278000};
-    uint32_t flushAll() const { return twin ? FlushTwin : FlushAll; }
+                     NextPipe = 0x9000, NextLm = 0x8000, Merge = 0x166000, FlushTwin = FlushAll | FlushDma1 | 1u << 20 | 1u << 23, kTwinKhz = 278000,
+                     // Compressed, in place of the merge: DSC_4 and 5, a common part, two encoders and what binds each of them to its ping-pong, PP_4 or 5.
+                     Dsc = 0x186000, Pp4 = 0x129000, FlushDsc = (FlushTwin & ~(1u << 23)) | 1u << 22};
+    uint32_t flushAll() const { return slices ? FlushDsc : twin ? FlushTwin : FlushAll; }
     // What the MDP clock has to be for two halves of the mode: half its pixels and 5 % more, as Android's driver has it, and never less than for the first
     // monitor this was worked out for.
     static uint32_t twinKhz(const DpTimingMode &m) { const uint32_t khz = static_cast<uint32_t>(m.pclkKhz * 105ull / 200); return khz > kTwinKhz ? khz : kTwinKhz; }
@@ -724,6 +778,9 @@ struct Out {
             const uint32_t at = Ctl0 + c * 0x1000, intf = rd(Mdss, at + 0xf4), layer = rd(Mdss, at + 0x130), used = rd(Mdss, at + 0x12c) | rd(Mdss, at + 0xfc);
             if (intf == ~0u || (intf & 1) || (layer & 1u << 4) || (used & 1) || (c == 1 && (intf | layer | used))) return fail("second pipeline in use", c, intf, layer);
             if (twin && ((layer & 1u << 5) || (used & 2) || (rd(Mdss, at + 0xe4) & 4))) return fail("the right half's pipeline in use", c, used, layer);
+            if (!slices) continue;
+            const uint32_t dsc = rd(Mdss, at + 0xe8);
+            if ((dsc & 0x30) || (c == 1 && (dsc | rd(Mdss, at + 0xe4)))) return fail("the compressors in use", c, dsc);
         }
         return true;
     }
@@ -740,9 +797,16 @@ struct Out {
         // One pipe: nothing may join two halves any more. It is asked after two were tried, and when something of the right half's still waits, which the first
         // frame is to take too (below); that two halves have left it there has not been seen on this hardware. On any other day nothing more is read than ever.
         if (!twin && (after || (unflushed & FlushTwin & ~FlushAll)) && rd(Mdss, Ctl1 + 0xe4)) return fail("the right half's pipeline in use", 1, unflushed);
+        if (unflushed & FlushDsc & ~FlushTwin) after = 2;
+        if (!slices && after == 2 && rd(Mdss, Ctl1 + 0xe8)) return fail("the compressors in use", 1, unflushed);
         if (!mark(MarkIntf)) return fail("log");
         if (rd(Mdss, Intf0) & 1) return fail("INTF_0 runs already");
-        const DpoIntfTiming t = computeDpoIntfTiming(m.hdisplay, m.hfp, m.hsync, m.hbp, m.vdisplay, m.vfp, m.vsync, m.vbp, m.hsyncNeg, m.vsyncNeg, twin);
+        DpoIntfTiming t = computeDpoIntfTiming(m.hdisplay, m.hfp, m.hsync, m.hbp, m.vdisplay, m.vfp, m.vsync, m.vbp, m.hsyncNeg, m.vsyncNeg, twin);
+        if (slices) {                            // four pixels a beat are two of half the line; and the bytes come in fewer beats than the pixels
+            t = computeDpoIntfTiming(m.hdisplay / 2, 0, m.hsync / 2, static_cast<uint16_t>((m.hfp + m.hbp) / 2), m.vdisplay, m.vfp, m.vsync, m.vbp, m.hsyncNeg, m.vsyncNeg, true);
+            t.cfg2 |= 1u << 12;
+            t.ddhctl = (t.dhctl & 0xffff) * 0x10001u + ((m.hdisplay / kBeat - 1u) << 16);
+        }
         const uint32_t width = m.hdisplay >> twin, size = static_cast<uint32_t>(m.vdisplay) << 16 | width, stride = (line ? line : m.hdisplay) * n;
         bytes = n;
         for (uint32_t half = 0; half <= twin; ++half) {
@@ -762,7 +826,18 @@ struct Out {
             for (const auto &r : mixer) put(Mdss, lm + r[0], r[1]);
             for (uint32_t s = 1; s <= 10; ++s) if (rd(Mdss, lm + 0x44 + s * 0x30) != 0xc0c0) put(Mdss, lm + 0x44 + s * 0x30, 0xc0c0);
         }
-        if (twin) put(Mdss, Merge + 4, 3);       // side by side in every line
+        if (twin && !slices) put(Mdss, Merge + 4, 3);   // side by side in every line
+        if (slices) put(Mdss, Dsc, 0x103);
+        for (uint32_t half = 0; slices && half < 2; ++half) {
+            for (const auto &v : kDscEncoder) put(Mdss, Dsc + 0x100 + half * 0x100 + v[0], v[1]);
+            const uint32_t control = Dsc + 0xf00 + half * 0x80, pp = Pp4 + half * NextLm;
+            put(Mdss, control + 0x04, 0x3801);
+            put(Mdss, control + 0x10, 0);
+            put(Mdss, control + 0x14, 0);
+            set(Mdss, pp + 0xc8, 1u << 18, 1u << 18);
+            put(Mdss, control, 4 + half);
+            put(Mdss, pp + 0xa0, 1);
+        }
 
         const uint32_t timing[][2] = {{0x08, t.hsync}, {0x0c, t.vper}, {0x14, t.vpw}, {0x3c, t.dhctl}, {0x1c, t.dvs}, {0x24, t.dve}, {0x40, t.dhctl}, {0x2c, t.avs},
                                       {0x34, t.ave}, {0x44, 0}, {0x48, 0xff}, {0x4c, 0}, {0x50, t.pol}, {0xa8, 3}};
@@ -772,22 +847,28 @@ struct Out {
         put(Mdss, Intf0 + 0x90, 0x213f);
         put(Mdss, Intf0 + 0x60, t.cfg2);
         put(Mdss, Intf0 + 0x64, t.ddhctl);
-        put(Mdss, Intf0 + 0x68, 0);
+        put(Mdss, Intf0 + 0x68, slices ? t.ddhctl : 0);
         put(Mdss, Intf0 + 0x25c, (rd(Mdss, Intf0 + 0x25c) & ~0xfu) | 4);
 
         const uint32_t pipes = twin ? 3 : 1, control[][2] = {{0x14, 0xfu << 28}, {0xf4, 1}, {0xfc, pipes}, {0x12c, pipes}, {0x130, pipes << 4}};
         for (const auto &r : control) put(Mdss, Ctl1 + r[0], r[1]);
-        if (twin) put(Mdss, Ctl1 + 0xe4, 4);
+        if (twin) put(Mdss, Ctl1 + (slices ? 0xe8 : 0xe4), slices ? 0x30 : 4);
         if (full) return fail("journal");
+        if (slices && !compress()) return false;
         flush();
         frame = rd(Mdss, Intf0 + IntfFrame);
         flips = 0;
         counted = false;
         pipe = true;
         wr(Mdss, Intf0, 1);
-        testPattern(false);
+        if (!slices) testPattern(false);
         if (!video(100)) return false;
-        if (!wait(Mdss, Ctl1 + Flush, flushAll() | (unflushed & FlushTwin), 0, 100000, 1000)) return fail("the first frame is not taken", rd(Mdss, Ctl1 + Flush));
+        if (!wait(Mdss, Ctl1 + Flush, flushAll() | (unflushed & (FlushTwin | FlushDsc)), 0, 100000, 1000)) {
+            const uint32_t left = rd(Mdss, Ctl1 + Flush);
+            // Where the compressors have a part in it: a bit of ours was there before, and does not go. That is not as it was, also if this start has asked for it, too.
+            if ((slices || after == 2) && (left & unflushed & (FlushTwin | FlushDsc)) && !wrong++) { wrongAt = static_cast<uint32_t>(Mdss) << 24 | (Ctl1 + Flush); wrongIs = left; }
+            return fail("the first frame is not taken", left);
+        }
         // Two pipes, and either may still be at an address of before: the other page is written as soon as this one is on show. Not asked of one pipe.
         for (uint32_t ms = 0; twin && !fetches(address); ++ms, pause(1000))
             if (ms == 100) return fail("a pipe does not begin with the picture", rd(Mdss, Rec0 + Fetched), rd(Mdss, Rec0 + NextPipe + Fetched));
@@ -799,7 +880,7 @@ struct Out {
         return true;
     }
     void flush() {
-        if (twin) wr(Mdss, Ctl1 + 0x100, 4);
+        if (twin) wr(Mdss, Ctl1 + (slices ? 0x104 : 0x100), slices ? 0x30 : 4);
         wr(Mdss, Ctl1 + 0x110, 1);
         wr(Mdss, Ctl1 + Flush, flushAll());
     }
@@ -949,7 +1030,7 @@ struct Out {
     unsigned every(DpTimingMode *out, unsigned size, uint8_t bw, uint8_t n, uint64_t room) const {
         int wish = -1;
         for (uint32_t i = 0; i < edid.modeCount; ++i)
-            if (chosen(i, bw, n, room) && (wish < 0 || dpModeScore(wished(i), false) > dpModeScore(wished(wish), false))) wish = static_cast<int>(i);
+            if (chosen(i, bw, n, room) && (wish < 0 || dpModeScore(wished(i), false) > dpModeScore(wished(static_cast<uint32_t>(wish)), false))) wish = static_cast<int>(i);
         if (wish < 0) return 0;
         const auto area = [](const DpTimingMode &m) { return (static_cast<uint64_t>(m.hdisplay) * m.vdisplay << 32) + m.vrefreshMhz; };
         unsigned count = 0;
@@ -966,15 +1047,15 @@ struct Out {
             }
             out[at] = m;
         }
-        out[count] = wished(wish);
+        out[count] = wished(static_cast<uint32_t>(wish));
         return count + 1;
     }
     // For two halves: 3840 x 2160 at 60 Hz, the one with the least blanking. nullptr: it has none that so many lanes carry.
-    const DpTimingMode *uhd(uint8_t bw, uint8_t n) const {
+    const DpTimingMode *uhd(uint8_t bw, uint8_t n, bool compressed = false) const {   // compressed: only the one there are numbers for
         const DpTimingMode *best = nullptr;
         for (uint32_t i = 0; i < edid.modeCount; ++i) {
             const DpTimingMode &m = edid.modes[i];
-            if (m.hdisplay == 3840 && m.vdisplay == 2160 && m.vrefreshMhz >= 59000 && m.vrefreshMhz <= 61000 && halves(m) && dpModeFitsAll(m, edid, bw, n, 3840, tmdsMaxKhz) &&
+            if (m.hdisplay == 3840 && m.vdisplay == 2160 && m.vrefreshMhz >= 59000 && m.vrefreshMhz <= 61000 && halves(m) && (!compressed || dpDscMode(m)) && dpModeFitsAll(m, edid, bw, n, 3840, tmdsMaxKhz) &&
                 (!best || m.pclkKhz < best->pclkKhz)) best = &m;
         }
         return best;
