@@ -1055,13 +1055,19 @@ struct Out {
         return m;
     }
     static uint64_t area(const DpTimingMode &m) { return (static_cast<uint64_t>(m.hdisplay) * m.vdisplay << 32) + m.vrefreshMhz; }
-    // What it is to begin with: what it prefers, or the largest at 60 Hz; with what is dense() the largest, and of those the fastest.
-    static uint64_t score(const DpTimingMode &m, uint32_t big) { return big & 4 ? area(m) : dpModeScore(m, false); }
+    // What it is to begin with: what it prefers, or the largest at 60 Hz; with what is dense() the largest, and of those the fastest, but only of those no larger than
+    // what it prefers: more than its panel has only looks worse.
+    __attribute__((noinline, minsize)) uint64_t score(const DpTimingMode &m) const {
+        if (!(big & 4)) return dpModeScore(m, false);
+        uint32_t wish = 0;
+        for (uint32_t i = 0; i < edid.modeCount; ++i) if (const DpTimingMode &e = edid.modes[i]; e.preferred && area(e) >> 32 > wish) wish = area(e) >> 32;
+        return wish && area(m) >> 32 > wish ? ~0u - (area(m) >> 32) : area(m);
+    }
     // With `big`: all it can show, the smaller ones first and none below 1920; at the end the one with the best score. out: room for `size`.
     unsigned every(DpTimingMode *out, unsigned size, uint8_t bw, uint8_t n, uint64_t room) const {
         int wish = -1;
         for (uint32_t i = 0; i < edid.modeCount; ++i)
-            if (chosen(i, bw, n, room) && (wish < 0 || score(wished(i), big) > score(wished(static_cast<uint32_t>(wish)), big))) wish = static_cast<int>(i);
+            if (chosen(i, bw, n, room) && (wish < 0 || score(wished(i)) > score(wished(static_cast<uint32_t>(wish))))) wish = static_cast<int>(i);
         if (wish < 0) return 0;
         unsigned count = 0;
         for (uint32_t i = 0; i < edid.modeCount; ++i) {

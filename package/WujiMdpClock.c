@@ -34,7 +34,8 @@ struct mdp_clock {
 	uint32_t served;       /* the ask that answer is for */
 	uint32_t khz;          /* read back last; stuck: at least */
 	int answer, error;     /* to the one that waits; of the last change, 0 or an errno */
-	uint32_t level;        /* of the voltage, voted for sure; 0: none */
+	bool up;               /* that was to a faster one: if it failed, less can still be had */
+	uint32_t level;        /* of the voltage, voted; 0: none */
 	bool voted, wide;      /* the voltage may be up; the way to the memory may be */
 	bool open;             /* it was changed for the external display, and the panel's transfers have not been seen to go on since */
 	bool stuck;            /* an update has not ended, or PLL0 does not even lock where it was: nothing is changed any more until the next boot. Both clocks were enough for whoever had one */
@@ -45,7 +46,7 @@ static const struct mdp_step {
 	uint32_t khz, level;
 	uint16_t l, alpha;     /* PLL0's: 19.2 MHz times l and alpha / 65536 */
 	uint8_t field;         /* of MDP_CFG: twice the divider, less one */
-} steps[] __attribute__((section("__DATA_CONST,__const"))) = {
+} steps[] = {
 	{337000u, 0u, 52u, 0xa800u, 5u}, {404400u, UINT32_MAX, 52u, 0xa800u, 4u}, {505500u, UINT32_MAX, 52u, 0xa800u, 3u},
 	{600000u, 320u, 93u, 0xc000u, 5u}, {650000u, 384u, 101u, 0x9000u, 5u},
 };
@@ -162,6 +163,27 @@ mdp_relock(struct mdp_clock *m, int to, unsigned *us)
 	return taken && mdp_now(m) == to ? 0 : EIO;
 }
 
+/*
+ * From one step to a neighbour: the same PLL0, or both by 3. 0; EIO: that did not do, and it is back at the one it was at; ETIMEDOUT: it is either of the two,
+ * for good (stuck), and m->khz is the slower one.
+ */
+static int
+mdp_go(struct mdp_clock *m, int at, int next)
+{
+	const bool lock = steps[at].l != steps[next].l;
+	unsigned us = 0, back = 0;
+	int err = lock ? mdp_relock(m, next, &us) : mdp_divide(m, next, &us);
+	if (err == EIO && (lock ? mdp_relock(m, at, &back) : mdp_divide(m, at, &back))) {
+		err = ETIMEDOUT;
+	}
+	m->stuck = err == ETIMEDOUT;
+	WUJI_LOG("wuji mdp: %u -> %u kHz in %u us: %s\n", steps[at].khz, steps[next].khz, us, !err ? "done" : m->stuck ? "it does NOT end, the clock is left alone until the next boot" : "NOT done");
+	if (!err || (m->stuck && next < at)) {
+		m->khz = steps[next].khz;
+	}
+	return err;
+}
+
 /* Caller holds m->lock, and the panel's transfers stand still. */
 static int
 mdp_change(struct mdp_clock *m)
@@ -170,6 +192,7 @@ mdp_change(struct mdp_clock *m)
 	if (m->stuck) {
 		return ETIMEDOUT;
 	}
+	m->up = false;
 	if (!m->cc) {
 		WUJI_LOG("wuji mdp: next: DISP_CC %#x: the MDP clock\n", MDP_CC_PA);
 		m->cc = (volatile uint32_t *)ml_io_map(MDP_CC_PA, 0x9000);
@@ -183,47 +206,48 @@ mdp_change(struct mdp_clock *m)
 		return mdp_rd(m, MDP_CMD) & 1u ? EBUSY : ENXIO;
 	}
 	m->khz = steps[from].khz;
-	const uint32_t level = steps[to].level;
+	m->up = to > from;
 	int err = 0;
-	if (level > m->level) {
-		err = wuji_rpmh_vote(RpmhDisplay, "mmcx.lvl", level);
-		m->level = err ? m->level : level;
-		m->voted = m->voted || !err || err == ETIMEDOUT;
+	if (steps[to].level > m->level) {
+		err = wuji_rpmh_vote(RpmhDisplay, "mmcx.lvl", steps[to].level);
+		if (!err || err == ETIMEDOUT) {         /* without an answer it may be there all the same */
+			m->level = steps[to].level;
+			m->voted = true;
+		}
 	}
 	if (!err && to >= MdpWide) {
 		m->wide = true;
 		(void)((err = wuji_rpmh_vote(RpmhDisplay, "SH0", UINT32_MAX)) || (err = wuji_rpmh_vote(RpmhDisplay, "MC0", UINT32_MAX)));
 	}
-	for (int at = from, next; !err && at != to; at = next) {
-		next = steps[at].l == steps[to].l || steps[at].field == steps[to].field ? to : MdpSlowest;      /* never more than PLL0 by 3 while it goes up or down */
-		const bool lock = steps[at].l != steps[next].l;
-		unsigned us = 0, back = 0;
-		err = lock ? mdp_relock(m, next, &us) : mdp_divide(m, next, &us);
-		if (err && lock && mdp_relock(m, at, &back)) {
-			err = ETIMEDOUT;
-		}
-		m->stuck = err == ETIMEDOUT;
-		WUJI_LOG("wuji mdp: %u -> %u kHz in %u us: %s\n", m->khz, steps[next].khz, us, !err ? "done" : m->stuck ? "it does NOT end, the clock is left alone until the next boot" : "NOT done");
-		if (!err || steps[next].khz < m->khz) {          /* either of the two, now or, stuck, with the transfers going: no more than the lower one is there for sure, and the vote stays */
-			m->khz = steps[next].khz;
-		}
-		if (err && lock && !m->stuck && at != from) {    /* it was faster, before it was to go up */
-			m->khz = mdp_divide(m, from, &back) ? m->khz : steps[from].khz;
-		}
+	int at = from, most = from;             /* where it is; stuck: it may be as fast as most */
+	for (int goal = err ? from : to; at != goal; ) {
+		const int next = steps[at].l == steps[goal].l || steps[at].field == steps[goal].field ? goal : MdpSlowest;      /* never more than PLL0 by 3 while it goes up or down */
+		const int e = mdp_go(m, at, next);
+		most = at > next ? at : next;
+		at = e ? at : next;
+		goal = m->stuck || (e && err) ? at : e ? from : goal;           /* back to where it came from, once */
+		err = err ? err : e;
 	}
-	if (err) {
-		return err;
-	}
+	most = m->stuck ? most : at;
+	/* What that does not need goes, also what a failure has left. */
+	const uint32_t level = steps[most].level;
 	if (level < m->level || (!level && m->voted)) {
 		const int left = wuji_rpmh_vote(RpmhDisplay, "mmcx.lvl", level);
 		m->level = level;
 		m->voted = level || left;
 	}
-	if (to < MdpWide && m->wide) {
+	if (most < MdpWide && m->wide) {
 		const int left = wuji_rpmh_vote(RpmhDisplay, "MC0", 0);
 		m->wide = wuji_rpmh_vote(RpmhDisplay, "SH0", 0) || left;
 	}
-	return 0;
+	return m->stuck ? ETIMEDOUT : err;
+}
+
+/* It is faster than anybody needs, and that can be changed. */
+static bool
+mdp_less(const struct mdp_clock *m)
+{
+	return !m->stuck && (!m->error || m->up) && steps[mdp_need(m)].khz < m->khz;
 }
 
 bool
@@ -234,7 +258,7 @@ wuji_mdp_due(void)
 		return false;
 	}
 	IOLockLock(m->lock);
-	const bool more = m->ask != 0u, less = !m->error && steps[mdp_need(m)].khz < m->khz;
+	const bool more = m->ask != 0u, less = mdp_less(m);
 	IOLockUnlock(m->lock);
 	return more || (less && !wuji_dpout_busy());
 }
@@ -309,7 +333,9 @@ wuji_mdp_clock(enum wuji_mdp_user who, uint32_t kHz)
 	}
 	if (who == MdpPanel || !more) {
 		m->want[who] = kHz;
-	} else {
+	}
+	const bool less = who == MdpExternal && kHz && !more && mdp_less(m);      /* for another stream that is about to begin: now is the time */
+	if (who == MdpExternal && (more || less)) {
 		m->ask = kHz;
 	}
 	IOLockUnlock(m->lock);
@@ -322,8 +348,8 @@ wuji_mdp_clock(enum wuji_mdp_user who, uint32_t kHz)
 		}
 		return more ? err : 0;
 	}
-	if (!more) {
-		return 0;                  /* less: the standby's thread sees to it (wuji_mdp_due) */
+	if (!more && !less) {
+		return 0;                  /* the standby's thread sees to it once nobody has a stream (wuji_mdp_due) */
 	}
 	wuji_display_look();
 	int err = EAGAIN;
@@ -336,7 +362,7 @@ wuji_mdp_clock(enum wuji_mdp_user who, uint32_t kHz)
 		}
 		IOLockUnlock(m->lock);
 		if (done || over) {
-			return err;
+			return more ? err : 0;
 		}
 		IOSleep(2);
 	}

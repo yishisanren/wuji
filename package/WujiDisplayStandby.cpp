@@ -900,9 +900,10 @@ bool mdpStep(StandbyState *st) {
     st->moving = false;
     st->shut = shut;
     st->rate.t0 = 0;                            // a measurement begins again
-    if (shut || st->held || wuji_dpu_rate_go()) wuji_mdp_told(true);
+    const bool slow = st->rate.set > kBase && (wuji_mdp_state() & 0xffffu) < rateRow(st->rate.set)->khz / 1000u;   // it has got stuck on its way
+    if (shut || st->held || (!slow && wuji_dpu_rate_go())) wuji_mdp_told(true);
     else {
-        WUJI_LOG("wuji panel rate: the transfers do not go on after the MDP clock: 120 Hz once more\n");
+        WUJI_LOG("wuji panel rate: %s after the MDP clock: 120 Hz once more\n", slow ? "it is too slow" : "the transfers do not go on");
         rateAgain(st);
     }
     return still;

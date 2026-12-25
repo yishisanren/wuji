@@ -147,7 +147,7 @@ struct Told {                                    // for the reader
     uint16_t product;
     uint32_t modes, pll, wrong;                  // pll: rates locked, two lanes in bits 0-3, four in 4-7
     uint32_t width, height, mhz, bytes, khz, streamLanes, tps, swing, pre;
-    uint8_t slices, step, dsc, fec;              // slices: 0, or it is compressed; then the monitor's 0x205, 0x20f and 0x280 as of the last look
+    uint8_t slices, step, dsc, fec, tried;       // slices: 0, or it is compressed; then the monitor's 0x205, 0x20f and 0x280 as of the last look; tried: dense modes, since the plug
     uint32_t underruns, relights, plugs;       // underruns: the desktop's
     struct {uint32_t pages, wrong, unrestored;} picture[2];   // kLow: pages written, words that were not what had been written, or what had been there before
     uint32_t runs;                               // of level 3 with it, in this boot
@@ -204,6 +204,7 @@ struct Dpout {
     struct ext_mode shown[WUJI_EXT_MODES];
     unsigned modes;
     struct ext_mode missed;                      // for want of the MDP clock, and only for now; `again`: when it is tried once more, or 0; the tries of this plug
+    bool missedDense;
     uint64_t again;
     unsigned agains;
     uint32_t row[kWidest];
@@ -773,6 +774,11 @@ void readMonitor() {
                      m.vrefreshMhz % 1000, Out::htotal(m), Out::vtotal(m), m.hfp, m.hsync, m.hbp, m.vfp, m.vsync, m.vbp, m.pclkKhz, m.block);
     }
     for (unsigned i = 0; i < o.edid.strangers; ++i) WUJI_LOG("wuji dp: out: block %u, type %02x: not known here%s\n", o.edid.stranger[i] >> 8, o.edid.stranger[i] & 0xff, (o.edid.stranger[i] & 0xff) == 0xff ? ", not read" : "");
+    if (o.big & 4) {
+        char raw[33];
+        for (unsigned i = 0; i < 16; ++i) scnprintf(raw + 2 * i, 3, "%02x", o.takes[i]);
+        WUJI_LOG("wuji dp: out: compression, DPCD 60: %s, correction, 90: %02x%02x\n", raw, o.corrects[0], o.corrects[1]);
+    }
     WUJI_LOG("wuji dp: out: MST %02x (ff: not read), downstream port %02x, count %02x, screens %02x\n", o.mstCap, o.dpcdRaw[5], o.dpcdRaw[7], o.status[0]);
     told([&](Told &t) {
         memcpy(t.maker, o.edid.mfg, sizeof t.maker);
@@ -788,6 +794,10 @@ unsigned find(const struct ext_mode &m, const struct ext_mode *list = gOut->show
     unsigned i = 0;
     while (i < n && !same(list[i], m)) ++i;
     return i;
+}
+__attribute__((minsize)) bool isDense(const struct ext_mode &m) {
+    const unsigned at = find(m);
+    return at < gOut->modes && Out::dense(gOut->mode[at]);
 }
 // What macOS has been told of, all of it, by the numbers it has for them. A number that is none is the last one.
 struct Offer {
@@ -805,7 +815,7 @@ struct ext_mode other(const struct ext_mode &good, const struct ext_mode *given,
     for (unsigned i = 0; i < gOut->modes; ++i) {
         if (find(gOut->shown[i], given, gave) < gave) continue;
         if (same(gOut->shown[i], good)) return good;
-        if (best == gOut->modes || Out::score(gOut->mode[i], gOut->out.big) > Out::score(gOut->mode[best], gOut->out.big)) best = i;
+        if (best == gOut->modes || gOut->out.score(gOut->mode[i]) > gOut->out.score(gOut->mode[best])) best = i;
     }
     if (best == gOut->modes) return {};
     return gOut->shown[best];
@@ -828,13 +838,14 @@ bool lead() {
 // the monitor does not have such a mode, or only not now, if the built-in display does not get through with the clock; or it is gone or dark (stay).
 bool clocked(const DpTimingMode &m) {
     Out &o = gOut->out;
-    if (!Out::halved(m)) return true;
-    const uint32_t need = Out::twinKhz(m);
+    const uint32_t need = Out::halved(m) ? Out::twinKhz(m) : 0;
+    if (need <= 337000 && &wuji_mdp_clock) (void)wuji_mdp_clock(MdpExternal, 337000);   // what a mode before this one had: it goes while nothing runs from it
+    if (!need) return true;
     const uint64_t until = nowMs() + kClockMs;
     uint32_t khz = 0;
     int error = 0;
     for (unsigned tries = 0; ; rest(kWatchMs)) {
-        if (Out::more(m) && !(error = !&wuji_mdp_clock ? ENOTSUP : mark(MarkClock) ? 0 : EIO)) {
+        if (need > 337000 && !(error = !&wuji_mdp_clock ? ENOTSUP : mark(MarkClock) ? 0 : EIO)) {
             gOut->raised = true;                 // also when it says no: then what was asked for before still holds
             error = wuji_mdp_clock(MdpExternal, need);
         }
@@ -895,7 +906,7 @@ bool decodes() {
         rest(500);
         if (!stay() || !o.linkGood()) return false;
         verdict();
-        if (step && (o.status[5] & 1) && !(gOut->told.dsc & 7 & ~o.stale[0])) return true;
+        if (step && (o.status[5] & 1) && gOut->told.dsc != 0xff && !(gOut->told.dsc & 7 & ~(o.stale[0] == 0xff ? 0 : o.stale[0]))) return true;   // 0xff: not read
     }
     return o.fail("the monitor does not show the compressed stream", o.status[5], gOut->told.dsc, gOut->told.fec);
 }
@@ -919,6 +930,7 @@ bool light(uint32_t level, struct ext_mode &lit, const struct ext_mode &good, bo
         if (clocked(gOut->mode[index])) break;
         if (!stay()) return false;
         gOut->missed = wanted;
+        gOut->missedDense = Out::dense(gOut->mode[index]);
     }
     lit = gOut->shown[index];
     const DpTimingMode &m = gOut->mode[index];
@@ -934,6 +946,7 @@ bool light(uint32_t level, struct ext_mode &lit, const struct ext_mode &good, bo
     told([&](Told &t) {
         t.width = m.hdisplay; t.height = m.vdisplay; t.mhz = m.vrefreshMhz;
         t.khz = kDpPllRates[o.rate].linkKhz; t.streamLanes = o.lanes; t.tps = o.tps; t.swing = o.swing; t.pre = o.pre; t.slices = o.slices;
+        t.bytes = t.step = 0; t.dsc = t.fec = 0xff;   // of the one before
     });
     if (first && !two) {                         // two halves have no test pattern: 4 is not passed with them
         state("level 4: test pattern");
@@ -1202,9 +1215,9 @@ bool returns() {
 // gOut->want       a plug, macOS          the one of them that macOS has: nothing else says so
 // aim              every round            offer[gOut->want], as long as macOS has a display; without one, what is to be tried next. w 0: what the monitor prefers
 // lit              light(), every round   what the monitor had of aim this once. macOS keeps its display only if it is aim
-// good             a picture, a refusal   the mode to go back to: the last one that held, or the first with a picture; after a refusal the other one
-// list             a mode given up        what macOS is told of: Both; Alone: lit, for now; Settled: lit, until the next plug of the cable. With Out::big Both is
-//                                         all but the given ones, and Alone is not needed
+// good             a picture, a refusal   the mode to go back to: the last one that held, or the first with a picture; after a refusal the other one; dense only if it held
+// list             a mode given up        what macOS is told of: Both; Alone: lit, for now; Settled: lit, until the next plug of the cable, not while
+//                                         there is more after a dense one. With Out::big Both is all but the given ones, and Alone is not needed
 // theirs           a request, a held one  macOS has asked for aim and would again
 // failures         every failure          of aim, not of gOut->missed; since macOS asked, a mode held or was given up
 // given, gave      a mode given up        those, since macOS asked or everything began anew; with Out::big what macOS asks for does not bring them back
@@ -1215,7 +1228,7 @@ bool returns() {
 // gOut->again      no MDP clock in time   when gOut->missed, which was wanted, is lit instead of aim, unless macOS asks before, also for what is on
 int session(uint32_t level, bool first) {
     Offer offer = {};
-    struct ext_mode aim = {}, good = {};
+    struct ext_mode aim = {}, good = {}, tried = {};
     enum {Both, Alone, Settled} list = Both;
     struct ext_mode given[WUJI_EXT_MODES] = {};
     unsigned offers = 0, plugs = 0, failures = 0, rounds = 0, drops = 0, gave = 0, spent = 0;
@@ -1230,7 +1243,7 @@ int session(uint32_t level, bool first) {
     gOut->restless = gOut->asked = false;
     IOLockUnlock(gOut->lock);
     WUJI_LOG("wuji dp: out: plug: pins %c, %u lanes, %s\n", gOut->link.pins + 'A' - 1, gOut->link.lanes, gOut->link.orientation ? "reversed" : "normal");
-    told([](Told &t) { ++t.plugs; t.pins = gOut->link.pins; t.lanes = gOut->link.lanes; t.reversed = gOut->link.orientation; });
+    told([](Told &t) { ++t.plugs; t.pins = gOut->link.pins; t.lanes = gOut->link.lanes; t.reversed = gOut->link.orientation; t.tried = 0; });
     if (gOut->link.pins < 3) {                   // A and B: other lanes, which nothing here knows
         WUJI_LOG("wuji dp: out: pins A and B are not supported\n");
         return ENOTSUP;
@@ -1242,6 +1255,7 @@ int session(uint32_t level, bool first) {
         fresh();
         if (level > 4) gOut->out.big = static_cast<uint8_t>(spent < kDense ? gOut->big : gOut->big & 3);
         gOut->out.most = gOut->most;
+        if (spent >= kDense && gOut->missedDense) gOut->again = 0;
         if (const char *why = enter()) {
             state(why);
             IOSleep(kWatchMs);
@@ -1271,8 +1285,8 @@ int session(uint32_t level, bool first) {
         struct ext_mode lit = extra ? gOut->missed : aim;
         if (extra || asked) gOut->again = 0;
         const bool up = light(level, lit, good, first);
-        const unsigned at = find(lit);
-        const bool dense = at < gOut->modes && Out::dense(gOut->mode[at]) && gOut->out.rate;   // and it came as far as training
+        const bool dense = isDense(lit) && gOut->out.rate;   // and it came as far as training
+        if (dense && !same(lit, tried)) { tried = lit; told([](Told &t) { ++t.tried; }); }
         if (extra && !up && !dense && !gOut->again && gOut->agains++ < kAgains) gOut->again = nowMs() + kAgainMs;
         const uint64_t from = nowMs();
         (void)shield(false);                     // from here on others are waited for
@@ -1370,13 +1384,15 @@ int session(uint32_t level, bool first) {
             const struct ext_mode next = gOut->big ? other(good, given, gave) : other(lit);
             const bool refused = end == Refused, last = again || !next.w;
             if (gOut->big) WUJI_LOG("wuji dp: out: %u x %u is given up\n", lit.w, lit.h);
-            if (refused) { list = Settled; gOut->again = 0; }
+            if (refused && (last || !dense)) list = Settled;   // else there is more to try, and macOS may like that
+            if (refused) gOut->again = 0;
             else if (theirs && !gOut->big) list = Alone;   // macOS would ask for it again
             theirs = false;
             failures = 0;
             if (!last || (refused && !only)) {   // the last one that is refused has its time, alone
                 aim = last ? lit : next;
-                if (refused) good = aim;
+                if (refused && !isDense(aim)) good = aim;
+                else if (refused && same(good, lit)) good = {};   // it is not to be a dense one that has not held
                 continue;
             }
             if (!refused && rounds < kLater) {
@@ -1815,7 +1831,9 @@ size_t text(char *to, size_t room) {
     if (gOut->sealed) add("sealed=%s\n", gOut->out.stuck ? "something did not stop" : "not every register is as it was");
     add("pll two=%x four=%x aux=%x not_restored=%u\n", t.pll & 15, t.pll >> 4, t.aux, t.wrong);
     if (t.mdp) add("mdp_khz=%u\n", t.mdp);
-    if (big) add("big=%u\n", big);
+    if (big) add("big=%u", big);
+    if (big & 4) add(" tried=%u", t.tried);
+    if (big) add("%s", "\n");
     if (t.plugs) add("plug=%u pins=%c lanes=%u %s\nmonitor=%s %04x '%s' modes=%u\n", t.plugs, t.pins + 'A' - 1, t.lanes, t.reversed ? "reversed" : "normal", t.maker, t.product, t.name, t.modes);
     if (t.khz) add("stream=%ux%u@%u.%03u lanes=%u mbps=%u tps=%u swing=%u pre=%u bytes=%u underruns=%u relights=%u copy_us=%u underruns_start=%u underruns_still=%u", t.width, t.height, t.mhz / 1000, t.mhz % 1000, t.streamLanes, t.khz / 100, t.tps, t.swing,
                    t.pre, t.bytes, t.underruns, t.relights, __atomic_load_n(&gOut->copyUs, __ATOMIC_RELAXED), __atomic_load_n(&gOut->early[Start], __ATOMIC_RELAXED),
