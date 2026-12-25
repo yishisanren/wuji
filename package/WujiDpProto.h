@@ -127,6 +127,9 @@ constexpr uint32_t kLinkLaneMap        = 0x038u; // 0xe4 = <0 1 2 3>
 constexpr uint32_t kLinkMainlinkReady  = 0x040u; // bit0=READY_FOR_VIDEO, bit3=TPS1, bit4=TPS2, bit5=TPS3, bit6=TPS4
 constexpr uint32_t kLinkMainlinkLevels = 0x044u; // 0xa08 (safe_to_exit=8)
 constexpr uint32_t kLinkTu             = 0x04cu;
+constexpr uint32_t kLinkDsc            = 0x180u; // bit0=EN, bit3=bytes of a slice's line % 3, bit5=slices - 1, bit10=10, bit16=bytes of a slice's line
+constexpr uint32_t kLinkPps            = 0x184u; // the parameter set's packet: its header (2), parity from +0x08 (6), data from +0x24 (22)
+constexpr uint32_t kLinkSdpFlush       = 0x2f8u; // bit0=send the packet, bit2=another one's
 constexpr uint32_t kLinkAudioCfg       = 0x200u; // bit0=DP_AUDIO_ENGINE_EN
 constexpr uint32_t kLinkAudioStatus    = 0x204u;
 constexpr uint32_t kLinkAudioAcr       = 0x210u; // 0x80004100 | (sel << 4)
@@ -170,6 +173,8 @@ constexpr uint32_t kP0HsyncSkew        = 0x058u;
 constexpr uint32_t kP0TpgMainCtrl      = 0x060u; // 0x100 = CHECKERED_RECT_PATTERN
 constexpr uint32_t kP0TpgCfgCtrl       = 0x064u; // 0x5 = 8bpc RGB
 constexpr uint32_t kP0CompressionDto   = 0x07cu;
+constexpr uint32_t kP0DscBeats         = 0x084u; // of a line less one, kBeat bytes each; +4: the link's multi-stream bit
+constexpr uint32_t kBeat               = 6u;
 
 // QMP TX0 / TX1 register offsets (from kQmpOffDpTx0 = 0x3400 / kQmpOffDpTx1 = 0x3800)
 constexpr uint32_t kTxEmpPost1Lvl      = 0x00cu;
@@ -461,6 +466,7 @@ struct DpTimingMode {
     uint16_t hdisplay, hfp, hsync, hbp;
     uint16_t vdisplay, vfp, vsync, vbp;
     uint8_t  hsyncNeg, vsyncNeg, preferred, interlaced;
+    uint8_t  block;        // of the EDID, where it was found first
 };
 
 struct EdidSummary {
@@ -479,6 +485,8 @@ struct EdidSummary {
     bool     all;          // every timing is kept, also those of one size and rate: which of them will do is seen once the link is known (Out::chosen)
     uint32_t modeCount;
     DpTimingMode modes[kMaxParsedModes];
+    uint8_t  block, strangers;       // the block that is being looked at; how many of:
+    uint16_t stranger[8];            // a block, and in the low byte the type of what nothing here can read in it: only for the log
 };
 
 // Built-in VESA DMT & CTA-861 VIC timings for standard/established timings and CTA SVDs
@@ -615,8 +623,10 @@ static inline bool sameSizeAndRate(const DpTimingMode &a, const DpTimingMode &b)
     return a.hdisplay == b.hdisplay && a.vdisplay == b.vdisplay && a.vrefreshMhz < b.vrefreshMhz + 500u && b.vrefreshMhz < a.vrefreshMhz + 500u;
 }
 
-static inline void appendEdidModeUnique(EdidSummary *s, const DpTimingMode &m) {
-    if (!s || m.interlaced) return;
+static inline void appendEdidModeUnique(EdidSummary *s, const DpTimingMode &from) {
+    if (!s || from.interlaced) return;
+    DpTimingMode m = from;
+    m.block = s->block;
     for (uint32_t i = 0; s->all && i < s->modeCount; ++i) {
         DpTimingMode &e = s->modes[i];
         if (__builtin_memcmp(&e, &m, offsetof(DpTimingMode, preferred))) continue;
@@ -638,6 +648,11 @@ static inline void appendEdidModeUnique(EdidSummary *s, const DpTimingMode &m) {
         }
     }
     s->modes[s->modeCount++] = m;
+}
+
+static inline void edidStranger(EdidSummary *s, uint8_t type) {
+    const uint16_t is = static_cast<uint16_t>(s->block << 8 | type);
+    if (s->strangers < 8u && (!s->strangers || s->stranger[s->strangers - 1u] != is)) s->stranger[s->strangers++] = is;
 }
 
 static inline void parseEdidInto(const uint8_t *buf, uint32_t len, EdidSummary *out, bool all = false) {
@@ -704,6 +719,7 @@ static inline void parseEdidInto(const uint8_t *buf, uint32_t len, EdidSummary *
     if (buf[36] & 0x01u) findAndAppendBuiltin(out, 1280u, 1024u, 75u, 0u);
 
     // Optional CTA-861 extension block 1 (SVDs + DTDs)
+    out->block = 1;
     if (len >= 256u && out->extCount >= 1u && buf[128] == 0x02u && edidBlockChecksumOk(buf + 128)) {
         out->extValid   = true;
         out->basicAudio = (buf[131] & 0x40u) != 0u;
@@ -713,11 +729,13 @@ static inline void parseEdidInto(const uint8_t *buf, uint32_t len, EdidSummary *
             const uint8_t hdr = buf[128u + i];
             const uint32_t tag = hdr >> 5;
             const uint32_t cnt = hdr & 0x1fu;
+            if (tag == 7u && cnt && (buf[129u + i] == 0x22u || buf[129u + i] == 0x23u || buf[129u + i] == 0x2au)) edidStranger(out, buf[129u + i]);   // DisplayID's timings in here
             if (tag == 2u) {
                 for (uint32_t k = 1u; k <= cnt && i + k < end; ++k) {
                     const uint8_t v = buf[128u + i + k];
                     const uint32_t vic = (v >= 129u && v <= 192u) ? (v & 0x7fu) : v;
                     if (vic) findAndAppendBuiltin(out, 0u, 0u, 0u, vic);
+                    if (vic >= 117u) edidStranger(out, 2u);   // 4K at 100 Hz, and what is more
                 }
             }
             i += cnt + 1u;
@@ -774,7 +792,7 @@ static inline void parseDisplayIdInto(const uint8_t blk[128], EdidSummary *out) 
         const uint8_t tag = blk[at], bytes = blk[at + 2u];
         next = at + 3u + bytes;
         if (next > end || (!tag && !bytes)) return;   // beyond the section, or its padding
-        if ((tag != 0x03u && tag != 0x22u) || bytes % 20u) continue;
+        if ((tag != 0x03u && tag != 0x22u) || bytes % 20u) { edidStranger(out, tag); continue; }
         for (uint32_t i = at + 3u; i < next; i += 20u) {
             DpTimingMode m = {};
             if (parseDisplayIdTiming(blk + i, tag == 0x03u ? 10u : 1u, &m)) appendEdidModeUnique(out, m);
@@ -1181,6 +1199,33 @@ static inline DpoIntfTiming computeDpoIntfTiming(uint16_t hdisplay, uint16_t hfp
         t.fetch = lines ? ((vper - lines) * hper + 1u) : 0u;
     }
     return t;
+}
+
+// ---------------------------------------------------------------------------
+// 11. Compressed (DSC 1.2a) with error correction: 3840 x 2160 at 60 Hz, 8 bits a component in and a pixel out, four slices of 960 x 108 over four lanes of 5.4 Gbit/s
+// ---------------------------------------------------------------------------
+// The parameter set is what VESA's algorithm gives (Linux' drm_dsc_helper.c works it out, the test compares), with 15 bits more for a slice's first line, as Android has it.
+constexpr uint32_t kDscPps[22] = {0x89000012u, 0x70088030u, 0x6c00000fu, 0xc003c003u, 0x58030002u, 0xaf0b2000u, 0x0f000d00u, 0x88002001u, 0xf0100018u, 0x00200c03u, 0x330b0b06u,
+                                  0x382a1c0eu, 0x69625446u, 0x7b797770u, 0x02017e7du, 0x40090001u, 0xfc19be09u, 0xf819fa19u, 0x781a381au, 0xb62ab61au, 0xf42af42au, 0x7463344bu};
+constexpr uint32_t kDscPpsHeader[2] = {0x007f1000u, 0x00a22300u}, kDscPpsParity[6] = {0xaac9c8dfu, 0xa9130ca6u, 0x99db58bcu, 0xe24427c4u, 0x74408aadu, 0x0000b500u};
+// One of the two encoders of a pair, whose line is two of the slices: offset, value.
+constexpr uint32_t kDscEncoder[][2] = {
+    {0x00u, 0x095c0203u}, {0x30u, 0x20120258u}, {0x34u, 0x08700f00u}, {0x38u, 0x006c03c0u}, {0x3cu, 0x000003c0u}, {0x40u, 0x03580200u}, {0x44u, 0x00000020u}, {0x48u, 0x000d0bafu}, {0x4cu, 0x0000000fu},
+    {0x50u, 0x00880120u}, {0x54u, 0x10f01800u}, {0x58u, 0x00000000u}, {0x5cu, 0x00000983u}, {0x60u, 0x00002000u}, {0x64u, 0x03316b06u}, {0x68u, 0x382a1c0eu}, {0x6cu, 0x69625446u}, {0x70u, 0x7b797770u},
+    {0x74u, 0x00007e7du}, {0x78u, 0x00308400u}, {0x7cu, 0x00318c63u}, {0x80u, 0x00c494a5u}, {0x84u, 0x00731484u}, {0x88u, 0x00a4a0e7u}, {0x8cu, 0x00d62d6au}, {0x90u, 0x3cf80002u}, {0x94u, 0x36e38e3au},
+    {0x98u, 0x34d34d36u}};
+constexpr DpTuResult kDscTu = {0x1fu, 0x00300009u, 0x00d20011u, true};   // Android's own function gives these for this clock, line and link, error correction included: no others are known to be good
+constexpr int kDscRate = 2;                      // of kDpPllRates
+
+static inline bool dpDscMode(const DpTimingMode &m) {   // the one that is for, and four pixels go in one beat
+    const uint32_t porches = static_cast<uint32_t>(m.hfp) + m.hbp;
+    return m.pclkKhz == 533280u && m.hdisplay == 3840u && m.vdisplay == 2160u && m.hdisplay + porches + m.hsync == 4000u && m.vdisplay + m.vfp + m.vsync + m.vbp == 2222u && !((porches | m.hsync) & 3u);
+}
+// d: DPCD 0x60 to 0x6f, fec: 0x90. In this order: it decompresses, takes corrected streams, version 1.2, four slices a line, a line buffer of 9 bits, block prediction, RGB, 8 bits a
+// component, 340 Mpixel/s a slice, slices so wide, and a buffer for one of a slice's 1368 bytes.
+static inline bool dpDscSink(const uint8_t d[16], uint8_t fec) {
+    return (d[0] & 1u) && (fec & 1u) && d[1] == 0x21u && (d[4] & 8u) && (d[5] & 15u) <= 7u && (d[6] & 1u) && (d[9] & 1u) && (d[10] & 2u) && (d[11] & 15u) && d[12] * 320u >= 960u &&
+           (d[3] + 1u) * (1024u << 2u * (d[2] & 3u)) >= 1368u;
 }
 
 } // namespace wuji_dp_proto
