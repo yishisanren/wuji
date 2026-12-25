@@ -36,6 +36,7 @@
 #include "Sm8850Platform/Sm8850GeniUart.h"   /* sm8850_apps_smmu_lock */
 #include "WujiAudio.h"
 #include "WujiLog.h"
+#include "WujiIdle.h"
 #include "WujiSensors.h"
 #include "WujiSensorsCore.h"
 #include "WujiSleep.h"
@@ -141,6 +142,7 @@ static void wakeThread(void)
     __atomic_store_n(&gL->wake, 1u, __ATOMIC_RELEASE);
     thread_wakeup((event_t)&gL->wake);
 }
+void wuji_sns_look(void) {if (gL) wakeThread();}
 static int enabled(void)
 {
     uint32_t flags = 0;
@@ -253,7 +255,7 @@ uint32_t wuji_sns_idle_ms(void)
 {
     struct sns *l = gL;
     if (l->dead || l->step == -StepRegistry) return 250;         /* no registry: nothing to hurry for until kern.wuji_sns=1 finds one */
-    if (!__atomic_load_n(&l->fast, __ATOMIC_ACQUIRE)) {l->fast_at = 0; return 20;}
+    if (!__atomic_load_n(&l->fast, __ATOMIC_ACQUIRE)) {l->fast_at = 0; return wuji_sensors_resting() && wuji_sensors_quieted() ? 250 : 20;}
     if (!l->fast_at) l->fast_at = nowMs();
     return nowMs() - l->fast_at < FastMs ? 2 : 20;
 }
@@ -819,7 +821,7 @@ static void sensors(uint64_t now)
     const uint32_t asleep = __atomic_load_n(&l->asleep, __ATOMIC_ACQUIRE);
     if (asleep == Stop) {                                        /* attached stays: the messages under way are still taken */
         uint32_t stop = Stop;
-        if (!l->told) l->told = !wuji_sensors_quiet();
+        if (!l->told) l->told = wuji_sensors_resting() || !wuji_sensors_quiet();
         if (l->told && settled(l))
             (void)__atomic_compare_exchange_n(&l->asleep, &stop, (uint32_t)Still, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
         return;
@@ -836,6 +838,12 @@ static void sensors(uint64_t now)
         __atomic_store_n(&l->asleep, (uint32_t)On, __ATOMIC_RELEASE);
     } else if (asleep) {
         return;
+    }
+    const int dark = wuji_dark(32);
+    if (wuji_sensors_resting()) {
+        if (dark) return;
+        wuji_sensors_detach();                                   /* lit: looked up anew at once, below, as after the machine's sleep */
+        l->attached = 0;
     }
     /* the DSP asks for hundreds of files in a row; quiet for a while means done. Without any request for 10 s: ask anyway. */
     const int quiet = l->listening && (l->next_calls ? now - l->file_at >= QuietMs : now - l->listen_at >= 10000);
@@ -860,7 +868,13 @@ static void sensors(uint64_t now)
     }
     reached(StepSuid);
     const uint32_t samples = (uint32_t)wuji_sensors_accel[3];
-    if (l->fresh.at && samples != l->fresh.samples) reached(StepSamples);
+    if (l->fresh.at && samples != l->fresh.samples) {
+        reached(StepSamples);
+        if (dark) {                                              /* only now: who waits for a sample (wuji_sns_woke) has it */
+            if (wuji_sensors_rest()) {wuji_sensors_detach(); l->attached = 0;}
+            return;
+        }
+    }
     if (wuji_sensors_degrees() >= 0) reached(StepOrientation);
     if (!wsn_stream_stale(&l->fresh, samples, now, StaleMs)) return;
     if (++l->recoveries <= 8) WUJI_LOG("sns: no samples for %u ms (%u so far): orientation unknown, looking again\n", StaleMs, samples);
@@ -891,7 +905,7 @@ static void snsThread(void *unused, wait_result_t result)
     while (!stopped()) {
         const uint64_t now = nowMs();
         __atomic_store_n(&l->fast, (uint32_t)(l->listening && l->next_calls && now - l->file_at < 1000), __ATOMIC_RELEASE);
-        pump(100);
+        pump(wuji_sensors_resting() ? 1000 : 100);
         const uint32_t lost = l->listening ? __atomic_load_n(&l->rpc_lost, __ATOMIC_ACQUIRE) : 0;
         if (lost) {                                              /* it may have been next2's answer: its pages stay as they are */
             WUJI_LOG("sns: FastRPC message lost: %#x (1 receive ring full, 2 channel down, 4 not sent), next2 pending %u\n", lost, l->next_busy);

@@ -92,7 +92,7 @@ typedef int IOReturn, kern_return_t, wait_result_t;
 typedef const void *event_t;
 typedef Thread *thread_t;
 typedef uintptr_t vm_offset_t, vm_size_t;
-enum {kIOReturnSuccess, KERN_SUCCESS = 0, THREAD_UNINT = 0};
+enum {kIOReturnSuccess, KERN_SUCCESS = 0, THREAD_UNINT = 0, THREAD_AWAKENED = 0};
 #define THREAD_CONTINUE_NULL nullptr
 #define NSEC_PER_MSEC 1000000ull
 #define NSEC_PER_SEC 1000000000ull
@@ -131,8 +131,14 @@ void IOLockUnlock(IOLock *l) {
     place();
 }
 void assert_wait_deadline(event_t e, int, uint64_t until) {me->event = e; me->until = until; me->woken = false;}
-void thread_block(void *) {CHECK(!me->holds); place(); me->state = Thread::Wait; schedule(); me->event = nullptr;}
+void thread_block(void *) {CHECK(!me->holds); const uint64_t until = me->until; place(); me->until = until; me->state = Thread::Wait; schedule(); me->event = nullptr;}
 void thread_wakeup(event_t e) {for (auto *t : gThreads) if (t->event == e) t->woken = true;}
+void assert_wait_timeout(event_t e, int, uint32_t n, uint64_t scale) {place(); assert_wait_deadline(e, 0, gNow + n * scale);}
+void clear_wait(thread_t t, int) {t->event = nullptr; t->woken = true;}
+static uint32_t gLooks;                       // wuji_idle_look's: WujiSns.c is told, too
+extern "C" void wuji_sns_look(void);
+static void (*gTold)();
+void wuji_sns_look(void) {++gLooks; if (gTold) gTold();}
 kern_return_t kernel_thread_start(void (*f)(void *, wait_result_t), void *arg, thread_t *t) {*t = start([=] {f(arg, 0);}); return 0;}
 void thread_deallocate(thread_t) {}
 void thread_terminate(thread_t t) {t->state = Thread::Dead; schedule();}
@@ -3214,6 +3220,56 @@ static void linkMany() {                      // whatever comes and whatever fai
     settle();
     CHECK(gState->audit.dcs_tx_fail == 0 && gState->state == SHENG_DISP_STATE_AWAKE);
 }
+// ---- what waits longer in the dark (WujiIdle.h) ----
+static uint64_t gLight[33], gTurn;            // when the light, or the switch, last ended it, for each bit; and when either changed at all
+static bool gWasDark[33];
+static uint32_t gNaps[3][5];                  // for each of the three below: lit, dark to its end, ended early, begun lit and ended dark, the switch off in the dark
+static bool isDark(int bit) {return (wuji_display_turns & 1) && (wuji_idle & bit);}
+static void told() {gTurn = gNow; for (int bit : {16, 32}) {const bool now = isDark(bit); if (gWasDark[bit] && !now) gLight[bit] = gNow; gWasDark[bit] = now;}}
+static void naps() {                          // three waits of different length, while the screen goes dark and light in every way and the switch is written
+    const uint64_t late = gSwitch ? 80000000 : 0;    // how long a thread may stand still between two places
+    gStall = 4;
+    gText = sysctlRead;
+    CHECK(wuji_idle == 54 && !wuji_dark(16) && !wuji_dark(32));
+    boot();
+    gTold = told;
+    static const struct {int bit; unsigned lit, dark;} kNaps[] = {{16, 16, 100}, {32, 250, 1000}, {0, 1, 50}};
+    for (unsigned i = 0; i < 3; ++i) start([i, late] {
+        const auto [bit, lit, dark] = kNaps[i];
+        while (!gQuit) {
+            const uint64_t from = gNow;
+            const bool was = isDark(bit), off = !was && (wuji_display_turns & 1) && bit;
+            wuji_nap(bit, lit, dark);
+            const uint64_t took = gNow - from;
+            const bool now = isDark(bit), ended = bit && gLight[bit] >= from, turned = gTurn >= from;      // a change that leaves it dark only gives a look too many
+            CHECK(took >= lit * 1000000ull || turned);                                              // never shorter than while it is lit, but for the light
+            CHECK(took <= dark * 1000000ull + late);
+            if (!was && !now && !turned) CHECK(took <= lit * 1000000ull + late);                     // lit all the time: as before
+            if (was && now && !turned) CHECK(took >= dark * 1000000ull);                             // dark all the time
+            if (ended && !now) CHECK(gNow - gLight[bit] <= lit * 1000000ull + late);                // light: over at once, or, begun in it, after a lit wait
+            if (ended && !now && was && !gSwitch) CHECK(gNow == gLight[bit]);
+            for (int b = 1; b < 64; b <<= 1) CHECK(wuji_dark(b) == isDark(b));
+            ++gNaps[i][off ? 4 : !was && now ? 3 : ended ? 2 : was ? 1 : 0];
+        }
+    });
+    for (unsigned n = 60; n--;) {
+        const uint32_t looks = gLooks;
+        const bool dark = wuji_display_turns & 1;
+        switch (rnd(6)) {
+        case 0: gAnimate = false; sheng_display_standby_notify(true); break;
+        case 1: lights(); break;
+        case 2: wuji_display_standby_hint(2, true); break;
+        case 3: wuji_display_standby_hint(2, false); lights(); break;
+        case 4: wuji_idle = (const int32_t[]) {54, 54, 22, 38, 6}[rnd(5)]; wuji_idle_look(); break;  // BootDiagExport.c wuji_idle_switch
+        case 5: if (!wuji_display_sleep(1500)) spend(rnd(2000) * 1000000ull); wuji_display_wake(); lights(); break;
+        }
+        if (dark != (wuji_display_turns & 1)) CHECK(gLooks > looks);
+        spend(rnd(rnd(3) ? 300 : 4000) * 1000000ull);
+    }
+    gQuit = true;
+    if (getenv("HITS")) for (unsigned i = 0; i < 3; ++i) printf("HITS %u %u %u %u %u %u\n", kNaps[i].bit, gNaps[i][0], gNaps[i][1], gNaps[i][2], gNaps[i][3], gNaps[i][4]);
+    fflush(stdout);
+}
 static const struct {const char *name; void (*run)(); unsigned cases = 0;} kScenarios[] = {   // cases: so many seeds at least
 #define S(f) {#f, f}
     S(trial), S(again), S(survey), S(baseline), S(noBaseline), S(badBaseline), S(darkens), S(levels), S(prompt), S(races), S(numbers), S(sleeps), S(relights), S(changes), S(stops), S(refused), S(refusedTwice), S(neverStill), S(garbled), S(garbledForGood), S(dsiOff), S(lateFrame), S(drifts),
@@ -3223,7 +3279,7 @@ static const struct {const char *name; void (*run)(); unsigned cases = 0;} kScen
     S(surveyWrites), S(noIntf1), S(blind), S(lateLevel), S(lostAsleep), S(torch), S(chaos), S(paceReplay), S(pace), S(mdpNever), S(mdpExternal), S(mdpHigh), {"mdpTable", mdpTable, kTable}, S(mdpFails), S(mdpLate), {"mdpEnds", mdpEnds, 50}, S(mdpLies), S(mdpLost), S(mdpHeld), S(mdpStarts), S(mdpCrosses), S(mdpNotNow), S(mdpFrame), S(mdpAgain), S(mdpShut), S(mdpPanel), S(mdpMany),
     S(wrongNumber), S(deafOnce), S(deafForGood), S(cannotGoOff), S(doors), S(plugged), S(texts), S(many),
     {"linkSteps", linkSteps, 2 * kSteps * kComers}, {"linkFaults", linkFaults, kFaultCases}, {"linkBad", linkBad, 2 * (kBads + 2) * kComers}, {"linkStops", linkStops, kStopPlaces * kStopWhats}, {"restores", restores, kGoes * 3 * 4}, {"unsure", unsure, 2}, {"linkLater", linkLater, 28}, {"linkHand", linkHand, 24}, {"linkLooks", linkLooks, 40},
-    S(linkAwake), S(withoutLink), S(linkOnly), S(linkMany),
+    S(linkAwake), S(withoutLink), S(linkOnly), S(linkMany), {"naps", naps, 200},
 };
 #else
 struct {const char *name; void (*run)(); unsigned cases;} kScenarios[] = {{"", nullptr, 0}};

@@ -35,6 +35,7 @@
 #include "BootResetCore.h"
 #include "WujiDpu.h"
 #include "WujiLog.h"
+#include "WujiIdle.h"
 #include "WujiSleep.h"
 #include "WujiUsb.h"
 #include "WujiUsbBank.h"
@@ -433,7 +434,7 @@ int Serve::pass() {
         unsigned ms = 10;
         if (fast || hot) {ms = 1; if (hot) hot--;}
         else if (quiet > 5) ms = 50;    // no configured host for ~5 s of passes: unplugged, or a charger
-        IOSleep(ms);
+        wuji_nap(ms == 1 ? 0 : 32, ms, 50);
         return events;
 }
 
@@ -732,7 +733,7 @@ void typecWatch(void *, wait_result_t) {
     uint64_t last = uptimeMs();
     bool doubted = false;
     for (int error = 0;;) {
-        IOSleep(250);
+        wuji_nap(32, 250, 1000);
         IOLockLock(gHostLock);
         gRole.typec = error;
         const uint32_t question = gRole.question;
@@ -741,7 +742,7 @@ void typecWatch(void *, wait_result_t) {
         IOLockUnlock(gHostLock);
         doubted = doubt;
         const bool known = deviceAt(0) >= 0 && deviceAt(1) >= 0;
-        unread = known ? 0 : unread + 1;
+        unread = known ? 0 : unread + (wuji_dark(32) ? 4 : 1);
         if (known) fruitless = 0;
         // Four: a second, a plug's notices come in a row.
         const bool now = first || (question && question != answered) || (fruitless < kAsksMost && unread >= (error == EAGAIN ? 1 : 4));

@@ -33,6 +33,7 @@ static uint32_t gpu_seqno, retired, busy_percent;
 static uint64_t busy_ticks, retire_at_ms;                                // work in hand until then
 static void (*on_ms)(uint64_t ms);
 static char last_log[600];
+static unsigned used_lines;
 static int gpu_lock, gpu_dcvs_chan;
 static uint32_t gpu_dcvs_kick, gpu_wf, gpu_fixed_perf = 9, gpu_fixed_bw = 2;
 static uint64_t gpu_frame_longest_abs;
@@ -54,6 +55,7 @@ static void dump(void) {
 static void say(const char *f, ...) {
   va_list ap; va_start(ap, f); vsnprintf(last_log, sizeof last_log, f, ap); va_end(ap);
   stops += strstr(last_log, "GT stop") != NULL; lost_lines += strstr(last_log, "VOTE LOST") != NULL;
+  used_lines += strstr(last_log, "DCVS: busy") != NULL;
   if (print_log) printf("[%9.3f] %s", now_ns / 1e9, last_log);
 }
 #define GPU_LOG(...) say(__VA_ARGS__)
@@ -157,6 +159,8 @@ struct sysctl_req { const int *newptr; };
 #define SYSCTL_PROC(...) struct sysctl_oid
 static int sysctl_handle_int(struct sysctl_oid *o, void *a, int b, struct sysctl_req *r) { *(int *)a = *r->newptr; return 0; }
 #define weak_import unused
+static bool dark_;   /* 32 of kern.wuji_idle: the DVFS line every 10 s stays away in the dark */
+static bool wuji_dark(int32_t bit) { return dark_ && bit == 32; }
 #include "tables.inc"
 #define printf(...) say(__VA_ARGS__)
 #include "hfi.inc"
@@ -537,6 +541,15 @@ static void autos(void) {
   test_auto("governor", gpu_gov_thread);
 }
 
+static void ev_dark(uint64_t ms) { ev_busy(ms); if (AT(25)) dark_ = true; if (AT(45)) dark_ = false; }
+static void dark(void) {                                         // its line every 10 s stays away in the dark, the votes are the same
+  static __typeof__(sent) was;
+  good(); busy_percent = 70; run("DCVS, lit", gpu_dcvs_thread, 70000, ev_busy);
+  const unsigned n = nsent, lines = used_lines; memcpy(was, sent, sizeof was); used_lines = 0;
+  good(); busy_percent = 70; run("DCVS, dark from 25 s to 45 s", gpu_dcvs_thread, 70000, ev_dark);
+  CHECK(lines >= 5 && used_lines == lines - 2 && n && nsent == n && !memcmp(was, sent, sizeof was));
+}
+
 int main(int argc, char **argv) {
   static const struct { const char *name; void (*run)(void); } cases[] = {
     {"values", test_values}, {"thread", test_thread}, {"auto", autos}, {"everyday", everyday},
@@ -544,7 +557,7 @@ int main(int argc, char **argv) {
     {"3-first-vote", first_vote}, {"3-step-down", step_down}, {"3-slept", slept}, {"4-low-cap", low_cap}, {"4-low-cap-auto", low_cap_auto}, {"4-low-cap-dropped", low_cap_dropped},
     {"5-in-the-gap", in_the_gap}, {"5-lease-in-the-gap", lease_in_the_gap}, {"5-between-halves", between_halves}, {"5-between-halves-zero", between_halves_zero},
     {"6-ddr5", ddr5}, {"6-split-between", split_between}, {"6-split-refused", split_refused}, {"9-faults", faults}, {"9-queue", queue},
-    {"s1-deadline", deadline}, {"s2-ddr4", ddr4}, {"s3-counters", counters},
+    {"s1-deadline", deadline}, {"s2-ddr4", ddr4}, {"s3-counters", counters}, {"dark", dark},
   };
   unsigned bad = 0;
   print_log = argc > 1;

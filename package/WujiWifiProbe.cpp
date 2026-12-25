@@ -52,6 +52,7 @@
 #include <stdint.h>
 #include "WujiWifi.h"
 #include "WujiLog.h"
+#include "WujiIdle.h"
 #include "WujiLogScrub.h"
 #include "WifiAwdl.h"
 
@@ -873,7 +874,7 @@ void wifiStack(const wuji_wifi_ep &ep, const wuji_wifi_arena &arena) {
             }
         }
         const uint64_t now = pNow();
-        if (now >= nextReport) {
+        if (now >= nextReport && !wuji_dark(32)) {
             nextReport = now + 30000;
             native_wifi_logf(6, K("wifi: %u MSIs so far, vectors seen %08x"), gMsiCount, gMsiBits);
             native_wifi_logf(6, K("wifi: DMA used %zu peak %zu total %zu failures %u"), gArena.used, gArena.peak, gArena.bytes, gArena.failures);

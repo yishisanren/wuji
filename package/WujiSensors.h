@@ -32,6 +32,9 @@ int wuji_sensors_streaming(void);
  * again. 0: queued, or nothing streams. quieted: the DSP has said yes to each of them (from any thread). */
 int wuji_sensors_quiet(void);
 int wuji_sensors_quieted(void);
+/* As quiet, for the dark: the direction is unknown from here on, whatever is still under way. resting (any thread): until the detach. */
+int wuji_sensors_rest(void);
+int wuji_sensors_resting(void);
 /* The display rotation the tablet is held for: 0/90/180/270, -1 unknown (off, no samples, flat since the start). */
 int32_t wuji_sensors_degrees(void);
 /* The sensor -> display frame (WUJI_AXES_*), and the orientation decided anew. */

@@ -167,6 +167,7 @@ SYSCTL_PROC(_kern, OID_AUTO, unixnu_awdl_demand, CTLTYPE_INT | CTLFLAG_RW | CTLF
 // The tablet's sensors (WujiSns.c, WujiSensors.c, wuji-f 0x40). kern.wuji_orientation: the display rotation the tablet is held for,
 // 0/90/180/270, -1 unknown (off, no samples, flat since the start); polled by wuji-rotated. kern.wuji_accel: "x y z samples", mm/s^2 in
 // the display frame. kern.wuji_sns: reads the step reached (negative: failed in it), root writes a command (WujiSns.h wuji_sns_command).
+#include "WujiIdle.h"
 extern int32_t wuji_sensors_degrees(void) __attribute__((weak_import));
 extern volatile int32_t wuji_sensors_accel[4] __attribute__((weak_import));
 extern int wuji_sns_step(int *) __attribute__((weak_import));
@@ -174,7 +175,7 @@ extern int wuji_sns_command(int) __attribute__((weak_import));
 #define SNS_TEXT(id, text) static const char id[] __attribute__((section("__DATA_CONST,__const"))) = text
 static int wuji_orientation SYSCTL_HANDLER_ARGS {
 #pragma unused(arg1, arg2)
-  int value = &wuji_sensors_degrees ? wuji_sensors_degrees() : -1;
+  int value = wuji_dark(32) ? -2 : &wuji_sensors_degrees ? wuji_sensors_degrees() : -1;   // -2: dark, for wuji-rotated
   return sysctl_handle_int(oidp, &value, 0, req);
 }
 SNS_TEXT(d_orientation, "Display rotation the tablet is held for, -1 unknown");
@@ -188,8 +189,13 @@ static int wuji_power_lit_read SYSCTL_HANDLER_ARGS {
 SNS_TEXT(d_power_lit, "Short power presses with the display lit");
 SYSCTL_PROC(_kern, OID_AUTO, wuji_power_lit, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, wuji_power_lit_read, "I", d_power_lit);
 extern int32_t wuji_idle;   // WujiDisplayStandby.cpp
-SNS_TEXT(d_idle, "Off: 1 DPU, 2 Wi-Fi while the panel sleeps, 4 DPU while the picture is still, 8 PCIe while the panel sleeps");
-SYSCTL_INT(_kern, OID_AUTO, wuji_idle, CTLFLAG_RW | CTLFLAG_LOCKED, &wuji_idle, 0, d_idle);
+SNS_TEXT(d_idle, "Off: 4 DPU while the picture is still; in the dark: 1 DPU, 2 Wi-Fi, 8 PCIe, 16 CPU governor, 32 drivers");
+static int wuji_idle_switch SYSCTL_HANDLER_ARGS {
+  const int error = sysctl_handle_int(oidp, arg1, arg2, req);
+  if (!error && req->newptr) wuji_idle_look();
+  return error;
+}
+SYSCTL_PROC(_kern, OID_AUTO, wuji_idle, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, &wuji_idle, 0, wuji_idle_switch, "I", d_idle);
 static int wuji_accel SYSCTL_HANDLER_ARGS {
 #pragma unused(oidp, arg1, arg2)
   SNS_TEXT(format, "%d %d %d %d");

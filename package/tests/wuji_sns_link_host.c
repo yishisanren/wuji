@@ -86,12 +86,17 @@ static void assert_wait_timeout(event_t e, int i, uint32_t ms, uint32_t scale) {
 static void clear_wait(thread_t t, int r) {(void)t; (void)r;}
 static void thread_wakeup(event_t e) {(void)e; gWoken = true;}
 static void tickMs(void);
-static void thread_block(void *c) {(void)c; while (gWait-- && !gWoken) tickMs();}
+static uint32_t gBlocks;
+static void thread_block(void *c) {(void)c; ++gBlocks; while (gWait-- && !gWoken) tickMs();}
 static ucontext_t gThreadContext, gCaller;                       /* wuji_sns_sleep's caller waits beside the sensor thread */
 static uint64_t gCallerAt;
 static void IOSleep(unsigned ms) {gCallerAt = gNow + ms; swapcontext(&gCaller, &gThreadContext);}
 extern volatile uint32_t wuji_sleep_hold;
 volatile uint32_t wuji_sleep_hold;
+static bool gDark;                                               /* the screen, kern.wuji_idle, and WujiDisplayStandby.cpp's answer */
+static int32_t gSwitch = 54;
+bool wuji_dark(int32_t bit);
+bool wuji_dark(int32_t bit) {assert(bit == 32); return gDark && gSwitch & bit;}
 static kern_return_t kmem_alloc_contig(void *map, vm_offset_t *va, vm_size_t bytes, vm_offset_t mask, ppnum_t a, ppnum_t b, int f, int tag)
 {
     (void)map; (void)mask; (void)a; (void)b; (void)f; (void)tag;
@@ -195,7 +200,7 @@ static struct {
     uint32_t wantAttach;                                         /* attach's result */
     uint32_t hold;                                               /* this request, counted from 1, does not come by itself */
     uint32_t handle[2];                                          /* what opening the old listener and listener1 gives, 0x55 when 0 */
-    bool zeroHandle, unsentNext;
+    bool zeroHandle, unsentNext, noIntent;                       /* noIntent: the DSP takes no message */
     uint32_t slow;                                               /* ms until the next piece of a long request comes */
     int stopSays;                                                /* the answer to a stream's stop: the error, -1 none */
     /* what happened */
@@ -434,7 +439,7 @@ int qcom_glink_send(QcomGlink *g, QcomGlinkChannel *c, const void *data, uint32_
 {
     static unsigned n;
     (void)g;
-    if (++n % 3 == 0) return QcomGlinkAgain;                     /* no intent just now */
+    if (++n % 3 == 0 || gDsp.noIntent) return QcomGlinkAgain;                     /* no intent just now */
     const bool router = c == &gChannels[0];
     if (!router && gDsp.unsentNext && rd32((const uint8_t *)data + 16) == 3 && rd32((const uint8_t *)data + 20) >> 24 == 4) {gRefused++; return QcomGlinkNotOpen;}
     uint8_t exact[512];
@@ -500,6 +505,7 @@ static void play(uint32_t ms)
     if (!gNoSound) wuji_sns_serving();
     if (!setjmp(gDone)) gThread(0, 0);
 }
+static void screen(bool dark) {gDark = dark; wuji_sns_look();}
 static int smrFree(void) {for (unsigned i = 12; i < 122; ++i) if (REG(0x800 + 4 * i) >> 31) return 0; return !(REG(0x80000 + 78 * 0x1000) & 1);}
 
 /* ---- the scenarios, each in its own process ---- */
@@ -774,6 +780,110 @@ static void sleepCrossed(void)
     gDsp.hold = 3; gDsp.late = true; pack(); gHook = crossHook; play(20000);
     assert(gSlept == 0 && gDsp.requests == 5 && gDsp.bytes < 100 && step() == 12 && gDsp.streams == 2 && wuji_sns_woke() == 1 && !gL->depth);
 }
+/* The dark. Every line of the table for the sensors: lit, just dark, dark, in use while dark, just lit. */
+static uint32_t gDarkSamples, gLitAt, gLitMs;
+static bool resting(void) {return wuji_sensors_resting() && wuji_sensors_degrees() == -1 && wuji_sns_idle_ms() == 250;}
+static void lit(void) {screen(false); gLitAt = (uint32_t)(gNow - 45000);}
+static void since(void) {if (gLitAt && !gLitMs && wuji_sensors_degrees() == 270) gLitMs = (uint32_t)(gNow - 45000) - gLitAt;}
+static void darkHook(void)
+{
+    const uint64_t t = gNow - 45000;
+    since();
+    if (t == 7000) screen(true);
+    if (t == 7400) {assert(resting() && gDsp.stops == 1); gDarkSamples = (uint32_t)wuji_sensors_accel[3]; gBlocks = 0;}
+    if (t > 7400 && t < 27000) assert(resting() && gMaxIdle == 250 && gDsp.stops == 1 && gDsp.streams == 1 && gDsp.lookups == 1 && (uint32_t)wuji_sensors_accel[3] == gDarkSamples);
+    if (t == 27000) {assert(gBlocks <= 21); lit();}             /* the sensor thread: once a second */
+}
+static void dark(void)
+{
+    pack(); gHook = darkHook; play(35000);
+    assert(step() == 12 && gDsp.streams == 2 && gDsp.stops == 1 && wuji_sensors_degrees() == 270 && gMaxIdle == 20 && gLitMs && gLitMs <= 300 && !said("sns: no samples"));
+    printf("      a direction %u ms after the light, the first sample 100 ms after the request\n", gLitMs);
+}
+static void switchHook(void)
+{
+    const uint64_t t = gNow - 45000;
+    since();
+    if (t == 7000) screen(true);
+    if (t == 9000) {assert(resting()); gSwitch = 22; wuji_sns_look(); gLitAt = 9000;}
+    if (t > 9300 && t < 12000) assert(wuji_sensors_degrees() == 270 && !wuji_sensors_resting() && gMaxIdle == 20);
+    if (t == 12000) {gSwitch = 54; wuji_sns_look();}
+    if (t == 12400) assert(resting());
+}
+static void darkSwitch(void) {pack(); gHook = switchHook; play(14000); assert(gDsp.streams == 2 && gDsp.stops == 2 && gLitMs && gLitMs <= 300 && resting());}
+static void darkOffHook(void) {if (gNow == 45000 + 7000) screen(true); if (gNow > 45000 + 7000) assert(wuji_sensors_degrees() == 270 && !wuji_sensors_resting() && gMaxIdle <= 20);}
+static void darkOff(void) {gSwitch = 22; pack(); gHook = darkOffHook; play(14000); assert(gDsp.streams == 1 && !gDsp.stops);}
+/* The sensors come up in the dark: found and heard once, then off. */
+static void darkBoot(void)
+{
+    gDark = true; pack(); play(12000);
+    assert(resting() && gDsp.attaches == 1 && gDsp.requests == 5 && gDsp.streams == 1 && gDsp.stops == 1 && step() == 11 && gMinIdle == 2);
+}
+/* It says no, or nothing: the samples go on, and the audio thread at its 20 ms, until the light. */
+static void refusedHook(void)
+{
+    since();
+    if (gNow == 45000 + 7000) screen(true);
+    if (gNow == 45000 + 11999 && !gL->dead) assert(wuji_sensors_resting() && wuji_sensors_degrees() == -1 && gMaxIdle == 20);
+    if (gNow == 45000 + 12000) lit();
+}
+static void darkRefused(int says) {gDsp.stopSays = says; pack(); gHook = refusedHook; play(16000); assert(gDsp.stops == 1 && wuji_sensors_degrees() == 270 && gLitMs && gLitMs <= 300);}
+static void darkNo(void) {darkRefused(3);}
+static void darkUnanswered(void) {darkRefused(-1);}
+static void darkDies(void) {pack(); gHook = refusedHook; gGoneAt = gNow + 9000; play(16000); assert(gL->dead && step() == -12 && wuji_sensors_degrees() == -1);}
+/* The stop cannot even be queued: found, heard and asked to stop once more, as soon as there is room. */
+static void darkFullHook(void)
+{
+    static const uint32_t none[8] = {1, 9};
+    const uint64_t t = gNow - 45000;
+    if (t == 7000) screen(true);
+    if (t >= 7000 && t < 8000) while (!wsn_ring_push(&gL->tx[Router], 0, none, sizeof none)) {}
+    gDsp.noIntent = t >= 7000 && t < 8000;
+    if (t == 7999) assert(!gDsp.stops && wuji_sensors_degrees() == -1);
+    if (t == 10500) assert(resting() && gDsp.stops == 1 && gDsp.streams == 2);      /* the next lookup is 2 s after the last */
+}
+static void darkFull(void) {pack(); gHook = darkFullHook; play(12000); assert(resting() && gDsp.stops == 1);}
+static void darkCommandHook(void) {if (gNow == 45000 + 7000) screen(true); if (gNow == 45000 + 12000) assert(resting() && gDsp.streams == 2);}
+static void darkCommand(void)
+{
+    gCommands[0].at = gNow + 9000; gCommands[0].command = 1;     /* looked up again, heard once, off again */
+    pack(); gHook = darkCommandHook; play(13000); assert(gDsp.stops == 2 && resting());
+}
+/* The machine sleeps in the dark, wakes dark, and is lit later. */
+static void darkSleepHook(void)
+{
+    const uint64_t t = gNow - 45000;
+    since();
+    if (t == 6500) screen(true);
+    sleepHook();
+    if (t == 10500) assert(wuji_sns_woke() == 1 && resting() && gDsp.stops == 2 && gDsp.streams == 2);
+    if (t == 15000) lit();
+}
+static void darkSleep(void) {pack(); gHook = darkSleepHook; play(20000); assert(gStill && gDsp.streams == 3 && wuji_sensors_degrees() == 270 && gLitMs <= 300);}
+/* On and off at every distance from each other: what counts is the last. */
+static uint32_t gStep, gFlips;
+static void flickerHook(void)
+{
+    const uint64_t t = gNow - 45000;
+    since();
+    if (t >= 7000 && gFlips < 41 && (t - 7000) % gStep == 0) {screen(!gDark); gFlips++;}
+    if (gFlips == 41 && t == 7000 + 40 * gStep + 500) assert(resting());
+    if (t == 7000 + 40 * gStep + 1000) lit();
+}
+static void flicker(void)
+{
+    static const uint16_t steps[] = {1, 2, 3, 7, 19, 29, 31, 50, 97, 103, 128, 130, 151, 207, 311, 500};
+    for (unsigned i = 0; i < 16 && !gStep; ++i) {                /* each in its own process again */
+        fflush(stdout);
+        const pid_t pid = fork();
+        int status = 0;
+        if (!pid) gStep = steps[i];
+        else {waitpid(pid, &status, 0); if (status) {printf("BAD: every %u ms\n", steps[i]); abort();}}
+    }
+    if (!gStep) return;
+    pack(); gHook = flickerHook; play(7000 + 41 * gStep + 6000);
+    assert(gFlips == 41 && wuji_sensors_degrees() == 270 && gLitMs && gLitMs <= 300 && step() == 12 && !gRefused && !said("sns: no samples"));
+}
 static void neverFound(void)
 {
     pack(); gDsp.never = true;
@@ -791,6 +901,7 @@ static void off(void)
 {
     int s;
     gOff = true;
+    wuji_sns_look();                                             /* the display goes dark long before there is anything here */
     assert(wuji_sns_step(&s) == ENOTSUP && wuji_sns_command(1) == ENOTSUP && wuji_sensors_degrees() == -1 && !gLogged);
 }
 
@@ -818,16 +929,23 @@ int main(void)
         {"the DSP refuses to stop the stream: not still", sleepRefused}, {"no answer to the stop: not still", sleepUnanswered},
         {"messages while it is being asked, and after: not still", sleepCrossed},
         {"a request that hangs in the quiet time: not quiet", sleepStuck},
+        {"dark for 20 s: the stream off, 250 ms, no message; lit: a direction within 300 ms", dark},
+        {"kern.wuji_idle written in the dark: off at once, on again", darkSwitch}, {"dark with the switch off: as lit", darkOff},
+        {"started in the dark: up to the first sample, then off", darkBoot}, {"the DSP refuses the stop in the dark", darkNo},
+        {"no answer to the stop in the dark", darkUnanswered}, {"no room for the stop in the dark", darkFull}, {"the DSP dies in the dark", darkDies}, {"kern.wuji_sns=1 in the dark", darkCommand},
+        {"the machine sleeps and wakes in the dark, lit later", darkSleep}, {"41 times on and off, 1 to 500 ms apart", flicker},
     };
     int bad = 0;
-    for (unsigned i = 0; i < sizeof all / sizeof all[0]; ++i) {
+    enum {All = sizeof all / sizeof all[0], Lit = 37};           /* the first 37 once more, dark and with the switch off */
+    for (unsigned n = 0; n < All + Lit; ++n) {
+        const unsigned i = n % All;
         if (getenv("ONLY") && atoi(getenv("ONLY")) != (int)i) continue;
         fflush(stdout);
         const pid_t pid = fork();
-        if (!pid) {all[i].run(); fflush(stdout); _exit(0);}
+        if (!pid) {if (n >= All) {gDark = true; gSwitch = 22;} all[i].run(); fflush(stdout); _exit(0);}
         int status = 0;
         waitpid(pid, &status, 0);
-        printf("%s  %u %s\n", status ? "BAD" : "ok ", i, all[i].name);
+        printf("%s  %u %s%s\n", status ? "BAD" : "ok ", i, all[i].name, n >= All ? " (dark, off)" : "");
         bad |= status;
     }
     printf(bad ? "FAILED\n" : "all passed\n");

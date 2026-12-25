@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Host check of the CPU governor in bsd/dev/wuji_cpu.c, and of kern.wuji_smooth (macos-0112).
+"""Host check of the CPU governor in bsd/dev/wuji_cpu.c, of kern.wuji_smooth (macos-0112) and of its slower looks in the dark (macos-0120).
 
 usage: check-cpu-governor-host.py XNU_TREE [--mutate] [--before XNU_TREE_WITHOUT_0112]
 
@@ -7,7 +7,7 @@ Compiles the whole file as it is in the tree, only the barriers and the clock-me
 real tables, temperature steps and floors, with a clock, idle counters, sensors, GPU submissions and pictures of our own. The pictures and
 the darkness go through this repository's own display code: the functions of package/WujiDisplayStandby.cpp and LegacyDisplayProbe.cpp that
 publish them. One line per case, exit 1 when one is wrong. --mutate breaks each rule once and expects a failure. --before runs the same
-random hour on both files with the switch off and expects the same levels in every window."""
+random hour on both files with the switch and 16 of kern.wuji_idle off and expects the same levels in every window."""
 import concurrent.futures, pathlib, re, subprocess, sys, tempfile
 
 PACKAGE = pathlib.Path(__file__).resolve().parents[1] / "package"
@@ -17,7 +17,7 @@ DISPLAY = r'''
 #include <stdio.h>
 #define WUJI_LOG(...) ((void)0)
 #define XNU_TARGET_OS_OSX 1
-typedef void *event_t; typedef int IOReturn; struct IOLock; enum {kIOReturnSuccess = 0, SHENG_DISP_MODE_SOFT = 2, SHENG_DISP_STATE_AWAKE = 0, SHENG_DISP_STATE_ASLEEP, SHENG_DISP_STATE_FAULTED, THREAD_UNINT = 0, THREAD_CONTINUE_NULL = 0, kModeMax = 2, kWaitAwakeMs = 1500, kQuiesceMs = 500};
+typedef void *event_t; typedef int IOReturn; struct IOLock; enum {kIOReturnSuccess = 0, SHENG_DISP_MODE_SOFT = 2, SHENG_DISP_STATE_AWAKE = 0, SHENG_DISP_STATE_ASLEEP, SHENG_DISP_STATE_FAULTED, THREAD_UNINT = 0, THREAD_CONTINUE_NULL = 0, kModeMax = 2, kWaitAwakeMs = 1500, kQuiesceMs = 500, kBase = 120, kLinkOdd = 1};
 #define DC(s) (s)
 static unsigned held_; static void IOLockLock(IOLock *) {held_++;} static void IOLockUnlock(IOLock *) {held_--;}
 static uint64_t ticks; static uint64_t mach_absolute_time() {return ticks += 1000000;} static uint64_t deadlineIn(unsigned ms) {return ticks + ms * 1000000ull;}
@@ -29,6 +29,8 @@ static uint32_t native_legacy_transfer_calls, native_legacy_prepare_reason, nati
 // what the same functions use where the resolution, the refresh rate and what waits for a picture are merged: here none of it does anything
 static struct {IOLock *lock;} gpuFreeze; static volatile uint32_t native_legacy_picture[3], wuji_dpu_survey; static uint32_t native_legacy_drawing, gThawId, gCopyId;
 @@TURNS@@
+extern "C" {extern int32_t wuji_idle; bool wuji_dark(int32_t bit);} static void wuji_idle_look() {}
+@@IDLE@@
 @@COUNT@@
 @@STATE@@
 static StandbyState *volatile gState; static bool native_legacy_freeze() {early &= wuji_display_turns & 1; return true;}      // dark as soon as the machine is to sleep
@@ -95,7 +97,7 @@ volatile int wuji_reboot_held; volatile uint32_t wuji_exit_ring_next; void wuji_
 static uint64_t recommended = 0xff; void pandora_cpu_recommend(uint64_t c) {recommended = c;}
 static uint64_t idle_ns[8]; uint64_t pandora_cpu_idle_mach(int c) {return idle_ns[c];}
 static char lines[16][600]; static unsigned line_n; static int host_out(const char *f, ...) {char b[600]; va_list a; va_start(a, f); vsnprintf(b, sizeof b, f, a); va_end(a); if (strstr(b, "smooth ")) strcpy(lines[line_n++ % 16], b); return 0;}
-void IOSleep(unsigned ms);
+void IOSleep(unsigned ms); static void heat(void); bool wuji_dark(int32_t bit); void wuji_nap(int32_t bit, unsigned lit, unsigned dark_ms);
 enum {ROUNDS = 260000};
 static uint8_t acts[ROUNDS]; static unsigned round_;     // what cpu_activity() said in each window
 #define printf host_out
@@ -105,6 +107,7 @@ volatile int32_t wuji_touch_frames[8]; static uint32_t issued; uint32_t pandora_
 extern volatile uint32_t native_legacy_transfer_good, wuji_display_turns; bool turns(unsigned, bool); unsigned ways(void); void display_starts(void); void arrives(void);
 static unsigned way; static bool dark, locks_ok = true; static void darken(bool on) {if (on != dark) locks_ok &= turns(way, on); dark = on;}
 @@SMOOTH@@
+enum {HZ120 = 8333333, MS = 1000000};
 static uint8_t lv[2][ROUNDS]; static jmp_buf done; static unsigned rounds; static void (*step)(unsigned); static int busy[8], bad;
 static uint32_t fast[2];
 // a picture every PERIOD ns, up to JITTER early or late, from 5 s on; each with two submissions 8 ms apart when TWICE. A window takes WAIT ns.
@@ -112,17 +115,23 @@ static uint64_t period, jitter, picture_n, picture_from, wait_ns; static bool tw
 static uint64_t picture_at; static void next_picture(void) {picture_at = picture_from + ++picture_n * period + (jitter ? rnd((uint32_t)(2 * jitter)) - jitter : 0);}
 static void pictures(uint64_t ns, uint64_t j) {period = ns; jitter = j; picture_n = 0; picture_from = now_ns; if (ns) next_picture();}
 static void temp(int domain, int tenths) {for (int s = 0; s < 12; s++) wr32(cpu_tsens_va[domain], 0xa0 + s * 4, 1u << 21 | ((uint32_t)tenths & 0xfff));}
-void IOSleep(unsigned ms) {
-    if (ms != 16) {now_ns += ms * 1000000ull; return;}
+extern int32_t wuji_idle; static uint8_t took[ROUNDS]; static uint64_t heat_at, heat_gap; static unsigned heats;      // ms of each window, the temperatures' longest wait
+static void heat(void) {if (heat_at && now_ns - heat_at > heat_gap) heat_gap = now_ns - heat_at; heat_at = now_ns; heats++;}
+static void window(uint64_t ns, int32_t bit) {
     if (round_) {lv[0][round_ - 1] = (uint8_t)cpu_dom[0].level; lv[1][round_ - 1] = (uint8_t)cpu_dom[1].level;}
     if (round_ == rounds) longjmp(done, 1);
     step(round_++);                       // what happens in this window
-    for (int c = 0; c < 8; c++) idle_ns[c] += (uint64_t)((long long)wait_ns * (1000 - busy[c]) / 1000);
-    const uint64_t before = now_ns; now_ns += wait_ns;
+    if (bit && !wuji_dark(bit)) ns = MS;  // the screen or the switch ends the wait
+    took[round_ - 1] = (uint8_t)(ns / MS);
+    for (int c = 0; c < 8; c++) idle_ns[c] += (uint64_t)((long long)ns * (1000 - busy[c]) / 1000);
+    const uint64_t before = now_ns; now_ns += ns;
     while (period && picture_at <= now_ns) {arrives(); issued++; next_picture();}
     if (period && twice && (before - picture_from) / 8000000 != (now_ns - picture_from) / 8000000) issued++;
 }
+void IOSleep(unsigned ms) {if (ms == 16) window(wait_ns, 0); else now_ns += ms * 1000000ull;}
+void wuji_nap(int32_t bit, unsigned lit, unsigned dark_ms) {if (wuji_dark(bit)) window(dark_ms * 1000000ull, bit); else IOSleep(lit);}      // WujiDisplayStandby.cpp's
 static void run(unsigned n, void (*f)(unsigned)) {
+    heat_at = heat_gap = heats = 0;
     round_ = 0; rounds = n; step = f; memset(acts, 9, sizeof acts); memset(&cpu_act, 0, sizeof cpu_act); @@FRESH@@ line_n = 0; dark = twice = false; display_starts(); wuji_cpu_slept = 0; pictures(0, 0); if (!wait_ns) wait_ns = 16000000; cpu_t_out = 0; recommended = 0xff; wuji_smooth = 0;
     for (int d = 0; d < 2; d++) {cpu_dom[d].method = 2; cpu_dom[d].fast = (vm_offset_t)&fast[d]; cpu_dom[d].quiet = cpu_dom[d].down_windows = 0; cpu_tcap[d] = cpu_bcap[d] = ~0u;}
     for (int c = 0; c < 8; c++) busy[c] = 100;
@@ -136,7 +145,6 @@ static int low(int d, unsigned a, unsigned b) {int v = 99; for (; a < b; a++) v 
 static int high(int d, unsigned a, unsigned b) {int v = -1; for (; a < b; a++) v = lv[d][a] > v ? lv[d][a] : v; return v;}
 static void must(const char *what, bool ok) {printf("%s %s\n", ok ? "ok  " : "BAD ", what); if (!ok) {bad++; for (int d = 0; d < 2; d++) {printf("     domain %d:", d); for (unsigned i = 0; i < 90 && i < rounds; i++) printf(" %d", lv[d][i]); printf("\n");}}}
 
-enum {HZ120 = 8333333, MS = 1000000};
 static void draws(unsigned r) {if (!r) pictures(HZ120, 0);}
 static void steady(unsigned r) {wuji_smooth = 1; draws(r);}
 static void steady_off(unsigned r) {draws(r);}
@@ -223,8 +231,35 @@ static void rates(void) {
     wait_ns = 0; must("24 to 30 pictures a second, up to 8 ms early or late, two submissions each, looked at every 16, 16.88 and 20 ms: never", slow);
     must("60, 90 and 120 pictures a second, up to 4 ms early or late: in every window from the tenth on", fast_);
 }
+// the dark. Quiet, then all cores busy for ten looks, quiet again; the light at 200 and dark once more at 250
+static bool every(unsigned ms, unsigned a, unsigned b) {for (; a < b; a++) if (took[a] != ms) return false; return true;}
+static void quiet_dark(unsigned r) {for (int c = 0; c < 8; c++) busy[c] = r >= 100 && r < 110 ? 1000 : 20; darken(r >= 40 && (r < 200 || r >= 250));}
+static void quiet_lit(unsigned r) {quiet_dark(r); darken(false);}
+static void written(unsigned r) {for (int c = 0; c < 8; c++) busy[c] = 20; darken(true); if (r == 100) wuji_idle = 38; if (r == 150) wuji_idle = 54;}
+static void heats_up(unsigned r) {for (int c = 0; c < 8; c++) busy[c] = 20; darken(true); if (r == 60) temp(0, 1130), temp(1, 1150);}
+static void one_busy(unsigned r) {static const int8_t on[2] = {0, 7}; for (int c = 0; c < 8; c++) busy[c] = c == on[r >= 100] ? 1000 : 20; darken(true);}
+static unsigned long long looks[2][2][2]; static bool honest = true;      // [the switch][dark][100 ms]
+static void anything_dark(unsigned r) {
+    if (r > 1) {const bool long_ = took[r - 1] == 100; looks[wuji_idle >> 4 & 1][dark][long_]++; honest &= !long_ || (!lv[0][r - 2] && !lv[1][r - 2]);}      // the levels after the look before it
+    static bool off; anything(r); if (!rnd(300)) off = !off; darken(off); if (!rnd(30)) for (int c = 0; c < 8; c++) busy[c] = rnd(2) ? 10 : busy[c]; if (!rnd(400)) wuji_idle ^= 16;
+}
+static void in_the_dark(void) {
+    run(300, quiet_dark);
+    must("dark and quiet: 100 ms from the look at which both domains are at their lowest level", every(16, 0, 40) && !high(0, 30, 40) && !high(1, 30, 40) && every(100, 41, 100));
+    must("busy in the dark: a level up at the look after it, 16 ms until both are down again, then 100", lv[0][100] > 0 && lv[1][100] > 0 && every(16, 101, 111) && every(100, 150, 200));
+    must("the light ends the wait at once, then 16 ms", took[200] == 1 && every(16, 201, 250) && took[250] == 16 && every(100, 251, 300));
+    must("the temperatures are looked at as often as while it is lit, one wait of 180 ms at the change", heat_gap <= 181ull * MS);
+    run(300, quiet_lit); const unsigned lit_heats = heats; must("lit: 16 ms, the temperatures at every sixth look", every(16, 0, 300) && lit_heats == 50 && heat_gap <= 97ull * MS);
+    wuji_idle = 38; run(300, quiet_dark); must("16 of kern.wuji_idle off: the dark is as the light", every(16, 0, 300) && heats == lit_heats); wuji_idle = 54;
+    run(200, written); must("the switch written in the dark: 16 ms at once, and 100 again", every(100, 5, 100) && took[100] == 1 && every(16, 101, 150) && took[150] == 16 && every(100, 151, 200)); wuji_idle = 54;
+    run(200, heats_up); must("113 and 115 C in the dark: the big cores leave the scheduler at the next look", recommended == 0x3f && heat_gap <= 181ull * MS);
+    run(200, one_busy); must("one busy core of either domain keeps the 16 ms", every(16, 0, 100) && every(16, 105, 200));
+    wuji_idle = 54; run(200000, anything_dark); wuji_idle = 54;
+    printf("     looks: switch on, dark %llu of 16 ms and %llu of 100, lit %llu; off, dark %llu, lit %llu\n", looks[1][1][0], looks[1][1][1], looks[1][0][0], looks[0][1][0], looks[0][0][0]);
+    must("anything at all: 100 ms only in the dark with the switch on and both at their lowest level; the temperatures never later than 200 ms", honest && !looks[0][0][1] && !looks[0][1][1] && !looks[1][0][1] && looks[1][1][1] > 1000 && looks[1][1][0] > 1000 && looks[0][1][0] > 1000 && heat_gap < 200ull * MS);
+}
 int main(int c, char **v) {
-    if (c > 1 && !strcmp(v[1], "hour")) {run(225000, anything); fwrite(lv[0], 1, 225000, stdout); fwrite(lv[1], 1, 225000, stdout); return 0;}
+    if (c > 1 && !strcmp(v[1], "hour")) {wuji_idle = 38; run(225000, anything); fwrite(lv[0], 1, 225000, stdout); fwrite(lv[1], 1, 225000, stdout); return 0;}
     run(300, steady_off); must("switch off: nothing is looked at, counted or logged", !NOTHING && !line_n); must("switch off, 120 pictures a second: the old floors, 11 and 8", all(1, 20, 300) && low(0, 20, 300) == 11 && high(0, 20, 300) == 11 && low(1, 20, 300) == 8 && high(1, 20, 300) == 8);
     run(300, steady); must("switch on: asked for from the fourth window with a picture on, 17 and 14, and they stay", all(2, 4, 300) && low(0, 20, 300) == 17 && high(0, 20, 300) == 17 && low(1, 20, 300) == 14 && high(1, 20, 300) == 14);
     run(300, counts_only); must("switch at 2: the old floors", all(1, 20, 300) && high(0, 20, 300) == 11 && high(1, 20, 300) == 8);
@@ -254,7 +289,7 @@ int main(int c, char **v) {
     args[0][0] = "wuji-f"; args[0][1] = "33554432"; run(300, steady); must("static floors (wuji-f 0x2000000): the switch does nothing", all(1, 0, 300) && high(0, 20, 300) == 11); args[0][0] = 0;
     args[0][0] = "wuji-smooth"; args[0][1] = "1"; run(300, steady_off); must("wuji-smooth=1 at boot turns it on", all(2, 4, 300) && low(0, 20, 300) == 17 && wuji_smooth == 1);
     args[0][1] = "3"; run(300, steady_off); must("wuji-smooth=3 at boot is not taken", all(1, 20, 300) && wuji_smooth == 0); args[0][0] = 0;
-    patterns(); rates(); dark_ways(); values();
+    patterns(); rates(); dark_ways(); values(); in_the_dark();
     return bad != 0;
 }
 '''
@@ -274,6 +309,7 @@ def text(tree, change=None):
     # another file defines this: there it is weak, and the compiler here must not put the empty one in place
     s = re.sub(r"__attribute__\(\(weak\)\) \w+\npandora_gpu_issued\(void\)\n\{\n\treturn \w+;\n\}\n", "", s)
     s, n = re.subn(r"(const uint32_t act = )(cpu_activity\(now\);)", r"\1acts[round_ - 1] = \2", s); assert n == 1
+    s, n = re.subn(r"cpu_thermal\(\);   /\* 0213", "heat(); cpu_thermal();   /* 0213", s); assert n == 1
     new = "int32_t wuji_smooth;" in s
     host = HOST.replace("@@SMOOTH@@", "" if new else "static int32_t wuji_smooth;").replace("@@FRESH@@", "memset(&cpu_pic, 0, sizeof cpu_pic);" if new else "")
     handler = (PACKAGE / "BootDiagExport.c").read_text()
@@ -293,7 +329,7 @@ def display(change=None):
     parts = [part(s, k) for k in ("__attribute__((noinline)) void turnLocked(", "void standbyWaitAwakeSlow(", 'extern "C" int sheng_display_standby_control(', "static bool wantLocked(", 'extern "C" void sheng_display_standby_notify(',
         'extern "C" void wuji_display_standby_hint(', 'extern "C" bool wuji_display_dark(', 'extern "C" void sheng_display_standby_sleep_quiesce(', 'extern "C" void sheng_display_standby_wake_async(', 'extern "C" int wuji_display_sleep(', 'extern "C" void wuji_display_wake(')]
     rate = "".join(l + "\n" for l in s.splitlines() if l.startswith("enum RateStep ")) + (part(s, "struct Rate {") if "struct Rate {" in s else "")      # in StandbyState once the refresh rate is merged
-    return (DISPLAY.replace("@@TURNS@@", line(s, "wuji_display_turns")).replace("@@COUNT@@", line(probe, "native_legacy_transfer_good")).replace("@@STATE@@", part(s, "struct Audit {") + rate + part(s, "struct StandbyState {"))
+    return (DISPLAY.replace("@@TURNS@@", line(s, "wuji_display_turns")).replace("@@IDLE@@", next(l for l in s.splitlines() if l.startswith("int32_t wuji_idle = ")) + "\n" + part(s, "__attribute__((noinline)) bool wuji_dark(")).replace("@@COUNT@@", line(probe, "native_legacy_transfer_good")).replace("@@STATE@@", part(s, "struct Audit {") + rate + part(s, "struct StandbyState {"))
         .replace("@@CODE@@", "".join(parts) + part(probe, "__attribute__((noinline)) void native_legacy_transfer_observed(")))
 
 
@@ -330,6 +366,9 @@ MUTANTS = {
     "touches counted as pictures": ("cpu_pic.steady += steady;", "cpu_pic.steady += steady || touch;"), "the stretch begins at the start": ("		cpu_pic.since = now;\n", ""),
     "the floor goes over the caps": ("floor = floor < top ? floor : top;", ";"), "no temperature cap": ("uint32_t top = cpu_tcap[d] < dm->top ? cpu_tcap[d] : dm->top;", "uint32_t top = dm->top;"),
     "no body cap": ("top = bcap < top ? bcap : top;", ";"), "the boot argument is not read": ("if (PE_parse_boot_argn(smooth", "if (0 && PE_parse_boot_argn(smooth"),
+    "slow with the little cores up": ("const bool slow = !cpu_dom[0].level && ", "const bool slow = "), "slow with the big cores up": ("!cpu_dom[1].level && wuji_dark", "wuji_dark"),
+    "slow while it is lit": (" && wuji_dark(16);", ";"), "slow by the other switch": ("&& wuji_dark(16)", "&& wuji_dark(32)"), "a wait the light does not end": ("wuji_nap(slow ? 16 : 0, 16, 100)", "wuji_nap(slow ? 4 : 0, 16, 100)"),
+    "never slow": ("wuji_nap(slow ? 16 : 0, 16, 100)", "IOSleep(16)"), "the temperatures at every sixth slow look": ("if (slow || round % 6 == 0)", "if (round % 6 == 0)"),
     "the static floors get it too": ("	if (!cpu_act.on) {\n		cpu_act.floor_windows++;\n		return 1;", "	if (!cpu_act.on) {\n		cpu_act.floor_windows++;\n		return wuji_smooth ? 2 : 1;"),
 }
 # and the display's side: each place that changes what the panel is to do must say so

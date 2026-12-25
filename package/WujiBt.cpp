@@ -65,6 +65,7 @@
 #include <pexpert/pexpert.h>
 #include <sys/errno.h>
 #include "WujiLog.h"
+#include "WujiIdle.h"
 #include "WujiBt.h"
 #include "Sm8850Platform/Sm8850GeniUart.h"
 #include "WujiWcnPower.h"
@@ -1029,6 +1030,7 @@ void worker(void *, wait_result_t) {
     if (e) (void)powerOff();
     powerResult(true, e);
     uint64_t health = nowNs() + 1000000000ull, closeAt = 0;
+    uint32_t heard = 0, silent = 0;     // silent: rounds since a byte last came or went
     for (;;) {
         const uint32_t command = __atomic_exchange_n(&gPowerRequest, 0u, __ATOMIC_ACQ_REL);
         if (command) {
@@ -1050,6 +1052,7 @@ void worker(void *, wait_result_t) {
             if (room > sizeof(b.tx)) room = sizeof(b.tx);
             if (room) {
                 const uint32_t n = qbt_transport_tx_take(b.tx, (uint32_t)room);
+                if (n) silent = 0;
                 if (n && qbt_transmit(b.core, b.tx, n)) b.refusedHost += n;
             }
             qbt_step(b.core);
@@ -1067,7 +1070,9 @@ void worker(void *, wait_result_t) {
         if (t >= health) {stats(); health = t + 1000000000ull;}
         uint64_t deadline = b.powered ? qbt_deadline(b.core) : UINT64_MAX;
         if (b.powered) {
-            uint64_t poll = t + (b.service ? 1000000ull : 10000000ull);
+            silent = heard == b.rxTotal ? silent + 1 : 0;
+            heard = b.rxTotal;
+            uint64_t poll = t + (silent > 200 && wuji_dark(32) ? 15000000ull : b.service ? 1000000ull : 10000000ull);
             if (b.baud && !txDrained()) {   // cap the poll interval to the estimated TX wire drain time
                 const uint64_t wire = t + ((se(TX_FIFO_STATUS) & 0xfffffffu) + 1) * 40ull * 1000000000ull / b.baud;
                 if (wire < poll) poll = wire;
@@ -1098,7 +1103,7 @@ void processWatch(void *, wait_result_t) {
                 native_bluetooth_processes[i * 2 + 1] = native_bluetooth_processes[i * 2 + 1] + 1;
             native_bluetooth_processes[i * 2] = (uint32_t)found[i];
         }
-        IOSleep(2000);
+        wuji_nap(32, 2000, 10000);
     }
 }
 }

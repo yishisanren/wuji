@@ -64,6 +64,7 @@
 #include <sys/kauth.h>
 #include <sys/sysctl.h>
 #include "WujiLog.h"
+#include "WujiIdle.h"
 #include "BootResetCore.h"
 #include "WujiAudio.h"
 #include "WujiDp.h"
@@ -1612,7 +1613,8 @@ int always() {
     WUJI_LOG("wuji dp: out: automatic: a monitor lights up when it is plugged in\n");
     answer(0);
     while (!error && !gOut->cancel && !gOut->sealed) {
-        IOSleep(since ? kWatchMs : kIdleMs);
+        if (since) IOSleep(kWatchMs);
+        else wuji_nap(32, kIdleMs, 4 * kIdleMs);
         if (gOut->cancel) break;
         if (nowMs() >= ask) {                    // the battery's channel comes late in a boot, and may go and come back
             const int off = wuji_dp_command(1);

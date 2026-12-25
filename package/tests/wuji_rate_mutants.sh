@@ -564,3 +564,20 @@ mutant $S ' && (kRates[index].hz <= kBase || (allowed & kLink))' ''
 mutant $S 'const uint32_t why = r.why ? r.why : rateBlocked(r);' 'const uint32_t why = r.why;'
 mutant $S 'if ((r.allowed & kLink) && n > 0' 'if (n > 0'
 mutant $S 'paceIs(r.pace[1], hz)) {*why' 'false) {*why'
+# What waits longer in the dark.
+FIRST=naps
+mutant $S '    if (!wuji_dark(bit)) clear_wait(current_thread(), THREAD_AWAKENED);   // over since the look above
+' ''
+mutant $S '    thread_wakeup((event_t)&wuji_idle);
+' ''
+mutant $S '    wuji_sns_look();
+' ''
+mutant $S '    wuji_idle_look();
+}
+#else' '}
+#else'
+mutant $S 'THREAD_UNINT, dark, NSEC_PER_MSEC' 'THREAD_UNINT, lit, NSEC_PER_MSEC'
+mutant $S 'if (!wuji_dark(bit)) {IOSleep(lit); return;}' 'if (!wuji_dark(bit)) {IOSleep(dark); return;}'
+mutant $S '__ATOMIC_ACQUIRE) & 1u) && (__atomic_load_n(&wuji_idle' '__ATOMIC_ACQUIRE) & 1u) || (__atomic_load_n(&wuji_idle'
+mutant $S '__ATOMIC_ACQUIRE) & bit);' '__ATOMIC_ACQUIRE) != 0);'
+mutant $S 'int32_t wuji_idle = 54;' 'int32_t wuji_idle = 22;'
