@@ -654,6 +654,14 @@ run(void)
 	return 0;
 }
 
+uint64_t        /* the Wi-Fi's clock too */
+wuji_video_now(void)
+{
+	uint64_t ns;
+	absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+	return ns;
+}
+
 #if WUJI_VIDEO
 /* ---- for the decoder (WujiVideo.h) ----
  * Why plain leaves and one invalidation of the whole ASID, not ArmSmmu4KLive: that wants every master quiet while it changes a mapping
@@ -897,14 +905,6 @@ votes_back(void)
 		VLOG("load: votes that stay: %#x (1 SH0, 2 MC0)", vi.held);
 	}
 	return vi.held ? EBUSY : 0;
-}
-
-uint64_t
-wuji_video_now(void)
-{
-	uint64_t ns;
-	absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
-	return ns;
 }
 
 static void

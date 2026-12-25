@@ -9,6 +9,13 @@ extern void pmap_set_cache_attributes(ppnum_t, unsigned int);
 extern void flush_dcache64(addr64_t, unsigned, int);    /* caches_internal.h has it for MACH_KERNEL_PRIVATE only */
 extern vm_offset_t ml_io_map_unmappable(vm_offset_t, vm_size_t, unsigned int);
 
+uint64_t
+wuji_memory_physical(const void *memory)
+{
+	const ppnum_t page = pmap_find_phys(kernel_pmap, (addr64_t)memory);
+	return page ? ptoa_64(page) | ((uintptr_t)memory & PAGE_MASK) : 0;
+}
+
 void *
 wuji_memory(size_t bytes, unsigned how)
 {
@@ -22,7 +29,6 @@ wuji_memory(size_t bytes, unsigned how)
 }
 
 void wuji_memory_free(void *memory, size_t bytes) {kmem_free(kernel_map, (vm_offset_t)memory, bytes);}
-uint64_t wuji_memory_physical(const void *memory) {return ptoa_64(pmap_find_phys(kernel_pmap, (addr64_t)memory));}
 void wuji_memory_clean(uint64_t physical, size_t bytes) {clean_dcache64(physical, (unsigned)bytes, TRUE);}
 void *wuji_registers(uint64_t physical, size_t bytes) {return (void *)ml_io_map_unmappable(physical, bytes, VM_WIMG_IO);}
 

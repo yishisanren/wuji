@@ -972,7 +972,8 @@ extern "C" uint32_t wuji_wifi_board_flags(void) {
 }
 extern "C" int wuji_awdl_on(void) {
     unsigned awdl = 0;
-    return !(~wuji_wifi_board_flags() & (WUJI_F_WIFI | WUJI_F_WIFI_STACK)) && PE_parse_boot_argn(K("awdl"), &awdl, sizeof awdl) && awdl == 1;
+    return (wuji_wifi_board_flags() & (WUJI_F_WIFI | WUJI_F_WIFI_SURVEY | WUJI_F_WIFI_STACK)) == (WUJI_F_WIFI | WUJI_F_WIFI_STACK) &&
+        PE_parse_boot_argn(K("awdl"), &awdl, sizeof awdl) && awdl == 1;
 }
 
 // The Wi-Fi address in the device tree before launchd, as sheng's wifiThread publishes it first thing from the late probe

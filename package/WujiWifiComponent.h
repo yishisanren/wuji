@@ -15,12 +15,11 @@
 #include "WujiWcnPower.h"
 #include "WujiWifi.h"
 #include "WujiComponent.h"
-/* For their sizes: these have no names of their own. */
-struct wuji_wifi_nameless {ArmSmmu4KIo io; ArmSmmu4KRange range; ArmSmmu4KConfig config; ArmSmmu4KResult result; ArmSmmu4KContextConfig context;
-    ArmSmmu4KProgramResult program; ArmSmmu4KStream stream; ArmSmmu4KStreamState state; ArmSmmu4KStreamResult attached; QcomRpmhResource resource;};
-#define WUJI_WIFI_STRUCTURES(S) S(lx_platform) S(nw_board) S(nw_wifi_stats) S(nw_buffer_stats) S(nw_bss_info) S(nw_wifi_status) S(nw_wifi_events) \
-    S(nw_wifi_awdl_status) S(nw_wifi_awdl_action_meta) S(nw_wifi_awdl_events) S(nw_control_transport) S(nw_control_stats) S(wuji_wifi_ep) \
-    S(wuji_wifi_arena) S(wuji_wifi_nameless)
+#define WUJI_WIFI_STRUCTURES(S) S(struct lx_platform) S(struct nw_board) S(struct nw_wifi_stats) S(struct nw_buffer_stats) S(struct nw_bss_info) \
+    S(struct nw_wifi_status) S(struct nw_wifi_events) S(struct nw_wifi_awdl_status) S(struct nw_wifi_awdl_action_meta) S(struct nw_wifi_awdl_events) \
+    S(struct nw_control_transport) S(struct nw_control_stats) S(struct wuji_wifi_ep) S(struct wuji_wifi_arena) S(ArmSmmu4KIo) S(ArmSmmu4KRange) \
+    S(ArmSmmu4KConfig) S(ArmSmmu4KResult) S(ArmSmmu4KContextConfig) S(ArmSmmu4KProgramResult) S(ArmSmmu4KStream) S(ArmSmmu4KStreamState) \
+    S(ArmSmmu4KStreamResult) S(QcomRpmhResource)
 #define WUJI_WIFI_FUNCTIONS(F) \
     F(void, nw_wifi_buffer_stats_get, (struct nw_buffer_stats *out), (out), ) \
     F(void, nw_wifi_buffer_pool_trim, (void), (), ) \

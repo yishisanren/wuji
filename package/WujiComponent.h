@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // How the kernel calls a driver that is a kext of its own (components/, laid into the boot collection by scripts/wuji-prelink.py). The driver's
 // header (WujiBtComponent.h) lists the functions the kernel uses, F(type, name, parameters, arguments, result without the component), and the
-// structures both sides touch, S(name). The functions become a table, which the component hands over when it starts, and functions of the same
+// structures both sides touch, S(type). The functions become a table, which the component hands over when it starts, and functions of the same
 // names in the kernel that call through it, so no caller changes.
 #ifndef WUJI_COMPONENT_H
 #define WUJI_COMPONENT_H
@@ -13,7 +13,7 @@
 #define WUJI_C extern
 #endif
 #define WUJI_ONE(structure) + 1
-#define WUJI_SIZE(structure) sizeof(struct structure),
+#define WUJI_SIZE(structure) sizeof(structure),
 #define WUJI_SLOT(type, name, parameters, arguments, otherwise) type (*name) parameters;
 #define WUJI_ENTRY(type, name, parameters, arguments, otherwise) name,
 #define WUJI_DECLARE(type, name, parameters, arguments, otherwise) WUJI_C type name parameters;

@@ -44,8 +44,6 @@ struct wuji_wifi_arena {
 	unsigned bank, slot, ranges;
 };
 
-extern volatile int32_t wuji_wifi_stats[8];
-
 /* WujiWifiProbe.cpp: */
 uint32_t wuji_wifi_board_flags(void);                  /* the boot argument wuji-f, on macOS without the bits above unless the component is there */
 int wuji_awdl_on(void);                                /* awdl=1, and there is a stack for it */
@@ -68,7 +66,7 @@ int wuji_wifi_board_decodes(void);                     /* 1: BAR0 may be read. O
 int wuji_wifi_board_isolate(void);                     /* the endpoint off the memory until the next boot; 0 when that is certain */
 int wuji_wifi_board_l1(int on);                        /* ASPM L1 on an idle link; ENOTSUP when an end cannot */
 int wuji_wifi_board_fault(uint32_t out[10]);           /* sheng native_ufs_extra_fault layout; 0 before the arena exists */
-void wuji_wifi_board_done(int err);                    /* records the result in wuji_wifi_stats[0..1] and logs a failure; an error
+void wuji_wifi_board_done(int err);                    /* records the result and logs a failure; an error
                                                         * before wuji_wifi_board_dma took the early arena gives that arena back */
 
 #ifdef __cplusplus

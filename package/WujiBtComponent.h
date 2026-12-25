@@ -5,7 +5,7 @@
 #define WUJI_BT_COMPONENT_H
 #include "qbt.h"
 #include "WujiComponent.h"
-#define WUJI_BT_STRUCTURES(S) S(qbt_platform) S(qbt_variant) S(qbt_info) S(qbt_stats)
+#define WUJI_BT_STRUCTURES(S) S(struct qbt_platform) S(struct qbt_variant) S(struct qbt_info) S(struct qbt_stats)
 #define WUJI_BT_FUNCTIONS(F) \
     F(struct qbt *, qbt_create, (const struct qbt_platform *ops), (ops), 0) \
     F(size_t, qbt_receive, (struct qbt *q, const uint8_t *p, size_t n), (q, p, n), 0) \

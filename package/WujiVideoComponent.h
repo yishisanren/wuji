@@ -7,7 +7,7 @@
 #include "WujiVideo.h"
 #include "WujiVideoMedia.h"
 #include "WujiComponent.h"
-#define WUJI_VIDEO_STRUCTURES(S) S(wuji_media_format) S(wuji_media_picture) S(wuji_video_need) S(wuji_video_buffer)
+#define WUJI_VIDEO_STRUCTURES(S) S(struct wuji_media_format) S(struct wuji_media_picture) S(struct wuji_video_need) S(struct wuji_video_buffer)
 #define WUJI_VIDEO_FUNCTIONS(F) \
     F(int, wuji_media_open, (const struct wuji_media_format *f, uint64_t deadline, void (*wake)(void *), void *context, const bool *cancel, \
         struct wuji_media **m), (f, deadline, wake, context, cancel, m), ENOTSUP) \

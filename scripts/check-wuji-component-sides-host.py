@@ -677,6 +677,45 @@ def _(top):
         return 'awdl0 is built without a look at the Wi-Fi'
 
 
+# ---- what the components need of the kernel
+
+def gives(source, options):
+    """The functions and variables that a source of the kernel gives the others with these options. Its own #if are the compiler's to decide; what it includes is left out."""
+    text = re.sub(r'^[ \t]*#[ \t]*(include|error|pragma)\b.*', '', source.read_text(), flags=re.M)
+    text = subprocess.run(['clang', '-E', '-P', '-x', 'c++' if source.suffix == '.cpp' else 'c', *(o for o in options if o.startswith('-D')), '-'], input=text, capture_output=True, text=True, check=True).stdout
+    names, head, depth = {f'wuji_{block}_register' for block in re.findall(r'^WUJI_KERNEL_SIDE\((\w+),', text, re.M)}, '', 0   # WujiComponent.h
+    for part in re.split(r'([{};])', re.sub(r'"(?:\\.|[^"\\\n])*"', '""', text).replace('extern "" {', '')):
+        if part in '{;' and part and not depth and not re.search(r'\b(static|typedef)\b|\bextern\b(?! "")' + r'|\bextern\b[^=]*$' * (part == ';'), head):
+            function = re.search(r'(\w+)\s*\((?:[^()]|\([^()]*\))*\)\s*$', head)
+            names |= {function[1]} if part == '{' and function else {*re.findall(r'(\w+)\s*(?:\[[^\]]*\]\s*)*(?=[=,]|$)', re.sub(r'=[^,]*', '=', head))} if '(' not in head else set()
+        depth = max(depth + (part == '{') - (part == '}'), 0)
+        if part == ';' and not depth or part == '}' and not depth and '(' in head:   # after another } comes the name of a structure's variable
+            head = ''
+        elif part not in ('{', '}', ';') and not depth:
+            head += part
+    return names
+
+
+for _system, _macos, _word in (('macOS', True, ''), ('iPadOS', False, ''), ('iPadOS, WUJI_VIDEO=1', False, '1')):
+    @case(f'names: {_system}', ('构建，组件引用的符号底座都有', _system))
+    def _(top, macos=_macos, word=_word):
+        """Whatever the components' objects leave open, linked into the kernel or not, is the kernel's own (exports.txt has those first) or in a source of ours that this very build compiles, with its options."""
+        builds = [build(top, macos, f'names-{macos:d}{word}-{n}', **how) for n, how in (('bt', {}), ('video', {'video': word}), ('wifi', {'wifi': True}))]
+        theirs = {'WujiBtKext.o', 'WujiVideoKext.o', 'WujiWifiKext.o', 'WujiWifi.o', 'ath12k_wmi.o', *GPL, *GPL_VIDEO}
+        objects = [p for b in builds for p in {**b.compiled, b.out / 'ath12k-wifi/ath12k_wmi.o': 0} if p.name in theirs and p.exists()]
+        if len(objects) != (14 if macos else 11 if word else 5):
+            return f'the components are {sorted(p.name for p in objects)}'
+        names = lambda option: {w for p in objects for w in subprocess.check_output(['llvm-nm', '-j', option, p], text=True).split()}
+        # parts of the build script that do not run here, the same for both systems
+        always = [(REPO / 'package' / n, []) for n in ('QcomRpmh.c', 'Sm8850Platform/Sm8850Rpmh.c', 'WujiWcnPower.c', 'WujiAudioPas.c')] + [(p, []) for p in OPTIONS.smmu.glob('ArmSmmu4K*.c')]
+        here = lambda source: source if source.exists() else REPO / 'package' / str(source).split('/kits/wuji/')[1]
+        ours = always + [b.compiled[p.with_name(p.name.replace('.late.', '.'))] for b in builds for p in b.input_objects if p.name not in theirs and p.with_name(p.name.replace('.late.', '.')) in b.compiled]
+        given = set().union(*(gives(here(source), [*options, f'-DXNU_TARGET_OS_OSX={macos:d}']) for source, options in ours))
+        own = {w for line in (top / 'components/exports.txt').read_text().split('# Handing over')[0].splitlines() for w in line.split('#')[0].split()}
+        missing = names('--undefined-only') - names('--defined-only') - own - {f'_{n}' for n in given}
+        return f'nobody has {sorted(missing)}' if missing else None
+
+
 # ---- the two sides and WujiBt.cpp's start, running here
 
 EARLY = r'''
@@ -1114,46 +1153,74 @@ typedef enum {KMA_NONE = 0, KMA_NOPAGEWAIT = 4, KMA_ZERO = 0x100, KMA_PERMANENT 
 kern_return_t kmem_alloc_contig(vm_map_t map, vm_offset_t *at, vm_size_t size, vm_offset_t mask, ppnum_t max_pnum, ppnum_t pnum_mask, kma_flags_t flags, vm_tag_t tag);
 kern_return_t kmem_alloc(vm_map_t map, vm_offset_t *at, vm_size_t size, kma_flags_t flags, vm_tag_t tag);
 void kmem_free(vm_map_t map, vm_offset_t at, vm_size_t size);
-''', 'arm/caches_internal.h': '#pragma once\nvoid flush_dcache64(addr64_t at, unsigned count, int phys); void clean_dcache64(addr64_t at, unsigned count, int phys);\n'}
+''', 'arm/caches_internal.h': '#pragma once\nvoid clean_dcache64(addr64_t at, unsigned count, int phys);\n'}   # flush_dcache64: for MACH_KERNEL_PRIVATE only
 MEMORY_TEST = r'''
 #undef NDEBUG
 #include <assert.h>
 #include <stdio.h>
 #include <string.h>
 #include "WujiMemory.c"
-static int one, two, fails; pmap_t kernel_pmap = &one; vm_map_t kernel_map = &two; static char said[2000];
+static int one, two, fails, wrong; pmap_t kernel_pmap = &one; vm_map_t kernel_map = &two; static char said[2000];
 #define SAY(...) snprintf(said + strlen(said), sizeof said - strlen(said), __VA_ARGS__)
 static void is(const char *what) {if (strcmp(said, what)) {fprintf(stderr, "%s, and not %s\\n", said, what); assert(0);} said[0] = 0;}
 kern_return_t kmem_alloc_contig(vm_map_t map, vm_offset_t *at, vm_size_t size, vm_offset_t mask, ppnum_t max, ppnum_t pages, kma_flags_t flags, vm_tag_t tag) {
     assert(map == &two && mask == 4095 && !max && tag == 3); SAY("contig %zu %x %x;", size, pages, flags); *at = fails ? 0x666 : 0x10000; return fails;}
 kern_return_t kmem_alloc(vm_map_t map, vm_offset_t *at, vm_size_t size, kma_flags_t flags, vm_tag_t tag) {assert(map == &two && tag == 3); SAY("wired %zu %x;", size, flags); *at = fails ? 0x666 : 0x20000; return fails;}
 void kmem_free(vm_map_t map, vm_offset_t at, vm_size_t size) {assert(map == &two); SAY("free %zx %zu;", at, size);}
-ppnum_t pmap_find_phys(pmap_t pmap, addr64_t at) {assert(pmap == &one); return at >> 12 == 0x7ffff012 ? 0x880123 : 0;}
+/* As io_map() and pmap_find_phys() are: whole pages are mapped, the address keeps its place in the first, and a page's number comes back. */
+static struct {uint64_t va, pa, bytes;} mapped = {0x7ffff012000, 0x880123000, 4096};
+ppnum_t pmap_find_phys(pmap_t pmap, addr64_t at) {assert(pmap == &one); return at - mapped.va < mapped.bytes ? (ppnum_t)((mapped.pa + at - mapped.va) >> 12) : 0;}
 void pmap_set_cache_attributes(ppnum_t page, unsigned kind) {SAY("page %x %u;", page, kind);}
-vm_offset_t ml_io_map_unmappable(vm_offset_t at, vm_size_t size, unsigned kind) {SAY("map %zx %zu %u;", at, size, kind); return fails ? 0 : 0x30000;}
+vm_offset_t ml_io_map_unmappable(vm_offset_t at, vm_size_t size, unsigned kind) {SAY("map %zx %zu %u;", at, size, kind); if (fails) return 0;
+    const vm_offset_t start_offset = at & 4095; mapped.va += 0x10000000; mapped.pa = at - start_offset; mapped.bytes = (size + start_offset + 4095) & ~4095ull;
+    if (wrong == 1) mapped.pa += 4096; if (wrong == 2) mapped.pa = 0; if (wrong == 3) mapped.pa ^= 1ull << 32; if (wrong == 4) mapped.bytes = 0;
+    return mapped.va + (wrong == 5 ? start_offset ^ 0x200 : start_offset);}
 void flush_dcache64(addr64_t at, unsigned count, int phys) {assert(phys); SAY("flush %llx %u;", at + 0ull, count);}
 void clean_dcache64(addr64_t at, unsigned count, int phys) {assert(phys); SAY("clean %llx %u;", at + 0ull, count);}
+/* WujiWifi.c's windows and wifi_map(), as they are there. None of it may be used when it is not where the table says: EFAULT; the address and every byte of the window are. */
+#define EFAULT 14
+#define ENOMEM 12
+#define WUJI_LOG(...) (void)0
+#define IOSleep(ms) (void)0
+#define WIFI_CONST
+#include "WujiWifiPcieData.h"
+@windows@
+static const char *wifi_step __attribute__((unused)) = "";
+@map@
+static void windows(void) {
+    unsigned inside = 0; assert(W_NWIN == 16);
+    for (wrong = 0; wrong < 7; wrong++) for (unsigned i = 0; i < W_NWIN; i++) {
+        const struct wifi_window *w = &wifi_windows[i]; char what[80]; snprintf(what, sizeof what, "map %llx %u 7;", w->pa + 0ull, w->bytes); wifi_va[i] = 0; fails = wrong == 6;
+        const int r = wifi_map(i); is(what); assert(r == (!wrong ? 0 : fails ? ENOMEM : EFAULT) && !wifi_va[i] == !!wrong);
+        if (r) continue;
+        assert(!((wifi_va[i] ^ w->pa) & 4095)); inside += (w->pa & 4095) != 0;
+        for (unsigned at = 0; at < w->bytes; at += 4) assert(wuji_memory_physical((void *)(wifi_va[i] + at)) == w->pa + at);
+        assert(!wifi_map(i)); is("");          /* once */
+    }
+    assert(inside);                            /* one at least does not begin with a page */
+}
 int main(void) {
     for (fails = 0; fails < 2; fails++) for (unsigned how = 0; how < 16; how++) {
         char what[80]; const unsigned flags = 0x4100 + (how & 4 ? 0x800 : 0) + (how & 8 ? 4 : 0);
         if (how & 3) snprintf(what, sizeof what, "contig 100663296 %x %x;", how & 2 ? 511 : 0, flags); else snprintf(what, sizeof what, "wired 100663296 %x;", flags);
         assert(wuji_memory(96u << 20, how) == (void *)(fails ? 0ul : how & 3 ? 0x10000ul : 0x20000ul)); is(what);
     }
-    fails = 0; assert(wuji_registers(0x400000000, 65536) == (void *)0x30000); is("map 400000000 65536 7;"); fails = 1; assert(!wuji_registers(0x400000000, 65536)); is("map 400000000 65536 7;");
+    fails = 1; assert(!wuji_registers(0x400000000, 65536)); is("map 400000000 65536 7;"); fails = 0;
     wuji_memory_free((void *)0x20000, 100); is("free 20000 100;");
-    assert(wuji_memory_physical((void *)0x7ffff012000) == 0x880123000 && !wuji_memory_physical((void *)0x7ffff013000)); is("");
+    assert(wuji_memory_physical((void *)0x7ffff012000) == 0x880123000 && wuji_memory_physical((void *)0x7ffff012fff) == 0x880123fff && !wuji_memory_physical((void *)0x7ffff013000)); is("");
     wuji_memory_uncached(0x880123000, 3 * 4096); is("page 880123 6;page 880124 6;page 880125 6;flush 880123000 12288;");
-    wuji_memory_clean(0x880123000, 4096); is("clean 880123000 4096;"); return 0;
+    wuji_memory_clean(0x880123000, 4096); is("clean 880123000 4096;"); windows(); return 0;
 }
 '''
 
 
-@case('wifi: memory', ('组件用的内存和寄存器', '每种要法 × 有没有'), ('组件用的内存和寄存器', '缓存属性、物理地址、释放'))
+@case('wifi: memory', ('组件用的内存和寄存器', '每种要法 × 有没有'), ('组件用的内存和寄存器', '缓存属性、物理地址、释放'), ('组件用的内存和寄存器', '16 个窗口 × 映射对、错 5 种、没有'))
 def _(top):
     out = top / 'host-memory'
     for name, text in MEMORY_HEADERS.items():
         write(out / name, text)
-    write(out / 'test.c', MEMORY_TEST)
+    board = (top / 'package/WujiWifi.c').read_text()
+    write(out / 'test.c', MEMORY_TEST.replace('@windows@', between(board, 'enum { W_GCC,', 'static int wifi_fault;')).replace('@map@', between(board, 'static int\nwifi_map(unsigned index)', 'static int wifi_bar_gate(void);')))
     subprocess.run(['clang', '-std=gnu11', '-O1', '-g', '-fsanitize=address,undefined', '-fno-sanitize-recover=all', '-Wall', '-Wextra', '-Werror', '-I', str(out), '-I', str(top / 'package'), str(out / 'test.c'), '-o', str(out / 'memory')], check=True)
     return execute(out / 'memory')
 
@@ -1280,7 +1347,7 @@ int main(int argc, char **argv) {
 #endif
     if (!strcmp(event, "through")) {there ? through() : nothing(); return 0;}
     for (unsigned f = 0; f < sizeof F / sizeof *F; f++) for (unsigned a = 0; a < sizeof A / sizeof *A; a++) {
-        const uint32_t written = F[f] < 0 ? 0 : (uint32_t)F[f], bits = there ? written : written & ~0x30002u; const bool wifi = bits & 2, stack = (bits & 0x20002) == 0x20002, awdl = stack && A[a] == 1;
+        const uint32_t written = F[f] < 0 ? 0 : (uint32_t)F[f], bits = there ? written : written & ~0x30002u; const bool wifi = bits & 2, stack = (bits & 0x30002) == 0x20002, awdl = stack && A[a] == 1;
         argument_f = F[f]; argument_awdl = A[a]; again(); called = 0; memset(calls, 0, sizeof calls);
         assert(wuji_wifi_board_flags() == bits && !wuji_awdl_on() == !awdl);
         if (!strcmp(event, "boot")) {          /* native_legacy_display_late_probe and the feature thread, in their order */
@@ -1312,8 +1379,12 @@ int main(int argc, char **argv) {
             assert(!strcmp(text, there ? "[wifi-nw] stage=4 scans=5 frames=6 beacons=7 networks=8 err=-9 lines=7\n[wifi-where] kind=4294967297 fn=200000002 depth=12884901891 ms=17179869188\n"
                                        : "[wifi-nw] stage=0 scans=0 frames=0 beacons=0 networks=0 err=0 lines=7\n[wifi-where] kind=0 fn=0 depth=0 ms=0\n"));
             const struct nw_wifi_stats c = counted(), none = {0}; assert(!memcmp(&c, there ? &stats : &none, sizeof c));
-            native_wifi_mhi[0] = wifi ? 21 : 0; power = wifi;
-            assert(wuji_wifi_park_command("20") == (A[a] > 0 ? ENOTSUP : !wifi ? ENETDOWN : 0) && wuji_wifi_park_command("0") == EINVAL && !wuji_wifi_park_text(text, sizeof text));
+            for (int up = 0; up < 2; up++) for (int on = 1; on >= !there; on--) {   /* the switch is on from the start (WifiNet.cpp gPower), and nobody turns it without a Wi-Fi */
+                again(); native_wifi_mhi[0] = up && stack ? 21 : 0; stats.stage = up ? 4 : 0; power = on;
+                assert(wuji_wifi_park_command("20") == (awdl ? ENOTSUP : !on ? ENETDOWN : !up || !stack ? ENXIO : 0) && wuji_wifi_park_command("0") == EINVAL && !wuji_wifi_park_text(text, sizeof text));
+                assert(there || wuji_wifi_park_command("20") == ENXIO);
+            }
+            power = true;
         }
     }
     return 0;
@@ -1324,6 +1395,8 @@ ZERO = ['nw_wifi_bss_count', 'nw_wifi_teardown_pending', 'nw_wifi_step', 'nw_wif
 WIFI_STRUCTURES = ['lx_platform', 'nw_board', 'nw_wifi_stats', 'nw_buffer_stats', 'nw_bss_info', 'nw_wifi_status', 'nw_wifi_events', 'nw_wifi_awdl_status', 'nw_wifi_awdl_action_meta', 'nw_wifi_awdl_events',
                    'nw_control_transport', 'nw_control_stats', 'wuji_wifi_ep', 'wuji_wifi_arena', 'ArmSmmu4KIo', 'ArmSmmu4KRange', 'ArmSmmu4KConfig', 'ArmSmmu4KResult', 'ArmSmmu4KContextConfig',
                    'ArmSmmu4KProgramResult', 'ArmSmmu4KStream', 'ArmSmmu4KStreamState', 'ArmSmmu4KStreamResult', 'QcomRpmhResource']
+
+FOURS = {'nw_wifi_stats', 'nw_bss_info', 'nw_wifi_status', 'nw_wifi_awdl_status', 'ArmSmmu4KStream', 'ArmSmmu4KStreamState', 'QcomRpmhResource'}   # aligned to 4 bytes
 
 
 def played(top):
@@ -1395,13 +1468,14 @@ def wifi_program(top, linked=False):
                 body = 'WUJI_KEXT("wuji.component.wifi", "1.0", 5);\n'
             elif state.startswith('size'):
                 structure, changed = WIFI_STRUCTURES[int(state[4:])], 0
+                word = 'uint32_t' if structure in FOURS else 'uint64_t'   # as little as its size can grow by
                 for folder in include[1::2][1:4]:
                     for header in [*Path(folder).glob('ArmSmmu4K*.h'), *Path(folder).glob('nw_*.h'), *(Path(folder) / n for n in ('WujiWifiComponent.h', 'WujiWifi.h', 'QcomRpmh.h', 'WujiMemory.h', 'WujiWcnPower.h'))]:
                         if header.exists():
                             text = header.read_text()
-                            more = re.sub(rf'^((?:typedef )?struct {structure} ?\{{)', r'\1 uint64_t more[9];', text, flags=re.M)
+                            more = re.sub(rf'^((?:typedef )?struct {structure} ?\{{)', rf'\1 {word} more;', text, flags=re.M)
                             if more == text:   # without a tag its name is at the end
-                                more = re.sub(rf'typedef struct ?\{{([^{{}}]*(?:\{{[^{{}}]*\}}[^{{}}]*)*)\}} ?{structure};', rf'typedef struct {{ uint64_t more[9]; \1}} {structure};', text)
+                                more = re.sub(rf'typedef struct ?\{{([^{{}}]*(?:\{{[^{{}}]*\}}[^{{}}]*)*)\}} ?{structure};', rf'typedef struct {{ {word} more; \1}} {structure};', text)
                             changed += more != text
                             write(out / state / header.name, more)
                 for header in ('Sm8850Rpmh.h', 'Sm8850GeniUart.h'):
@@ -1469,6 +1543,7 @@ for _event, _column in WIFI_EVENTS.items():
 
 V, H, P, W, M = 'package/WujiVideo.c', 'package/WujiVideoComponent.h', 'package/WujiWifiProbe.cpp', 'package/WujiWifiComponent.h', 'package/WujiMemory.c'
 C, B, K, T, S = 'package/WujiComponent.h', 'package/WujiBtComponent.h', 'components/WujiKext.h', 'package/WujiBt.cpp', 'scripts/build-wuji-legacy-display-27.py'
+NOW = between((REPO / V).read_text(), 'uint64_t        /* the Wi-Fi', '#if WUJI_VIDEO\n/* ----')
 MUTATIONS = [
     ('no look for the table', C, 'if (!t) return otherwise; ', '', 'absent boot 1'),
     ('hash not compared', C, 'offer->interface == INTERFACE && ', '', 'interface boot 1'),
@@ -1477,7 +1552,7 @@ MUTATIONS = [
     ('taken although refused', C, 'if (fits) __atomic_store_n(&table, offer, __ATOMIC_RELEASE);', '__atomic_store_n(&table, offer, __ATOMIC_RELEASE); if (fits) ;', 'interface boot 1'),
     ('refused without an error', C, 'return fits ? 0 : 4;', 'return 0;', 'interface boot 1'),
     ('not taken', C, 'if (fits) __atomic_store_n(&table, offer, __ATOMIC_RELEASE);', 'if (fits) ;', 'good boot 1'),
-    ('a structure not listed', B, ' S(qbt_stats)', '', 'size3 boot 1'),
+    ('a structure not listed', B, ' S(struct qbt_stats)', '', 'size3 boot 1'),
     ('a function not listed', B, '    F(int, qbt_shutdown, (struct qbt *q), (q), -ENODEV) \\\n', '', 'good boot 1'),
     ('arguments in another order', B, '(q, baud, address, v)', '(q, baud, address + 1, v)', 'through'),
     ('result without the component', B, '(q), UINT64_MAX)', '(q), 0)', 'absent boot 1'),
@@ -1518,7 +1593,7 @@ MUTATIONS = [
     ('video: a refused component counts', V, '#define DECODER wuji_video_there()', '#define DECODER true', 'video: interface channel'),
     ('video: iPadOS without the decoder', V, '#define DECODER WUJI_VIDEO', '#define DECODER false', 'video: iPadOS with channel'),
     ('video: the votes stay', V, 'const int kept = votes_back();', 'const int kept = 0;', 'video: good selftest'),
-    *((f'video: {n} not listed', H, f' S({n})', '', f'video: size{i} boot') for i, n in enumerate(('wuji_media_format', 'wuji_media_picture', 'wuji_video_need', 'wuji_video_buffer'))),
+    *((f'video: {n} not listed', H, f' S(struct {n})', '', f'video: size{i} boot') for i, n in enumerate(('wuji_media_format', 'wuji_media_picture', 'wuji_video_need', 'wuji_video_buffer'))),
     ('video: a result without the component', H, '(m, cpu, capacity), -1)', '(m, cpu, capacity), 0)', 'video: absent boot'),
     ('video: arguments in another order', H, '(m, index, bytes, tag)', '(m, bytes, index, tag)', 'video: good boot'),
     ('video: arguments mixed up', H, '(f, deadline, wake, context, cancel, m)', '(f, deadline + 1, wake, context, cancel, m)', 'video: good boot'),
@@ -1538,8 +1613,11 @@ MUTATIONS = [
     ('wifi: a refused component counts', P, 'if (!wuji_wifi_there()) f &= ', 'if (!f) f &= ', 'wifi: interface sleep'),
     ('wifi: the stack bit stays', P, '~(WUJI_F_WIFI | WUJI_F_WIFI_SURVEY | WUJI_F_WIFI_STACK)', '~(WUJI_F_WIFI | WUJI_F_WIFI_SURVEY)', 'wifi: absent boot'),
     ('wifi: the bits go on iPadOS too', P, '#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX\n    if (!wuji_wifi_there())', '#if 1\n    if (LINKED)', 'wifi: iPadOS boot'),
-    ('wifi: AWDL without the component', P, '!(~wuji_wifi_board_flags() & (WUJI_F_WIFI | WUJI_F_WIFI_STACK)) && ', '', 'wifi: absent awdl'),
-    ('wifi: AWDL with one of the two bits', P, '!(~wuji_wifi_board_flags() & (WUJI_F_WIFI | WUJI_F_WIFI_STACK))', '(wuji_wifi_board_flags() & (WUJI_F_WIFI | WUJI_F_WIFI_STACK))', 'wifi: good awdl'),
+    ('wifi: AWDL without the component', P, '(wuji_wifi_board_flags() & (WUJI_F_WIFI | WUJI_F_WIFI_SURVEY | WUJI_F_WIFI_STACK)) == (WUJI_F_WIFI | WUJI_F_WIFI_STACK) &&\n', '', 'wifi: absent awdl'),
+    ('wifi: AWDL with one of the two bits', P, 'WUJI_F_WIFI_STACK)) == (WUJI_F_WIFI | WUJI_F_WIFI_STACK) &&', 'WUJI_F_WIFI_STACK)) &&', 'wifi: good awdl'),
+    ('wifi: AWDL although the stack stays away', P, '(WUJI_F_WIFI | WUJI_F_WIFI_SURVEY | WUJI_F_WIFI_STACK)) ==', '(WUJI_F_WIFI | WUJI_F_WIFI_STACK)) ==', 'wifi: good awdl'),
+    ('wifi: the parking asks the argument itself', 'package/WujiWifiPark.h', 'if (wuji_awdl_on()) return ENOTSUP;', 'if (unsigned awdl = 0; PE_parse_boot_argn(K("awdl"), &awdl, sizeof awdl) && awdl) return ENOTSUP;', 'wifi: absent counts'),
+    ('wifi: the parking does not ask', 'package/WujiWifiPark.h', 'if (wuji_awdl_on()) return ENOTSUP;', '', 'wifi: good counts'),
     ('wifi: AWDL with any argument', P, 'sizeof awdl) && awdl == 1;', 'sizeof awdl);', 'wifi: good awdl'),
     ('wifi: a system parameter without the look', 'package/BootDiagExport.c', '!&sheng_wifi_awdl_demand || !wuji_awdl_on()', '!&sheng_wifi_awdl_demand', 'wifi: absent awdl'),
     ('wifi: awdl0 without the look', 'package/ShengEthernet.cpp', 'if (wuji_awdl_on()) {', 'unsigned awdl = 0;\n        if (PE_parse_boot_argn("awdl", &awdl, sizeof awdl) && awdl == 1) {', 'wifi: kernel names'),
@@ -1552,8 +1630,7 @@ MUTATIONS = [
     ('wifi: arguments mixed up', W, '(ssid, len, mhz, count)', '(ssid, count, mhz, len)', 'wifi: good through'),
     ('wifi: a result without the component', W, '(maximum), maximum)', '(maximum), 0)', 'wifi: absent through'),
     ('wifi: no error without the component', W, '(ep), ENOTSUP)', '(ep), 0)', 'wifi: absent through'),
-    *((f'wifi: {n} not listed', W, f' S({n})', '', f'wifi: size{i} boot') for i, n in enumerate(WIFI_STRUCTURES[:14])),
-    ('wifi: a structure without a name left out', W, 'ArmSmmu4KStreamResult attached; ', '', 'wifi: size22 boot'),
+    *((f'wifi: {n} not listed', W, f'S(struct {n})' if n.islower() else f'S({n})', '', f'wifi: size{i} boot') for i, n in enumerate(WIFI_STRUCTURES) if n not in ('ArmSmmu4KProgramResult', 'ArmSmmu4KStream')),   # these two are parts of others too
     ('wifi: a kernel header in the board file', 'package/WujiWifi.c', '#include "WujiKernel.h"\n', '#include "WujiKernel.h"\n#include <string.h>\n', 'wifi: kernel names'),
     ('wifi: hook without it', 'package/LegacyDisplayProbe.cpp', '"wuji.component.wifi", ', '', 'hook'),
     ('wifi: the address before the hook', 'package/LegacyDisplayProbe.cpp', '    wuji_usb_xdci_start();\n', '    wuji_usb_xdci_start();\n    wuji_wifi_publish_mac();\n', 'hook'),
@@ -1565,6 +1642,11 @@ MUTATIONS = [
     ('wifi: memory: a failure handed on', M, 'return error == KERN_SUCCESS ? (void *)at : NULL;', 'return error == 77 ? NULL : (void *)at;', 'wifi: memory'),
     ('wifi: memory: every fourth page', M, 'at += PAGE_SIZE', 'at += 4 * PAGE_SIZE', 'wifi: memory'),
     ('wifi: memory: cached', M, 'VM_WIMG_WCOMB', 'VM_WIMG_IO', 'wifi: memory'),
+    ('wifi: memory: the page instead of the byte', M, ' | ((uintptr_t)memory & PAGE_MASK)', '', 'wifi: memory'),
+    ('wifi: memory: something where nothing is', M, 'return page ? ', 'return page | 1 ? ', 'wifi: memory'),
+    ('wifi: memory: a declaration of the kernel gone', M, 'extern void flush_dcache64(', '// (', 'wifi: memory'),
+    ('wifi: a window that is elsewhere', 'package/WujiWifi.c', 'if (pa != w->pa) {', 'if (!pa) {', 'wifi: memory'),
+    ('wifi: only the page of a window compared', 'package/WujiWifi.c', 'if (pa != w->pa) {', 'if (pa >> 12 != w->pa >> 12) {', 'wifi: memory'),
     ('wifi: memory: registers that may be merged', M, 'bytes, VM_WIMG_IO)', 'bytes, VM_WIMG_WCOMB)', 'wifi: memory'),
     ('wifi build: the module stays in the kernel', S, "else:\n    data_const_strings(OUT / 'WujiWifi.o')\n", "if True:\n    data_const_strings(OUT / 'WujiWifi.o')\n", 'wifi: macOS build'),
     ('wifi build: a component on iPadOS', S, "if MACOS:\n    data_const_strings(OUT / 'WifiAwdl.o')", "if True:\n    data_const_strings(OUT / 'WujiWifiProbe.o')", 'wifi: iPadOS build'),
@@ -1578,6 +1660,10 @@ MUTATIONS = [
     ('wifi build: a second copy not seen', S, " and not (ROOT / 'kits/wuji' / name).exists()", '', "wifi: the module's own header"),
     ('wifi exports: a name missing', 'components/exports.txt', '_wuji_memory_clean ', '', 'wifi: macOS build'),
     ('wifi exports: the registration missing', 'components/exports.txt', ' _wuji_wifi_register', '', 'hook'),
+    ('names: the clock with the decoder only', V, NOW + '#if WUJI_VIDEO\n', '#if WUJI_VIDEO\n' + NOW, 'names: iPadOS'),
+    ('names: the memory on macOS only', S, "                     ('WujiMemory', 'bsd/DEVELOPMENT/wuji_ufs.o.json'),", "                     *([('WujiMemory', 'bsd/DEVELOPMENT/wuji_ufs.o.json')] if MACOS else []),", 'names: iPadOS'),
+    ('names: a function that the kernel keeps to itself', V, '\nvoid\nwuji_video_flush(', '\nstatic void\nwuji_video_flush(', 'names: iPadOS, WUJI_VIDEO=1'),
+    ('names: declared, and not there', V, NOW, 'extern uint64_t wuji_video_now(void);\n', 'names: iPadOS'),
     ('video: an errno of another system', 'package/WujiKernel.h', 'EAGAIN = 35', 'EAGAIN = 11', 'video: kernel names'),
     ('video: an XNU header in the decoder', 'package/WujiVideoDecode.c', '#include "WujiKernel.h"\n', '#include "WujiKernel.h"\n#include <string.h>\n', 'video: kernel names'),
 ]

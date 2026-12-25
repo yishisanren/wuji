@@ -219,11 +219,10 @@ int parkRequest(uint32_t ask) {
 }
 }  // namespace
 extern "C" int wuji_wifi_park_command(const char *text) {
-    unsigned seconds = 0, awdl = 0;
+    unsigned seconds = 0;
     for (; *text; ++text) if (*text < '0' || *text > '9' || (seconds = seconds * 10 + (unsigned)(*text - '0')) > 3600) return EINVAL;
     if (!seconds) return EINVAL;
-    PE_parse_boot_argn(K("awdl"), &awdl, sizeof awdl);
-    if (awdl) return ENOTSUP;                          // the monitor's ring is never empty then
+    if (wuji_awdl_on()) return ENOTSUP;                // the monitor's ring is never empty then
     if (!sheng_wifi_net_power()) return ENETDOWN;
     return parkRequest(seconds);
 }

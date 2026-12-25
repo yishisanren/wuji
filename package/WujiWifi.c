@@ -45,7 +45,7 @@
 #include "WujiVideo.h"   /* wuji_video_now */
 /* The ArmSmmu4K kit (package/adreno) comes with the GPU objects, or is compiled for this file when the build has no GPU firmware. */
 
-volatile int32_t wuji_wifi_stats[8];   /* [0] phase (negative: failed in it), [1] error, [2] cfg id, [3] gen<<8|width, [4] EE,
+static volatile int32_t wuji_wifi_stats[8];   /* [0] phase (negative: failed in it), [1] error, [2] cfg id, [3] gen<<8|width, [4] EE,
                                           [5] BHI status, [6] SMMU bank, [7] MHISTATUS */
 
 #define WIFI_CONST __attribute__((section("__DATA_CONST,__const")))
