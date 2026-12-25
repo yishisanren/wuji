@@ -35,7 +35,7 @@ def layout(file, blocks):
     if json.loads(text)['size'] != blocks * B:
         return None
     try:
-        return text if len(tablet(f'{PIN} rawreadat {DIR}/{file} {DEV} 0 {B}')) == B else None
+        return text if len(tablet(f'{PIN} rawreadat {DIR}/{file} {DEV} 0 {B} 2>/dev/null')) == B else None
     except SystemExit:
         return None
 
@@ -63,7 +63,7 @@ def disk(args):
     if names[0] in final or set(final) & set(begun):
         raise SystemExit(f'Refused: {" ".join(final)} exist already, and no file with its final name is written')
 
-    def head(): return tablet(f'{PIN} rawreadat {DIR}/{names[0]}.img.new {DEV} {at} {len(new)}')
+    def head(): return tablet(f'{PIN} rawreadat {DIR}/{names[0]}.img.new {DEV} {at} {len(new)} 2>/dev/null')
     if not final:
         for name, size in zip(names, sizes):
             if name in begun and layout(f'{name}.img.new', size) is None:
@@ -77,7 +77,7 @@ def disk(args):
             if name not in begun:
                 expect(f'{PIN} create {DIR}/{name}.img.new {size // 256}', 'created ')
         expect(f'head -c {SPARE * B} /dev/zero | {PIN} rawwrite {DIR}/{names[0]}.img.new {DEV} {SPARE} --yes', f'wrote {SPARE} blocks ')
-        if any(head()):
+        if head() != bytes(len(new)):
             raise SystemExit('The place of the window is not empty after it was cleared')
         expect(f'{PIN} rawwriteat {DIR}/{names[0]}.img.new {DEV} {at} {packed_ramdisk.hashlib.sha256(bytes(B)).hexdigest()} --yes', 'wrote 4096 bytes ', new[:B])
     if head() != new:
