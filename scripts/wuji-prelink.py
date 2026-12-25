@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""wuji-prelink.py [--component FILE.o]... EMIT_PRELINK_ARGUMENTS: XnuPrelink's emit_prelink.py, plus our components as kexts of their own.
+"""wuji-prelink.py [--component FILE...]... EMIT_PRELINK_ARGUMENTS: XnuPrelink's emit_prelink.py, plus our components as kexts of their own.
 
-A component is one arm64e object that defines kmod_info; its name and version there become the kext's. It is laid out in free room between Apple's
-kexts, linked against the kernel's global symbols and listed in the collection the way Apple's kexts are; wuji_component_check.py then reads the
-result back and compares, and nothing is written unless it agrees. Anything here that is not known to work stops the build. Without --component the
-output is emit_prelink.py's own. XnuPrelink is used as it is, from $XNU_PRELINK or kits/XnuPrelink."""
+A component is arm64e objects, as they are or in archives, one of which defines kmod_info; its name and version there become the kext's. It is laid
+out in free room between Apple's kexts, linked against itself and those of the kernel's global symbols that components/exports.txt lists, and listed
+in the collection the way Apple's kexts are; wuji_component_check.py then reads the result back and compares, and nothing is written unless it
+agrees. Anything here that is not known to work stops the build. Without --component the output is emit_prelink.py's own. XnuPrelink is used as it
+is, from $XNU_PRELINK or kits/XnuPrelink."""
 import argparse
 import hashlib
 import os
@@ -23,6 +24,7 @@ from kc_image import LC_FILESET_ENTRY, LC_SEGMENT_64, LC_SYMTAB, signed
 from wuji_component_check import check
 
 MASK, KMOD_SIZE = (1 << 64) - 1, 196
+EXPORTS = Path(__file__).resolve().parents[1] / 'components/exports.txt'
 # Segment of a component: its protection and the root segment it lies in, in the order Apple's kexts have them.
 SEGMENTS = {'__TEXT': (1, '__PRELINK_TEXT'), '__TEXT_EXEC': (5, '__TEXT_EXEC'), '__DATA': (3, '__DATA'), '__DATA_CONST': (3, '__DATA_CONST')}
 PLACES = {('__TEXT', '__text'): '__TEXT_EXEC', ('__DATA', '__const'): '__DATA_CONST', ('__DATA_CONST', '__const'): '__DATA_CONST',
@@ -42,14 +44,31 @@ def text(raw):
     return bytes(raw).split(b'\0', 1)[0].decode('ascii', 'replace')
 
 
-class Component:
-    """One object: its sections by segment, its symbols, and once placed the addresses of both."""
+def objects(path):
+    """The objects in a file: its members when it is an archive as ar, libtool and llvm-ar make them for Darwin, else the file."""
+    raw, at = path.read_bytes(), 8
+    if raw[:8] != b'!<arch>\n':
+        yield Object(path, raw)
+        return
+    while at < len(raw):
+        name, size = raw[at:at + 16].decode('ascii', 'replace').strip(), raw[at + 48:at + 58].strip()
+        if raw[at + 58:at + 60] != b'`\n' or not size.isdigit() or at + 60 + int(size) > len(raw) or name[:1] == '/':
+            stop(f'{path}: cannot read the archive at {at:#x}')
+        body, at = raw[at + 60:at + 60 + int(size)], at + 60 + int(size) + int(size) % 2
+        if name[:3] == '#1/':   # the name stands before the contents
+            name, body = text(body[:int(name[3:])]), body[int(name[3:]):]
+        if not name.startswith('__.SYMDEF'):
+            yield Object(f'{path}({name})', body)
 
-    def __init__(self, path):
-        self.path, self.raw = path, path.read_bytes()
+
+class Object:
+    """One object: its sections and symbols."""
+
+    def __init__(self, path, raw):
+        self.path, self.raw = path, raw
         if len(self.raw) < 32 or struct.unpack_from('<2IB3xI', self.raw) != (0xfeedfacf, 0x100000c, 2, 1):
             stop(f'{path} is not an arm64e object')
-        self.sections, self.symbols, self.va, at = [], [], {}, 32
+        self.sections, self.symbols, at = [], [], 32
         for _ in range(struct.unpack_from('<I', self.raw, 16)[0]):
             command, length = struct.unpack_from('<2I', self.raw, at)
             if command == LC_SEGMENT_64:
@@ -59,16 +78,6 @@ class Component:
                 self.symbols = [(text(self.raw[strings + name:self.raw.index(b'\0', strings + name)]), kind, section, value)
                                 for name, kind, section, _, value in struct.iter_unpack('<IBBHQ', self.raw[symbols:symbols + 16 * count])]
             at += length
-        parts = {name: [s for s in self.sections if s['segment'] == name] for name in SEGMENTS}
-        self.parts = {name: found for name, found in parts.items() if found or name == '__TEXT'}
-        self.header_size = 32 + sum(72 + 80 * len(parts) for parts in self.parts.values()) + 24
-        self.sizes = {}
-        for name, parts in self.parts.items():
-            size = self.header_size if name == '__TEXT' else 0
-            for s in parts:
-                s['offset'] = align(size, 1 << s['align'])
-                size = s['offset'] + s['size']
-            self.sizes[name] = size
 
     def section(self, at):
         name, segment = text(self.raw[at:at + 16]), text(self.raw[at + 16:at + 32])
@@ -82,13 +91,42 @@ class Component:
                 'bytes': bytes(size) if flags & 0xff == 1 else self.raw[offset:offset + size],   # S_ZEROFILL
                 'relocations': struct.iter_unpack('<iI', self.raw[relocations:relocations + 8 * count])}
 
+
+class Component:
+    """One kext of ours: the objects, their sections by segment and by name in it, and once placed the address of each."""
+
+    def __init__(self, paths):
+        self.members, self.path = [o for path in paths for o in objects(path)], ' '.join(map(str, paths))
+        self.shared, found = {}, {}   # name -> object, kind, section, value: what one object has for the others
+        for member in self.members:
+            for name, kind, section, value in member.symbols:
+                if kind & 0xe1 == 1 and (kind & 0x0e or value):
+                    if name in self.shared:
+                        stop(f'{name} is in {self.shared[name][0].path} and in {member.path}')
+                    self.shared[name] = member, kind, section, value
+            for s in member.sections:
+                if s['segment']:
+                    found.setdefault((s['segment'], s['name'], s['flags']), []).append(s)
+        parts = {name: [part for (segment, *_), part in found.items() if segment == name] for name in SEGMENTS}
+        self.parts = {name: found for name, found in parts.items() if found or name == '__TEXT'}
+        self.header_size = 32 + sum(72 + 80 * len(parts) for parts in self.parts.values()) + 24
+        self.sizes, self.va = {}, {}
+        for name, parts in self.parts.items():
+            size = self.header_size if name == '__TEXT' else 0
+            for part in parts:
+                part[0]['align'] = max(s['align'] for s in part)   # the section of the kext begins with it
+                for s in part:
+                    s['offset'] = align(size, 1 << s['align'])
+                    size = s['offset'] + s['size']
+            self.sizes[name] = size
+
     def place(self, emit):
         layout = emit.layout
         for name, size in self.sizes.items():
             self.va[name] = va = layout.hole(SEGMENTS[name][1], size)
             layout.occupied.append((va, va + size))
             emit.data[va - layout.cache.base:va - layout.cache.base + size] = bytes(size)
-            for s in self.parts[name]:
+            for s in sum(self.parts[name], []):
                 s['va'] = va + s['offset']
                 emit.data[s['va'] - layout.cache.base:s['va'] - layout.cache.base + s['size']] = s['bytes']
 
@@ -97,16 +135,17 @@ class Component:
         base, pointers, places = emit.layout.cache.base, {}, []
 
         def resolve(number, where):
-            name, kind, section, value = self.symbols[number]
-            if kind & 0xee == 0x0e and self.sections[section - 1]['segment']:
-                return self.sections[section - 1]['va'] + value - self.sections[section - 1]['address']
+            name, kind, section, value = member.symbols[number]
+            home, kind, section, value = self.shared[name] if kind & 0xee == 0 and name in self.shared else (member, kind, section, value)
+            if kind & 0xee == 0x0e and home.sections[section - 1]['segment']:
+                return home.sections[section - 1]['va'] + value - home.sections[section - 1]['address']
             return kernel[name] if kind & 0xee == 0 and not value else stop(f'{where} refers to {name}, a common, absolute or debug symbol')
 
-        for s in [s for parts in self.parts.values() for s in parts]:
+        for member, s in [(member, s) for member in self.members for s in member.sections if s['segment']]:
             held = None   # an ADDEND or SUBTRACTOR, which belongs to the record right behind it
             for at, bits in s['relocations']:
                 number, pcrel, length, external, kind = bits & 0xffffff, bits >> 24 & 1, bits >> 25 & 3, bits >> 27 & 1, bits >> 28
-                where, site, width = f"{self.path}: {s['old']},{s['name']}+{at:#x}", s['va'] + at, 1 << length
+                where, site, width = f"{member.path}: {s['old']},{s['name']}+{at:#x}", s['va'] + at, 1 << length
                 if (kind not in SHAPES or pcrel != SHAPES[kind][0] or length not in SHAPES[kind][1] or external != (kind != ADDEND)
                         or not 0 <= at <= s['size'] - width or pcrel | (kind in (PAGEOFF, GOT_PAGEOFF)) and at % 4):
                     stop(f'{where}: relocation type {kind} of this form is not supported')
@@ -134,7 +173,7 @@ class Component:
                 else:
                     emit.data[here] = self.instruction(kind, word, site, target + (previous[3] if previous else 0), where).to_bytes(4, 'little')
             if held:
-                stop(f"{self.path}: {s['old']},{s['name']} ends with half a relocation")
+                stop(f"{member.path}: {s['old']},{s['name']} ends with half a relocation")
         places.sort()
         if any(b[0] < a[1] for a, b in zip(places, places[1:])):
             stop(f'{self.path}: two relocations overlap')
@@ -158,9 +197,9 @@ class Component:
     def describe(self, emit, metadata):
         """The Mach-O header, kmod_info's three numbers and the property list entry."""
         base = emit.layout.cache.base
-        found = [(s, value) for name, kind, s, value in self.symbols if name == '_kmod_info' and kind & 0xef == 0x0f]
-        section = self.sections[found[0][0] - 1] if len(found) == 1 else {'segment': None}
-        offset = found[0][1] - section['address'] if section['segment'] == '__DATA' else -1
+        member, kind, number, value = self.shared.get('_kmod_info', (None, 0, 0, 0))
+        section = member.sections[number - 1] if kind & 0x0e == 0x0e else {'segment': None}
+        offset = value - section['address'] if section['segment'] == '__DATA' else -1
         if not 0 <= offset <= section['size'] - KMOD_SIZE:
             stop(f'{self.path} has no kmod_info in __DATA')
         kmod, start = section['va'] + offset, self.va['__TEXT']
@@ -175,10 +214,11 @@ class Component:
             va, size, protection = self.va[name], self.sizes[name], SEGMENTS[name][0]
             header += struct.pack('<2I16s4Q4I', LC_SEGMENT_64, 72 + 80 * len(parts), name.encode(), va, size, va - base, size,
                                   protection, protection, len(parts), 0)
-            for s in parts:
-                header += struct.pack('<16s16s2Q8I', s['name'].encode(), name.encode(), s['va'], s['size'],
+            for part in parts:
+                s, last = part[0], part[-1]
+                header += struct.pack('<16s16s2Q8I', s['name'].encode(), name.encode(), s['va'], last['va'] + last['size'] - s['va'],
                                       0 if s['flags'] & 0xff == 1 else s['va'] - base, s['align'], 0, 0, s['flags'], 0, 0, 0)
-        header += struct.pack('<2I', 0x1b, 24) + hashlib.sha256(self.raw).digest()[:16]
+        header += struct.pack('<2I', 0x1b, 24) + hashlib.sha256(b''.join(m.raw for m in self.members)).digest()[:16]
         emit.data[start - base:start - base + len(header)] = header
         short = self.name.rsplit('.', 1)[-1]
         metadata.append({
@@ -196,14 +236,15 @@ def kernel_symbols(emit, wanted):
     for at, kind, _, _, value in struct.iter_unpack('<IBBHQ', native.data[symbols:symbols + 16 * count]):
         if not kind & 0xe0 and kind & 0x0e == 0x0e:
             found[native.data[strings + at:native.data.index(b'\0', strings + at)].decode()].add((value, bool(kind & 0x11)))
-    result = {}
+    result, public = {}, {word for line in EXPORTS.read_text().splitlines() for word in line.split('#')[0].split()}
     for name in sorted(wanted):
         shared = [value for value, is_global in found.get(name, ()) if is_global]
         home = [s['name'] for s in native.segments if len(shared) == 1 and s['va'] <= shared[0] < s['va'] + s['size']]
-        if home and home[0] in ('__TEXT', '__TEXT_EXEC', '__DATA', '__DATA_CONST'):
+        if home and home[0] in SEGMENTS and name in public:
             result[name] = emit.layout.translate(shared[0])
         else:
-            problems.append(name + (f' is in {home[0]}, which does not outlive the boot' if home else ' has more than one definition' if shared
+            problems.append(name + (f' is not in {EXPORTS.name}' if home and home[0] in SEGMENTS else f' is in {home[0]}, which does not outlive the boot'
+                                    if home else ' has more than one definition' if shared
                                     else ' is static to one file' if name in found else ' does not exist'))
     return result if not problems else stop('the kernel cannot provide:\n  ' + '\n  '.join(problems))
 
@@ -216,7 +257,8 @@ class Emit(fileset_segmented.SegmentedEmit):
         layout, info = self.layout, self.layout.roots['__PRELINK_INFO']
         # hole() knows Apple's kexts only; what it must not hand out is also the kernel itself and each component placed before.
         layout.occupied += [(layout.placements[s['name']], layout.end(s['name'])) for s in layout.native.segments if s['size']]
-        kernel = kernel_symbols(self, {name for c in self.components for name, kind, _, value in c.symbols if not kind & 0xee and not value})
+        kernel = kernel_symbols(self, {name for c in self.components for m in c.members for name, kind, _, value in m.symbols
+                                       if not kind & 0xee and not value and name not in c.shared})
         where = slice(info['fileoff'], info['fileoff'] + info['filesize'])
         metadata = plistlib.loads(bytes(self.data[where]).split(b'\0', 1)[0])
         for component in self.components:
@@ -248,11 +290,11 @@ class Emit(fileset_segmented.SegmentedEmit):
 
 def main():
     parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
-    parser.add_argument('--component', action='append', default=[], type=Path)
+    parser.add_argument('--component', action='append', nargs='+', default=[], type=Path)
     options, rest = parser.parse_known_args()
     sys.argv = [emit_prelink.__file__, *rest]
     if options.component:
-        Emit.components = [Component(path) for path in options.component]
+        Emit.components = [Component(paths) for paths in options.component]
         fileset_segmented.SegmentedEmit = Emit   # emit_images() imports it by name when it starts
     emit_prelink.main()
     if Emit.components and not Emit.checked:

@@ -1,0 +1,4 @@
+# The kernel's names that a component may use, as nm prints them. wuji-prelink.py stops at any other.
+___bzero ___stack_chk_fail ___stack_chk_guard _bzero _memcmp _memcpy _memmove _memset _printf _snprintf _strchr _strcmp _strlen _strrchr _version_major _vsnprintf
+# Handing over a component's table (package/WujiComponent.h)
+_wuji_bt_register

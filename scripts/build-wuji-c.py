@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""build-wuji-c.py SOURCE.c OUTPUT.o|OUTPUT.a [REPLACED...]: compile one C file that includes nothing, for the kernel or as a component.
+"""build-wuji-c.py SOURCE.c OUTPUT.o|OUTPUT.a [REPLACED...]: compile one C file that includes no header but ours, for the kernel or as a component.
 
 It needs no SDK and no Apple header, so any clang that knows arm64e will do. OUTPUT and the REPLACED files of an earlier build go to the trash
 first: a link that takes whatever archive it finds must not find an old one."""

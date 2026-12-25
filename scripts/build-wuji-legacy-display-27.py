@@ -749,6 +749,13 @@ def data_const_strings(obj):
     Path(obj).write_bytes(b)
 
 
+def interface(block, headers, flags):
+    """A hash of the headers that the kernel and a component share, as the include path of this side finds them (package/WujiComponent.h)."""
+    folders = [ROOT / 'kits/wuji', *(Path(b) for a, b in zip(flags, flags[1:]) if a == '-I')]
+    found = [next(f / name for f in folders if (f / name).is_file()) for name in headers]
+    return f"-DWUJI_{block}_INTERFACE=0x{hashlib.sha256(b''.join(p.read_bytes() for p in found)).hexdigest()[:16]}ull"
+
+
 # wuji sensors (kits/wuji/WujiSensors*.c, WujiSns*.c, QcomQrtr.c, wuji-f 0x40): the ADSP's IPC router and FastRPC file service on
 # WujiAudio.cpp's GLINK, and the SEE client on them. Cellular, experiments 1 to 5 and 7 and the service (kits/wuji/WujiMpss.c, boot-arg wuji-mpss):
 # kern.wuji_mpss starts and stops the modem, =3 with its files served (QcomTftp.c: its configuration), =4 to =6 with the IPA beside it, =7 dials and pings, =8 stays connected. The microphones (kits/wuji/WujiMic.c,
@@ -811,11 +818,26 @@ qbt_flags = ['-I', str(bt_src / 'include'), '-I', str(bt_src / 'src'), '-I', str
 # serves bluetoothd through it. qbt_geni.c stays out (WujiBt.cpp polls the FIFO).
 # It needs the bsd flags (skywalk, kern_control); its literals move to __DATA_CONST like the others, and its 16 KiB of FIFOs are
 # __DATA,__data (the native __DATA had 96 KiB of room before it: scratchpad sw-bt.md).
+# On macOS the files under the GPL stay out of the kernel: they are the component wuji.component.bluetooth, an archive for wuji-prelink.py.
+bt_component = []
 for src in ('src/qbt_core.c', 'src/qbt_linux.c', 'src/qbt_tty.c' if MACOS else 'src/qbt_transport.c', 'out/linux/btqca.c'):
     obj = BT_OUT / (Path(src).stem + '.o')
     compile_c(bt_src / src, obj, 'bsd/DEVELOPMENT/wuji_ufs.o.json', qbt_flags)
+    if MACOS and 'GPL' in (bt_src / src).read_text().split('\n', 1)[0]:
+        bt_component.append(obj)
+        continue
     data_const_strings(obj)
     input_objects.append(obj)
+if MACOS:
+    require(len(bt_component) == 3, 'three files of QcaBluetooth under the GPL')
+    for src, obj, flags in ((ROOT / 'kits/wuji/WujiBtComponent.c', OUT / 'WujiBtComponent.o', ['-I', str(bt_src / 'include')]),
+                            (WUJI_DEVICE / 'components/bluetooth/WujiBtKext.c', BT_OUT / 'WujiBtKext.o', [*qbt_flags, '-I', str(WUJI_DEVICE / 'components')])):
+        compile_c(src, obj, 'bsd/DEVELOPMENT/wuji_ufs.o.json', [*flags, interface('BT', ('WujiComponent.h', 'WujiBtComponent.h', 'qbt.h'), flags)])
+    data_const_strings(OUT / 'WujiBtComponent.o')
+    input_objects.append(OUT / 'WujiBtComponent.o')
+    bt_archive = bt_src / 'out/WujiBluetooth.a'   # bt_src is new in every build, so no member of an earlier one stays
+    run(['xcrun', 'ar', 'rcs', bt_archive, BT_OUT / 'WujiBtKext.o', *bt_component])
+    print(f'component wuji.component.bluetooth: {bt_archive} {sha(bt_archive)}')
 for stem in ('Sm8850GeniUart', 'Sm8850Gcc'):
     compile_c(ROOT / f'kits/wuji/Sm8850Platform/{stem}.c', OUT / f'{stem}.o')
     input_objects.append(OUT / f'{stem}.o')
@@ -1235,7 +1257,7 @@ sources = [
     WIFI / 'tools/source-lock.json', *sorted(WIFI_PATCHES.glob('*.patch')),
 ]
 if MACOS:
-    sources += [ROOT / f'kits/wuji/{name}' for name in ('WujiPmicGlink.cpp', 'WujiPmicGlink.h', 'WujiPmicGlinkCore.h', 'WujiDp.cpp', 'WujiDp.h', 'WujiDpHw.h', 'WujiDpProto.h', 'WujiMdpClock.c', 'WujiMdpClock.h', 'WujiDsiLink.c', 'WujiDsiLink.h')]
+    sources += [ROOT / f'kits/wuji/{name}' for name in ('WujiComponent.h', 'WujiBtComponent.h', 'WujiBtComponent.c', 'WujiPmicGlink.cpp', 'WujiPmicGlink.h', 'WujiPmicGlinkCore.h', 'WujiDp.cpp', 'WujiDp.h', 'WujiDpHw.h', 'WujiDpProto.h', 'WujiMdpClock.c', 'WujiMdpClock.h', 'WujiDsiLink.c', 'WujiDsiLink.h')]
     sources += [*(ROOT / f'kits/wuji/{name}' for name in ('WujiSleep.cpp', 'WujiSleep.h', 'WujiSleepCore.h', 'WujiPark.h', 'WujiTorch.c', 'WujiHaptic.c', 'WujiDpAudio.c')),
                 ROOT / 'kits/wuji/ShengEthernet.cpp', ROOT / 'kits/wuji/WifiAwdlIoucRing.h',
                 ROOT / 'kits/wuji/WifiAwdl.cpp', ROOT / 'kits/wuji/WifiAwdl.h', ROOT / 'kits/wuji/WifiAwdlCore.h', ROOT / 'kits/wuji/WifiAwdlDiag.h',

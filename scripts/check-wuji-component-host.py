@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
 """Host check of the kernel components: wuji-prelink.py, wuji_component_check.py, build-wuji-c.py and the files that go with them.
 
-usage: check-wuji-component-host.py NATIVE KERNELCACHE XNU_PRELINK PROFILE.toml WORK [--case REGEX] [--mutate]
+usage: check-wuji-component-host.py NATIVE KERNELCACHE XNU_PRELINK PROFILE.toml WORK [--case REGEX] [--mutate] [--real NAME OBJECT...]...
        (NATIVE: a macOS kernel as it goes into emit_prelink.py; WORK: a directory for objects, not /tmp, kept between runs)
 
 Assembles the collection as the build does, without components and with one and two of them, and decodes the result again: every relocation against
 the symbol it names, every byte that is not ours against the collection without components. Then come objects that must be refused and finished
 images with one thing wrong that the self-check must name. Exits 1 when a case fails. --mutate also breaks the scripts in one place at a time and
-expects the case named with it to fail. Three processes, a minute and a half, with --mutate about two; --case takes a part of either."""
+expects the case named with it to fail. Two processes, two minutes, with --mutate about three; --case takes a part of either. --real assembles the
+objects of a real driver, each file by itself and in one archive, with a kmod_info where none of them has one."""
 import argparse
 import copy
 import hashlib
@@ -31,6 +32,7 @@ for argument in ('native', 'cache', 'xnu', 'profile', 'work'):
     parser.add_argument(argument, type=lambda a: Path(a).resolve())
 parser.add_argument('--case', default='')
 parser.add_argument('--mutate', action='store_true')
+parser.add_argument('--real', action='append', nargs='+', default=[])
 OPTIONS = parser.parse_args()
 NATIVE, CACHE, XNU, PROFILE, WORK = OPTIONS.native, OPTIONS.cache, OPTIONS.xnu, OPTIONS.profile, OPTIONS.work
 HERE = Path(__file__).resolve().parent
@@ -47,7 +49,7 @@ NATIVE_CHAINS, CHAIN_READER = BASE.rewrite_native_chains, fileset_segmented.Chai
 # Collections that ran on the tablet: LC_UUID of the native kernel -> SHA-256 of what emit_prelink.py made of it and macOS 27.3 (26C5035r).
 KNOWN = {'5f07b1cf-7c26-3a93-b781-656467ceae68': '223331beba217e4d97d97e792ff956ce72fa5b2af7b8c03cc4dd2c47aa9a0c41',   # 36i
          'bd2853e3-4f0b-3e68-af31-8d9ac51c5d9f': 'f620ec812245f25af1d4d323b2e92c13b17c0a4b93bcd427799040bf6603e00b'}   # 36m
-S = types.SimpleNamespace()   # the finished collection without components, and where the emitter stood; the workers inherit it
+S = types.SimpleNamespace(alias={'_wuji_bt_register': '_native_legacy_display_late_probe'}, checked=0)   # the finished collection without components, and where the emitter stood; the workers inherit it
 
 
 # ---- running the scripts
@@ -68,7 +70,14 @@ def scripts(changes=()):
     """Both scripts, each with the changes meant for it."""
     fileset_segmented.SegmentedEmit = BASE   # what wuji-prelink.py derives its class from
     checker = sys.modules['wuji_component_check'] = load('wuji_component_check.py', [c[1:] for c in changes if c[0] == 'check'])
-    return types.SimpleNamespace(prelink=load('wuji-prelink.py', [c[1:] for c in changes if c[0] == 'prelink']), check=checker.check)
+    prelink = load('wuji-prelink.py', [c[1:] for c in changes if c[0] == 'prelink'])
+    prelink.EXPORTS = WORK / 'exports.txt'
+    return types.SimpleNamespace(prelink=prelink, check=checker.check)
+
+
+def files(component):
+    """A component in these tests is one path or a list of them."""
+    return component if isinstance(component, list) else [component]
 
 
 def command(main, *components):
@@ -77,7 +86,7 @@ def command(main, *components):
     fileset_emit.write_candidate = lambda image, *_: images.append(image)
     fileset_segmented.SegmentedEmit, BASE.rewrite_native_chains, fileset_segmented.ChainReader = BASE, NATIVE_CHAINS, CHAIN_READER
     spec = tomllib.loads(PROFILE.read_text())['kernel']['prelink']
-    sys.argv = ['x', *(x for c in components for x in ('--component', str(c))), '--kernel', str(NATIVE), '--prelinked', str(CACHE), '--slide=0',
+    sys.argv = ['x', *(x for c in components for x in ('--component', *map(str, files(c)))), '--kernel', str(NATIVE), '--prelinked', str(CACHE), '--slide=0',
                 *(x for r in spec['roots'] for x in ('--root', r)), '--early-security-init', spec['early_security_init'],
                 '--output', str(WORK / 'never-written.macho')]
     main()
@@ -115,7 +124,7 @@ def assemble(prelink, objects, before=None, between=None):
     emit.data, emit.native_pointers, emit.layout = bytearray(S.data), dict(S.fixups), copy.copy(S.emit.layout)
     emit.layout.occupied, emit.layout.roots = list(S.emit.layout.occupied), {k: dict(v) for k, v in S.emit.layout.roots.items()}
     emit.table_cursor = emit.layout.table_begin
-    prelink.Emit.components = [prelink.Component(path) for path in objects]
+    prelink.Emit.components = [prelink.Component(files(c)) for c in objects]
     if before:
         before(emit)
     emit.rewrite_native_chains()
@@ -130,7 +139,8 @@ def assemble(prelink, objects, before=None, between=None):
 
 # ---- objects
 
-SAMPLE = (REPO / 'components/sample/WujiComponentSample.c').read_text()
+KEXT = (REPO / 'components/WujiKext.h').read_text().replace('#pragma once\n', '')
+SAMPLE = (REPO / 'components/sample/WujiComponentSample.c').read_text().replace('#include "../WujiKext.h"\n', KEXT)
 # Every relocation in every form that wuji-prelink.py knows, with addends of both signs and each load width.
 MORE = r'''
 extern const char version[];
@@ -151,13 +161,40 @@ __asm__(".text\n.p2align 2\n.globl _uses\n_uses:\n"
 '''
 SECOND = SAMPLE.replace('wuji.component.sample", "1.0"', 'wuji.test.second", "2.1.3"') + MORE
 UNSIGNED, SUBTRACTOR, BRANCH, PAGE, PAGEOFF, GOT_PAGE, GOT_PAGEOFF, POINTER_TO_GOT, TLVP, TLVP_OFF, ADDEND, AUTHENTICATED = range(12)
+# One component of three objects: each uses the others' functions and data, all three have a "value" and a "kept" of their own and the last a "first",
+# the second has a constant table of functions of all three and of the kernel and a pointer to the kernel's data, and no section is aligned as in the one before.
+FIRST = SAMPLE.replace('wuji.component.sample', 'wuji.test.several').replace('static int starts;', 'static int starts; int total(int);').replace(
+    'current(++starts);', 'current(++starts); if (total(3) < 0) return 5;') + r'''
+extern int third(int); extern int (*const table[4])(int); extern const int *const darwin; extern int shared[3];
+static char kept = 1;
+__attribute__((noinline)) static int value(void) {return ++kept;}
+int first(int x) {return value() + third(x) + shared[2];}
+int total(int x) {return first(x) + table[x & 3](x) + *darwin;}
+'''
+MIDDLE = r'''
+extern const int version_major; extern int printf(const char *format, ...); extern int first(int), third(int);
+__attribute__((aligned(64))) static int kept = 7;
+__attribute__((noinline)) static int value(void) {return kept -= 2;}
+static int local(int x) {return printf("%d", x) + value();}
+int shared[3] = {1, 2, 3};
+int (*const table[4])(int) = {first, local, third, local};
+const int *const darwin = &version_major;
+'''
+LAST = r'''
+extern int shared[3];
+static long long kept;
+__attribute__((noinline)) static int value(void) {return (int)++kept;}
+__attribute__((noinline)) static int first(void) {return (int)--kept;}
+__attribute__((visibility("hidden"))) int third(int x) {return value() + first() + shared[x & 1];}
+int (*const constant)(int) = third;
+'''
 
 
 class Object:
     """A second reader of .o files, for the expected values and for spoiling them."""
 
     def __init__(self, path):
-        self.raw = bytearray(path.read_bytes())
+        self.path, self.raw = path, bytearray(path.read_bytes())
         self.sections, self.symbols, at = [], [], 32
         for _ in range(struct.unpack_from('<I', self.raw, 16)[0]):
             kind, length = struct.unpack_from('<2I', self.raw, at)
@@ -223,6 +260,7 @@ def negative(o):
 # ---- decoding the result
 
 HOME = {('__TEXT', '__text'): '__TEXT_EXEC', ('__TEXT', '__const'): '__TEXT', ('__TEXT', '__cstring'): '__TEXT', ('__DATA', '__const'): '__DATA_CONST',
+        ('__TEXT', '__literal16'): '__TEXT', ('__TEXT', '__literal8'): '__TEXT', ('__DATA_CONST', '__const'): '__DATA_CONST',
         ('__DATA', '__data'): '__DATA', ('__DATA', '__bss'): '__DATA'}
 
 
@@ -241,53 +279,87 @@ def verify(image, objects):
     def word(site, width=4):
         return int.from_bytes(image[site - final.base:site - final.base + width], 'little')
 
-    for path in objects:
-        o = Object(path)
-        kmod = next(s for s in o.symbols if s[0] == '_kmod_info')
-        raw = o.sections[kmod[2] - 1]
+    for component in objects:
+        members = [Object(path) for path in files(component)]
+        kmod, holder = next((s, o) for o in members for s in o.symbols if s[0] == '_kmod_info')
+        raw = holder.sections[kmod[2] - 1]
         at = raw[4] + kmod[3] - raw[2] + 16
-        name = o.raw[at:at + 64].split(b'\0')[0].decode()
+        name = holder.raw[at:at + 64].split(b'\0')[0].decode()
         names.append(name)
         kext = Image(image, final.entries[name][1])
         ranges += [(s['va'], s['va'] + s['size']) for s in kext.segments]
-        where = {(s['segment'], s['name']): s['va'] for s in kext.sections}
-        bases = [where.get((HOME.get(s[:2]), s[1])) for s in o.sections]
-        if any(s[3] and not base for base, s in zip(bases, o.sections)):
-            return [f'{name}: a section is missing: {kext.sections}']
-        symbols = [(bases[s[2] - 1] or 0) + s[3] - o.sections[s[2] - 1][2] if s[1] & 0x0e else kernel.get(s[0]) for s in o.symbols]
-        free, half = {}, None
-        for segment, section, _, offset, at, number, _, length, _, kind in o.records():
-            index = [s[:2] for s in o.sections].index((segment, section))
-            site, width = bases[index] + at, 1 << length
-            old, new = int.from_bytes(o.raw[offset:offset + width], 'little'), word(site, width)
-            free.setdefault(index, set()).update(range(at, at + width))
-            if kind == ADDEND:
-                half = signed(number, 24)
-                continue
-            if kind == SUBTRACTOR:
-                half = -symbols[number]
-                continue
-            target, half, pair = symbols[number] + (half or 0), None, half is not None
-            if kind == UNSIGNED and pair:
-                good = signed(new, 8 * width) == target + signed(old, 8 * width)
-            elif kind == UNSIGNED:
-                good = fixups.get(site) == (target + signed(old, 64), 0, None, None, None)
-                expected.add(site)
-            elif kind == AUTHENTICATED:
-                good = fixups.get(site) == (target + signed(old & 0xffffffff, 32), 1, old >> 49 & 3, old >> 32 & 0xffff, old >> 48 & 1)
-                expected.add(site)
-            elif kind == BRANCH:
-                good = new >> 26 == old >> 26 and site + 4 * signed(new & 0x3ffffff, 26) == target
-            elif kind in (PAGE, GOT_PAGE):
-                pages = signed((new >> 5 & 0x7ffff) << 2 | new >> 29 & 3, 21)
-                good = new & 0x9f00001f == old and (site & ~4095) + 4096 * pages == target & ~4095
-            elif kind == GOT_PAGEOFF:
-                good = new & 0xffc00000 == 0x91000000 and new & 0x3ff == old & 0x3ff and new >> 10 & 4095 == target & 4095
-            else:
-                bytes_ = {0x91: 1, 0x39: 1, 0x79: 2, 0xb9: 4, 0xf9: 8, 0x3d: 16}[old >> 24]
-                good = new & 0xffc003ff == old and (new >> 10 & 4095) * bytes_ == target & 4095
-            if not good:
-                wrong.append(f'{name}: {segment},{section}+{at:#x} type {kind} to {o.symbols[number][0]} is {new:#x}')
+        # The sections of one name and kind lie one behind the other, in the order of the objects.
+        room = {}
+        for s in kext.segments:
+            for at in range(s['command_offset'] + 72, s['command_offset'] + 72 + 80 * struct.unpack_from('<I', image, s['command_offset'] + 64)[0], 80):
+                va, size, _, power, _, _, flags = struct.unpack_from('<2Q5I', image, at + 32)
+                room[s['name'], image[at:at + 16].rstrip(b'\0').decode(), flags] = [va, va + size, power, 0]
+        bases = {}
+        for o in members:
+            for index, (segment, section, _, size, _, power, _, _, header) in enumerate(o.sections):
+                if size and segment != '__LD' and not o.raw[header + 67] & 0x02:   # S_ATTR_DEBUG
+                    place = room.get((HOME.get((segment, section)), section, *struct.unpack_from('<I', o.raw, header + 64)))
+                    if not place:
+                        return [f'{name}: {segment},{section} is missing: {kext.sections}']
+                    base = place[0] + (1 << power) - 1 & -(1 << power)
+                    if any(image[place[0] - final.base:base - final.base]):
+                        wrong.append(f'{name}: old bytes before {segment},{section} of an object')
+                    bases[o, index], place[0], place[3] = base, base + size, max(place[3], power)
+        for (segment, section, _), (at, end, power, widest) in room.items():
+            if at != end or power != widest:
+                wrong.append(f'{name}: {segment},{section} ends at {end:#x}, not {at:#x}, with alignment {power}, not {widest}')
+        own = {o: [bases.get((o, s[2] - 1), 0) + s[3] - o.sections[s[2] - 1][2] if s[1] & 0xee == 0x0e else None for s in o.symbols] for o in members}
+        shared = {s[0]: va for o in members for s, va in zip(o.symbols, own[o]) if va is not None and s[1] & 1}
+        for o in members:
+            symbols = [va if va is not None else shared.get(s[0], kernel.get(S.alias.get(s[0], s[0]))) for s, va in zip(o.symbols, own[o])]
+            free, half = {}, None
+            for segment, section, _, offset, at, number, _, length, _, kind in o.records():
+                index = [s[:2] for s in o.sections].index((segment, section))
+                if (o, index) not in bases:
+                    continue
+                site, width = bases[o, index] + at, 1 << length
+                old, new = int.from_bytes(o.raw[offset:offset + width], 'little'), word(site, width)
+                free.setdefault(index, set()).update(range(at, at + width))
+                if kind == ADDEND:
+                    half = signed(number, 24)
+                    continue
+                if kind == SUBTRACTOR:
+                    half = -symbols[number]
+                    continue
+                target, half, pair = symbols[number] + (half or 0), None, half is not None
+                if kind == UNSIGNED and pair:
+                    good = signed(new, 8 * width) == target + signed(old, 8 * width)
+                elif kind == UNSIGNED:
+                    good = fixups.get(site) == (target + signed(old, 64), 0, None, None, None)
+                    expected.add(site)
+                elif kind == AUTHENTICATED:
+                    good = fixups.get(site) == (target + signed(old & 0xffffffff, 32), 1, old >> 49 & 3, old >> 32 & 0xffff, old >> 48 & 1)
+                    expected.add(site)
+                elif kind == BRANCH:
+                    good = new >> 26 == old >> 26 and site + 4 * signed(new & 0x3ffffff, 26) == target
+                elif kind in (PAGE, GOT_PAGE):
+                    pages = signed((new >> 5 & 0x7ffff) << 2 | new >> 29 & 3, 21)
+                    good = new & 0x9f00001f == old and (site & ~4095) + 4096 * pages == target & ~4095
+                elif kind == GOT_PAGEOFF:
+                    good = new & 0xffc00000 == 0x91000000 and new & 0x3ff == old & 0x3ff and new >> 10 & 4095 == target & 4095
+                else:
+                    bytes_ = 1 << (old >> 30) if old & 0x3b000000 == 0x39000000 else 1
+                    bytes_ = 16 if old & 0x3f800000 == 0x3d800000 else bytes_
+                    good = new & 0xffc003ff == old and (new >> 10 & 4095) * bytes_ == target & 4095
+                if not good:
+                    wrong.append(f'{name}: {o.path}: {segment},{section}+{at:#x} type {kind} to {o.symbols[number][0]} is {new:#x}')
+                S.checked += 1
+            for index, (segment, section, address, size, offset, _, _, _, header) in enumerate(o.sections):
+                if (o, index) not in bases:
+                    continue
+                zero = o.raw[header + 64] == 1
+                old = bytes(size) if zero else o.raw[offset:offset + size]
+                new = image[bases[o, index] - final.base:bases[o, index] - final.base + size]
+                skip = free.get(index, set())
+                if o is holder and index == kmod[2] - 1:
+                    skip |= set(range(kmod[3] - address + 156, kmod[3] - address + 180))
+                if any(a != b and i not in skip for i, (a, b) in enumerate(zip(old, new))) or len(new) != size:
+                    wrong.append(f'{name}: {o.path}: {segment},{section} is not what the object has')
         filled = sorted([(s['va'], s['va'] + s['size']) for s in kext.sections]
                         + [(kext.base, kext.base + 32 + struct.unpack_from('<I', image, kext.base - final.base + 20)[0])])
         for s in kext.segments:
@@ -295,15 +367,6 @@ def verify(image, objects):
             begins = [b for b, e in filled if s['va'] <= b < s['va'] + s['size']] + [s['va'] + s['size']]
             if any(any(image[e - final.base:b - final.base]) for e, b in zip(ends, begins)):
                 wrong.append(f"{name}: old bytes between the sections of {s['name']}")
-        for index, (segment, section, address, size, offset, _, _, _, header) in enumerate(o.sections):
-            if not bases[index]:
-                continue
-            zero = o.raw[header + 64] == 1
-            old = bytes(size) if zero else o.raw[offset:offset + size]
-            new = image[bases[index] - final.base:bases[index] - final.base + size]
-            skip = free.get(index, set()) | (set(range(kmod[3] - address + 156, kmod[3] - address + 180)) if index == kmod[2] - 1 else set())
-            if any(a != b and i not in skip for i, (a, b) in enumerate(zip(old, new))) or len(new) != size:
-                wrong.append(f'{name}: {segment},{section} is not what the object has')
     inside = {site for begin, end in ranges for site in fixups if begin <= site < end}
     if inside != expected:
         wrong.append(f'pointers without a relocation: {sorted(map(hex, inside ^ expected))}')
@@ -344,7 +407,7 @@ def case(name, *cells):
 
 def refused(name, row, path, pattern, **options):
     """An object that must stop the assembly with this message, alone and behind a good one."""
-    other = WORK / ('sample.o' if b'wuji.test.second' in path.read_bytes() else 'second.o')
+    other = WORK / ('sample.o' if any(b'wuji.test.second' in p.read_bytes() for p in files(path)) else 'second.o')
     for column, objects in ((ONE, [path]), (TWO, [other, path])):
         def run(s, objects=objects):
             try:
@@ -496,9 +559,10 @@ def _(s):
             stack.append(line)
         elif re.match(r'#\s*endif', line):
             stack.pop()
-        elif '"wuji.component.sample"' in line:
+        elif '"wuji.component.' in line or 'loadKextWithIdentifier(' in line:
             seen.append((list(stack), line))
-    if len(seen) != 1 or seen[0][0] != ['#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX'] or 'WUJI_LOG(' not in seen[0][1]:
+    if (len(seen) != 2 or any(where != ['#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX'] for where, _ in seen) or '"wuji.component.sample"' not in seen[0][1]
+            or not re.fullmatch(r'\s*for \(const char \*name : components\) WUJI_LOG\(.*, name, OSKext::loadKextWithIdentifier\(name, false\)\);', seen[1][1])):
         return f'the hook is not for macOS only: {seen}'
     missing = [f for f in ('-fptrauth-calls', '-fptrauth-intrinsics', '-fptrauth-function-pointer-type-discrimination', '-mbranch-protection=bti')
                if f"'{f}'" not in S.files['scripts/build-wuji-c.py']]
@@ -530,6 +594,9 @@ def refusals():
     static = native_name(lambda t, h: min(n for n, v in t.items() if fit.fullmatch(n) and len(v) == 1 and not v[0][0] & 0x11))
     boot = native_name(lambda t, h: min(n for n, v in t.items() if fit.fullmatch(n) and len(v) == 1 and v[0][0] & 1
                                         and any(h[s][0] <= v[0][1] < h[s][1] for s in ('__KLD', '__BOOTDATA', '__KLDDATA') if s in h)))
+
+    with (WORK / 'exports.txt').open('a') as public:   # so that nothing but their place is wrong
+        public.write(f'{static} {boot}\n')
 
     def uses(name):
         return SAMPLE.replace('current(++starts);', f'{name[1:]}(); current(++starts);').replace('static int starts;', f'static int starts; extern void {name[1:]}(void);')
@@ -680,6 +747,156 @@ def refusals():
             before=full('__TEXT', lambda e: 32 + struct.unpack_from('<I', S.data, 20)[0] + 16))
 
 
+def archived(name, *paths, kind='darwin'):
+    if (WORK / f'{name}.a').exists():   # ar would keep its members
+        (WORK / f'{name}.a').replace(WORK / f'trash/{name}.a')
+    subprocess.run(['llvm-ar', f'--format={kind}', 'rcs', str(WORK / f'{name}.a'), *map(str, paths)], check=True)
+    return WORK / f'{name}.a'
+
+
+SEVERAL = '一个组件多个 .o'
+
+
+@case('several objects', (SEVERAL, ONE))
+def _(s):
+    image = assemble(s.prelink, [S.several])
+    return '\n'.join(verify(image, [S.several])) or None
+
+
+@case('several objects in another order', (SEVERAL, ONE))
+def _(s):
+    objects = S.several[::-1]
+    return '\n'.join(verify(assemble(s.prelink, [objects]), [objects])) or None
+
+
+@case('sections of two kinds', (SEVERAL, ONE))
+def _(s):
+    """Constants marked S_ATTR_NO_DEAD_STRIP in the last object only: a section of their own."""
+    objects = [*S.several[:2], WORK / 'kinds.o']
+    return '\n'.join(verify(assemble(s.prelink, [objects]), [objects])) or None
+
+
+@case('archive', (SEVERAL, ONE))
+def _(s):
+    return '\n'.join(verify(assemble(s.prelink, [S.archive]), [S.several])) or None
+
+
+@case('UUID of all objects', (SEVERAL, ONE))
+def _(s):
+    uuids = []
+    for objects in (S.several, [*S.several[:2], WORK / 'last2.o']):
+        data = assemble(s.prelink, [objects])
+        kext = Image(data, next(v for k, v in Image(data).entries.items() if k.startswith('wuji.'))[1])
+        uuids.append(data[kext.command(0x1b)[0] + 8:][:16])
+    if uuids[0] == uuids[1]:
+        return 'another last object, the same UUID'
+
+
+@case('archive and object', (SEVERAL, TWO))
+def _(s):
+    """One component from an archive and a file, behind another; the archive has members with short names and of odd lengths."""
+    bodies = [p.read_bytes() + b'!' * (1 - p.stat().st_size % 2) for p in S.several[1:]]   # llvm-ar would fill them up to eight bytes
+    (WORK / 'pair.a').write_bytes(b'!<arch>\n' + b''.join(f'{n:<16}{0:<12}{0:<6}{0:<6}{100644:<8}{len(b):<10}`\n'.encode() + b + b'\n' for n, b in zip(('middle.o', 'last.o'), bodies)))
+    return '\n'.join(verify(assemble(s.prelink, [WORK / 'second.o', [WORK / 'pair.a', S.several[0]]]), [WORK / 'second.o', [S.several[1], S.several[2], S.several[0]]])) or None
+
+
+@case('several through the command', (SEVERAL, ONE), (SEVERAL, TWO))
+def _(s):
+    if command(s.prelink.main, S.several, WORK / 'second.o') != assemble(s.prelink, [S.several, WORK / 'second.o']):
+        return 'the command and the shortcut disagree'
+
+
+def several():
+    first, middle, last = S.several = [compiled(n, t) for n, t in (('first', FIRST), ('middle', MIDDLE), ('last', LAST))]
+    S.archive = archived('several', *S.several)
+
+    def kinds(o):
+        o.raw[next(x[8] for x in o.sections if x[:2] == ('__DATA', '__const')) + 67] |= 0x10
+    spoiled('kinds', kinds, 'last')
+    compiled('last2', LAST + 'int more(void) {return 5;}')
+    aligned = {o.sections[[x[1] for x in o.sections].index('__data')][5] for o in map(Object, S.several[:2])}
+    if len(aligned) != 2:
+        raise SystemExit('the objects have the same alignment')
+    row = '多个 .o：重名'
+    both = lambda a, b, name: rf'{name} is in \S*{a}\.o\)? and in \S*{b}\.o'
+    twice = compiled('twice', 'int third(int x) {return x;}')
+    weak = compiled('weak', '__attribute__((weak)) int third(int x) {return x + 1;}')
+    weak2 = compiled('weak2', '__attribute__((weak)) int third(int x) {return x + 2;}')
+    common = compiled('common1', 'int third[4];', [("'-fno-common'", "'-fcommon'")])
+    common2 = compiled('common2', 'int third[8];', [("'-fno-common'", "'-fcommon'")])
+    refused('two definitions', row, [first, middle, last, twice], both('last', 'twice', '_third'))
+    refused('two definitions in an archive', row, [archived('twice', first, middle, last, twice)], both('last', 'twice', '_third'))
+    refused('strong and weak', row, [first, middle, last, weak], both('last', 'weak', '_third'))
+    refused('weak and strong', row, [weak, first, middle, last], both('weak', 'last', '_third'))
+    refused('weak and weak', row, [first, middle, weak, weak2], both('weak', 'weak2', '_third'))
+    refused('strong and common', row, [first, middle, last, common], both('last', 'common1', '_third'))
+    refused('common and common', row, [first, middle, common, common2], both('common1', 'common2', '_third'))
+    refused('two kmod_info', row, [first, middle, last, WORK / 'sample.o'], both('first', 'sample', '_kmod_info'))
+    refused('one common', row, [first, middle, common], r'first\.o: \S* refers to _third, a common')
+    absolute = compiled('absolute', '__asm__(".globl _third\\n.set _third, 0x1000");')
+    refused('absolute symbol', row, [first, middle, absolute], r'first\.o: \S* refers to _third, a common, absolute')
+
+    row = '多个 .o：名字找不到'
+    refused('one object missing', row, [first, middle], '_third does not exist')
+    hidden = compiled('hidden', LAST.replace('__attribute__((visibility("hidden"))) int third', '__attribute__((used)) static int third'))
+    refused('static in another object', row, [first, middle, hidden], '_third does not exist')
+
+    row = '名字不在公开清单'
+    public = native_name(lambda t, h: '_IOSleep' if len(t['_IOSleep']) == 1 else None)
+    refused('not in exports.txt', row, compiled('private', SAMPLE.replace('extern int printf', 'extern void IOSleep(unsigned); extern int printf').replace('current(++starts);', 'IOSleep(1); current(++starts);')),
+            f'{public} is not in exports.txt')
+    refused('commented out in exports.txt', row, compiled('comment', SAMPLE.replace('extern int printf', 'extern void IOLog(const char *, ...); extern int printf').replace('current(++starts);', 'IOLog("x"); current(++starts);')),
+            '_IOLog is not in exports.txt')
+
+    row = '归档坏了'
+    whole = S.archive.read_bytes()
+
+    def broken(name, data, pattern):
+        (WORK / f'{name}.a').write_bytes(data)
+        refused(name.replace('-', ' '), row, WORK / f'{name}.a', pattern)
+    broken('archive-cut-in-a-header', whole[:8 + 30], 'cannot read the archive at 0x8')
+    broken('archive-cut-in-a-member', whole[:-40], 'cannot read the archive at')
+    broken('archive-size', whole[:56] + b'12x       ' + whole[66:], 'cannot read the archive at 0x8')
+    broken('archive-mark', whole[:66] + b'``' + whole[68:], 'cannot read the archive at 0x8')
+    broken('archive-empty', whole[:8], 'has no kmod_info')
+    broken('archive-thin', b'!<thin>\n' + whole[8:], 'is not an arm64e object')
+    refused('archive of GNU', row, archived('gnu', *S.several, kind='gnu'), 'cannot read the archive at')
+    (WORK / 'note.txt').write_text('no object\n' * 9)
+    refused('archive with a text', row, archived('note', first, WORK / 'note.txt'), r'note\.a\(note\.txt\) is not an arm64e object')
+
+
+# ---- real drivers
+
+def real(name, paths):
+    """The objects as they are and as one archive, linked against this kernel: every relocation is decoded again."""
+    paths, kept = [Path(p).resolve() for p in paths], [Path(p) for p in paths]
+    members = [Object(p) for p in paths]
+    if not any(s[0] == '_kmod_info' for o in members for s in o.symbols):
+        paths = [compiled(f'kext-{name}', KEXT + f'WUJI_KEXT("wuji.real.{name}", "1.0", 0);'), *paths]
+    have = {s[0] for p in paths for s in Object(p).symbols if s[1] & 0xef == 0x0f}
+    wanted = {s[0] for p in paths for s in Object(p).symbols if s[1] & 0xef == 1 and not s[3]} - have
+
+    def run(s):
+        s.prelink.EXPORTS = WORK / f'exports-{name}.txt'
+        s.prelink.EXPORTS.write_text(' '.join(wanted))
+        for component in (paths, [archived(f'real-{name}', *paths)]):
+            S.checked = 0
+            wrong = verify(assemble(s.prelink, [component], before=stand_in), [paths])
+            if wrong:
+                return '\n'.join(wrong[:20])
+        print(f'  real {name}: {len(paths)} objects, {S.checked} relocations, {len(wanted)} names of the kernel')
+    CASES[f'real {name}'] = (('真实驱动的目标文件', ONE),), run
+
+
+def stand_in(emit):
+    """Names of this branch that the kernel at hand does not have yet: another function of it answers to them."""
+    emit.native = copy.copy(emit.native)
+    for new, old in S.alias.items():
+        if emit.native.data.count(b'\0' + old.encode() + b'\0') != 1:
+            raise RuntimeError(f'{old} cannot stand in')
+        emit.native.data = emit.native.data.replace(b'\0' + old.encode() + b'\0', b'\0' + new.encode().ljust(len(old), b'\0') + b'\0')
+
+
 @case('the same name twice/带两个', ('标识重复', TWO))
 def _(s):
     try:
@@ -707,8 +924,10 @@ def _(s):
 def chained(site):
     def add(emit):
         component = emit.components[-1]
-        kmod = next(v for n, k, x, v in component.symbols if n == '_kmod_info') - component.sections[[s['name'] for s in component.sections].index('__data')]['address']
-        emit.native_pointers[component.sections[[s['name'] for s in component.sections].index('__data')]['va'] + kmod + site] = (component.va['__TEXT'], 0, None, None, None)
+        member, = component.members
+        data = next(s for s in member.sections if s['name'] == '__data')
+        kmod = next(v for n, k, x, v in member.symbols if n == '_kmod_info') - data['address']
+        emit.native_pointers[data['va'] + kmod + site] = (component.va['__TEXT'], 0, None, None, None)
     return add
 
 
@@ -891,7 +1110,7 @@ def _(s):
 
 def tight():
     """The sample, with zero-fill data that takes the rest of a hole whose end is not on a page."""
-    layout, component = S.emit.layout, scripts().prelink.Component(WORK / 'sample.o')
+    layout, component = S.emit.layout, scripts().prelink.Component([WORK / 'sample.o'])
     root = layout.roots['__DATA']
     taken = sorted(o for o in layout.occupied + [(layout.placements['__DATA'], layout.end('__DATA'))] if root['va'] <= o[0] < root['va'] + root['size'])
     fits = copy.copy(layout)
@@ -905,7 +1124,7 @@ def tight():
     size = end - begin - component.sizes['__DATA']
     for _ in range(4):
         path = compiled('tight', SAMPLE.replace('static int starts;', f'static int starts; __attribute__((used)) static char fill[{size}];'))
-        over = scripts().prelink.Component(path).sizes['__DATA'] - (end - begin)
+        over = scripts().prelink.Component([path]).sizes['__DATA'] - (end - begin)
         if not over:
             return
         size -= over
@@ -928,6 +1147,7 @@ def prepare():
         print('  this kernel is not one that ran on the tablet: "none" compares with emit_prelink.py only')
     (WORK / 'MacOSX.sdk').mkdir(exist_ok=True)
     (WORK / 'MacOSX.sdk/SDKSettings.json').write_text('{"CanonicalName": "macosx27.0", "Version": "27.0", "MaximumDeploymentTarget": "27.0.99"}')
+    (WORK / 'exports.txt').write_text((REPO / 'components/exports.txt').read_text() + '_version  # _IOLog\n')
     compiled('sample', SAMPLE)
     compiled('second', SECOND)
     spoiled('second', negative)
@@ -936,7 +1156,10 @@ def prepare():
     S.one = assemble(scripts().prelink, [WORK / 'sample.o'])
     S.at = locate(S.one)
     refusals()
+    several()
     damages()
+    for name, *paths in OPTIONS.real:
+        real(name, paths)
 
 
 def run(task):
@@ -978,8 +1201,8 @@ MUTATIONS = [
      "'__DATA_CONST': (3, '__DATA_CONST'), '__DATA': (3, '__DATA')", 'one'),
     ('2 segment file offset', 'prelink', 'name.encode(), va, size, va - base, size,',
      'name.encode(), va, size, va - base + 0x4000, size,', 'one'),
-    ('2 no UUID', 'prelink', 'hashlib.sha256(self.raw).digest()[:16]', 'bytes(16)', 'one'),
-    ('2 random UUID', 'prelink', 'hashlib.sha256(self.raw).digest()[:16]', 'os.urandom(16)', 'command'),
+    ('2 no UUID', 'prelink', "hashlib.sha256(b''.join(m.raw for m in self.members)).digest()[:16]", 'bytes(16)', 'one'),
+    ('2 random UUID', 'prelink', "hashlib.sha256(b''.join(m.raw for m in self.members)).digest()[:16]", 'os.urandom(16)', 'command'),
     ('2 root entry address', 'prelink', '32 + len(name), va, va - self.cache.base', '32 + len(name), va - self.cache.base, va - self.cache.base', 'one'),
     ('2 root entry offset', 'prelink', '32 + len(name), va, va - self.cache.base', '32 + len(name), va, va - self.cache.base + 0x4000', 'one'),
     ('2 root entry reserved', 'prelink', '32, 0) + name', '32, 1) + name', 'one'),
@@ -1037,7 +1260,8 @@ MUTATIONS = [
     ('4 hdr_size', 'prelink', "start, self.sizes['__TEXT'], 0)", "start, self.sizes['__TEXT'], self.header_size)", 'one'),
     ('4 kmod_info in constants', 'prelink', "if section['segment'] == '__DATA' else -1", "if section['segment'] else -1", 'read-only kmod_info/带一个'),
     ('4 kmod_info cut short', 'prelink', "section['size'] - KMOD_SIZE", "section['size']", 'short kmod_info/带一个'),
-    ('4 kmod_info static', 'prelink', 'kind & 0xef == 0x0f]', 'kind & 0xee == 0x0e]', 'static kmod_info/带一个'),
+    ('4 kmod_info static', 'prelink', 'if kind & 0xe1 == 1 and (', 'if kind & 0xe0 == 0 and (', 'static kmod_info/带一个'),
+    ('4 kmod_info not there', 'prelink', 'if kind & 0x0e == 0x0e else', 'if True else', 'no kmod_info/带一个'),
     ('4 self-check: next', 'check', '(next_, version, number_,', '(0, version, number_,', '坏/kmod_info: next'),
     ('4 self-check: version', 'check', '(next_, version, number_,', '(next_, 1, number_,', '坏/kmod_info: info_version'),
     ('4 self-check: id', 'check', '(next_, version, number_,', '(next_, version, 0,', '坏/kmod_info: id'),
@@ -1115,15 +1339,15 @@ MUTATIONS = [
     ('6 old files not moved', 'scripts/build-wuji-c.py', 'for old in (output, *replaced):', 'for old in (output,):', 'build script'),
     ('6 source corecrypto still built', 'board.toml', '  "build-wuji-c.py kits', '  "build-corecrypto-14.py",\n  "build-wuji-c.py kits', 'board and hook'),
     ('7 hook without its header', 'package/LegacyDisplayProbe.cpp', '#include <libkern/c++/OSKext.h>\n', '', 'board and hook'),
-    ('7 hook in the iPadOS kernel', 'package/LegacyDisplayProbe.cpp', '"wuji.component.sample", false));\n#endif\n',
-     '"", false));\n#endif\nWUJI_LOG("", "wuji.component.sample");\n', 'board and hook'),
+    ('7 hook in the iPadOS kernel', 'package/LegacyDisplayProbe.cpp', '#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX\n    // Our components', '#if 1\n    // Our components',
+     'board and hook'),
     ('7 hook asks for another name', 'package/LegacyDisplayProbe.cpp', '"wuji.component.sample"', '"wuji.component.samples"', 'board and hook'),
     ('8 the macOS SDK is an error', 'scripts/build-wuji-c.py', "'-Wno-incompatible-sysroot'", "'-Wincompatible-sysroot'", 'build script'),
     ('8 alignment', 'prelink', 'if power > 14:', 'if power > 15:', 'alignment/带一个'),
     ('8 one byte of the file type', 'prelink', "('<2IB3xI', self.raw)", "('<2IB3xB', self.raw)", 'file type 0x101/带一个'),
-    ('8 debug symbol', 'prelink', 'if kind & 0xee == 0x0e and self', 'if kind & 0x0e == 0x0e and self', 'debug symbol/带一个'),
+    ('8 debug symbol', 'prelink', 'if kind & 0xee == 0x0e and home', 'if kind & 0x0e == 0x0e and home', 'debug symbol/带一个'),
     ('8 debug symbol without a value', 'prelink', 'if kind & 0xee == 0 and not value', 'if kind & 0x0e == 0 and not value', 'debug symbol without a value/带一个'),
-    ('8 debug kmod_info', 'prelink', 'kind & 0xef == 0x0f]', 'kind & 0x0f == 0x0f]', 'kmod_info for debuggers/带一个'),
+    ('8 debug kmod_info', 'prelink', 'if kind & 0xe1 == 1 and (', 'if kind & 1 and (', 'kmod_info for debuggers/带一个'),
     ('8 two relocations in one place', 'prelink', 'if any(b[0] < a[1] for', 'if any(a[0] < b[0] < a[1] for', 'two pointers in one place/带一个'),
     ('8 only pointers may not overlap', 'prelink', '                places.append((site, site + width))\n',
      '                places += [(site, site + width)] * (length == 3)\n', 'difference inside a pointer/带一个'),
@@ -1132,7 +1356,7 @@ MUTATIONS = [
     ('0 no such symbol', 'prelink', "' does not exist'", "' is static to one file'", 'no such symbol/带一个'),
     ('0 static', 'prelink', 'bool(kind & 0x11)', 'True', 'static symbol/带一个'),
     ('0 ambiguous', 'prelink', "if len(shared) == 1 and s['va'] <= shared[0]", "if shared and s['va'] <= shared[0]", 'ambiguous symbol/带一个'),
-    ('0 boot segment', 'prelink', "if home and home[0] in ('__TEXT', '__TEXT_EXEC', '__DATA', '__DATA_CONST'):", 'if home:', 'boot symbol/带一个'),
+    ('0 boot segment', 'prelink', 'if home and home[0] in SEGMENTS and name', 'if home and name', 'boot symbol/带一个'),
     ('0 common', 'prelink', 'kind & 0xee == 0 and not value', 'kind & 0xee == 0', 'common symbol/带一个'),
     ('0 unknown section', 'prelink', "if size and not place and segment != '__LD' and not flags & 0x02000000:", 'if False:', 'section/带一个'),
     ('0 arm64 object', 'prelink', "('<2IB3xI', self.raw) != (0xfeedfacf, 0x100000c, 2, 1)", "('<2I4xI', self.raw) != (0xfeedfacf, 0x100000c, 1)", 'arm64 object/带一个'),
@@ -1158,12 +1382,36 @@ MUTATIONS = [
     ('0 self-check: load address', 'check', "== signed(start['va'], 64)", '!= 0', '坏/list: both addresses'),
     ('0 self-check: source address', 'check', "info['_PrelinkExecutableLoadAddr'] == info['_PrelinkExecutableSourceAddr'] ==",
      "info['_PrelinkExecutableLoadAddr'] ==", '坏/list: source address'),
+    ('9 the first object only', 'prelink', 'for path in paths for o in objects(path)]', 'for path in paths[:1] for o in objects(path)]', 'several objects'),
+    ('9 the first member only', 'prelink', "            yield Object(f'{path}({name})', body)\n", "            yield Object(f'{path}({name})', body)\n            return\n", 'archive'),
+    ('9 the second definition taken', 'prelink', "stop(f'{name} is in {self.shared[name][0].path} and in {member.path}')", 'pass', 'two definitions/带一个'),
+    ('9 the first definition of common ones', 'prelink', '(kind & 0x0e or value)', 'kind & 0x0e', 'common and common/带一个'),
+    ('9 weak definitions left out', 'prelink', 'for name, kind, section, value in member.symbols:\n                if kind', 'for name, kind, section, value in member.symbols:\n                if name != "_third" and kind', 'weak and weak/带一个'),
+    ('9 statics shared', 'prelink', 'if kind & 0xe1 == 1 and (', 'if kind & 0xe0 == 0 and (', 'several objects'),
+    ('9 a static of another object', 'prelink', 'if kind & 0xee == 0 and name in self.shared else', 'if name in self.shared else', 'several objects'),
+    ('9 the kernel before the component', 'prelink', "and not value and name not in c.shared}", 'and not value}', 'several objects'),
+    ('9 every section by itself', 'prelink', "(s['segment'], s['name'], s['flags'])", "(s['segment'], s['name'], s['flags'], id(s))", 'several objects'),
+    ('9 sections of other flags together', 'prelink', "(s['segment'], s['name'], s['flags'])", "(s['segment'], s['name'])", 'sections of two kinds'),
+    ('9 alignment of the first only', 'prelink', "max(s['align'] for s in part)", "part[0]['align']", 'several objects'),
+    ('9 no alignment between objects', 'prelink', "s['offset'] = align(size, 1 << s['align'])", "s['offset'] = align(size, 1 << (s['align'] if s is part[0] else 0))", 'several objects'),
+    ('9 size of the first part', 'prelink', "last['va'] + last['size'] - s['va']", "s['size']", 'several objects'),
+    ('9 names not of an object', 'prelink', "where, site, width = f\"{member.path}: ", "where, site, width = f\"{self.path}: ", 'one common/带一个'),
+    ('9 UUID of the first object', 'prelink', "b''.join(m.raw for m in self.members)", 'self.members[0].raw', 'UUID of all objects'),
+    ('9 archive: names in front not taken off', 'prelink', "if name[:3] == '#1/':", 'if False:', 'archive'),
+    ('9 archive: odd length', 'prelink', '+ int(size) % 2', '', 'archive and object'),
+    ('9 archive: table of contents', 'prelink', "if not name.startswith('__.SYMDEF'):", 'if True:', 'archive'),
+    ('9 archive: cut', 'prelink', ' or at + 60 + int(size) > len(raw)', '', 'archive cut in a member/带一个'),
+    ('9 archive: size', 'prelink', ' or not size.isdigit()', '', 'archive size/带一个'),
+    ('9 archive: mark', 'prelink', "raw[at + 58:at + 60] != b'`\\n' or ", '', 'archive mark/带一个'),
+    ('9 archive: GNU', 'prelink', " or name[:1] == '/'", '', 'archive of GNU/带一个'),
+    ('9 any name of the kernel', 'prelink', ' in SEGMENTS and name in public:', ' in SEGMENTS:', 'not in exports.txt/带一个'),
+    ('9 comments in exports.txt', 'prelink', "line.split('#')[0].split()", 'line.split()', 'commented out in exports.txt/带一个'),
 ]
 
 
 def main():
     prepare()
-    with multiprocessing.get_context('fork').Pool(3) as pool:
+    with multiprocessing.get_context('fork').Pool(2) as pool:
         if OPTIONS.mutate:
             tasks = [m for m in MUTATIONS if re.search(OPTIONS.case, f'{m[0]} {m[4]}')]
             results = pool.map(run, [(m[4], [m[1:4]]) for m in tasks], chunksize=1)
