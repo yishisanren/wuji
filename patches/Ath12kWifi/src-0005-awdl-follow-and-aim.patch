@@ -125,22 +125,49 @@ diff --git a/src/nw_awdl_bridge.c b/src/nw_awdl_bridge.c
  static void awdl_notify_bt_coex(int active) {
    void (*cb)(int) = NULL;
    int norm = active ? 1 : 0;
-@@ -1470,11 +1491,13 @@ static void awdl_quiesce_p2p_device(unsigned reason) {
+@@ -1322,8 +1343,7 @@ static void awdl_apply_config_if_needed(void) {
+     rt->proto.election.master_metric = NW_AWDL_BRIDGE_SELF_METRIC;
+     char cc[2];
+     lx_shared_spin_lock(&g_awdl_lock);
+-    cc[0] = g_awdl_country[0];
+-    cc[1] = g_awdl_country[1];
++    memcpy(cc, awdl_country_locked(), 2u);
+     lx_shared_spin_unlock(&g_awdl_lock);
+     rt->last_country[0] = cc[0];
+     rt->last_country[1] = cc[1];
+@@ -1470,11 +1490,18 @@ static void awdl_quiesce_p2p_device(unsigned reason) {
  void nw_awdl_bridge_quiesce_p2p_device(unsigned reason) {
    awdl_quiesce_p2p_device(reason);
    if (reason == NW_ROC_END_PREEMPT_SLEEP) {      /* the radio goes off next, and any stay with it: over, but nobody saw it home */
 -    const struct nw_awdl_runtime *rt = READ_ONCE(g_awdl_rt);
-+    struct nw_awdl_runtime *rt = READ_ONCE(g_awdl_rt);
++    lx_shared_spin_lock(&g_awdl_lock);
++    struct nw_awdl_runtime *rt = g_awdl_rt;
      const bool owes = g_awdl_radio.roc_id || g_awdl_radio.roc_lost || g_awdl_radio.filter_owed || (rt && rt->rx_filter_mode != 0);
      if (owes && (rt || g_awdl_radio.stop_ms)) g_awdl_radio.cut_off = true;      /* else the stop it belongs to has been reported */
-     lx_shared_spin_lock(&g_awdl_lock);
+-    lx_shared_spin_lock(&g_awdl_lock);
      g_awdl_radio.roc_id = 0u; g_awdl_radio.roc_lost = false; g_awdl_radio.roc_until_ms = 0u;
-+    g_awdl_radio.cc[0] = g_awdl_radio.other_cc[0] = 0;       /* it may be another country when it comes back: nor from who was heard before */
-+    for (size_t i = 0; rt && i < NW_AWDL_MAX_PEERS; i++) rt->proto.peers[i].country_code[0] = 0;
++    g_awdl_radio.cc[0] = g_awdl_radio.other_cc[0] = 0;       /* it may be another country when it comes back */
++    if (rt) {                 /* nothing that was heard before may tell the old one again */
++      nw_awdl_rx_ring_flush(&rt->mgmt_rx);
++      for (size_t i = 0; i < NW_AWDL_MAX_PEERS; i++) rt->proto.peers[i].country_code[0] = 0;
++      memcpy(rt->last_country, g_awdl_country, 2u);
++      nw_awdl_proto_set_country(&rt->proto, g_awdl_country);
++    }
      lx_shared_spin_unlock(&g_awdl_lock);
    }
  }
-@@ -1796,8 +1819,6 @@ void nw_awdl_bridge_step(void) {
+@@ -1777,6 +1804,10 @@ void nw_awdl_bridge_step(void) {
+   /* 1. Drain latched ath12k WMI scan events into nw_roc_engine. */
+   nw_awdl_bridge_drain_scan_events();
+ 
++  struct nw_sta_coex_state coex;
++  nw_mainline_p2p_coex_get(&coex);
++  if (!coex.radio_enabled) nw_awdl_rx_ring_flush(&rt->mgmt_rx);      /* heard before it went off, or on its way off */
++
+   /* 2. Drain captured AWDL Action frames into protocol engine and board callback. */
+   struct nw_awdl_rx_meta meta;
+   size_t flen = 0;
+@@ -1796,8 +1827,6 @@ void nw_awdl_bridge_step(void) {
      }
      uint64_t sync_before = rt->proto.sync_rx_seq;
      if (g_awdl_diag && !is_self) g_awdl_diag->signal[meta.rssi_dbm != 0]++;
@@ -149,17 +176,47 @@ diff --git a/src/nw_awdl_bridge.c b/src/nw_awdl_bridge.c
      (void)nw_awdl_proto_ingest_rx(&rt->proto, &meta, rt->action_scratch, flen, now_ms);
      action_rx_cb = g_awdl_events.action_rx;
      awdl_diag_ingest_locked(&rt->proto, &meta, flen, is_self, sync_before,
-@@ -1873,8 +1894,8 @@ void nw_awdl_bridge_step(void) {
+@@ -1836,8 +1865,6 @@ void nw_awdl_bridge_step(void) {
+     if (rx_cb && elen >= 14u) rx_cb(rt->decap_scratch, elen);
+   }
+ 
+-  struct nw_sta_coex_state coex;
+-  nw_mainline_p2p_coex_get(&coex);
+   uint32_t active_home_freq = (coex.connected && coex.home_freq_mhz != 0u) ? coex.home_freq_mhz : 0u;
+ 
+   /* 4. Sync live regulatory country code, expire stale peers, evaluate current
+@@ -1873,8 +1900,9 @@ void nw_awdl_bridge_step(void) {
    void (*state_cb)(const struct nw_wifi_awdl_status *) = NULL;
    struct nw_wifi_awdl_status snap;
    lx_shared_spin_lock(&g_awdl_lock);
 -  live_cc[0] = g_awdl_country[0];
 -  live_cc[1] = g_awdl_country[1];
-+  awdl_learn_country_locked(&rt->proto, now_ms);
++  (void)nw_awdl_proto_expire_peers(&rt->proto, now_ms);        /* first: who is gone tells no country */
++  if (coex.radio_enabled) awdl_learn_country_locked(&rt->proto, now_ms);
 +  memcpy(live_cc, awdl_country_locked(), 2u);
    if (live_cc[0] >= 'A' && live_cc[0] <= 'Z' && live_cc[1] >= 'A' && live_cc[1] <= 'Z' &&
        !(live_cc[0] == 'X' && live_cc[1] == 'X') &&
        (live_cc[0] != rt->last_country[0] || live_cc[1] != rt->last_country[1])) {
+@@ -1888,7 +1916,6 @@ void nw_awdl_bridge_step(void) {
+     rt->last_home_freq_mhz = active_home_freq;
+     rt->idle_sweep_count = 0u;
+   }
+-  (void)nw_awdl_proto_expire_peers(&rt->proto, now_ms);
+   peer_count = rt->proto.peer_count;
+   idle_unique_offchans = awdl_idle_unique_offchan_count(rt->proto.idle_chanseq, active_home_freq);
+   escalated = nw_awdl_proto_is_escalated(&rt->proto, now_ms);
+diff --git a/src/nw_awdl_diag.h b/src/nw_awdl_diag.h
+--- a/src/nw_awdl_diag.h
++++ b/src/nw_awdl_diag.h
+@@ -626,6 +626,8 @@ size_t nw_wifi_awdl_diag_text(char *out, size_t cap) {
+                 g_awdl_rescue.power, g_awdl_rescue.silences, g_awdl_rescue.holds, g_awdl_rescue.rejoins, g_awdl_rescue.held ? ", stays held" : "",
+                 g_awdl_rescue.seen < 20u && !g_awdl_rescue.held ? ", no rescue" : "");      /* its access point's beacons are not known: a silence would mean nothing */
+   AWDL_DIAG_OUT("try %d\n", __atomic_load_n(&g_awdl_try, __ATOMIC_RELAXED));
++  char cc[2]; nw_wifi_awdl_country_get(cc);
++  AWDL_DIAG_OUT("country %c%c, driver %c%c\n", cc[0], cc[1], g_awdl_country[0], g_awdl_country[1]);
+   if (!d->open) awdl_diag_fold_locked(d);           /* in the copy only: the last one counts too */
+   awdl_diag_text_roc(b, sizeof(b), &d->all); AWDL_DIAG_OUT("%s\n", b);
+   awdl_diag_text_ret(b, sizeof(b), &d->all, d); AWDL_DIAG_OUT("%s\n", b);
 diff --git a/src/nw_awdl_proto.c b/src/nw_awdl_proto.c
 --- a/src/nw_awdl_proto.c
 +++ b/src/nw_awdl_proto.c

@@ -1062,11 +1062,24 @@ static void in(const char *cc, int line) {        /* what the system is told, an
 }
 #define IN(cc) in(cc, __LINE__)
 static bool g_us; static void says(const char *cc, unsigned ms) { for (unsigned i = 0; i < ms; i += 100u) { if (g_us) nw_awdl_bridge_notify_country("US"); if (cc) heard(kPeer, 500, cc, 0); run(100); } }
+static unsigned g_asked; static void asked_kr(void) { IN("KR"); g_asked++; }      /* another thread, while ath12k makes the interface of the next runtime */
+static void waits_cn(void) { heard(kPeer, 500, "CN", 0); send(1, 0, NULL); }      /* it has told CN, and its next frame is not looked at yet */
 static void case_country(void) {
-  IN("XX"); listening(); IN("XX"); says("CN", 100); IN("CN"); power(false); run(1000); IN("CN"); power(true); joined(); run(6000);      /* nobody else knows one: the last goes on */
+  static char t[32 * 1024];
+  IN("XX"); listening(); IN("XX"); says("CN", 100); IN("CN"); CHECK(!g_awdl_rt->proto.idle_chanseq[3]); power(false); IN("XX"); run(1000); IN("XX"); const struct nw_awdl_proto *p = &g_awdl_rt->proto;      /* nobody else knows one: none, and its schedule */
+  static struct nw_awdl_proto x; CHECK(nw_awdl_proto_init(&x, kMac, g_now) == 0); EQ(memcmp(p->active_chanseq, x.active_chanseq, 16), 0); EQ(memcmp(p->idle_chanseq, x.idle_chanseq, 16), 0); power(true); joined(); run(6000); IN("XX");
   g_us = true; says(NULL, 1000); IN("US"); says("XX", 3000); IN("US"); says("CN", 200); IN("CN"); says(NULL, 20000); IN("CN"); CHECK(!g_awdl_rt->proto.active_chanseq[3] && g_awdl_rt->proto.active_chanseq[2] == 149);
-  says("JP", 29800); IN("CN"); says("CN", 200); says("JP", 29800); IN("CN"); says("KR", 24000); IN("CN"); says(NULL, 6000); says("KR", 29800); IN("CN"); says("XX", 200); says("KR", 29800); IN("CN"); says("KR", 400); IN("KR");
-  stop_it(1); worker(); CHECK(!g_awdl_rt); IN("KR"); start_it(1); says(NULL, 1000); IN("KR"); power(false); says(NULL, 1000); IN("US"); power(true); joined(); says(NULL, 1000); IN("US"); says("CN", 200); IN("CN");
+  says("JP", 29800); IN("CN"); says("CN", 200); says("JP", 29800); IN("CN"); says("KR", 25100); IN("CN"); says(NULL, 6000); IN("CN"); says("KR", 29800); IN("CN"); says("XX", 200); says("KR", 29800); IN("CN"); says("KR", 400); IN("KR");
+  /* the next runtime has it from its first moment on, and has nothing to say about it */
+  unsigned synced = logged("country synced to"); stop_it(1); worker(); CHECK(!g_awdl_rt); IN("KR"); hw.vdev = asked_kr; start_it(1); worker(); hw.vdev = NULL; EQ(g_asked, 1); says(NULL, 1000); IN("KR"); EQ(logged("country synced to"), synced);
+  /* the radio is told to go off: nothing is learned any more, though it has told another one for long enough by then */
+  says("CN", 29800); IN("KR"); radio.enabled = false; run(500); IN("KR"); radio.enabled = true;
+  /* it goes off: a frame that waits, and one that comes on the way off, tell nothing. So when only the interface goes, as the control session ends */
+  for (unsigned how = 0; how < 3u; how++) {
+    says("CN", 30200); IN("CN"); synced = logged("country synced to"); waits_cn(); if (how) power(false); else nw_awdl_bridge_quiesce_p2p_device(NW_ROC_END_PREEMPT_SLEEP); IN("US"); if (how == 2u) send(1, 0, NULL);
+    run(100); IN("US"); CHECK(!g_awdl_radio.cc[0]); EQ(logged("country synced to"), synced); CHECK(nw_wifi_awdl_diag_text(t, sizeof(t)) && strstr(t, "\ncountry US, driver US\n")); if (how) { power(true); joined(); } says(NULL, 1000); IN("US");
+  }
+  says("CN", 200); IN("CN"); CHECK(nw_wifi_awdl_diag_text(t, sizeof(t)) && strstr(t, "\ncountry CN, driver US\n"));
 }
 static void case_seen(void) {              /* the order of things in usb-203.txt: from 180 s on three frames had a signal, and the tablet followed nobody any more */
   static const uint8_t by[6] = { 2, 0xaa, 0xbb, 0xcc, 0xdd, 7 }; static const uint16_t mac[16] = { 5745, 5745, 5745, 0, 0, 0, 0, 0, 2437, 5745, 5745 }; uint8_t f[NW_AWDL_MAX_FRAME_LEN]; unsigned with = 0, without = 0, own = 0; uint64_t seq = 0;

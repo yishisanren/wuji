@@ -213,6 +213,9 @@ int main() {
   CHECK(sheng_awdl_handle_ioctl(&st, &ops, &err, 0, SHENG_A80211_COUNTRY_CODE, &val, &len, buf, sizeof(buf)) == 0);
   CHECK(buf[0] == 'C' && buf[1] == 'N' && buf[2] == 0);
   CHECK(st.master_chan == 149u && st.sec_master_chan == 6u);
+  drv.country[0] = drv.country[1] = 'X';      // the radio went off, and the driver knows none: nothing of CN is kept
+  CHECK(sheng_awdl_handle_ioctl(&st, &ops, &err, 0, SHENG_A80211_COUNTRY_CODE, &val, &len, buf, sizeof(buf)) == 0 && buf[0] == 'X' && buf[1] == 'X' && st.chanseq[2] == 44u);
+  drv.country[0] = 'C'; drv.country[1] = 'N'; CHECK(sheng_awdl_handle_ioctl(&st, &ops, &err, 0, SHENG_A80211_COUNTRY_CODE, &val, &len, buf, sizeof(buf)) == 0 && buf[0] == 'C' && st.chanseq[2] == 149u);
 
   // GET PREF_CHANNELS (244, 12 B) must succeed (NOT blocked as NAN!) and report CN (149, 6).
   len = 12;
