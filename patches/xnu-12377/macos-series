@@ -110,3 +110,4 @@ macos-0110-wuji-outside-memory.patch
 macos-0111-wuji-paging-space.patch
 macos-0112-wuji-smooth-floors.patch
 macos-0113-wuji-dp-low-memory.patch
+macos-0114-wuji-kmem-usage.patch

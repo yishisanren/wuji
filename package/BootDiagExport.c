@@ -346,6 +346,24 @@ static int wuji_guard SYSCTL_HANDLER_ARGS {
 }
 SNS_TEXT(d_guard, "Seconds until the tablet resets itself, 0: not armed");
 SYSCTL_PROC(_kern, OID_AUTO, wuji_guard, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, wuji_guard, "I", d_guard);
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+// kern.wuji_kmem: who holds the kernel's address ranges, a line for each (patch macos-0114).
+extern int wuji_kmem_text(char *, size_t);
+#define WUJI_KMEM_TEXT 1024
+static int wuji_kmem SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+  if (req->newptr) return EPERM;
+  if (!req->oldptr) return SYSCTL_OUT(req, NULL, WUJI_KMEM_TEXT);  // how much to have ready: the text may be longer the next moment
+  char *text = IOMallocData(WUJI_KMEM_TEXT);
+  if (!text) return ENOMEM;
+  const int length = wuji_kmem_text(text, WUJI_KMEM_TEXT);
+  const int error = length ? SYSCTL_OUT(req, text, (size_t)length + 1) : EAGAIN;
+  IOFreeData(text, WUJI_KMEM_TEXT);
+  return error;
+}
+SNS_TEXT(d_kmem, "The kernel map's ranges: size, taken, widest gap, tags");
+SYSCTL_PROC(_kern, OID_AUTO, wuji_kmem, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, wuji_kmem, "A", d_kmem);
+#endif
 // kern.wuji_usbhost: USB host mode and the single steps towards it (WujiUsb.h). Root writes a word, anybody reads how it stands.
 extern int wuji_usbhost_command(const char *) __attribute__((weak_import));
 extern void wuji_usbhost_text(char *, size_t) __attribute__((weak_import));
