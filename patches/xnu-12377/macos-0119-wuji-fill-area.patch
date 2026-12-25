@@ -1,0 +1,273 @@
+wuji: an empty area for what differs from tablet to tablet, and a kernel that stops while it is empty
+
+First part. The block table, the disk's size, the console file's place and userdata's bounds were compiled in, so every tablet needed a kernel
+of its own. bsd/dev/wuji_fill.c has an area for them, in __DATA_CONST, which the build leaves empty; a script fills it in, in the linked
+kernel. wuji_fill_check() looks at every number of it on the boot core, after corecrypto and before PE_init_iokit() starts a driver, and
+returns only when all of them fit. Otherwise wuji_refuse() writes the reason straight into the framebuffer, where it stands for 30 s, and
+resets the device: Android again. It starts the watchdog itself, also without wuji-autoreset.
+Nothing reads the area yet, and there is no script yet: this kernel always stops. Without macos-0081 the storage driver has 0006's tables of
+another tablet and refuses to probe.
+Not for iPadOS, which has none of the macos- patches.
+
+diff --git a/bsd/conf/files b/bsd/conf/files
+index f563e25..da4eaa3 100644
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -104,6 +104,7 @@ bsd/dev/random/randomdev.c		standard
+ 
+ bsd/dev/memdev.c			standard
+ bsd/dev/wuji_ufs.c				standard
++bsd/dev/wuji_fill.c				standard
+ bsd/dev/wuji_cpu.c				standard
+ bsd/dev/mem.c				standard
+ bsd/dev/munge.c 			optional config_requires_u32_munging
+diff --git a/bsd/dev/wuji_fill.c b/bsd/dev/wuji_fill.c
+new file mode 100644
+index 0000000..c06cd0f
+--- /dev/null
++++ b/bsd/dev/wuji_fill.c
+@@ -0,0 +1,83 @@
++/*
++ * wuji: the area of wuji_fill.h and its check. A wrong number in it would write into Android's data: every one is looked at before any driver
++ * starts, and the kernel stops unless they all fit.
++ */
++#include <libkern/libkern.h>
++#include <libkern/crypto/sha2.h>
++#include "wuji_fill.h"
++
++/* volatile, and read through wuji_fill() only: the compiler must not take these empty values for the real ones. */
++__attribute__((used, section("__DATA_CONST,__const"))) static const volatile struct wuji_fill wuji_fill_area = {
++	.mark = { 0x9d, 0x1e, 0xd6, 0x3f, 0x7f, 0x8d, 0xd7, 0x67, 0x5d, 0xcb, 0x3c, 0x51, 0x61, 0x2c, 0xca, 0x77,
++	          0x21, 0x58, 0x8f, 0x50, 0x34, 0x48, 0x29, 0xa8, 0x19, 0xde, 0xab, 0x98, 0x25, 0x84, 0x75, 0x2d },
++	.version = 1, .size = sizeof(struct wuji_fill),
++};
++
++__attribute__((noinline)) const struct wuji_fill *
++wuji_fill(void)
++{
++	uintptr_t area = (uintptr_t)&wuji_fill_area;
++	__asm__ volatile ("" : "+r"(area) :: "memory");
++	return (const struct wuji_fill *)area;
++}
++
++static bool
++wuji_fill_hash_is(const uint8_t *want, const void *data, size_t size)
++{
++	SHA256_CTX ctx;
++	uint8_t have[SHA256_DIGEST_LENGTH];
++	SHA256_Init(&ctx);
++	SHA256_Update(&ctx, data, size);
++	SHA256_Final(have, &ctx);
++	return memcmp(have, want, sizeof(have)) == 0;
++}
++
++#define STOP_IF(bad, code, ...) if (bad) { snprintf(why, room, __VA_ARGS__); return code; }
++
++/* NULL when all of F fits, else what does not and WHY. All sums are of 64 bits. */
++static const char *
++wuji_fill_verdict(const struct wuji_fill *f, char *why, size_t room)
++{
++	STOP_IF(f->state == 0, "FILL-EMPTY", "This kernel was not filled in for a tablet.")
++	STOP_IF(f->state != 1 || f->version != 1 || f->size != sizeof(*f), "FILL-VERSION", "state %u, version %u, size %u", f->state, f->version, f->size)
++	STOP_IF(!wuji_fill_hash_is(f->head_sha256, f, __offsetof(struct wuji_fill, head_sha256)) || f->zero != 0, "FILL-HASH", "The numbers are damaged.")
++	STOP_IF(!wuji_fill_hash_is(f->row_sha256, f->row, sizeof(f->row)), "FILL-HASH", "The block table is damaged.")
++
++	const uint64_t total = f->total_blocks, data = f->data_first, end = data + f->data_blocks, part = f->part_last - f->part_first + 1;
++	STOP_IF(f->part_first < 2 || f->part_first > f->part_last || f->part_last >= UINT32_MAX, "FILL-TABLE", "userdata %llu to %llu", f->part_first, f->part_last)
++	STOP_IF(data <= 1024 || end == data || end + 262144 != total || total > UINT32_MAX - 8192, "FILL-TABLE", "data %llu to %llu of %llu", data, end, total)
++	STOP_IF(f->row_count > 8192, "FILL-TABLE", "%u rows", f->row_count)
++	/* System, data, export region, log, the console's file: each filled to its last block, one after the other, and nothing in between. */
++	const uint64_t range[5][2] = {{0, data - 1024}, {data, end}, {total - 73728, total - 8192}, {total - 8192, total}, {total, total + 8192}};
++	uint64_t at = 0;
++	unsigned r = 0;
++	for (unsigned i = 0; i < 8192; i++) {
++		const uint64_t v = f->row[i].vblock, p = f->row[i].pblock, n = f->row[i].blocks;
++		if (i >= f->row_count) {
++			STOP_IF((v | p | n) != 0, "FILL-TABLE", "row %u is behind the last and not empty", i)
++			continue;
++		}
++		STOP_IF(r == 5 || v != at || n == 0 || at + n > range[r][1] || p + n > part, "FILL-TABLE", "row %u: %llu %llu %llu, not from %llu", i, v, p, n, at)
++		for (unsigned j = 0; j < i; j++) {
++			STOP_IF(p < (uint64_t)f->row[j].pblock + f->row[j].blocks && f->row[j].pblock < p + n, "FILL-TABLE", "rows %u and %u share blocks", j, i)
++		}
++		at += n;
++		if (at == range[r][1] && ++r < 5) {
++			at = range[r][0];
++		}
++	}
++	STOP_IF(r != 5, "FILL-TABLE", "the table ends at %llu", at)
++	return NULL;
++}
++
++/* On the boot core with interrupts off, before PE_init_iokit(). Returns only when the area fits. */
++void wuji_fill_check(void);
++void
++wuji_fill_check(void)
++{
++	char why[96];
++	const char *code = wuji_fill_verdict(wuji_fill(), why, sizeof(why));
++	if (code != NULL) {
++		wuji_refuse(code, why);
++	}
++}
+diff --git a/bsd/dev/wuji_fill.h b/bsd/dev/wuji_fill.h
+new file mode 100644
+index 0000000..81a12e2
+--- /dev/null
++++ b/bsd/dev/wuji_fill.h
+@@ -0,0 +1,20 @@
++/* wuji: what differs from tablet to tablet, filled in after the build. Little endian; a block is 4096 bytes. */
++#ifndef WUJI_FILL_H
++#define WUJI_FILL_H
++#include <stdint.h>
++
++struct wuji_fill {
++	uint8_t  mark[32];                      /* how the script finds the area; no code compares it */
++	uint32_t version, state, size, row_count;
++	uint64_t part_first, part_last;         /* userdata on LUN 0, both included */
++	uint32_t total_blocks, data_first, data_blocks, fw_size[3];
++	uint8_t  fw_sha256[3][32], row_sha256[32];
++	uint8_t  head_sha256[32];               /* of all above */
++	uint64_t zero;
++	struct { uint32_t vblock, pblock, blocks; } row[8192];  /* on the virtual disk, in userdata, how many */
++};
++_Static_assert(__offsetof(struct wuji_fill, head_sha256) == 216 && sizeof(struct wuji_fill) == 98560, "the script writes this layout");
++
++const struct wuji_fill *wuji_fill(void);
++void wuji_refuse(const char *code, const char *why) __attribute__((noreturn));
++#endif
+diff --git a/osfmk/arm/wuji_cpu_idle.c b/osfmk/arm/wuji_cpu_idle.c
+index 88f05e4..3af7fe2 100644
+--- a/osfmk/arm/wuji_cpu_idle.c
++++ b/osfmk/arm/wuji_cpu_idle.c
+@@ -347,6 +347,7 @@ wuji_clear_sigp_all(void)
+  */
+ #define WUJI_WDT_CONTROL  0x86000005ULL
+ #define WUJI_WDT_STATUS   0x86000006ULL
++#define WUJI_WDT_PING     0x86000007ULL
+ #define WUJI_WDT_SET_TIME 0x86000008ULL
+ #define WUJI_WDT_ENABLE   3
+ #define WUJI_WDT_DISABLE  2
+@@ -367,14 +368,9 @@ wuji_wdt_smc(uint64_t fid, uint64_t a1, uint64_t a2)
+  * well. Nothing can be printed there: the call from startup.c, which 0042 armed it with, prints the result.
+  */
+ static int64_t wuji_wdt_result[3] = {-1, -1, -1};   /* status, set, enable */
+-void wuji_arm_watchdog(void);
+-void
+-wuji_arm_watchdog(void)
++static void
++wuji_wdt_start(void)
+ {
+-	int secs = 0;
+-	if (!PE_parse_boot_argn("wuji-autoreset", &secs, sizeof(secs)) || secs <= 0) {
+-		return;
+-	}
+ 	wuji_wdt_result[0] = (int64_t)wuji_wdt_smc(WUJI_WDT_STATUS, 0, 0);
+ 	if (wuji_wdt_result[0] != 0) {
+ 		return;
+@@ -386,6 +382,16 @@ wuji_arm_watchdog(void)
+ 	}
+ }
+ 
++void wuji_arm_watchdog(void);
++void
++wuji_arm_watchdog(void)
++{
++	int secs = 0;
++	if (PE_parse_boot_argn("wuji-autoreset", &secs, sizeof(secs)) && secs > 0) {
++		wuji_wdt_start();
++	}
++}
++
+ void wuji_early_watchdog(void);
+ void
+ wuji_early_watchdog(void)
+@@ -393,3 +399,34 @@ wuji_early_watchdog(void)
+ 	printf("wuji-early-watchdog: status %lld set %lld enable %lld\n", (long long)wuji_wdt_result[0],
+ 	    (long long)wuji_wdt_result[1], (long long)wuji_wdt_result[2]);
+ }
++
++/*
++ * macos-0119: this kernel must not run here. Says why on the panel for 30 s, then Android again. For any time from arm_init on, interrupts off
++ * or not. The watchdog takes 32 s at most, so it is pinged meanwhile; it resets the device should anything here hang.
++ */
++void wuji_refuse(const char *code, const char *why) __attribute__((noreturn));
++void
++wuji_refuse(const char *code, const char *why)
++{
++	extern void wuji_console_stop_show(const char *text);
++	char text[200];
++	uint64_t hz, from, now;
++
++	wuji_wdt_start();
++	snprintf(text, sizeof(text), "WUJI KERNEL STOP: %s\n%s\nNothing was written. Back to Android in 30 s.", code, why);
++	printf("%s\n", text);
++	wuji_console_stop_show(text);
++	__asm__ volatile ("mrs %0, cntfrq_el0" : "=r"(hz));
++	for (unsigned tens = 0; tens < 3; tens++) {
++		(void)wuji_wdt_smc(WUJI_WDT_PING, 0, 0);
++		__asm__ volatile ("isb\n\tmrs %0, cntvct_el0" : "=r"(from));
++		do {
++			__asm__ volatile ("isb\n\tmrs %0, cntvct_el0" : "=r"(now));
++		} while (now - from < 10 * (hz ? hz : 19200000));
++	}
++	(void)wuji_wdt_smc(0xc4000012ULL, 0, 0);        /* PSCI SYSTEM_RESET2, warm: as wuji_autoreset_now() */
++	(void)wuji_wdt_smc(0x84000009ULL, 0, 0);        /* SYSTEM_RESET */
++	for (;;) {
++		__asm__ volatile ("wfe");               /* until the watchdog, which nobody pings now */
++	}
++}
+diff --git a/osfmk/console/video_console.c b/osfmk/console/video_console.c
+index 1ee758f..6032236 100644
+--- a/osfmk/console/video_console.c
++++ b/osfmk/console/video_console.c
+@@ -1288,6 +1288,34 @@ wuji_console_logo_show(void)
+ 	return 1;
+ }
+ 
++/* macos-0119: TEXT for wuji_refuse(), white on black, straight into the framebuffer. The panel's corners are round: three empty lines first. */
++void wuji_console_stop_show(const char *text);
++void
++wuji_console_stop_show(const char *text)
++{
++	wuji_console_video_off = 1;             /* nothing else draws from here on */
++	if (wuji_console_logo_show() != 1) {
++		return;
++	}
++	for (uint32_t left = 48, top = 3 * 48; *text != 0; text++) {
++		if (*text == '\n') {
++			left = 48;
++			top += 48;
++			continue;
++		}
++		for (uint32_t y = 0; y < 48 && top + y < vinfo.v_height; y++) {
++			uint32_t *line = (uint32_t *)(vinfo.v_baseaddr + (vm_offset_t)(top + y) * vinfo.v_rowbytes);
++			for (uint32_t x = 0; x < 24 && left + x < vinfo.v_width; x++) {
++				if (iso_font[(unsigned char)*text * ISO_CHAR_HEIGHT + y / 3] >> (x / 3) & 1) {
++					line[left + x] = 0xffffffffu;
++				}
++			}
++		}
++		left += 24;
++	}
++	__asm__ volatile ("dsb sy");
++}
++
+ void
+ vcputc_options(char c, __unused bool poll)
+ {
+diff --git a/osfmk/kern/startup.c b/osfmk/kern/startup.c
+index 7fe0f96..04c63c3 100644
+--- a/osfmk/kern/startup.c
++++ b/osfmk/kern/startup.c
+@@ -804,8 +804,9 @@ kernel_bootstrap_thread(void)
+ #ifdef  IOKIT
+ 	{
+ 		/* wuji: the Gunyah watchdog from here on, so that a hang or panic before bsd_init resets the device too. */
+-		extern void wuji_early_watchdog(void);
++		extern void wuji_early_watchdog(void), wuji_fill_check(void);
+ 		wuji_early_watchdog();
++		wuji_fill_check();      /* before the first driver */
+ 	}
+ 	kernel_bootstrap_log("PE_init_iokit");
+ 	PE_init_iokit();

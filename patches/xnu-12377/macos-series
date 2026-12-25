@@ -4,7 +4,7 @@
 #   0073  the profile carries the same change (macos-droidvm-k27-parity)
 #   0079  the profile has its own zone budget (macos-4k-zone-va-budget); macos-0079 lowers it for 12 GiB of RAM
 #   0080  the profile checks shared cache pages in parallel (cshash-native4k-parallel)
-#   0081  the iPadOS block tables; macos-0081 has the tables of the macOS files
+#   0081  the iPadOS block tables; a macOS kernel has none, they are filled in after the build (macos-0119)
 #   arm64-sleep-hook  the hook that is defined but never called; macos-0094 defines and calls it, after the patches it builds on
 0001-wuji-fbcon-console.patch
 0002-wuji-dt-interrupt-null-guards.patch
@@ -77,7 +77,6 @@
 0077-wuji-cpu-thermal-cache.patch
 0078-wuji-48-pages.patch
 macos-0079-wuji-large-ram-kmem.patch
-macos-0081-wuji-extents.patch
 0082-wuji-no-unlocked-mirror-write.patch
 0091-wuji-cell-reset.patch
 0093-wuji-reset-one-way.patch
@@ -115,3 +114,4 @@ macos-0115-oppo-read-failure-leaves-no-page.patch
 macos-0116-oppo-changed-text-pages.patch
 macos-0117-oppo-pipe2-registers.patch
 macos-0118-wuji-heap-below-image.patch
+macos-0119-wuji-fill-area.patch
