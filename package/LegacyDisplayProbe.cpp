@@ -8,6 +8,7 @@
 #include <libkern/c++/OSMetaClass.h>
 #include <libkern/c++/OSSerialize.h>
 #include <libkern/c++/OSData.h>
+#include <libkern/c++/OSKext.h>
 #include <kern/task.h>
 #include <kern/thread.h>
 #include "WujiLog.h"
@@ -870,6 +871,8 @@ void native_legacy_display_late_probe(void) {
     wuji_torch_init();
     wuji_haptic_init();
     wuji_sleep_probe();   // kern.wuji_sleep, with wuji-sleep=1; after everything it stops and starts
+    // Start our components in the boot collection (components/): 0 is started, 0xdc000001 is not in this collection.
+    WUJI_LOG("wuji: component sample 0x%x\n", OSKext::loadKextWithIdentifier("wuji.component.sample", false));
 #endif
     native_hid_input_probe();
     IOService *display=pendingLegacyDisplay;if(!display){native_legacy_display_checkpoint();return;}pendingLegacyDisplay=nullptr;
