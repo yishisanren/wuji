@@ -656,8 +656,10 @@ void msiWait(unsigned ms) {
 // WifiNet.cpp's kPowerSave asks from the caller's thread. The block table above has no lock: only the worker allocates and frees.
 extern "C" {volatile uint32_t wuji_wifi_trim;}
 // The network side calls this after it queued a frame: the WiFi thread sends it now instead of at its next wake.
-extern "C" volatile uint32_t wuji_wifi_save;   // WujiDisplayStandby.cpp: the display is off
-extern "C" int nw_ath12k_power_save(bool on);   // patches/Ath12kWifi/0009
+extern "C" volatile uint32_t wuji_wifi_save;   // WujiDisplayStandby.cpp: the display is off, 10 or 0
+extern "C" int32_t wuji_idle;                   // the same: kern.wuji_idle
+extern "C" int nw_ath12k_power_save(uint32_t how);   // patches/Ath12kWifi/0009
+extern "C" uint32_t nw_control_held;            // patches/Ath12kWifi/src-0006
 extern "C" void sheng_wifi_wake(void) {__atomic_store_n(&gMsiWake, 1u, __ATOMIC_RELEASE); thread_wakeup(event_t(&gMsiWake));}
 #include "WujiWifiPark.h"
 namespace {
@@ -772,6 +774,26 @@ unsigned idleBackoff(Backoff &b, bool netDone) {
     return wait > 1 ? wait : 0;
 }
 
+// What the dark asks of the radio, told when it changes: the receiver's power save (kern.wuji_idle's 2, and with it the trial's values from bit 16 up) and
+// PCIe L1 (8). saving: what was told last. A join makes the station anew, without power save: it is asked for again once the link is up. No station
+// there yet although the link is up: again a second later. now, again: ns.
+void radioSave(uint32_t &saving, uint64_t &again, bool up, uint64_t now) {
+    const uint32_t idle = (uint32_t)__atomic_load_n(&wuji_idle, __ATOMIC_RELAXED);
+    uint32_t save = up ? __atomic_load_n(&wuji_wifi_save, __ATOMIC_RELAXED) & idle : 0;
+    if (save & 2) save |= idle & 0xffff0000u;
+    uint32_t changed = save ^ saving;
+    if (up && (changed & 0xffff0002u)) {
+        int stations = 0;
+        if (now >= again) {stations = nw_ath12k_power_save(save & 0xffff0002u); again = now + 1000000000;}
+        if (stations > 0) {
+            again = 0;
+            native_wifi_logf(6, K("wifi: power save %u on %d stations, %#x"), save & 2, stations, save >> 16);
+        } else changed &= 8;
+    }
+    if (changed & 8) native_wifi_logf(6, K("wifi: PCIe L1 %u: %d"), save & 8, wuji_wifi_board_l1((save & 8) != 0));
+    saving ^= changed;
+}
+
 void wifiStack(const wuji_wifi_ep &ep, const wuji_wifi_arena &arena) {
     volatile uint32_t *st = native_wifi_mhi;
     if (!arenaInit(arena)) {st[0] = (uint32_t)-11; return;}
@@ -836,6 +858,7 @@ void wifiStack(const wuji_wifi_ep &ep, const wuji_wifi_arena &arena) {
     pLog(6, backoff.off ? K("wifi: idle back-off off (wuji-f 0x40000000): 1 ms polling until an MSI")
                         : K("wifi: idle back-off 10/20 ms while polling with the station off or idle"));
     uint32_t saving = 0;
+    uint64_t savingAgain = 0;
     for (uint64_t n = 0;; ++n) {
         const uint64_t began = pNowNs();
         const int busy = nw_wifi_step();
@@ -844,17 +867,10 @@ void wifiStack(const wuji_wifi_ep &ep, const wuji_wifi_arena &arena) {
         if (stepNs > longestStep) longestStep = stepNs;
         if (!netDone && nw_wifi_stats.stage >= 4) {netDone = true; netStart();}
         if (__atomic_exchange_n(&wuji_wifi_trim, 0u, __ATOMIC_ACQ_REL)) nw_wifi_buffer_pool_trim();
-        // A join makes the station anew, without power save: it is asked for again once the link is up.
         nw_wifi_status joined{}; nw_wifi_status_get(&joined);
-        const bool up = joined.state == NW_STA_UP;
-        if (const uint32_t save = up ? __atomic_load_n(&wuji_wifi_save, __ATOMIC_RELAXED) : 0; save != saving) {
-            const uint32_t changed = save ^ saving;
-            saving = save;
-            if (up && (changed & 2)) native_wifi_logf(6, K("wifi: power save %u on %d stations"), save & 2, nw_ath12k_power_save((save & 2) != 0));
-            if (changed & 8) native_wifi_logf(6, K("wifi: PCIe L1 %u: %d"), save & 8, wuji_wifi_board_l1((save & 8) != 0));
-        }
+        radioSave(saving, savingAgain, joined.state == NW_STA_UP, began);
         msiConfirm();
-        if (parkIfAsked((saving & 8) != 0)) saving = 0;   // both are asked for again once the link is up
+        if (parkIfAsked((saving & 8) != 0)) saving &= ~8u;   // L1 is off. The station may be the same one still; if not, its link is seen down first
         if (!busy) {
             if (msiTrusted()) {const unsigned wait = nw_wifi_wait_ms(1000); if (wait) msiWait(wait);}
             else if (const unsigned wait = idleBackoff(backoff, netDone)) {
@@ -879,7 +895,7 @@ void wifiStack(const wuji_wifi_ep &ep, const wuji_wifi_arena &arena) {
             native_wifi_logf(6, K("wifi: %u MSIs so far, vectors seen %08x"), gMsiCount, gMsiBits);
             native_wifi_logf(6, K("wifi: DMA used %zu peak %zu total %zu failures %u"), gArena.used, gArena.peak, gArena.bytes, gArena.failures);
             nw_control_stats cs{}; nw_wifi_control_stats_get(&cs);
-            native_wifi_logf(6, K("wifi: control owner %llu opens %llu closes %llu last %u status %u"), cs.active_session, cs.connections, cs.disconnections, cs.last_operation, cs.last_status);
+            native_wifi_logf(6, K("wifi: control owner %llu opens %llu closes %llu held %u last %u status %u"), cs.active_session, cs.connections, cs.disconnections, nw_control_held, cs.last_operation, cs.last_status);
             char link[128]; nw_wifi_link_state(link, sizeof(link));
             if (link[0]) native_wifi_logf(6, K("wifi: link %s"), link);
             const uint64_t end = pNowNs(), elapsed = end - reportStarted;

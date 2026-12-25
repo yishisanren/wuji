@@ -5,3 +5,4 @@ src-0002-awdl-stop-with-interface.patch
 src-0003-awdl-try.patch
 src-0004-park.patch
 src-0005-awdl-follow-and-aim.patch
+src-0006-close-outermost-and-group-row.patch
