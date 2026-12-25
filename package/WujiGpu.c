@@ -4510,7 +4510,7 @@ struct gpu_hw_default {
 };
 
 /* Adreno 840 non-context hardware defaults; entry order preserves per-pipe register write sequence. */
-static const struct gpu_hw_default gpu_hw_defaults[] __attribute__((section("__DATA_CONST,__const"))) = {
+static const struct gpu_hw_default gpu_hw_defaults[] = {
 	{ 0x00814u, 0x00000101u, GPU_MASK_GLOBAL },   /* CP_SMMU_STREAM_ID_LPAC */
 	{ 0x08702u, 0x00000800u, GPU_MASK_BR_BV },    /* GRAS_DBG_ECO_CNTL */
 	{ 0x08600u, 0x00200000u, GPU_MASK_BR_BV },    /* GRAS_TSEFE_DBG_ECO_CNTL */
@@ -4563,7 +4563,7 @@ static const struct gpu_hw_default gpu_hw_defaults[] __attribute__((section("__D
 	{ 0x09741u, 0x00000001u, GPU_MASK_BR_BV },    /* VPC_FLATSHADE_MODE_CNTL */
 };
 
-/* CP register protection slot encoding: [17:0] base dword, [31:18] (span_dwords - 1), bit 31 denies reads as well as writes. */
+/* CP register protection slot encoding: [17:0] base dword, [30:18] (span_dwords - 1), [31] denies reads as well as writes. */
 struct gpu_prot_span {
 	uint32_t base_reg;
 	uint16_t count_m1;
@@ -4581,7 +4581,7 @@ gpu_prot_word(const struct gpu_prot_span *s)
 }
 
 /* Global CP protection slots 0..53 (entry order matches hardware slot indices 0x850 + i). */
-static const struct gpu_prot_span gpu_cp_prot_spans[] __attribute__((section("__DATA_CONST,__const"))) = {
+static const struct gpu_prot_span gpu_cp_prot_spans[] = {
 	{ 0x00008u, 0x039bu, 0u }, { 0x003b4u, 0x008bu, 0u }, { 0x00440u, 0x001fu, 1u },
 	{ 0x00580u, 0x005fu, 0u }, { 0x005e0u, 0x011fu, 1u }, { 0x0074au, 0x0005u, 0u },
 	{ 0x00759u, 0x001bu, 0u }, { 0x00775u, 0x000au, 1u }, { 0x00789u, 0x0000u, 0u },
@@ -4603,7 +4603,7 @@ static const struct gpu_prot_span gpu_cp_prot_spans[] __attribute__((section("__
 };
 
 /* TPL1 bicubic texture filter weights, slots 0..19 (0xb606 + i). */
-static const uint32_t gpu_tpl1_bicubic_taps[20] __attribute__((section("__DATA_CONST,__const"))) = {
+static const uint32_t gpu_tpl1_bicubic_taps[20] = {
 	0x00000000u, 0x3fe05ff4u, 0x3fa0ebeeu, 0x3f5193edu, 0x3f0243f0u,
 	0x00000000u, 0x3fd093e8u, 0x3f4133dcu, 0x3ea1dfdbu, 0x3e0283e0u,
 	0x0000ac2bu, 0x0000f01du, 0x00114412u, 0x0021980au, 0x0051ec05u,
