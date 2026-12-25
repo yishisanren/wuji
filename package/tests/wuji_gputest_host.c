@@ -97,7 +97,7 @@ static uint32_t gr(uint32_t r) { return 1; }
 static uint64_t answer_ms; static uint32_t answer_hdr; static enum reply answer;
 static void put_answer(const uint32_t *w, unsigned n) {
   uint32_t *rq = hfi_q(1), *d = hfi_mem + 0x2000 / 4;
-  for (unsigned i = 0; i < (n + 3) / 4 * 4; i++) { d[rq[11]] = i < n ? w[i] : 0xfafafafa; rq[11] = (rq[11] + 1) % HFI_QUEUE_DWORDS; }
+  for (unsigned i = 0; i < (n + 3) / 4 * 4; i++) { d[rq[11]] = i < n ? w[i] : 0xfafafafa; rq[11] = (rq[11] + 1) % GMU_RING_WORDS; }
 }
 static void hfi_inval(const void *p, size_t n) { if (endless && p == hfi_q(1)) put_answer((uint32_t[4]){4u << 8 | 9}, 4); }
 static void gmu_answers(void) {
@@ -124,7 +124,7 @@ static void gmu_wr(uint32_t r, uint32_t v) {
   counter_writes += r == GMU_POWER_COUNTER_ENABLE_A8 || r == GMU_POWER_COUNTER_SELECT_XO0 || r == GMU_AO_GPU_CX_BUSY_MASK;
   if (r != GMU_HOST2GMU_INTR_SET) return;
   uint32_t *cq = hfi_q(0), m[4];
-  for (unsigned i = 0; i < 4; i++) { m[i] = (hfi_mem + 0x1000 / 4)[cq[10]]; cq[10] = (cq[10] + 1) % HFI_QUEUE_DWORDS; }
+  for (unsigned i = 0; i < 4; i++) { m[i] = (hfi_mem + 0x1000 / 4)[cq[10]]; cq[10] = (cq[10] + 1) % GMU_RING_WORDS; }
   CHECK(cq[10] == cq[11] && (m[0] & 0xffff) == (4u << 8 | 30) && m[1] == 1 && nsent < sizeof sent / sizeof sent[0]);
   sent[nsent++] = (struct sent){now_ns / NSEC_PER_MSEC, m[2], m[3], locked, retired == gpu_seqno};
   answer = (lose_from && nsent >= lose_from) || nsent == lose_only ? LOST : nsent == reply_at ? reply_with : ACK;
@@ -497,11 +497,11 @@ static void late_error(void) {
 static void spoil(void) {
   uint32_t *cq = hfi_q(0), *rq = hfi_q(1);
   switch (which) {
-    case 0: rq[10] = HFI_QUEUE_DWORDS; break;
+    case 0: rq[10] = GMU_RING_WORDS; break;
     case 1: rq[11] = ~0u; break;
     case 2: { const uint32_t none[4] = {30}; put_answer(none, 4); break; }                     // a message of no words
     case 3: { const uint32_t much[4] = {20u << 8 | 30}; put_answer(much, 4); break; }          // of more than there are
-    case 4: cq[10] = HFI_QUEUE_DWORDS; break;                                                // seen at the next vote
+    case 4: cq[10] = GMU_RING_WORDS; break;                                                // seen at the next vote
     case 5: endless = true; break;
   }
   g2h |= 1;

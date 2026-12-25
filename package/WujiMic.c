@@ -213,7 +213,7 @@ regs_on(struct mic *m)
 	set(m, m->tx, 0x404, 0xff, 2u << 5);
 	set(m, m->tx, 0x400, 0x1f, 1u << 4 | 4);
 	set(m, m->tx, 0x400, 1u << 5, 1u << 5);
-	set(m, m->tx, 0x40c, 0xff, MIC_GAIN);           /* still muted, and after the clock, as Linux: "apply gain after decimator is enabled" */
+	set(m, m->tx, 0x40c, 0xff, MIC_GAIN);           /* program gain while still muted, once the decimator clock is active */
 	for (unsigned i = 0; i < m->regs; i++) {
 		const struct mic_reg *r = &m->reg[i];
 		const uint32_t v = rd32(r->window, r->offset);

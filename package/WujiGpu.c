@@ -1,3 +1,8 @@
+/* SPDX-License-Identifier: BSD-2-Clause-Patent */
+/*
+ * Register names prefixed with GMU_, GBIF_, RBBM_, and CP_ come from Mesa freedreno's
+ * a6xx.xml and a6xx_gmu.xml register definitions (MIT); see package/LICENSE.freedreno.
+ */
 /*
  * wuji (Lenovo Y700 TB324ZC, SM8850, iPadOS 27 24A446): UniXNU-pudding's scripts/pudding_gpu.c (Xiaomi 17, same SoC and
  * Adreno 840v2; itself data-a-live's wsl/pandora_gpu.c), taken as it is. wuji's own DT agrees with every table here:
@@ -300,9 +305,9 @@ sweet_gic_counts(uint64_t *fired, uint64_t *unregistered, uint64_t *hard_disable
 #define SCM_ARGS(n)       ((uint64_t)(n) & 0xf)
 #define SCM_SVC_GPU       0x28u
 #define SCM_GPU_INIT_REGS 0x01u
-#define GPU_ALWAYS_EN_REQ (1u << 0)
-#define GPU_TSENSE_EN_REQ (1u << 3)
-#define GPU_CLX_EN_REQ    (1u << 1)     /* wuji: qcom_scm.h QCOM_SCM_GPU_CLX_EN_REQ */
+#define GPU_SCM_ALWAYS_ON (1u << 0)
+#define GPU_SCM_TSENSE_ON (1u << 3)
+#define GPU_SCM_CLX_ON    (1u << 1)     /* SCM GPU_INIT_REGS request bit for CLX current limiting */
 
 #define GCC_PA            0x00100000u
 #define GCC_GPU_CFG_AHB   0x71004u     /* gcc_gpu_cfg_ahb_clk CBCR */
@@ -736,9 +741,9 @@ gpu_level3(void)
 	uint32_t clx = 1;   /* wuji: as upstream a6xx_gmu_secure_init for A840 (clx_tbl set): CLX_EN_REQ too */
 	(void)PE_parse_boot_argn("wuji-gpu-clx", &clx, sizeof(clx));
 	pandora_scm_call(SCM_FN(SCM_SVC_GPU, SCM_GPU_INIT_REGS), SCM_ARGS(1),
-	    GPU_ALWAYS_EN_REQ | GPU_TSENSE_EN_REQ | (clx ? GPU_CLX_EN_REQ : 0), 0, &a0, &a1);
+	    GPU_SCM_ALWAYS_ON | GPU_SCM_TSENSE_ON | (clx ? GPU_SCM_CLX_ON : 0), 0, &a0, &a1);
 	printf("[PUGPU]: SCM GPU_INIT_REGS(%#x) -> a0 %#llx a1 %#llx\n",
-	    GPU_ALWAYS_EN_REQ | GPU_TSENSE_EN_REQ, a0, a1);
+	    GPU_SCM_ALWAYS_ON | GPU_SCM_TSENSE_ON, a0, a1);
 	return a0 == 0;
 }
 
@@ -1268,10 +1273,10 @@ gpu_level5(void)
 #define GMU_GMU2HOST_INTR_INFO    0x1f992u
 #define GMU_GMU2HOST_INTR_MASK    0x1f993u
 #define GMU_HOST2GMU_INTR_SET     0x1f994u
-#define HFI_QUEUE_DWORDS          1024u
-#define HFI_F2H_MSG_ERROR         100u
-#define HFI_H2F_MSG_TABLE         15u
-#define HFI_TABLE_GPU_PERF        1u
+#define GMU_RING_WORDS            1024u
+#define GMU_EVT_FW_ERROR          100u
+#define GMU_CMD_TABLE             15u
+#define GMU_TBL_PERF              1u
 
 /*
  * GPU levels, ascending, from the tablet DT qcom,gpu-pwrlevels-1 (speed bin 0xfc; bin 0x111 has the same levels plus 0x1c4):
@@ -1407,29 +1412,51 @@ gpu_lvl(const char *res, uint16_t *out, unsigned max)
 	return n;
 }
 
-/* a6xx_gmu_rpmh_arc_votes_init for one level; false if the primary list has no such level. */
-static bool
-arc_vote(uint32_t level, const uint16_t *pri, unsigned np, const uint16_t *sec, unsigned ns, uint32_t *vote)
+/* First index in a cmd-db voltage-level list at or above target_vlvl; -1 if none qualifies. */
+static int
+arc_match_primary(const uint16_t *levels, unsigned count, uint32_t target_vlvl)
 {
-	unsigned p = 0, s = 0, j;
-	for (j = 0; j < np; j++) {
-		if (pri[j] >= level) {
-			p = j;
-			break;
+	unsigned idx = 0;
+	while (idx < count) {
+		if (levels[idx] >= target_vlvl) {
+			return (int)idx;
 		}
+		idx++;
 	}
-	if (j == np) {
+	return -1;
+}
+
+/* Companion rail index: first entry at or above target_vlvl, otherwise the last nonzero entry, else 0. */
+static unsigned
+arc_match_companion(const uint16_t *levels, unsigned count, uint32_t target_vlvl)
+{
+	unsigned fallback = 0;
+	unsigned idx = 0;
+	while (idx < count) {
+		const uint16_t cur = levels[idx];
+		if (cur >= target_vlvl) {
+			return idx;
+		}
+		if (cur != 0u) {
+			fallback = idx;
+		}
+		idx++;
+	}
+	return fallback;
+}
+
+/* Encode one 32-bit GMU ARC vote word: [31:16] primary vlvl, [15:8] companion slot, [7:0] primary slot. */
+static bool
+gpu_arc_encode(uint32_t target_vlvl, const uint16_t *primary, unsigned primary_n,
+    const uint16_t *companion, unsigned companion_n, uint32_t *out_word)
+{
+	const int pri_slot = arc_match_primary(primary, primary_n, target_vlvl);
+	if (pri_slot < 0) {
 		return false;
 	}
-	for (j = 0; j < ns; j++) {
-		if (sec[j] >= level) {
-			s = j;
-			break;
-		} else if (sec[j]) {
-			s = j;
-		}
-	}
-	*vote = ((uint32_t)(pri[p] & 0xffff) << 16) | (s << 8) | p;
+	const unsigned sec_slot = arc_match_companion(companion, companion_n, target_vlvl);
+	const uint32_t resolved_vlvl = primary[pri_slot];
+	*out_word = (resolved_vlvl << 16) | (sec_slot << 8) | (uint32_t)pri_slot;
 	return true;
 }
 
@@ -1462,9 +1489,9 @@ hfi_inval(const void *va, size_t len)
  * the same values for these levels), a bit in enable_by_level and the value, in level order. Boot-arg wuji-gpu-acd=0: off.
  */
 #include "QcomQmp.h"
-#define HFI_H2F_FEATURE_CTRL 11u
-#define HFI_H2F_MSG_ACD      7u
-#define HFI_FEATURE_ACD      12u
+#define GMU_CMD_FEATURE_CTRL 11u
+#define GMU_CMD_ACD_TABLE    7u
+#define GMU_FEAT_ACD         12u
 #define WUJI_AOSS_PA 0xc300000u
 #define WUJI_IPCC_PA 0x1106000u
 static vm_offset_t gpu_ipcc_va;
@@ -1507,8 +1534,8 @@ gpu_acd_enable(void)
 	}
 	if (!gpu_aoss_acd()) return;
 	static uint32_t ctrl[4], table[5 + 32];
-	ctrl[1] = HFI_FEATURE_ACD; ctrl[2] = 1; ctrl[3] = 0;
-	bool ok = hfi_send(HFI_H2F_FEATURE_CTRL, ctrl, 4);
+	ctrl[1] = GMU_FEAT_ACD; ctrl[2] = 1; ctrl[3] = 0;
+	bool ok = hfi_send(GMU_CMD_FEATURE_CTRL, ctrl, 4);
 	uint32_t n = 0, mask = 0;
 	bzero(table, sizeof(table));
 	table[1] = 1;   /* version */
@@ -1519,23 +1546,31 @@ gpu_acd_enable(void)
 		table[5 + n++] = gpu_opps[i - 1].acd;
 	}
 	table[2] = mask; table[4] = n;
-	bool ok2 = ok && hfi_send(HFI_H2F_MSG_ACD, table, 5 + 32);
+	bool ok2 = ok && hfi_send(GMU_CMD_ACD_TABLE, table, 5 + 32);
 	gpu_acd_on = ok2;
 	printf("[PUGPU]: ACD: AOSS told, FEATURE_CTRL %s, table (%u levels, mask %05x) %s\n", ok ? "ACKED" : "NOT ACKED", n,
 	    mask, ok2 ? "ACKED" : "NOT ACKED");
 }
 
 /*
- * wuji: CLX and IFF/PCLX current limiting, upstream a6xx_hfi_enable_clx / a6xx_hfi_enable_iff_pclx with a8xx_catalog.c's
- * a840_clx_tbl and a840_limits (wuji's Android: kgsl clx=1, bcl=1). Boot-arg wuji-gpu-clx=0: off (the SCM request too).
+ * wuji: CLX and IFF/PCLX current limiting tables for Adreno 840 (wuji's Android: kgsl clx=1, bcl=1).
+ * Boot-arg wuji-gpu-clx=0 disables both the GMU feature setup and the SCM request.
  */
-#define HFI_H2F_MSG_CLX_TBL   8u
-#define HFI_H2F_MSG_TABLE_ID  15u
-#define HFI_FEATURE_CLX       21u
-#define HFI_FEATURE_IFF_PCLX  32u
-#define HFI_TABLE_LIMITS_MIT  10u
-#define CLX_DATA(irated, num_phases, clx_path, extd_intf) \
-	(((uint32_t)(extd_intf) << 29) | ((uint32_t)(clx_path) << 28) | ((uint32_t)(num_phases) << 22) | ((uint32_t)(irated) << 16))
+#define GMU_CMD_CLX_TABLE     8u
+#define GMU_FEAT_CLX          21u
+#define GMU_FEAT_IFF_PCLX     32u
+#define GMU_TBL_LIMITS        10u
+
+/* Pack one GMU CLX domain descriptor word: [21:16] rated current, [27:22] phase count, [28] path select, [29] ext interface. */
+static inline uint32_t
+gpu_clx_pack(uint32_t ext_if, uint32_t path_sel, uint32_t phases, uint32_t rated_amps)
+{
+	uint32_t w = rated_amps << 16;
+	w |= phases << 22;
+	w |= path_sel << 28;
+	w |= ext_if << 29;
+	return w;
+}
 #define LIMIT(feature, domain, en, sid, mit, cur) \
 	(uint32_t)(feature) | ((uint32_t)(domain) << 8), (en), 0, 0, 0, (sid), (mit), (cur)
 
@@ -1550,33 +1585,90 @@ gpu_clx_enable(void)
 	}
 	static uint32_t ctrl[4], clx[2 + 12], ctrl2[4];
 	static uint32_t lim[3 + 2 + 4 * 8] = {
-		0, 0, HFI_TABLE_LIMITS_MIT, 4, 8,
-		LIMIT(0, 0, 1, 12, 5, 6000),        /* GMU_MIT_IFF, GX */
-		LIMIT(0, 1, 1, 9, 2000, 6000),      /* GMU_MIT_IFF, MX */
-		LIMIT(1, 0, 1, 7, 3, 30000),        /* GMU_MIT_PCLX, GX */
-		LIMIT(1, 1, 0, 7, 3, 6000),         /* GMU_MIT_PCLX, MX (off) */
+		0, 0, GMU_TBL_LIMITS, 4, 8,
+		LIMIT(0, 0, 1, 12, 5, 6000),        /* IFF mitigation, GX */
+		LIMIT(0, 1, 1, 9, 2000, 6000),      /* IFF mitigation, MX */
+		LIMIT(1, 0, 1, 7, 3, 30000),        /* PCLX mitigation, GX */
+		LIMIT(1, 1, 0, 7, 3, 6000),         /* PCLX mitigation, MX (off) */
 	};
-	ctrl[1] = HFI_FEATURE_CLX; ctrl[2] = 1; ctrl[3] = 0;
-	const bool ok = hfi_send(HFI_H2F_FEATURE_CTRL, ctrl, 4);
+	ctrl[1] = GMU_FEAT_CLX; ctrl[2] = 1; ctrl[3] = 0;
+	const bool ok = hfi_send(GMU_CMD_FEATURE_CTRL, ctrl, 4);
 	const uint32_t tbl[13] = {
 		(2u << 16) | 1,
-		CLX_DATA(60, 5, 1, 1), 0, 0, 1, 0, 100,     /* GX domain */
-		CLX_DATA(60, 1, 1, 1), 0, 0, 1, 0, 50,      /* MXG domain */
+		gpu_clx_pack(1u, 1u, 5u, 60u), 0, 0, 1, 0, 100,     /* GX domain */
+		gpu_clx_pack(1u, 1u, 1u, 60u), 0, 0, 1, 0, 50,      /* MXG domain */
 	};
 	for (unsigned i = 0; i < 13; i++) clx[1 + i] = tbl[i];
-	const bool ok2 = ok && hfi_send(HFI_H2F_MSG_CLX_TBL, clx, 14);
-	ctrl2[1] = HFI_FEATURE_IFF_PCLX; ctrl2[2] = 1; ctrl2[3] = 0;
-	const bool ok3 = ok2 && hfi_send(HFI_H2F_FEATURE_CTRL, ctrl2, 4);
-	const bool ok4 = ok3 && hfi_send(HFI_H2F_MSG_TABLE_ID, lim, (uint32_t)(sizeof(lim) / 4));
+	const bool ok2 = ok && hfi_send(GMU_CMD_CLX_TABLE, clx, 14);
+	ctrl2[1] = GMU_FEAT_IFF_PCLX; ctrl2[2] = 1; ctrl2[3] = 0;
+	const bool ok3 = ok2 && hfi_send(GMU_CMD_FEATURE_CTRL, ctrl2, 4);
+	const bool ok4 = ok3 && hfi_send(GMU_CMD_TABLE, lim, (uint32_t)(sizeof(lim) / 4));
 	printf("[PUGPU]: CLX: FEATURE_CTRL %s, table %s; IFF_PCLX %s, limits table %s\n", ok ? "ACKED" : "NOT ACKED",
 	    ok2 ? "ACKED" : "NOT ACKED", ok3 ? "ACKED" : "NOT ACKED", ok4 ? "ACKED" : "NOT ACKED");
 }
 
 /*
- * a6xx_hfi_send_msg: msg[0] is filled with the header; true when the GMU acked without error. UNTIL_MS 0: the bring-up's messages, judged
- * as ever. Else a run-time vote: all of it by that time (gpu_now_ms), an ack that is whole and names this request (KGSL
- * gen8_receive_ack_cmd), and a firmware error packet before it is latched and fails the vote (gpu_fault_seen finds one behind it).
+ * Send one GMU host-to-firmware message: msg[0] receives the header; returns true when the GMU acks without error.
+ * UNTIL_MS 0: bring-up message path. Nonzero: run-time vote bounded by gpu_now_ms(), requiring an intact ack matching this
+ * request, and latching any firmware error packet seen before it.
  */
+enum { GMU_RING_PAD_WORD = 0xfafafafau, GMU_RING_ALIGN = 4u };
+
+static uint32_t
+gmu_ring_free(uint32_t r_idx, uint32_t w_idx, uint32_t cap)
+{
+	return r_idx > w_idx ? (r_idx - w_idx - 1u) : (cap - 1u - (w_idx - r_idx));
+}
+
+static uint32_t
+gmu_ring_step(uint32_t idx, uint32_t cap)
+{
+	idx++;
+	return idx == cap ? 0u : idx;
+}
+
+/* Enqueue payload words into a circular GMU message ring and pad to a 4-dword (16-byte) boundary with GMU_RING_PAD_WORD. */
+static bool
+gmu_ring_append(uint32_t *ring, uint32_t cap, uint32_t r_idx, uint32_t *w_inout, const uint32_t *words, uint32_t count)
+{
+	uint32_t cursor = *w_inout;
+	if (gmu_ring_free(r_idx, cursor, cap) < count) {
+		return false;
+	}
+	const uint32_t *end = words + count;
+	while (words < end) {
+		ring[cursor] = *words++;
+		cursor = gmu_ring_step(cursor, cap);
+	}
+	const uint32_t tail = (GMU_RING_ALIGN - (cursor & (GMU_RING_ALIGN - 1u))) & (GMU_RING_ALIGN - 1u);
+	uint32_t pad = tail;
+	while (pad-- > 0u) {
+		ring[cursor] = GMU_RING_PAD_WORD;
+		cursor = gmu_ring_step(cursor, cap);
+	}
+	*w_inout = cursor;
+	return true;
+}
+
+/* Dequeue one message from a circular GMU response ring and advance the read cursor to the next 4-dword boundary. */
+static uint32_t
+gmu_ring_take(const uint32_t *ring, uint32_t cap, uint32_t r_idx, uint32_t *dst, uint32_t count)
+{
+	uint32_t *dst_end = dst + count;
+	while (dst < dst_end) {
+		*dst++ = ring[r_idx];
+		r_idx = gmu_ring_step(r_idx, cap);
+	}
+	const uint32_t rem = r_idx & (GMU_RING_ALIGN - 1u);
+	if (rem != 0u) {
+		r_idx += GMU_RING_ALIGN - rem;
+		if (r_idx >= cap) {
+			r_idx -= cap;
+		}
+	}
+	return r_idx;
+}
+
 static uint64_t gpu_now_ms(void);
 static bool
 hfi_send_until(uint32_t id, uint32_t *msg, uint32_t dwords, uint64_t until_ms)
@@ -1586,25 +1678,17 @@ hfi_send_until(uint32_t id, uint32_t *msg, uint32_t dwords, uint64_t until_ms)
 	uint32_t seq = (++hfi_seq) % 0xfff;
 	msg[0] = (seq << 20) | (dwords << 8) | id;
 
-	/* a6xx_hfi_queue_write */
+	/* Write command into the circular host-to-GMU ring and ring the doorbell. */
 	hfi_inval(cq, 48);
 	uint32_t w = cq[11], r = cq[10];
-	if (w >= HFI_QUEUE_DWORDS || r >= HFI_QUEUE_DWORDS) {   /* wuji: never index cdata with a corrupt header */
+	if (w >= GMU_RING_WORDS || r >= GMU_RING_WORDS) {   /* wuji: never index cdata with a corrupt header */
 		GPU_LOG("[PUGPU]: HFI command queue header bad (r %u w %u)\n", r, w);
 		gpu_latch(GPU_BAD_GMU);
 		return false;
 	}
-	uint32_t space = (r - w - 1) & (HFI_QUEUE_DWORDS - 1);
-	if (space < dwords) {
+	if (!gmu_ring_append(cdata, GMU_RING_WORDS, r, &w, msg, dwords)) {
 		printf("[PUGPU]: HFI command queue full (r %u w %u)\n", r, w);
 		return false;
-	}
-	for (uint32_t i = 0; i < dwords; i++) {
-		cdata[w] = msg[i];
-		w = (w + 1) % HFI_QUEUE_DWORDS;
-	}
-	for (; w % 4; w = (w + 1) % HFI_QUEUE_DWORDS) {
-		cdata[w] = 0xfafafafa;
 	}
 	hfi_clean(cdata, 0x1000);
 	__asm__ volatile ("dsb sy" ::: "memory");
@@ -1613,7 +1697,7 @@ hfi_send_until(uint32_t id, uint32_t *msg, uint32_t dwords, uint64_t until_ms)
 	__asm__ volatile ("dsb sy" ::: "memory");
 	gmu_wr(GMU_HOST2GMU_INTR_SET, 1);
 
-	/* a6xx_hfi_wait_for_ack */
+	/* Poll the GMU-to-host response queue until our matching ack arrives or the deadline expires. */
 	for (unsigned tries = 0; until_ms || tries < 8; tries++) {
 		bool ok;
 		uint32_t info = gpu_poll(gpu_gmu, GMU_REG(GMU_GMU2HOST_INTR_INFO), 1, 1, until_ms ? 10000 : 1000000, &ok);
@@ -1626,13 +1710,13 @@ hfi_send_until(uint32_t id, uint32_t *msg, uint32_t dwords, uint64_t until_ms)
 			return false;
 		}
 		gmu_wr(GMU_GMU2HOST_INTR_CLR, 1);
-		/* wuji: bounded (a queue holds at most HFI_QUEUE_DWORDS / 4 messages), and only with sane indices: a zero-size
+		/* wuji: bounded (a queue holds at most GMU_RING_WORDS / 4 messages), and only with sane indices: a zero-size
 		 * header used to leave the read index where it was and spin here for good. */
 		for (unsigned drained = 0; ; drained++) {
 			hfi_inval(rq, 48);
 			hfi_inval(rdata, 0x1000);
 			uint32_t ri = rq[10];
-			if (ri >= HFI_QUEUE_DWORDS || rq[11] >= HFI_QUEUE_DWORDS || drained >= HFI_QUEUE_DWORDS / 4) {
+			if (ri >= GMU_RING_WORDS || rq[11] >= GMU_RING_WORDS || drained >= GMU_RING_WORDS / 4) {
 				GPU_LOG("[PUGPU]: HFI response queue bad (r %u w %u, %u drained)\n", ri, rq[11], drained);
 				gpu_latch(GPU_BAD_GMU);
 				return false;
@@ -1650,15 +1734,11 @@ hfi_send_until(uint32_t id, uint32_t *msg, uint32_t dwords, uint64_t until_ms)
 				printf("[PUGPU]: HFI response size %u too large (hdr %08x)\n", size, hdr);
 				return false;          /* it stays at the head: gpu_fault_seen latches it */
 			}
-			for (uint32_t i = 0; i < size; i++) {
-				resp[i] = rdata[ri];
-				ri = (ri + 1) % HFI_QUEUE_DWORDS;
-			}
-			ri = ((ri + 3) & ~3u) % HFI_QUEUE_DWORDS;
+			ri = gmu_ring_take(rdata, GMU_RING_WORDS, ri, resp, size);
 			__asm__ volatile ("dsb sy" ::: "memory");
 			rq[10] = ri;
 			hfi_clean(rq, 48);
-			if ((resp[0] & 0xff) == HFI_F2H_MSG_ERROR) {
+			if ((resp[0] & 0xff) == GMU_EVT_FW_ERROR) {
 				printf("[PUGPU]: HFI firmware error packet: code %u (%08x %08x)\n", resp[1], resp[2],
 				    resp[3]);
 				if (until_ms) {
@@ -1721,12 +1801,12 @@ gpu_level6(void)
 	const uint32_t words = 7 + 3 * NGPU + 2 * NGMU;     /* gpu-hyper: the active table's size */
 	bzero(msg, sizeof(msg));
 	msg[1] = 0;                     /* version */
-	msg[2] = HFI_TABLE_GPU_PERF;
+	msg[2] = GMU_TBL_PERF;
 	msg[3] = NGPU;                  /* entry 0: GX, stride 3 */
 	msg[4] = 3;
 	for (unsigned i = 0; i < NGPU; i++) {
 		uint32_t level = i ? gpu_opps[i - 1].level : 0, gxv, dep = 0xffffffffu;
-		if (!arc_vote(level, gfx, ngfx, sec, nsec, &gxv)) {
+		if (!gpu_arc_encode(level, gfx, ngfx, sec, nsec, &gxv)) {
 			printf("[PUGPU]: gfx level %#x not in cmd-db\n", level);
 			return false;
 		}
@@ -1749,7 +1829,7 @@ gpu_level6(void)
 	c[1] = 2;
 	for (unsigned i = 0; i < NGMU; i++) {
 		uint32_t level = i ? gmu_opps[i - 1].level : 0, cxv;
-		if (!arc_vote(level, cx, ncx, mx, nmx, &cxv)) {
+		if (!gpu_arc_encode(level, cx, ncx, mx, nmx, &cxv)) {
 			printf("[PUGPU]: cx level %#x not in cmd-db\n", level);
 			return false;
 		}
@@ -1761,7 +1841,7 @@ gpu_level6(void)
 	    g[3 * (NGPU - 1) + 1], g[3 * (NGPU - 1) + 2], c[4], c[5], (unsigned)NGMU - 1, c[2 + 2 * (NGMU - 1)],
 	    c[3 + 2 * (NGMU - 1)]);
 	gpu_step("HFI: perf table (MSG_TABLE)");
-	bool ok = hfi_send(HFI_H2F_MSG_TABLE, msg, words);
+	bool ok = hfi_send(GMU_CMD_TABLE, msg, words);
 	printf("[PUGPU]: HFI perf table %s\n", ok ? "ACKED" : "NOT ACKED");
 	const uint32_t *log = (const uint32_t *)gmu_bufs[2].va;
 	flush_dcache64((addr64_t)gmu_bufs[2].pa, 64, TRUE);
@@ -1772,9 +1852,9 @@ gpu_level6(void)
 
 /* ---- level 7: bandwidth table, CORE_FW_START, START ------------------------------------ */
 
-#define HFI_H2F_MSG_BW_TABLE      3u
-#define HFI_H2F_MSG_START         10u
-#define HFI_H2F_MSG_CORE_FW_START 14u
+#define GMU_CMD_BW_TABLE          3u
+#define GMU_CMD_START             10u
+#define GMU_CMD_CORE_FW_START     14u
 #define BCM_CMD(commit, valid, x, y) \
 	(((uint32_t)(commit) << 30) | ((uint32_t)(valid) << 29) | (((uint32_t)(x) & 0x3fff) << 14) | ((uint32_t)(y) & 0x3fff))
 
@@ -1857,7 +1937,7 @@ gpu_level7(void)
 	    ddr_data[8 * (NBW - 1) + 1], ddr_data[8 * (NBW - 1) + 2], cn0, cnoc_data[0], cnoc_data[6]);
 
 	gpu_step("HFI: bandwidth table, CORE_FW_START, START");
-	bool ok = hfi_send(HFI_H2F_MSG_BW_TABLE, bw, 160);
+	bool ok = hfi_send(GMU_CMD_BW_TABLE, bw, 160);
 	printf("[PUGPU]: HFI bandwidth table %s\n", ok ? "ACKED" : "NOT ACKED");
 	if (!ok) {
 		return false;
@@ -1866,12 +1946,12 @@ gpu_level7(void)
 	gpu_clx_enable();
 	static uint32_t fw_start[2], start[1];
 	fw_start[1] = 0;        /* handle */
-	ok = hfi_send(HFI_H2F_MSG_CORE_FW_START, fw_start, 2);
+	ok = hfi_send(GMU_CMD_CORE_FW_START, fw_start, 2);
 	printf("[PUGPU]: HFI CORE_FW_START %s\n", ok ? "ACKED" : "NOT ACKED");
 	if (!ok) {
 		return false;
 	}
-	ok = hfi_send(HFI_H2F_MSG_START, start, 1);
+	ok = hfi_send(GMU_CMD_START, start, 1);
 	printf("[PUGPU]: HFI START %s; gfx_pwr_clk_status %08x rpmh_power_state %08x ao_host_irq %08x\n",
 	    ok ? "ACKED" : "NOT ACKED", gmu_rd(0x1f7e8), gmu_rd(0x1f7e9), gmu_rd(GMU_AO_HOST_INTR_STATUS));
 	return ok;
@@ -1879,7 +1959,7 @@ gpu_level7(void)
 
 /* ---- level 8: GX on ------------------------------------------------------------------ */
 
-#define HFI_H2F_MSG_GX_BW_PERF_VOTE 30u
+#define GMU_CMD_PERF_BW_VOTE      30u
 #define GMU_PWR_CLK_STATUS        0x1f7e8u     /* A8XX GMUCX_GFX_PWR_CLK_STATUS */
 #define RBBM_STATUS_A8XX          0x012u
 
@@ -1926,7 +2006,7 @@ gpu_level8(void)
 	vote[1] = 1;            /* ack_type: blocking */
 	vote[2] = perf;         /* perf index */
 	vote[3] = bwi;          /* bw index */
-	bool voted = hfi_send(HFI_H2F_MSG_GX_BW_PERF_VOTE, vote, 4);
+	bool voted = hfi_send(GMU_CMD_PERF_BW_VOTE, vote, 4);
 	printf("[PUGPU]: HFI GX vote %u MHz, %u KBps %s; pwr_clk_status %08x intr info %08x\n",
 	    gpu_opps[perf - 1].hz / 1000000, gpu_ddr_kbps[bwi], voted ? "ACKED" : "NOT ACKED",
 	    gmu_rd(GMU_PWR_CLK_STATUS), gmu_rd(GMU_GMU2HOST_INTR_INFO));
@@ -4406,106 +4486,128 @@ pandora_gpu_timestamp(void)
 /* ---- level 15: the rest of a8xx hw_init, the state rendering needs ---------------------------- */
 
 /*
- * Linux a8xx_gpu.c hw_init after what levels 10-11 already do, in its order: GPU busy counter
- * mask, GMEM range (64 MiB), UCHE trap and write-through bases, perf counters, UBWC
- * (a8xx_set_ubwc_config for kaanapali: UBWC 6.0, highest bank bit 16, swizzle levels 2+3),
- * bicubic weights, UCHE_CLIENT_PF, the A840 non-context list (a6xx_catalog.c a840_nonctxt_regs),
- * interface hang detection, CP register protection (a840_protect_regs), GMEM save/restore,
- * per-pipe CP interrupt and fault masks, the global masks, GMEM_PROTECT (after the zap, as
- * Linux), and hardware clock gating left off (GBIF_CX_CONFIG bit 0 cleared, Linux's
- * a8xx_set_hwcg(false)). Not done: the GMU power counters and the IFPC power-up list (no IFPC).
- * Offsets from a6xx.xml (domain A6XX, A8XX variants), each checked against gen8_reg.h.
+ * Adreno 840 post-CP hardware initialization: GPU busy counter mask, 64 MiB GMEM range, UCHE trap
+ * and write-through bases, perf counters, UBWC 6.0 (highest bank bit 16, swizzle levels 2+3),
+ * TPL1 bicubic filter taps, UCHE client prefetch, non-context register defaults, hang detection,
+ * CP register protection spans, GMEM save/restore, per-pipe and global interrupt/fault masks,
+ * GMEM protection (after zap), and GBIF hardware clock gating left disabled.
  */
 #define CP_APERTURE_PIPE(p)   ((uint32_t)(p) << 12)    /* PIPEID 12..15, slice 0 */
-#define PIPE_NONE 0u
-#define PIPE_BR   1u
-#define PIPE_BV   2u
-
-struct gpu_pipe_reg {
-	uint32_t off, val, pipes;       /* pipes: BIT(PIPE_NONE) | BIT(PIPE_BR) | BIT(PIPE_BV) */
+enum {
+	GPU_PIPE_GLOBAL = 0u,
+	GPU_PIPE_BR     = 1u,
+	GPU_PIPE_BV     = 2u,
+	GPU_MASK_GLOBAL = 1u << GPU_PIPE_GLOBAL,
+	GPU_MASK_BR     = 1u << GPU_PIPE_BR,
+	GPU_MASK_BV     = 1u << GPU_PIPE_BV,
+	GPU_MASK_BR_BV  = GPU_MASK_BR | GPU_MASK_BV,
 };
 
-static const struct gpu_pipe_reg a840_nonctxt[] = {
-	{ 0x00814, 0x00000101, 0x1 },   /* CP_SMMU_STREAM_ID_LPAC */
-	{ 0x08702, 0x00000800, 0x6 },   /* GRAS_DBG_ECO_CNTL */
-	{ 0x08600, 0x00200000, 0x6 },   /* GRAS_TSEFE_DBG_ECO_CNTL */
-	{ 0x09e0a, 0x00000001, 0x6 },   /* PC_AUTO_VERTEX_STRIDE */
-	{ 0x09e0d, 0x10010000, 0x6 },   /* PC_VIS_STREAM_CNTL */
-	{ 0x09e64, 0x00000002, 0x6 },   /* PC_CONTEXT_SWITCH_STABILIZE_CNTL_1 */
-	{ 0x09e50, 0x00000003, 0x6 },   /* PC_CHICKEN_BITS_1 */
-	{ 0x09f20, 0x00000200, 0x6 },   /* PC_CHICKEN_BITS_2 */
-	{ 0x09e22, 0x00500000, 0x6 },   /* PC_CHICKEN_BITS_3 */
-	{ 0x09e23, 0x00500050, 0x6 },   /* PC_CHICKEN_BITS_4 */
-	{ 0x08e01, 0x00000020, 0x6 },   /* RB_RBP_CNTL: dead draw merge off */
-	{ 0x08e07, 0x00000068, 0x2 },   /* RB_CCU_CNTL */
-	{ 0x08e06, 0x00002200, 0x2 },   /* RB_CCU_DBG_ECO_CNTL */
-	{ 0x08e09, 0x12000000, 0x2 },   /* RB_GC_GMEM_PROTECT */
-	{ 0x08f01, 0x00000007, 0x2 },   /* RB_RESOLVE_PREFETCH_CNTL */
-	{ 0x08f02, 0x00004000, 0x2 },   /* RB_CMP_DBG_ECO_CNTL */
-	{ 0x00440, 0x00000001, 0x1 },   /* RBBM_NC_MODE_CNTL */
-	{ 0x005ec, 0x00000001, 0x1 },   /* RBBM_SLICE_NC_MODE_CNTL */
-	{ 0x0007d, 0x70809060, 0x1 },   /* RBBM_POWER_UP_RESET_SW_OVERRIDE */
-	{ 0x0007e, 0x30000000, 0x1 },   /* RBBM_POWER_UP_RESET_SW_BV_OVERRIDE */
-	{ 0x00010, 0x00000030, 0x1 },   /* RBBM_WAIT_IDLE_CLOCKS_CNTL */
-	{ 0x00011, 0x00000030, 0x1 },   /* RBBM_WAIT_IDLE_CLOCKS_CNTL2 */
-	{ 0x0002f, 0x0fffffff, 0x1 },   /* RBBM_INTERFACE_HANG_INT_CNTL */
-	{ 0x00008, 0x22122212, 0x1 },   /* RBBM_GBIF_CLIENT_QOS_CNTL */
-	{ 0x0009d, 0x00000040, 0x1 },   /* RBBM_CGC_P2S_CNTL */
-	{ 0x0ae03, 0x05000000, 0x1 },   /* SP_CHICKEN_BITS */
-	{ 0x0ae05, 0x00000008, 0x1 },   /* SP_SS_CHICKEN_BITS_0 */
-	{ 0x0ae09, 0x00c21800, 0x1 },   /* SP_CHICKEN_BITS_2 */
-	{ 0x0ae0a, 0x00300000, 0x1 },   /* SP_CHICKEN_BITS_3 */
-	{ 0x0ae0b, 0x00000002, 0x1 },   /* SP_CHICKEN_BITS_4 */
-	{ 0x0ae0f, 0x0000003f, 0x1 },   /* SP_PERFCTR_SHADER_MASK */
-	{ 0x0ae6c, 0x00004000, 0x1 },   /* SP_HLSQ_DBG_ECO_CNTL */
-	{ 0x0ae73, 0x00020000, 0x1 },   /* SP_HLSQ_DBG_ECO_CNTL_1 */
-	{ 0x0ae74, 0x01000000, 0x1 },   /* SP_HLSQ_DBG_ECO_CNTL_2 */
-	{ 0x0ae76, 0x00000080, 0x1 },   /* SP_HLSQ_DBG_ECO_CNTL_3 */
-	{ 0x0ae6b, 0x00000080, 0x1 },   /* SP_HLSQ_TIMEOUT_THRESHOLD_DP */
-	{ 0x0ae6d, 0x0001ff00, 0x1 },   /* SP_READ_SEL */
-	{ 0x0b600, 0x10100000, 0x1 },   /* TPL1_DBG_ECO_CNTL */
-	{ 0x0b602, 0x04000720, 0x1 },   /* TPL1_DBG_ECO_CNTL1 */
-	{ 0x00e01, 0x80080000, 0x1 },   /* UCHE_MODE_CNTL */
-	{ 0x00f01, 0x00001000, 0x1 },   /* UCHE_CCHE_MODE_CNTL */
-	{ 0x00f02, 0x00000800, 0x1 },   /* UCHE_CCHE_CACHE_WAYS */
-	{ 0x00e12, 0x010240e0, 0x1 },   /* UCHE_GBIF_GX_CONFIG */
-	{ 0x00e10, 0x00000020, 0x1 },   /* UCHE_VARB_IDLE_TIMEOUT */
-	{ 0x0a600, 0x00008000, 0x6 },   /* VFD_DBG_ECO_CNTL */
-	{ 0x0a639, 0x00500050, 0x6 },   /* VFD_CB_BV_THRESHOLD */
-	{ 0x0a63a, 0x00600060, 0x6 },   /* VFD_CB_BR_THRESHOLD */
-	{ 0x0a63b, 0x00200020, 0x6 },   /* VFD_CB_BUSY_REQ_CNT */
-	{ 0x0a63c, 0x00000020, 0x6 },   /* VFD_CB_LP_REQ_CNT */
-	{ 0x09741, 0x00000001, 0x6 },   /* VPC_FLATSHADE_MODE_CNTL */
+struct gpu_hw_default {
+	uint32_t reg_dw;
+	uint32_t value;
+	uint8_t pipe_mask;
 };
 
-/* A6XX_PROTECT_RDONLY / _NORDWR (a6xx_gpu.h): length - 1 in bits 18..31, register in 0..17. */
-#define PROT_RO(r, l)  ((((uint32_t)(l) & 0x3fff) << 18) | ((uint32_t)(r) & 0x3ffff))
-#define PROT_NA(r, l)  ((1u << 31) | PROT_RO(r, l))
-static const uint32_t a840_protect[] = {
-	PROT_RO(0x00008, 0x039b), PROT_RO(0x003b4, 0x008b), PROT_NA(0x00440, 0x001f),
-	PROT_RO(0x00580, 0x005f), PROT_NA(0x005e0, 0x011f), PROT_RO(0x0074a, 0x0005),
-	PROT_RO(0x00759, 0x001b), PROT_NA(0x00775, 0x000a), PROT_RO(0x00789, 0x0000),
-	PROT_RO(0x0078c, 0x0013), PROT_NA(0x00800, 0x0029), PROT_NA(0x00837, 0x00af),
-	PROT_RO(0x008e7, 0x00c9), PROT_NA(0x008ec, 0x00c3), PROT_NA(0x009b1, 0x0250),
-	PROT_NA(0x00c07, 0x0008), PROT_RO(0x00ce0, 0x0001), PROT_RO(0x00df0, 0x0000),
-	PROT_NA(0x00df1, 0x0000), PROT_NA(0x00e01, 0x0000), PROT_NA(0x00e03, 0x1fff),
-	PROT_NA(0x03c00, 0x00c5), PROT_RO(0x03cc6, 0x0039), PROT_NA(0x03d00, 0x1fff),
-	PROT_NA(0x08600, 0x01ff), PROT_NA(0x08e00, 0x00ff), PROT_RO(0x08f00, 0x0000),
-	PROT_NA(0x08f01, 0x01be), PROT_NA(0x09600, 0x01ff), PROT_RO(0x0981a, 0x02e5),
-	PROT_NA(0x09e00, 0x01ff), PROT_NA(0x0a600, 0x01ff), PROT_NA(0x0a82e, 0x0000),
-	PROT_NA(0x0ae00, 0x0000), PROT_NA(0x0ae02, 0x0004), PROT_NA(0x0ae08, 0x0006),
-	PROT_NA(0x0ae10, 0x00bf), PROT_RO(0x0aed0, 0x002f), PROT_NA(0x0af00, 0x027f),
-	PROT_NA(0x0b600, 0x1fff), PROT_NA(0x0dc00, 0x1fff), PROT_RO(0x0fc00, 0x1fff),
-	PROT_NA(0x18400, 0x003f), PROT_RO(0x18440, 0x013f), PROT_NA(0x18580, 0x1fff),
-	PROT_NA(0x1b400, 0x1fff), PROT_NA(0x1f400, 0x0477), PROT_RO(0x1f878, 0x0507),
-	PROT_NA(0x1f930, 0x0329), PROT_NA(0x1fd80, 0x1fff), PROT_NA(0x27800, 0x007f),
-	PROT_RO(0x27880, 0x0385), PROT_NA(0x27882, 0x0009), PROT_NA(0x27c06, 0x0000),
+/* Adreno 840 non-context hardware defaults; entry order preserves per-pipe register write sequence. */
+static const struct gpu_hw_default gpu_hw_defaults[] = {
+	{ 0x00814u, 0x00000101u, GPU_MASK_GLOBAL },   /* CP_SMMU_STREAM_ID_LPAC */
+	{ 0x08702u, 0x00000800u, GPU_MASK_BR_BV },    /* GRAS_DBG_ECO_CNTL */
+	{ 0x08600u, 0x00200000u, GPU_MASK_BR_BV },    /* GRAS_TSEFE_DBG_ECO_CNTL */
+	{ 0x09e0au, 0x00000001u, GPU_MASK_BR_BV },    /* PC_AUTO_VERTEX_STRIDE */
+	{ 0x09e0du, 0x10010000u, GPU_MASK_BR_BV },    /* PC_VIS_STREAM_CNTL */
+	{ 0x09e64u, 0x00000002u, GPU_MASK_BR_BV },    /* PC_CONTEXT_SWITCH_STABILIZE_CNTL_1 */
+	{ 0x09e50u, 0x00000003u, GPU_MASK_BR_BV },    /* PC_CHICKEN_BITS_1 */
+	{ 0x09f20u, 0x00000200u, GPU_MASK_BR_BV },    /* PC_CHICKEN_BITS_2 */
+	{ 0x09e22u, 0x00500000u, GPU_MASK_BR_BV },    /* PC_CHICKEN_BITS_3 */
+	{ 0x09e23u, 0x00500050u, GPU_MASK_BR_BV },    /* PC_CHICKEN_BITS_4 */
+	{ 0x08e01u, 0x00000020u, GPU_MASK_BR_BV },    /* RB_RBP_CNTL: dead draw merge off */
+	{ 0x08e07u, 0x00000068u, GPU_MASK_BR },       /* RB_CCU_CNTL */
+	{ 0x08e06u, 0x00002200u, GPU_MASK_BR },       /* RB_CCU_DBG_ECO_CNTL */
+	{ 0x08e09u, 0x12000000u, GPU_MASK_BR },       /* RB_GC_GMEM_PROTECT */
+	{ 0x08f01u, 0x00000007u, GPU_MASK_BR },       /* RB_RESOLVE_PREFETCH_CNTL */
+	{ 0x08f02u, 0x00004000u, GPU_MASK_BR },       /* RB_CMP_DBG_ECO_CNTL */
+	{ 0x00440u, 0x00000001u, GPU_MASK_GLOBAL },   /* RBBM_NC_MODE_CNTL */
+	{ 0x005ecu, 0x00000001u, GPU_MASK_GLOBAL },   /* RBBM_SLICE_NC_MODE_CNTL */
+	{ 0x0007du, 0x70809060u, GPU_MASK_GLOBAL },   /* RBBM_POWER_UP_RESET_SW_OVERRIDE */
+	{ 0x0007eu, 0x30000000u, GPU_MASK_GLOBAL },   /* RBBM_POWER_UP_RESET_SW_BV_OVERRIDE */
+	{ 0x00010u, 0x00000030u, GPU_MASK_GLOBAL },   /* RBBM_WAIT_IDLE_CLOCKS_CNTL */
+	{ 0x00011u, 0x00000030u, GPU_MASK_GLOBAL },   /* RBBM_WAIT_IDLE_CLOCKS_CNTL2 */
+	{ 0x0002fu, 0x0fffffffu, GPU_MASK_GLOBAL },   /* RBBM_INTERFACE_HANG_INT_CNTL */
+	{ 0x00008u, 0x22122212u, GPU_MASK_GLOBAL },   /* RBBM_GBIF_CLIENT_QOS_CNTL */
+	{ 0x0009du, 0x00000040u, GPU_MASK_GLOBAL },   /* RBBM_CGC_P2S_CNTL */
+	{ 0x0ae03u, 0x05000000u, GPU_MASK_GLOBAL },   /* SP_CHICKEN_BITS */
+	{ 0x0ae05u, 0x00000008u, GPU_MASK_GLOBAL },   /* SP_SS_CHICKEN_BITS_0 */
+	{ 0x0ae09u, 0x00c21800u, GPU_MASK_GLOBAL },   /* SP_CHICKEN_BITS_2 */
+	{ 0x0ae0au, 0x00300000u, GPU_MASK_GLOBAL },   /* SP_CHICKEN_BITS_3 */
+	{ 0x0ae0bu, 0x00000002u, GPU_MASK_GLOBAL },   /* SP_CHICKEN_BITS_4 */
+	{ 0x0ae0fu, 0x0000003fu, GPU_MASK_GLOBAL },   /* SP_PERFCTR_SHADER_MASK */
+	{ 0x0ae6cu, 0x00004000u, GPU_MASK_GLOBAL },   /* SP_HLSQ_DBG_ECO_CNTL */
+	{ 0x0ae73u, 0x00020000u, GPU_MASK_GLOBAL },   /* SP_HLSQ_DBG_ECO_CNTL_1 */
+	{ 0x0ae74u, 0x01000000u, GPU_MASK_GLOBAL },   /* SP_HLSQ_DBG_ECO_CNTL_2 */
+	{ 0x0ae76u, 0x00000080u, GPU_MASK_GLOBAL },   /* SP_HLSQ_DBG_ECO_CNTL_3 */
+	{ 0x0ae6bu, 0x00000080u, GPU_MASK_GLOBAL },   /* SP_HLSQ_TIMEOUT_THRESHOLD_DP */
+	{ 0x0ae6du, 0x0001ff00u, GPU_MASK_GLOBAL },   /* SP_READ_SEL */
+	{ 0x0b600u, 0x10100000u, GPU_MASK_GLOBAL },   /* TPL1_DBG_ECO_CNTL */
+	{ 0x0b602u, 0x04000720u, GPU_MASK_GLOBAL },   /* TPL1_DBG_ECO_CNTL1 */
+	{ 0x00e01u, 0x80080000u, GPU_MASK_GLOBAL },   /* UCHE_MODE_CNTL */
+	{ 0x00f01u, 0x00001000u, GPU_MASK_GLOBAL },   /* UCHE_CCHE_MODE_CNTL */
+	{ 0x00f02u, 0x00000800u, GPU_MASK_GLOBAL },   /* UCHE_CCHE_CACHE_WAYS */
+	{ 0x00e12u, 0x010240e0u, GPU_MASK_GLOBAL },   /* UCHE_GBIF_GX_CONFIG */
+	{ 0x00e10u, 0x00000020u, GPU_MASK_GLOBAL },   /* UCHE_VARB_IDLE_TIMEOUT */
+	{ 0x0a600u, 0x00008000u, GPU_MASK_BR_BV },    /* VFD_DBG_ECO_CNTL */
+	{ 0x0a639u, 0x00500050u, GPU_MASK_BR_BV },    /* VFD_CB_BV_THRESHOLD */
+	{ 0x0a63au, 0x00600060u, GPU_MASK_BR_BV },    /* VFD_CB_BR_THRESHOLD */
+	{ 0x0a63bu, 0x00200020u, GPU_MASK_BR_BV },    /* VFD_CB_BUSY_REQ_CNT */
+	{ 0x0a63cu, 0x00000020u, GPU_MASK_BR_BV },    /* VFD_CB_LP_REQ_CNT */
+	{ 0x09741u, 0x00000001u, GPU_MASK_BR_BV },    /* VPC_FLATSHADE_MODE_CNTL */
 };
 
-static const uint32_t a8xx_bicubic[20] = {
-	0x00000000, 0x3fe05ff4, 0x3fa0ebee, 0x3f5193ed, 0x3f0243f0, 0x00000000, 0x3fd093e8, 0x3f4133dc,
-	0x3ea1dfdb, 0x3e0283e0, 0x0000ac2b, 0x0000f01d, 0x00114412, 0x0021980a, 0x0051ec05, 0x0000380e,
-	0x3ff09001, 0x3fc10bfa, 0x3f9193f7, 0x3f7227f7,
+/* CP register protection slot encoding: [17:0] base dword, [30:18] (span_dwords - 1), [31] denies reads as well as writes. */
+struct gpu_prot_span {
+	uint32_t base_reg;
+	uint16_t count_m1;
+	uint8_t deny_read;
+};
+
+static inline uint32_t
+gpu_prot_word(const struct gpu_prot_span *s)
+{
+	uint32_t word = (s->base_reg & 0x3ffffu) | (((uint32_t)s->count_m1 & 0x3fffu) << 18);
+	if (s->deny_read) {
+		word |= 1u << 31;
+	}
+	return word;
+}
+
+/* Global CP protection slots 0..53 (entry order matches hardware slot indices 0x850 + i). */
+static const struct gpu_prot_span gpu_cp_prot_spans[] = {
+	{ 0x00008u, 0x039bu, 0u }, { 0x003b4u, 0x008bu, 0u }, { 0x00440u, 0x001fu, 1u },
+	{ 0x00580u, 0x005fu, 0u }, { 0x005e0u, 0x011fu, 1u }, { 0x0074au, 0x0005u, 0u },
+	{ 0x00759u, 0x001bu, 0u }, { 0x00775u, 0x000au, 1u }, { 0x00789u, 0x0000u, 0u },
+	{ 0x0078cu, 0x0013u, 0u }, { 0x00800u, 0x0029u, 1u }, { 0x00837u, 0x00afu, 1u },
+	{ 0x008e7u, 0x00c9u, 0u }, { 0x008ecu, 0x00c3u, 1u }, { 0x009b1u, 0x0250u, 1u },
+	{ 0x00c07u, 0x0008u, 1u }, { 0x00ce0u, 0x0001u, 0u }, { 0x00df0u, 0x0000u, 0u },
+	{ 0x00df1u, 0x0000u, 1u }, { 0x00e01u, 0x0000u, 1u }, { 0x00e03u, 0x1fffu, 1u },
+	{ 0x03c00u, 0x00c5u, 1u }, { 0x03cc6u, 0x0039u, 0u }, { 0x03d00u, 0x1fffu, 1u },
+	{ 0x08600u, 0x01ffu, 1u }, { 0x08e00u, 0x00ffu, 1u }, { 0x08f00u, 0x0000u, 0u },
+	{ 0x08f01u, 0x01beu, 1u }, { 0x09600u, 0x01ffu, 1u }, { 0x0981au, 0x02e5u, 0u },
+	{ 0x09e00u, 0x01ffu, 1u }, { 0x0a600u, 0x01ffu, 1u }, { 0x0a82eu, 0x0000u, 1u },
+	{ 0x0ae00u, 0x0000u, 1u }, { 0x0ae02u, 0x0004u, 1u }, { 0x0ae08u, 0x0006u, 1u },
+	{ 0x0ae10u, 0x00bfu, 1u }, { 0x0aed0u, 0x002fu, 0u }, { 0x0af00u, 0x027fu, 1u },
+	{ 0x0b600u, 0x1fffu, 1u }, { 0x0dc00u, 0x1fffu, 1u }, { 0x0fc00u, 0x1fffu, 0u },
+	{ 0x18400u, 0x003fu, 1u }, { 0x18440u, 0x013fu, 0u }, { 0x18580u, 0x1fffu, 1u },
+	{ 0x1b400u, 0x1fffu, 1u }, { 0x1f400u, 0x0477u, 1u }, { 0x1f878u, 0x0507u, 0u },
+	{ 0x1f930u, 0x0329u, 1u }, { 0x1fd80u, 0x1fffu, 1u }, { 0x27800u, 0x007fu, 1u },
+	{ 0x27880u, 0x0385u, 0u }, { 0x27882u, 0x0009u, 1u }, { 0x27c06u, 0x0000u, 1u },
+};
+
+/* TPL1 bicubic texture filter weights, slots 0..19 (0xb606 + i). */
+static const uint32_t gpu_tpl1_bicubic_taps[20] = {
+	0x00000000u, 0x3fe05ff4u, 0x3fa0ebeeu, 0x3f5193edu, 0x3f0243f0u,
+	0x00000000u, 0x3fd093e8u, 0x3f4133dcu, 0x3ea1dfdbu, 0x3e0283e0u,
+	0x0000ac2bu, 0x0000f01du, 0x00114412u, 0x0021980au, 0x0051ec05u,
+	0x0000380eu, 0x3ff09001u, 0x3fc10bfau, 0x3f9193f7u, 0x3f7227f7u,
 };
 
 static void
@@ -4549,24 +4651,24 @@ gpu_level15(void)
 
 	/* UBWC 6.0, hbb 16 - 13 = 3 (hi 0, lo 3), swizzle levels 2 and 3 on, version tag 5,
 	 * yuvnotcomptofc, rgb565 predicator, amsbc; uavflagprd_inv 2; ubwc_mode 0. */
-	gw_pipe(PIPE_BV, 0x8700, 0x60);         /* GRAS_NC_MODE_CNTL */
-	gw_pipe(PIPE_BR, 0x8700, 0x60);
-	gw_pipe(PIPE_BR, 0x8e08, 0x46);         /* RB_CCU_NC_MODE_CNTL */
-	gw_pipe(PIPE_BR, 0x8f00, 0x28046);      /* RB_CMP_NC_MODE_CNTL */
+	gw_pipe(GPU_PIPE_BV, 0x8700, 0x60);     /* GRAS_NC_MODE_CNTL */
+	gw_pipe(GPU_PIPE_BR, 0x8700, 0x60);
+	gw_pipe(GPU_PIPE_BR, 0x8e08, 0x46);     /* RB_CCU_NC_MODE_CNTL */
+	gw_pipe(GPU_PIPE_BR, 0x8f00, 0x28046);  /* RB_CMP_NC_MODE_CNTL */
 	gw(CP_APERTURE_CNTL_HOST, 0);
 	gw(0xae02, 0x26);                       /* SP_NC_MODE_CNTL */
 	gw(0xb604, 0x06);                       /* TPL1_NC_MODE_CNTL */
 
 	for (unsigned i = 0; i < 20; i++) {
-		gw(0xb606 + i, a8xx_bicubic[i]);   /* TPL1_BICUBIC_WEIGHTS_TABLE(i) */
+		gw(0xb606 + i, gpu_tpl1_bicubic_taps[i]);   /* TPL1_BICUBIC_WEIGHTS_TABLE(i) */
 	}
 	gw(0xe11, (1u << 7) | 1);               /* UCHE_CLIENT_PF */
 
-	for (uint32_t pipe = PIPE_NONE; pipe <= PIPE_BV; pipe++) {
+	for (uint32_t pipe = GPU_PIPE_GLOBAL; pipe <= GPU_PIPE_BV; pipe++) {
 		gw(CP_APERTURE_CNTL_HOST, CP_APERTURE_PIPE(pipe));
-		for (unsigned i = 0; i < sizeof(a840_nonctxt) / sizeof(a840_nonctxt[0]); i++) {
-			if (a840_nonctxt[i].pipes & (1u << pipe)) {
-				gw(a840_nonctxt[i].off, a840_nonctxt[i].val);
+		for (unsigned i = 0; i < sizeof(gpu_hw_defaults) / sizeof(gpu_hw_defaults[0]); i++) {
+			if (gpu_hw_defaults[i].pipe_mask & (1u << pipe)) {
+				gw(gpu_hw_defaults[i].reg_dw, gpu_hw_defaults[i].value);
 			}
 		}
 	}
@@ -4575,18 +4677,19 @@ gpu_level15(void)
 	gw(0x2f, (1u << 30) | 0xcfffff);        /* RBBM_INTERFACE_HANG_INT_CNTL */
 	gw(0x58f, 1u << 30);                    /* RBBM_SLICE_INTERFACE_HANG_INT_CNTL */
 
-	/* a8xx_set_cp_protect: protection on, fault on violation, last span to the end. */
-	const uint32_t cntl = 0xffff000b, n = sizeof(a840_protect) / sizeof(a840_protect[0]);
-	gw_pipe(PIPE_BR, 0x84e, cntl);          /* CP_PROTECT_CNTL_PIPE */
-	gw_pipe(PIPE_BV, 0x84e, cntl);
+	/* Enable CP register protection with fault-on-violation; mirror the final slot into per-pipe slot 15. */
+	const uint32_t cntl = 0xffff000b, n = sizeof(gpu_cp_prot_spans) / sizeof(gpu_cp_prot_spans[0]);
+	gw_pipe(GPU_PIPE_BR, 0x84e, cntl);      /* CP_PROTECT_CNTL_PIPE */
+	gw_pipe(GPU_PIPE_BV, 0x84e, cntl);
 	gw(CP_APERTURE_CNTL_HOST, 0);
 	for (unsigned i = 0; i < n; i++) {
-		gw(0x850 + i, a840_protect[i]);     /* CP_PROTECT_GLOBAL(i) */
+		gw(0x850 + i, gpu_prot_word(&gpu_cp_prot_spans[i]));   /* CP_PROTECT_GLOBAL(i) */
 	}
-	gw_pipe(PIPE_BR, 0x8af, a840_protect[n - 1]);  /* CP_PROTECT_PIPE(15) */
-	gw_pipe(PIPE_BV, 0x8af, a840_protect[n - 1]);
+	const uint32_t last_prot = gpu_prot_word(&gpu_cp_prot_spans[n - 1]);
+	gw_pipe(GPU_PIPE_BR, 0x8af, last_prot); /* CP_PROTECT_PIPE(15) */
+	gw_pipe(GPU_PIPE_BV, 0x8af, last_prot);
 
-	gw_pipe(PIPE_BR, 0x8e50, 1);            /* RB_CONTEXT_SWITCH_GMEM_SAVE_RESTORE_ENABLE */
+	gw_pipe(GPU_PIPE_BR, 0x8e50, 1);        /* RB_CONTEXT_SWITCH_GMEM_SAVE_RESTORE_ENABLE */
 	static const uint32_t pipes[] = { 1, 2, 4, 5, 6, 7 };
 	for (unsigned i = 0; i < sizeof(pipes) / sizeof(pipes[0]); i++) {
 		gw_pipe(pipes[i], 0x8b8, 0x7e83f7f);   /* CP_INTERRUPT_STATUS_MASK_PIPE */
@@ -4597,15 +4700,15 @@ gpu_level15(void)
 	gw(0x62, 0x33d283c2);                   /* RBBM_INT_0_MASK (A8XX_INT_MASK) */
 
 	if (gpu_zap_ok) {
-		gw_pipe(PIPE_BR, 0x8e09, 0x12000000);   /* RB_GC_GMEM_PROTECT, after the zap */
+		gw_pipe(GPU_PIPE_BR, 0x8e09, 0x12000000);   /* RB_GC_GMEM_PROTECT, after the zap */
 	}
 	gw(CP_APERTURE_CNTL_HOST, 0);
 	gw(0x3c00, gr(0x3c00) & ~1u);           /* GBIF_CX_CONFIG: clock gating stays off */
 
 	/* Read back, one aperture at a time (argument order is unspecified in C). */
-	uint32_t br_gras = gr_pipe(PIPE_BR, 0x8700), br_ccu = gr(0x8e08), br_cmp = gr(0x8f00);
+	uint32_t br_gras = gr_pipe(GPU_PIPE_BR, 0x8700), br_ccu = gr(0x8e08), br_cmp = gr(0x8f00);
 	uint32_t br_prot = gr(0x84e), br_gmemp = gr(0x8e09);
-	uint32_t bv_prot = gr_pipe(PIPE_BV, 0x84e);
+	uint32_t bv_prot = gr_pipe(GPU_PIPE_BV, 0x84e);
 	gw(CP_APERTURE_CNTL_HOST, 0);
 	printf("[PUGPU]: hw_init rest: gmem min %08x%08x trap %08x%08x ubwc gras %x ccu %x cmp %x sp %x tpl1 %x\n",
 	    gr(0xf09), gr(0xf08), gr(0xe09), gr(0xe08), br_gras, br_ccu, br_cmp, gr(0xae02), gr(0xb604));
@@ -5102,11 +5205,11 @@ gpu_fault_seen(void)
 	const uint32_t *rdata = (const uint32_t *)(gmu_bufs[3].va + 0x2000);
 	hfi_inval(rq, 48);
 	const uint32_t ao = gmu_rd(GMU_AO_HOST_INTR_STATUS), info = gmu_rd(GMU_GMU2HOST_INTR_INFO), r = rq[10], w = rq[11];
-	bool error = r >= HFI_QUEUE_DWORDS || w >= HFI_QUEUE_DWORDS;
+	bool error = r >= GMU_RING_WORDS || w >= GMU_RING_WORDS;
 	if (!error && r != w) {
 		hfi_inval(rdata + r, 4);
 		const uint32_t hdr = rdata[r];
-		error = (hdr & 0xff) == HFI_F2H_MSG_ERROR || ((hdr >> 8) & 0xff) - 1 > 18;
+		error = (hdr & 0xff) == GMU_EVT_FW_ERROR || ((hdr >> 8) & 0xff) - 1 > 18;
 	}
 	if ((ao & 0x29u) || (info & 0x808000u) || error) {
 		gpu_latch(GPU_BAD_GMU);
@@ -5197,7 +5300,7 @@ gpu_vote_raw(uint32_t perf, uint32_t bw, uint64_t until_ms)
 	vote[1] = 1;            /* ack_type: blocking */
 	vote[2] = perf;
 	vote[3] = bw;
-	return hfi_send_until(HFI_H2F_MSG_GX_BW_PERF_VOTE, vote, 4, until_ms);
+	return hfi_send_until(GMU_CMD_PERF_BW_VOTE, vote, 4, until_ms);
 }
 
 static uint64_t

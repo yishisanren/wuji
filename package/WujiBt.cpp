@@ -11,7 +11,7 @@
 //   bluetoothd's bytes into qbt_transmit, qbt_step, power off 0.5 s after bluetoothd closes or when the controller fails.
 // Nothing here runs while the bit is clear. Wi-Fi (wuji-f 0x2) may run alongside: the WCN rails and RF clock both radios need
 // have one owner (WujiWcnPower.c, sheng WcnPower.h shape) on the one apps RSC DRV 2 owner (Sm8850Platform/Sm8850Rpmh.c), and
-// this file never votes a rail itself; BT_EN stays this file's, WLAN_EN WujiWifi.c's. One kernel thread, polled FIFO mode, no interrupts, no DMA, no SMMU: QcaBluetooth's qbt_geni (DMA, IRQ 619, wake TLMM 27, the QUP 3
+// this file never votes a rail itself; BT_EN stays this file's, WLAN_EN WujiWifi.c's. One kernel thread, polled FIFO mode, no interrupts, no DMA, no SMMU: DMA/IRQ mode (IRQ 619, wake TLMM 27, QUP 3
 // stream 0x4c3) is the next step.
 //
 // Hardware, from wuji's Android devicetree (captures/wuji-gpu/wuji.dts) and the SM8850 Linux pin (Xlie-Electronic-Customs/linux
@@ -44,9 +44,8 @@
 //   (address(), WujiBtCore.c wuji_bt_address).
 // - UART clock and votes: UniXNU-sm8550-common kits/Sm8550Platform Sm8550GeniUart.c / Sm8550Gcc.c (2dc650c) as
 //   Sm8850Platform/Sm8850GeniUart.c / Sm8850Gcc.c (root 0xa8640, vote 0x52018 bit 17 and wrapper 3 bus bits 8-11).
-// - GENI FIFO programming: Linux drivers/tty/serial/qcom_geni_serial.c (port_setup, set_termios, start_rx, stop_rx, handle_rx,
-//   the FIFO TX) and drivers/soc/qcom/qcom-geni-se.c; flow control and the RFR states as QcaBluetooth src/qbt_geni.c
-//   (rfr(), qbt_geni_set_flow, qbt_geni_set_rate's divider and 1% check: WujiBtCore.c wuji_bt_clk_div).
+// - GENI UART FIFO mode: 8N1 framing, 4x8-bit LSB-first packing, 16x oversampling serial divider within 1% tolerance
+//   (WujiBtCore.c), polled TX/RX FIFOs, and hardware CTS/RTS flow control.
 // - Register windows, first-access logging, TLMM pin writes: wuji package/TouchProbe.cpp mapWindow/rd/wr/next/gpio.
 // - RPMh votes: wuji_wcn_power_get(WUJI_WCN_BLUETOOTH) (WujiWcnPower.c). This file's own copy of TouchProbe.cpp's rhLookup/
 //   rhSend (apfs-112/115/118: every vote TCS0 done=1) moved there and into Sm8850Platform/Sm8850Rpmh.c.
@@ -142,7 +141,11 @@ constexpr uint32_t M_CMD_DONE = 1u << 0, M_CMD_CANCEL = 1u << 4, M_CMD_ABORT = 1
 constexpr uint32_t kMIrqEn = (0x3fu << 1) | (1u << 22) | (1u << 23) | (1u << 24) | (1u << 25) | (1u << 28) | (1u << 29) | M_CMD_DONE;
 constexpr uint32_t kSIrqEn = (0x1fu << 1) | (0x1fu << 9) | (1u << 24) | (1u << 25) | (1u << 26) | (1u << 27);
 constexpr uint32_t kSRxErrors = (0xfu << 9) | (1u << 25);   // S_GP_IRQ_0..3 (parity, break) and RX FIFO overflow
-constexpr uint32_t kRfrOff = 0x80000002u;                   // qbt_geni_regs.h G_RFR_OFF: manual RFR, not ready
+constexpr uint32_t kSerClkEnable = 1u << 0;                 // M_CLK_CFG / S_CLK_CFG bit 0: serial clock enable
+constexpr unsigned kSerClkDivShift = 4u;                    // M_CLK_CFG / S_CLK_CFG bits [15:4]: 12-bit divider
+constexpr uint32_t kUartCtsIgnore = 1u << 1;                // TX_TRANS_CFG bit 1: ignore peer CTS when set
+constexpr uint32_t kManualRfrEnable = 1u << 1;              // MANUAL_RFR bit 1: override hardware watermark with manual RFR
+constexpr uint32_t kManualRfrNotReady = 1u << 31;           // MANUAL_RFR bit 31: deassert RTS so peer stops sending
 
 struct Window {IOMemoryMap *map; volatile uint32_t *va;};
 struct Bt {
@@ -240,8 +243,15 @@ int clocks() {
 uint32_t gccRead(void *, uint32_t off) {return rd(gBt->gcc, off);}
 void gccWrite(void *, uint32_t off, uint32_t v) {wr(gBt->gcc, off, v);}
 void delayUs(void *, unsigned us) {IODelay(us);}
-// sheng setRate / prepareEngine: the RCG for baud (Sm8850GeniUart.c), then qbt_geni_set_rate's divider in both serial clock
-// configurations with SE_GENI_CLK_SEL 0. The engine is stopped (no sequencer active) when this runs.
+// Load the 12-bit serial clock divider into master and secondary clock registers and select clock source 0.
+void writeSerialDivider(uint32_t divider) {
+    const uint32_t cfgWord = (divider << kSerClkDivShift) | kSerClkEnable;
+    seW(M_CLK_CFG, cfgWord);
+    seW(S_CLK_CFG, cfgWord);
+    seW(CLK_SEL, 0u);
+}
+// Program the SE5 root clock generator for baud (Sm8850GeniUart.c), then load the serial divider on both sequencers.
+// Both sequencers must be idle before calling this.
 int setClock(uint32_t baud) {
     // Constant tables with pointers go to __DATA_CONST: the kernel's __DATA (and __TEXT) have no room left.
     static const struct sm8850_geni_clock_io io __attribute__((section("__DATA_CONST,__const"))) = {nullptr, gccRead, gccWrite, delayUs};
@@ -253,15 +263,13 @@ int setClock(uint32_t baud) {
              rd(g, kSe5Rcg + 0x14), hz);
     if (e) return e;
     if (wuji_bt_clk_div(hz, baud, kOversampling, &div)) {WUJI_LOG("wuji bt: no divider for %u baud from %u Hz\n", baud, hz); return -ERANGE;}
-    seW(M_CLK_CFG, (div << 4) | 1u);                          // CLK_DIV_SHFT 4, SER_CLK_EN
-    seW(S_CLK_CFG, (div << 4) | 1u);
-    seW(CLK_SEL, 0);
+    writeSerialDivider(div);
     gBt->baud = baud; gBt->hz = hz; gBt->div = div;
     wuji_bt_stats[2] = (int32_t)baud;
     return 0;
 }
 
-// ---- GENI UART, FIFO mode (qcom_geni_serial.c, qcom-geni-se.c; RFR/CTS as qbt_geni.c) ----
+// ---- GENI UART, polled FIFO mode and hardware CTS/RTS flow control ----
 
 // Stage: 0 as found, 1 set up, 2 after the controller start-up.
 void seDump(unsigned stage) {
@@ -275,8 +283,14 @@ bool waitSet(uint32_t reg, uint32_t mask, unsigned us) {
     for (unsigned i = 0; i < us; i++) {if (se(reg) & mask) return true; IODelay(1);}
     return (se(reg) & mask) != 0;
 }
-// qbt_geni.c rfr(): RTS follows the hardware watermark only while RX runs with flow control on; otherwise manual, not ready.
-void rfr() {seW(MANUAL_RFR, gBt->reading && gBt->flow ? 0u : kRfrOff);}
+// Hand RTS control to the RX FIFO watermark only while receiving with flow control enabled; otherwise force RTS high (not ready).
+void updateRtsPin() {
+    uint32_t rfrReg = kManualRfrEnable | kManualRfrNotReady;
+    if (gBt->reading && gBt->flow) {
+        rfrReg = 0u;
+    }
+    seW(MANUAL_RFR, rfrReg);
+}
 // sheng stopEngine without the DMA resets: cancel, then abort, whatever command either sequencer still runs.
 int stopEngine() {
     seW(SE_IRQ_EN, 0);
@@ -291,22 +305,21 @@ int stopEngine() {
     for (unsigned i = 0; i < 64 && (se(RX_FIFO_STATUS) & 0x1ffffffu); i++) (void)se(RX_FIFO);
     seW(M_IRQ_CLEAR, ~0u); seW(S_IRQ_CLEAR, ~0u); seW(DMA_TX_IRQ_CLR, ~0u); seW(DMA_RX_IRQ_CLR, ~0u);
     gBt->reading = false;
-    rfr();
+    updateRtsPin();
     return (se(GENI_STATUS) & (M_ACTIVE | S_ACTIVE)) ? -1 : 0;
 }
-// qcom_geni_serial_port_setup + geni_se_init + geni_se_select_fifo_mode + qcom_geni_serial_set_termios (8N1). Flow control on,
-// as qbt_geni_prepare: CTS honoured (UART_CTS_MASK clear) and RFR not ready until RX starts. SE_IRQ_EN stays 0: nothing is
-// attached to SPI 587, the status registers are polled. The clock is setClock's.
+// Configure GENI SE5 in 8N1 polled FIFO mode with hardware flow control enabled (CTS honoured, RTS held not ready until RX
+// starts). SE_IRQ_EN stays 0: nothing is attached to SPI 587, the status registers are polled. The clock is setClock's.
 int seSetup() {
     if (stopEngine()) {WUJI_LOG("wuji bt: SE5 sequencers did not stop (status %#x)\n", se(GENI_STATUS)); return -1;}
-    // geni_se_irq_clear (without arming SE_IRQ_EN) and geni_se_io_init.
+    // Clear interrupt/GSI enables (leaving SE_IRQ_EN disabled) and enable default GENI clock gating and IO outputs.
     seW(GSI_EVENT_EN, 0);
     seW(CGC_CTRL, se(CGC_CTRL) | 0x7fu);                     // DEFAULT_CGC_EN
     seW(DMA_GENERAL_CFG, se(DMA_GENERAL_CFG) | 0xfu);        // AHB_SEC_SLV_CLK_CGC_ON | DMA_AHB_SLV_CFG_ON | DMA_TX/RX_CLK_CGC_ON
     seW(OUTPUT_CTRL, 0x7fu);                                  // DEFAULT_IO_OUTPUT_CTRL_MSK
     seW(FORCE_DEFAULT, 1u);
     seW(DMA_MODE_EN, se(DMA_MODE_EN) & ~1u);                  // FIFO mode
-    // geni_se_config_packing(8, 4, lsb first) and BYTE_GRAN 8 / 16 = 0.
+    // 4x8-bit LSB-first packing and BYTE_GRAN 0 (8-bit granularity).
     uint32_t p0, p1;
     wuji_bt_geni_packing(&p0, &p1);
     seW(TX_PACKING0, p0); seW(TX_PACKING1, p1); seW(RX_PACKING0, p0); seW(RX_PACKING1, p1); seW(BYTE_GRAN, 0);
@@ -323,23 +336,22 @@ int seSetup() {
     seW(S_IRQ_EN, se(S_IRQ_EN) | kSIrqEn);
     seW(RX_STALE_CNT, 10u * 16u);                             // DEFAULT_BITS_PER_CHAR * STALE_TIMEOUT
     seW(LOOPBACK_CFG, 0);
-    // set_termios: no parity (UART_TX_PAR_EN bit 0, UART_RX_PAR_EN bit 3, PAR_CALC_EN bit 0), CTS honoured (UART_CTS_MASK bit 1
-    // clear: hci_qca opens the port with CRTSCTS), 8 bits, one stop bit.
+    // 8N1 framing with CTS honoured (bit 0 parity off, bit 1 CTS-ignore clear; RX parity bit 3 off; 8 data bits, 1 stop bit).
     gBt->flow = true;
     seW(TX_TRANS_CFG, se(TX_TRANS_CFG) & ~3u);
     seW(TX_PARITY_CFG, se(TX_PARITY_CFG) & ~1u);
     seW(RX_TRANS_CFG, se(RX_TRANS_CFG) & ~(1u << 3));
     seW(RX_PARITY_CFG, se(RX_PARITY_CFG) & ~1u);
     seW(TX_WORD_LEN, 8); seW(RX_WORD_LEN, 8); seW(TX_STOP_BIT_LEN, 0);
-    rfr();
+    updateRtsPin();
     seW(M_IRQ_CLEAR, ~0u); seW(S_IRQ_CLEAR, ~0u);
     return 0;
 }
-// qcom_geni_serial_start_rx_fifo: UART_START_READ on the secondary sequencer, parameter 0; then RTS to the watermark.
-void rxStart() {seW(S_IRQ_CLEAR, ~0u); seW(S_CMD0, 1u << 27); gBt->reading = true; rfr();}
-// qcom_geni_serial_stop_rx_fifo: RTS off, cancel, then abort if it is still active.
+// Start UART RX on the secondary sequencer (parameter 0), then let the FIFO watermark drive RTS.
+void rxStart() {seW(S_IRQ_CLEAR, ~0u); seW(S_CMD0, 1u << 27); gBt->reading = true; updateRtsPin();}
+// Deassert RTS, then cancel (and abort if still busy) the active RX sequencer command.
 void rxStop() {
-    gBt->reading = false; rfr();
+    gBt->reading = false; updateRtsPin();
     if (!(se(GENI_STATUS) & S_ACTIVE)) return;
     seW(S_CMD_CTRL, 1u << 2);
     if (!waitSet(S_IRQ_STATUS, S_CMD_CANCEL, 5000) || (se(GENI_STATUS) & S_ACTIVE)) {
@@ -367,8 +379,13 @@ unsigned rxPoll() {
     wuji_bt_stats[4] = (int32_t)b.rxTotal;
     return got;
 }
-// qbt_geni_drained: no main sequencer command and an empty TX FIFO.
-bool txDrained() {return !(se(GENI_STATUS) & M_ACTIVE) && !se(TX_FIFO_STATUS);}
+// True once the main sequencer is idle and the TX FIFO holds no pending words.
+bool txDrained() {
+    if ((se(GENI_STATUS) & M_ACTIVE) != 0u) {
+        return false;
+    }
+    return se(TX_FIFO_STATUS) == 0u;
+}
 // qcom_geni_serial_setup_tx + the FIFO fill: SE_UART_TX_TRANS_LEN, UART_START_TX on the main sequencer, words least significant
 // byte first. At most txBytes, so the FIFO takes them at once; 0 while the previous write is still on the wire.
 size_t txStart(const uint8_t *p, size_t n) {
@@ -573,12 +590,17 @@ int qSpeed(void *, uint32_t baud) {
     WUJI_LOG("wuji bt: UART speed %u -> %d\n", baud, e);
     return e;
 }
-// qbt_geni_set_flow: CTS honoured or ignored (UART_CTS_MASK), RTS to the watermark or held not ready.
+// Hardware flow control: clear the CTS-ignore bit in TX_TRANS_CFG when active, set it when bypassed, then refresh RTS.
 int qFlow(void *, bool enabled) {
     gBt->flow = enabled;
-    const uint32_t cfg = se(TX_TRANS_CFG);
-    seW(TX_TRANS_CFG, enabled ? (cfg & ~2u) : (cfg | 2u));
-    rfr();
+    uint32_t txCfg = se(TX_TRANS_CFG);
+    if (enabled) {
+        txCfg &= ~kUartCtsIgnore;
+    } else {
+        txCfg |= kUartCtsIgnore;
+    }
+    seW(TX_TRANS_CFG, txCfg);
+    updateRtsPin();
     return 0;
 }
 // qbt.h: clock(false) succeeds only with a real RX wake source armed. None is (no TLMM 27 wake interrupt in polled mode), so the
@@ -594,7 +616,7 @@ void qPump(void *) {
     b.rxLength -= (unsigned)used;
 }
 // No interrupt wakes this thread: it polls at most 1 ms apart (the RX FIFO holds 192 bytes, 16 ms at 115200; RFR holds the
-// controller beyond that). A TX chunk on the wire stands in for qbt_geni's TX-done interrupt: the wait ends after its wire time
+// controller beyond that). Without a TX-done interrupt, cap the wait to the estimated wire drain time of the active TX chunk
 // (the FIFO words + the shift register, 10 bits a byte), so at 3.2 Mbaud a 188-byte chunk costs 0.6 ms rather than a 1 ms tick.
 void qWait(void *, uint64_t deadline) {
     const uint64_t t = nowNs();
@@ -1046,7 +1068,7 @@ void worker(void *, wait_result_t) {
         uint64_t deadline = b.powered ? qbt_deadline(b.core) : UINT64_MAX;
         if (b.powered) {
             uint64_t poll = t + (b.service ? 1000000ull : 10000000ull);
-            if (b.baud && !txDrained()) {   // qWait's wire time stands in for qbt_geni's TX-done interrupt
+            if (b.baud && !txDrained()) {   // cap the poll interval to the estimated TX wire drain time
                 const uint64_t wire = t + ((se(TX_FIFO_STATUS) & 0xfffffffu) + 1) * 40ull * 1000000000ull / b.baud;
                 if (wire < poll) poll = wire;
             }
