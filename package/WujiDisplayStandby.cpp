@@ -84,6 +84,7 @@ void sheng_wifi_wake(void);       // WujiWifiProbe.cpp: its thread looks at wuji
 // kern.wuji_idle: what stops when nothing needs it. 1: the DPU's transfers while the panel sleeps, 2: the Wi-Fi receiver between beacons
 // (power save) while it sleeps, 4: the DPU's transfers while the picture stays the same, 8: the Wi-Fi chip's PCIe link (ASPM L1)
 // while the panel sleeps, 16: the CPU governor's looks in the dark, 32: the other drivers' looks, the motion sensors and the counts in the log.
+// 64, off: the big cores' retention state in the dark (osfmk/arm/wuji_cpu_idle.c, macos-0121).
 int32_t wuji_idle = 54;
 volatile uint32_t wuji_wifi_save;
 void wuji_display_frame(void);
