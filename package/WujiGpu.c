@@ -2234,7 +2234,7 @@ pg_mdt_loadable(const struct pg_elf32_phdr *ph)
 }
 
 static int
-pandora_pas_load_auth(const char *file, unsigned pas, uint64_t mem_pa, uint64_t mem_size)
+pandora_pas_load_auth(const char *file, unsigned pas, uint64_t mem_pa, uint64_t mem_len)
 {
 	uint64_t fsize = 0;
 	const unsigned char *blob = gpu_fw_lookup_embedded(file, &fsize);
@@ -2264,7 +2264,7 @@ pandora_pas_load_auth(const char *file, unsigned pas, uint64_t mem_pa, uint64_t 
 		min = MIN(min, (uint64_t)ph[i].p_paddr);
 		max = MAX(max, ((uint64_t)ph[i].p_paddr + ph[i].p_memsz + 0xfff) & ~0xfffull);
 	}
-	if (!hash || ph[0].p_type == 1u || min == ~0ull || max - min > mem_size) {
+	if (!hash || ph[0].p_type == 1u || min == ~0ull || max - min > mem_len) {
 		return EINVAL;
 	}
 	uint32_t ehdr_size = ph[0].p_filesz, hash_size = ph[hash].p_filesz;
@@ -2283,7 +2283,7 @@ pandora_pas_load_auth(const char *file, unsigned pas, uint64_t mem_pa, uint64_t 
 	flush_dcache64((addr64_t)md_pa, (unsigned)round_page((vm_size_t)md_size), TRUE);
 	struct pg_scm_res r;
 	printf("[PUGPU]: ZAP ELF bytes %llu, load bytes %#llx, reserved bytes %#llx\n",
-	    fsize, max - min, mem_size);
+	    fsize, max - min, mem_len);
 	gpu_step("zap: SCM PAS init_image");
 	pg_scm_smc(PG_SCM_FN(2, 1), PG_SCM_ARGS(2) | (PG_SCM_RW << 6), pas, md_pa, 0, 0, &r);
 	printf("[PUGPU]: ZAP PAS init_image a0=%#llx a1=%#llx\n", r.a0, r.a1);
@@ -2303,7 +2303,7 @@ pandora_pas_load_auth(const char *file, unsigned pas, uint64_t mem_pa, uint64_t 
 	 * 32-bit loads and stores through a device mapping work (the hypervisor maps it as Device at stage 2, where
 	 * memcpy's unaligned accesses and bzero's DC ZVA fault). The image is laid out in an ordinary buffer and stored
 	 * word by word. */
-	vm_size_t region = (vm_size_t)((mem_size + 0xfff) & ~0xfffull);
+	vm_size_t region = (vm_size_t)((mem_len + 0xfff) & ~0xfffull);
 	uint8_t *stage = kalloc_data(region, Z_WAITOK | Z_ZERO);
 	if (!stage) {
 		return ENOMEM;
@@ -2317,7 +2317,7 @@ pandora_pas_load_auth(const char *file, unsigned pas, uint64_t mem_pa, uint64_t 
 			continue;
 		}
 		uint64_t off = (uint64_t)ph[i].p_paddr - reloc_base;
-		if ((int64_t)off < 0 || off + ph[i].p_memsz > mem_size || ph[i].p_filesz > ph[i].p_memsz ||
+		if ((int64_t)off < 0 || off + ph[i].p_memsz > mem_len || ph[i].p_filesz > ph[i].p_memsz ||
 		    (uint64_t)ph[i].p_offset + ph[i].p_filesz > fsize) {
 			err = EINVAL;
 			break;
