@@ -332,7 +332,7 @@ static int haptic_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, 
 /* The machine's sleep, whose hold is up already. It never gets there without a no from here, so after it everything is looked at anew. */
 bool wuji_haptic_busy(void)
 {
-	if (!lck_mtx_try_lock(&haptic_lock)) return true;
+	lck_mtx_lock(&haptic_lock);      /* not a try: whoever writes in a loop would keep the machine awake */
 	const bool busy = under_way();
 	if (!busy && h.state != Off) h.state = Unchecked;
 	lck_mtx_unlock(&haptic_lock);

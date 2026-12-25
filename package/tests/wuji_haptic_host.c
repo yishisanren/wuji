@@ -98,8 +98,6 @@ static uint64_t mach_absolute_time(void) {return W.us;}
 static void absolutetime_to_nanoseconds(uint64_t t, uint64_t *ns) {*ns = t * 1000;}
 static void lck_mtx_lock(lck_mtx_t *m) {(void)m; CHECK(!locked); locked = true;}
 static void lck_mtx_unlock(lck_mtx_t *m) {(void)m; CHECK(locked); locked = false;}
-static bool taken;                                      /* somebody else is at the lock */
-static bool lck_mtx_try_lock(lck_mtx_t *m) {if (taken) return false; lck_mtx_lock(m); return true;}
 static int lck_mtx_sleep(lck_mtx_t *m, int a, void *e, int i) {(void)a; (void)e; (void)i; lck_mtx_unlock(m); wait_until(UINT64_MAX); lck_mtx_lock(m); return 0;}
 static void thread_wakeup(void *e) {(void)e; if (wake[1] == UINT64_MAX) wake[1] = W.us;}
 static kern_return_t kernel_thread_start(void (*f)(void *, wait_result_t), void *a, thread_t *t)
@@ -360,7 +358,7 @@ static void boot(const char *name, uint64_t a, uint64_t b)
 	scenario = name; arg1 = a; arg2 = b; scenarios++;
 	memset(&W, 0, sizeof W);
 	memset(&h, 0, sizeof h); memset(&now, 0, sizeof now); memset(io, 0, sizeof io); memset(&bus, 0, sizeof bus); memset(&odd, 0, sizeof odd);
-	opened = false; locked = worker_there = taken = false; current = 0; oid = NULL; wuji_sleep_hold = 0;
+	opened = false; locked = worker_there = false; current = 0; oid = NULL; wuji_sleep_hold = 0;
 	W.us = 1000000; W.arg = 1; W.offs = 5; W.darkFrom = W.darkTo = UINT64_MAX;
 	W.gcc[Vote_] = 0x5a3c0200; W.gcc[Cfg] = 0x100000; W.gcc[Dfs] = 0x21;
 	W.pin[56] = W.pin[57] = 3; W.pin[215] = W.pin[216] = 0x3c3; W.out[215] = W.out[216] = 2;
@@ -476,7 +474,6 @@ static void closed(void)
 	for (unsigned i = 0; i < sizeof bad / sizeof bad[0]; i++) CHECK(sys(bad[i].s, bad[i].n) == EINVAL);
 	CHECK(!W.reads && !W.writes && h.state == Unchecked && !h.asked && !h.off);
 	struct sysctl_req size = {NULL, NULL, 0, 0, 0}; CHECK(!oid->oid_handler(oid, NULL, 0, &size) && size.out >= 700 && !W.reads);
-	taken = true; CHECK(wuji_haptic_busy()); taken = false;
 	/* nobody is woken up for nothing */
 	boot("woken", 0, 0); start(); taps(1); hold_on(); CHECK(put(1) == EBUSY && put(0) == EBUSY); get(); CHECK(wake[1] == UINT64_MAX); hold_off(); CHECK(!put(0)); get(); CHECK(!put(0) && put(2) == ENXIO); get(); CHECK(wake[1] == UINT64_MAX);
 }
