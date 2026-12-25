@@ -15,8 +15,9 @@
  *             network {u16 country, u16 network, its name with its length}
  *             0x22 register: 0x01 u8 1 automatic
  *             0x25 home network: 0x01 as 0x12 above
- *             0x33 system selection: 0x17 u8 how long, 0 until the modem is switched off, 1 for good; 0x21 u32 usage, 1 voice first, 2 data
- *             0x34 what that is now: 0x1f u32 usage, 0x22 u16 the radios that are switched off
+ *             0x33 system selection: 0x17 u8 how long, 0 until the modem is switched off, 1 for good; 0x21 u32 usage, 1 voice first, 2 data;
+ *             0x11 u16 the radios that are allowed, a bit each: 0x10 4G, 0x40 5G
+ *             0x34 what that is now: 0x1f u32 usage, 0x11 the allowed ones, 0x22 u16 the radios that are switched off
  *             0x4d system info: 0x19 LTE, 0x4b NR, each with {.., u8 valid, u8 domain, u8 cause} of a refusal behind its first 16 bytes; what is
  *             before and behind that says where the tablet is, and is not read
  *             0x4f signal: 0x14 LTE {i8 RSSI, i8 RSRQ, i16 RSRP, i16 SNR}, 0x17 NR {i16 RSRP, i16 SNR}, 0x18 NR i16 RSRQ
@@ -33,21 +34,29 @@
 #include "WujiIpaQmi.h"
 
 enum { CellUim, CellDms, CellNas, CellDpm, CellWda, CellWds, CellServices };
-/* In this order; CellPing is no request but the session itself, CellStop belongs to the way back, CellHome to a refused CellStart. */
-enum { CellCard, CellSlot, CellSlots, CellProvision, CellMode, CellUse, CellOnline, CellLow, CellServing, CellRegister, CellPort, CellFormat, CellBind,
-	CellSubscription, CellFamily, CellStart, CellSettings, CellPing, CellStop, CellHome, CellAsks };
+/* In this order; CellPing is no request but the session itself, CellStop belongs to the way back, CellHome to a refused CellStart,
+ * CellOwn is asked beside the steps. */
+enum { CellCard, CellSlot, CellSlots, CellProvision, CellMode, CellUse, Cell4G, CellOnline, CellLow, CellServing, CellRegister, CellPort, CellFormat,
+	CellBind, CellSubscription, CellFamily, CellStart, CellSettings, CellPing, CellStop, CellHome, CellOwn, CellAsks };
 /* Per service: its number, and where to begin again once it has gone. */
 static const struct {uint8_t number, first;} cell_services[CellServices] IPA_CONST = {
 	{0x0b, CellCard}, {0x02, CellMode}, {0x03, CellServing}, {0x2f, CellPort}, {0x1a, CellFormat}, {0x01, CellBind},
 };
 #define CELL_LONGEST_BODY 46u
-/* CellUse, all of it, and the only 0x33 there is: until the modem is switched off (1 in place of the first 0 would write it down for good), data
- * before voice. Voice first is a modem that leaves a network where nobody makes calls for it (T246). */
+/* CellUse, all of it: until the modem is switched off (1 in place of the first 0 would write it down for good), data before voice. There is no other
+ * 0x33 but the two below. Voice first is a modem that leaves a network where nobody makes calls for it (T246). */
 #define CELL_USE_BODY 0x17, 1, 0, 0, 0x21, 4, 0, 2, 0, 0, 0
 #define CELL_USE_IS(t, n, n1, good, u, m, m1, use, a, b, c) ((t) == 0x17 && (n) == 1 && !(n1) && (good) == 0 && (u) == 0x21 && (m) == 4 && \
 	!(m1) && (use) == 2 && !(a) && !(b) && !(c))
 #define CELL_USE_ONLY(...) CELL_USE_IS(__VA_ARGS__)
 _Static_assert(CELL_USE_ONLY(CELL_USE_BODY), "0x33: for this start only, data before voice, nothing else");
+/* Cell4G and CellOwn: until then, too, which radios are allowed, and nothing else: 4G alone, or what 0x34 has said at first (behind this body). */
+#define CELL_RATS_BODY 0x17, 1, 0, 0, 0x11, 2, 0
+#define CELL_4G_BODY CELL_RATS_BODY, 0x10, 0
+#define CELL_RATS_IS(t, n, n1, good, r, m, m1, lo, hi) ((t) == 0x17 && (n) == 1 && !(n1) && (good) == 0 && (r) == 0x11 && (m) == 2 && !(m1) && \
+	(lo) == 0x10 && !(hi))
+#define CELL_RATS_ONLY(...) CELL_RATS_IS(__VA_ARGS__)
+_Static_assert(CELL_RATS_ONLY(CELL_4G_BODY) && sizeof((uint8_t[]){CELL_4G_BODY}) == 9, "0x33: for this start only, 4G alone, nothing else");
 /* changes: it changes what the modem does, and gets a "next:" line. body: the TLVs that are always the same. */
 static const struct {
 	uint8_t service, message, changes, seconds, bytes, body[CELL_LONGEST_BODY];
@@ -59,6 +68,7 @@ static const struct {
 	[CellProvision] = {CellUim, 0x38, 1, 10, 5, {1, 2, 0, 0, 1}, "slot 1's application made the primary one"},
 	[CellMode] = {CellDms, 0x2d, 0, 10, 0, {0}, "the operating mode"},
 	[CellUse] = {CellNas, 0x33, 1, 10, sizeof((uint8_t[]){CELL_USE_BODY}), {CELL_USE_BODY}, "data before voice, for this start only"},
+	[Cell4G] = {CellNas, 0x33, 1, 10, sizeof((uint8_t[]){CELL_4G_BODY}), {CELL_4G_BODY}, "4G alone, for this start only"},
 	[CellOnline] = {CellDms, 0x2e, 1, 10, 4, {1, 1, 0, 0}, "the modem online"},
 	[CellLow] = {CellDms, 0x2e, 1, 10, 4, {1, 1, 0, 1}, "the modem to low power"},
 	[CellServing] = {CellNas, 0x24, 0, 10, 0, {0}, "the serving system"},
@@ -74,6 +84,7 @@ static const struct {
 	[CellPing] = {CellWds, 0, 0, 0, 0, {0}, "the pings"},
 	[CellStop] = {CellWds, 0x21, 1, 3, 0, {0}, "the data session stopped"},
 	[CellHome] = {CellNas, 0x25, 0, 10, 0, {0}, "the home network"},
+	[CellOwn] = {CellNas, 0x33, 1, 10, sizeof((uint8_t[]){CELL_RATS_BODY}), {CELL_RATS_BODY}, "the radios of before, for this start only"},
 };
 #define CELL_DISCONNECT 0x22u           /* the indication of WDS */
 #define CELL_BAD_HANDLE 9u              /* QMI errors: there is no such session */
@@ -334,7 +345,7 @@ struct cell_extra {
 	uint16_t country;       /* the home network's */
 	uint8_t refused[2];     /* LTE, NR: the cause, 3GPP's */
 	int16_t signal[2][3];   /* LTE, NR: RSRP in dBm, RSRQ in dB, SNR in 0.1 dB */
-	uint16_t off;           /* the radios that are switched off, a bit each */
+	uint16_t off, allowed;  /* the radios that are switched off, and that are allowed, a bit each */
 	uint8_t use;            /* 1 voice first, 2 data first */
 	uint8_t told;           /* a bit for each question that was answered; what is 0 above was not told */
 };
@@ -378,6 +389,8 @@ cell_extra_read(struct cell_extra *x, unsigned what, const QcomQmiMessage *m)
 	default:
 		v = qcom_qmi_tlv(m, 0x22, &size);
 		x->off = v && size == 2 ? cell_le16(v) : 0;
+		v = qcom_qmi_tlv(m, 0x11, &size);
+		x->allowed = v && size == 2 ? cell_le16(v) : 0;
 		x->use = (uint8_t)cell_number(m, 0x1f);
 		break;
 	}
