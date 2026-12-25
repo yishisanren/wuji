@@ -309,9 +309,11 @@ kernel_args = ["debug=0x14e", "kt_fixed_zones=120", "-no_slto_panic", "use_conti
 # (board/opd2515/board.toml, BSD-2-Clause-Patent): with the island WindowServer shrinks a rotated screen to a safe rectangle, a frame the
 # display driver refuses. The fourth lets Apple's OpenGL-over-Metal renderer (arm64e slice, GLDDeviceRec::initWithDisplayMask) take its
 # plain desktop settings for a GPU vendor it does not know: it aborted Safari and every other caller of CGLQueryRendererInfo.
-# The last one, of the same OPPO board file, has the App Store look for installed apps on /System/Volumes/Data.
+# The sixth, of the same OPPO board file, has the App Store look for installed apps on /System/Volumes/Data.
+# The two of rapportd are OPPO's too (its #136, for AirDrop and Handoff without this Mac's iCloud identity): a peer of another identity type than 15
+# goes on without an identity instead of being skipped, and _appSvcPrePair takes its own error branch instead of signing with the identity.
 # A mirrored external display (wuji-dp=2) needs one more, which is not here by default: scripts/wuji-mirror-fixup.py adds it and checks it.
-text_fixups = ["dyld_shared_cache_arm64e.03,5de1134,08060037,1f2003d5", "dyld_shared_cache_arm64e.03,6fcd28c,3f270071,3f230071", "dyld_shared_cache_arm64e.03,6fcd7b4,400900b4,4a000014", "dyld_shared_cache_arm64e.07,62c9ff8,60010036,1f2003d5", "AppleMetalOpenGLRenderer,9aa38,e00000b4,1f2003d5", "appstoreagent,6d3388,412a009021801f91,c12a009021803391"]
+text_fixups = ["dyld_shared_cache_arm64e.03,5de1134,08060037,1f2003d5", "dyld_shared_cache_arm64e.03,6fcd28c,3f270071,3f230071", "dyld_shared_cache_arm64e.03,6fcd7b4,400900b4,4a000014", "dyld_shared_cache_arm64e.07,62c9ff8,60010036,1f2003d5", "AppleMetalOpenGLRenderer,9aa38,e00000b4,1f2003d5", "appstoreagent,6d3388,412a009021801f91,c12a009021803391", "rapportd,f77cc,c1050054,61000054", "rapportd,1290b4,e0031aaa,e0031faa"]
 
 # What About This Mac shows (as OPPO-Pad-Mini-macOS-Release). The serial number is made up, in no format of Apple's: a real Mac's
 # number belongs to that Mac.
