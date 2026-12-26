@@ -303,7 +303,7 @@ memory(void)
 		vi.dma = va;
 	}
 #if WUJI_VIDEO
-	if (!vi.window && kmem_alloc(kernel_map, &vi.window, VI_WINDOW_LEAVES + PAGE_SIZE, KMA_DATA | KMA_ZERO | KMA_PERMANENT,
+	if (!vi.window && kmem_alloc(kernel_map, &vi.window, VI_WINDOW_LEAVES + 8192, KMA_DATA | KMA_ZERO | KMA_PERMANENT,
 	    VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
 		vi.window = 0;
 		return ENOMEM;
@@ -319,7 +319,7 @@ static uint64_t physical(vm_offset_t va) {return ptoa_64(pmap_find_phys(kernel_p
 static bool
 window_tables(unsigned bits)
 {
-	const vm_offset_t second = vi.window + VI_WINDOW_LEAVES;        /* two pages in one of the kernel's: entries 1 and 2 of the root */
+	const vm_offset_t second = vi.window + VI_WINDOW_LEAVES;        /* entries 1 and 2 of the root: two pages, which need not lie together */
 	uint64_t *root = (uint64_t *)vi.tables;
 	/* A leaf of the queues' region gives the attributes: not cached, read and write, no execution. */
 	const uint64_t l2 = root[VID_IOVA >> 30] & VID_LEAF_ADDRESS;
@@ -335,12 +335,12 @@ window_tables(unsigned bits)
 		/* the last gigabyte's table is there: the queues stand in it, behind the window's end */
 		*(i < 1024 ? (uint64_t *)second + i : &root[(l2 - vi.tables_pa) / 8 + i - 1024]) = pa | 3;
 	}
-	if ((physical(second) + 8191) >> bits) {
+	if ((physical(second) + 4095) >> bits || (physical(second + 4096) + 4095) >> bits) {
 		return false;
 	}
 	FlushPoC_DcacheRegion(vi.window, VI_WINDOW_LEAVES + 8192);
 	root[VID_WINDOW >> 30] = physical(second) | 3;
-	root[(VID_WINDOW >> 30) + 1] = (physical(second) + 4096) | 3;
+	root[(VID_WINDOW >> 30) + 1] = physical(second + 4096) | 3;
 	return true;
 }
 #endif
