@@ -308,10 +308,10 @@ static bool group(const char *path, CFDictionaryRef user)
 	return save(path, CFPropertyListCreateData(NULL, d, kCFPropertyListBinaryFormat_v1_0, 0, NULL), NULL);
 }
 
-// Little endian. The last run replaces the entire code signature, which changes size.
+// Little endian. Replace the signature around its original XML and DER entitlements.
 static bool bluetooth(void)
 {
-	struct patch { char magic[8]; uint8_t source[32], result[32]; uint32_t offset, length, runs, tail; } h;
+	struct patch { char magic[8]; uint8_t source[32], result[32]; uint32_t offset, length, runs, total, origin, dest, size; } h;
 	CFDataRef patch = load(ADDON "setup/bluetoothd.diff", 0, 0);
 	if (!patch) return errno == ENOENT;
 	size_t left = CFDataGetLength(patch);
@@ -320,30 +320,29 @@ static bool bluetooth(void)
 	memcpy(&h, p, sizeof h);
 	p += sizeof h;
 	left -= sizeof h;
-	if (memcmp(h.magic, "WUJIBTD1", 8) || !h.length || !h.tail || h.tail > left) return false;
+	if (memcmp(h.magic, "WUJIBTD2", 8) || !h.length || h.total < h.length || h.total > 16 * 1024 * 1024 ||
+	    h.origin > h.length || h.size > h.length - h.origin || h.dest > h.total || h.size > h.total - h.dest) return false;
 	// Do not look up the union path until a stale upper file is gone.
 	if (matches(load(BLUE, 0, 0), h.result)) return true;
 	if (unlink(BLUE) && errno != ENOENT) return false;
 	CFMutableDataRef data = load(ROOT "/usr/sbin/bluetoothd", h.offset, h.length);
 	if (!matches(data, h.source)) return false;
+	CFDataSetLength(data, h.total);
+	uint8_t *bytes = CFDataGetMutableBytePtr(data);
+	memset(bytes + h.length, 0, h.total - h.length);
+	memmove(bytes + h.dest, bytes + h.origin, h.size);
 	for (uint32_t i = 0; i < h.runs; ++i) {
 		uint32_t pair[2];
 		if (left < sizeof pair) return false;
 		memcpy(pair, p, sizeof pair);
 		p += sizeof pair;
 		left -= sizeof pair;
-		if (pair[0] > h.length || pair[1] > h.length - pair[0] || pair[1] > left) return false;
-		memcpy(CFDataGetMutableBytePtr(data) + pair[0], p, pair[1]);
+		if (pair[0] > h.total || pair[1] > h.total - pair[0] || pair[1] > left) return false;
+		memcpy(bytes + pair[0], p, pair[1]);
 		p += pair[1];
 		left -= pair[1];
 	}
-	uint32_t end;
-	if (left != sizeof end + h.tail) return false;
-	memcpy(&end, p, sizeof end);
-	if (end > h.length) return false;
-	CFDataSetLength(data, end);
-	CFDataAppendBytes(data, p + sizeof end, h.tail);
-	if (!save(BLUE, data, h.result)) return false;
+	if (left || !save(BLUE, data, h.result)) return false;
 	trace("bluetoothd installed and verified\n");
 	return true;
 }

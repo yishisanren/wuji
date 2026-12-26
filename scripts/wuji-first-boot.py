@@ -59,36 +59,54 @@ def create_disk(seed: Path, outdir: Path, data_gib: int, adb) -> list[str]:
     at = SPARE * B - len(new)
     sizes = {f'macos-data{i}': min(BIGGEST, blocks - start) for i, start in enumerate(range(0, blocks, BIGGEST))}
 
-    def tablet(cmd, data=b''):
-        return adb('shell', '-T', f"su -c '{cmd}'", input=data, binary=True, timeout=3600)
+    def tablet(cmd, data=b'', check=True):
+        return adb('shell', '-T', f"su -c '{cmd}'", input=data, binary=True, timeout=3600, check=check)
 
     def expect(cmd, phrase, data=b''):
-        if phrase not in tablet(cmd, data):
+        result = tablet(cmd, data, check=False)
+        if result.returncode:
+            reason = (result.stderr or result.stdout).decode(errors='replace').strip()
+            raise OSError(f'pinfile {cmd.split(PIN)[1].split()[0]} failed: {reason or result.returncode}')
+        if phrase not in result.stdout:
             raise OSError(f'pinfile did not confirm {phrase.decode().strip()}')
 
-    def layout(path, size):
-        text = tablet(f'if [ -f {path} ] && [ ! -L {path} ] && [ "$(stat -c %h {path})" = 1 ]; then {PIN} extents {path} --json; fi')
-        if not text:
+    def layout(path, size, resume=False):
+        single = f'[ -f {path} ] && [ ! -L {path} ] && [ "$(stat -c %h {path})" = 1 ]'
+        text = tablet(f'if {single}; then {PIN} extents {path} --json; fi')
+        if not text or (info := json.loads(text)).get('file') != path:
             raise ValueError(f'Expected a regular data file without other links: {path}')
-        info = json.loads(text)
-        if (info.get('file') != path or info.get('size') != size * B or not info.get('extents') or
-                len(tablet(f'{PIN} rawreadat {path} {DEV} 0 {B} 2>/dev/null')) != B):
-            raise ValueError(f'Incomplete or unpinned data file: {path}')
-        return text
+        if info['size'] == size * B and info['extents']:
+            probe = tablet(f'{PIN} rawreadat {path} {DEV} 0 {B} 2>&1 >/dev/null && echo read-ok', check=False)
+            if not probe.returncode and probe.stdout.rstrip().endswith(b'read-ok'):
+                return text
+            error = (probe.stderr or probe.stdout).decode(errors='replace').strip()
+            if not any('pinfile: refused: ' + why in error for why in ('file is not pinned', 'extent with an unexpected flag')):
+                raise OSError(f'pinfile rawreadat {path}: {error or "read failed"}')
+        else:
+            error = f'incomplete file ({info["size"]} bytes, expected {size * B})'
+        if not resume:
+            raise ValueError(f'{path}: {error}')
+        # Keep interrupted allocations recoverable in a private Android trash directory.
+        trash = f'{DIR}/.Trash-{uuid.uuid4().hex}'
+        tablet(f'for f in {DIR}/macos-data*.img; do [ ! -e "$f" ] && [ ! -L "$f" ] || exit 1; done; '
+               f'{single} && mkdir -m 700 {trash} && mv -n {path} {trash}/{Path(path).name} && [ ! -e {path} ]')
 
     there = set(tablet(f'ls -1 {DIR}').decode().splitlines())
     if any(n.startswith('macos-data') and n.endswith('.img') for n in there):
         raise FileExistsError('A macOS data disk already exists, refusing to overwrite it')
-    needed = sum(s for n, s in sizes.items() if f'{n}.img.new' not in there) * B
-    free, unit = map(int, tablet(f'stat -f -c "%a %S" {DIR}').split())
-    if needed and free * unit < needed + (8 << 30):
-        raise OSError('Insufficient space to keep 8 GiB free for Android')
     was = {}
     for name, size in sizes.items():
-        path = f'{DIR}/{name}.img.new'
-        if f'{name}.img.new' not in there:
+        if f'{name}.img.new' in there and (text := layout(f'{DIR}/{name}.img.new', size, resume=True)):
+            was[name] = json.loads(text)['extents']
+    needed = sum(s for n, s in sizes.items() if n not in was) * B
+    free, unit = map(int, tablet(f'stat -f -c "%a %S" {DIR}').split())
+    if needed and free * unit < needed + (8 << 30):
+        raise OSError(f'Need {needed >> 30} GiB plus 8 GiB free for Android; check {DIR}/.Trash-* for interrupted allocations')
+    for name, size in sizes.items():
+        if name not in was:
+            path = f'{DIR}/{name}.img.new'
             expect(f'{PIN} create {path} {size // 256}', b'created ')
-        was[name] = json.loads(layout(path, size))['extents']
+            was[name] = json.loads(layout(path, size))['extents']
 
     first = f'{DIR}/macos-data0.img.new'
     read = f'{PIN} rawreadat {first} {DEV} {at} {len(new)} 2>/dev/null'
