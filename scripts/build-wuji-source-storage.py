@@ -12,6 +12,7 @@ stages a device directory with
 
 and runs the official builder on it with the given arguments (--policy-dir ...).
 """
+import os
 import shutil
 import subprocess
 import sys
@@ -68,6 +69,8 @@ def main():
         sys.exit('the wuji transport patch did not apply')
     # Further wuji patches beside the transport patch, in name order (wuji-apple-fabric.patch: the interconnect).
     extra = sorted(p for p in patch.parent.glob('*.patch') if p.name != patch.name)
+    if os.environ.get('UNIXNU_XNU_TARGET') != 'macosx':
+        extra = [p for p in extra if p.name != 'wuji-macos-fill.patch']
     for more in extra:
         subprocess.run(['patch', '-p1', '--forward', '--quiet', '-i', str(more)], cwd=ufs, check=True)
     print(f'wuji-source-storage: ShengUfs {source.resolve()} + {", ".join(p.name for p in [patch, *extra])}')

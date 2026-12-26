@@ -1,0 +1,517 @@
+wuji: read the checked virtual disk and GPU firmware from the filled kernel. Publish storage only after GPT, SHNGROOT and NXSB agree.
+
+diff --git a/bsd/dev/wuji_fill.c b/bsd/dev/wuji_fill.c
+index c06cd0f..8713417 100644
+--- a/bsd/dev/wuji_fill.c
++++ b/bsd/dev/wuji_fill.c
+@@ -21,6 +21,33 @@ wuji_fill(void)
+ 	return (const struct wuji_fill *)area;
+ }
+ 
++/* GMU and SQE occupy 128 KiB each, followed by 16 KiB of ZAP. */
++__attribute__((used, aligned(8), section("__DATA,__data"))) static const volatile uint8_t wuji_fw_area[32 + 272 * 1024] = {
++	0x36, 0x7d, 0x10, 0x61, 0x7f, 0x9b, 0x49, 0x11, 0x2a, 0x2b, 0x14, 0xa3, 0xbf, 0x11, 0x19, 0x8b,
++	0xa4, 0x47, 0xb1, 0x9c, 0x66, 0xf1, 0xef, 0x7a, 0x57, 0xdb, 0x43, 0x66, 0x05, 0xf8, 0x06, 0x8c
++};
++static int wuji_fill_ok;
++int wuji_fill_ready(void) { return __atomic_load_n(&wuji_fill_ok, __ATOMIC_ACQUIRE); }
++
++__attribute__((noinline)) static const uint8_t *
++wuji_fw_slots(void)
++{
++	uintptr_t area = (uintptr_t)&wuji_fw_area[32];
++	__asm__ volatile ("" : "+r"(area) :: "memory");
++	return (const uint8_t *)area;
++}
++
++const uint8_t *
++wuji_gpu_firmware(const char *name, uint64_t *size)
++{
++	*size = 0;
++	if (!wuji_fill_ready()) return NULL;
++	unsigned i = !strcmp(name, "gen80200_gmu.bin") ? 0 : !strcmp(name, "gen80200_sqe.fw") ? 1 : !strcmp(name, "gen80200_zap.mbn") ? 2 : 3;
++	if (i == 3) return NULL;
++	*size = wuji_fill()->fw_size[i];
++	return wuji_fw_slots() + i * 131072;
++}
++
+ static bool
+ wuji_fill_hash_is(const uint8_t *want, const void *data, size_t size)
+ {
+@@ -70,6 +97,20 @@ wuji_fill_verdict(const struct wuji_fill *f, char *why, size_t room)
+ 	return NULL;
+ }
+ 
++static const char *
++wuji_fw_verdict(const struct wuji_fill *f, const uint8_t *fw, char *why, size_t room)
++{
++	for (unsigned i = 0; i < 3; i++) {
++		const uint32_t n = f->fw_size[i], cap = i == 2 ? 16384 : 131072;
++		const uint8_t *slot = fw + i * 131072;
++		STOP_IF(!n || n > cap || !wuji_fill_hash_is(f->fw_sha256[i], slot, n), "FILL-FIRMWARE", "Bad GPU firmware %u, length %u", i, n)
++		for (uint32_t j = n; j < cap; j++) {
++			STOP_IF(slot[j], "FILL-FIRMWARE", "GPU firmware %u has extra bytes", i)
++		}
++	}
++	return NULL;
++}
++
+ /* On the boot core with interrupts off, before PE_init_iokit(). Returns only when the area fits. */
+ void wuji_fill_check(void);
+ void
+@@ -77,7 +118,9 @@ wuji_fill_check(void)
+ {
+ 	char why[96];
+ 	const char *code = wuji_fill_verdict(wuji_fill(), why, sizeof(why));
++	if (!code) code = wuji_fw_verdict(wuji_fill(), wuji_fw_slots(), why, sizeof(why));
+ 	if (code != NULL) {
+ 		wuji_refuse(code, why);
+ 	}
++	__atomic_store_n(&wuji_fill_ok, 1, __ATOMIC_RELEASE);
+ }
+diff --git a/bsd/dev/wuji_fill.h b/bsd/dev/wuji_fill.h
+index 81a12e2..994a42e 100644
+--- a/bsd/dev/wuji_fill.h
++++ b/bsd/dev/wuji_fill.h
+@@ -3,6 +3,7 @@
+ #define WUJI_FILL_H
+ #include <stdint.h>
+ 
++struct wuji_vud_segment { uint32_t vblock, pblock, blocks; };
+ struct wuji_fill {
+ 	uint8_t  mark[32];                      /* how the script finds the area; no code compares it */
+ 	uint32_t version, state, size, row_count;
+@@ -11,10 +12,12 @@ struct wuji_fill {
+ 	uint8_t  fw_sha256[3][32], row_sha256[32];
+ 	uint8_t  head_sha256[32];               /* of all above */
+ 	uint64_t zero;
+-	struct { uint32_t vblock, pblock, blocks; } row[8192];  /* on the virtual disk, in userdata, how many */
++	struct wuji_vud_segment row[8192];  /* on the virtual disk, in userdata, how many */
+ };
+ _Static_assert(__offsetof(struct wuji_fill, head_sha256) == 216 && sizeof(struct wuji_fill) == 98560, "the script writes this layout");
+ 
+ const struct wuji_fill *wuji_fill(void);
++int wuji_fill_ready(void);
++const uint8_t *wuji_gpu_firmware(const char *name, uint64_t *size);
+ void wuji_refuse(const char *code, const char *why) __attribute__((noreturn));
+ #endif
+diff --git a/bsd/dev/wuji_ufs.c b/bsd/dev/wuji_ufs.c
+index b21f7e8..b4a3992 100644
+--- a/bsd/dev/wuji_ufs.c
++++ b/bsd/dev/wuji_ufs.c
+@@ -2,7 +2,7 @@
+  * WUJI SM8850 UFS ROOT (read-only block device on pinned SHNGROOT APFS image)
+  *
+  * Adapted from UniXNU-pudding SM8850 UFSHCI + SMMU SID 0x60 bypass driver.
+- * Reads /data/unixnu/ipados27-root.img (126 pinned f2fs extents on sda14 userdata)
++ * Reads the pinned system files through the virtual userdata disk
+  * and publishes /dev/wujiufs0 (OS APFS) and /dev/wujiufs1 (SystemOS APFS).
+  * Root on it with boot-arg rd=wujiufs0.
+  */
+@@ -39,13 +39,7 @@
+ #include <kern/thread.h>
+ #include <kern/sched_prim.h>
+ 
+-struct wuji_ufs_extent {
+-	uint64_t file_block;
+-	uint64_t part_block;
+-	uint64_t blocks;
+-};
+-
+-#include "wuji_ufs_extents.h"
++#include "wuji_fill.h"
+ 
+ extern vm_offset_t ml_io_map(vm_offset_t paddr, vm_size_t size);
+ extern uint64_t kvtophys(vm_offset_t va);
+@@ -93,9 +87,6 @@ wuji_fbcon_mark(const char *s)
+ 
+ /* One 4 KiB UFS logical block. */
+ #define WUJI_UFS_BLOCK       4096ULL
+-#define WUJI_USERDATA_EXPECTED_FIRST 5661992ULL
+-#define WUJI_USERDATA_EXPECTED_LAST 0ULL /* fail closed: extent tables are another tablet's; restore 123871226 only with our own */
+-
+ /* Android userdata's on-media GPT type GUID, in GPT byte order. */
+ static const uint8_t wuji_userdata_type_guid[16] = {
+ 	0xe6, 0xe7, 0x81, 0x1b, 0x0d, 0xf5, 0x9b, 0x41,
+@@ -394,7 +385,7 @@ static int
+ ufs_command_unlocked(uint8_t lun, const uint8_t *cdb, unsigned cdb_len,
+     uint32_t length, boolean_t to_device, uint32_t *ocs_out)
+ {
+-	if (wuji_ufs_refused) {
++	if (!wuji_fill_ready() || wuji_ufs_refused) {
+ 		*ocs_out = 0xff;
+ 		return EIO;
+ 	}
+@@ -534,6 +525,7 @@ ufs_command_unlocked_raw(uint8_t lun, const uint8_t *cdb, unsigned cdb_len,
+ static uint32_t
+ ufs_slot_take(void)
+ {
++	if (!wuji_fill_ready()) return 0;
+ 	lck_mtx_lock(&wuji_slot_lock);
+ 	while ((wuji_slot_free == 0 || wuji_slot_frozen) && !wuji_ufs_refused) {
+ 		wuji_slot_waiters++;
+@@ -892,59 +884,42 @@ ufs_read_blocks_try(uint64_t lba, uint32_t blocks, void *dst)
+ 	return ufs_read_blocks_mode(lba, blocks, dst, FALSE, TRUE);
+ }
+ 
+-/* Translate a file-relative 4 KiB block into an absolute LUN 0 block. */
+ static boolean_t
+-ufs_file_block_to_lba(uint64_t file_block, uint64_t *lba)
++wuji_disk_ready(void)
+ {
+-	if (lba == NULL || !wuji_userdata_first_valid ||
+-	    file_block >= WUJI_UFS_FILE_BLOCKS) {
+-		return FALSE;
+-	}
+-	for (unsigned i = 0; i < WUJI_UFS_EXTENT_COUNT; i++) {
+-		const struct wuji_ufs_extent *e = &wuji_ufs_extents[i];
+-		uint64_t file_end;
+-		uint64_t physical;
++	return os_atomic_load(&wuji_ufs.ready, acquire) && os_atomic_load(&wuji_userdata_first_valid, acquire);
++}
+ 
+-		if (e->blocks == 0 || e->file_block > ~0ULL - e->blocks ||
+-		    e->part_block > ~0ULL - wuji_userdata_first ||
+-		    wuji_userdata_first + e->part_block > ~0ULL - e->blocks ||
+-		    wuji_userdata_blocks == 0) {
+-			return FALSE;
+-		}
+-		file_end = e->file_block + e->blocks;
+-		if (file_block >= e->file_block && file_block < file_end) {
+-			physical = wuji_userdata_first + e->part_block +
+-			    (file_block - e->file_block);
+-			if (physical >= wuji_userdata_first + wuji_userdata_blocks ||
+-			    physical >= wuji_userdata_first + e->part_block + e->blocks) {
+-				return FALSE;
+-			}
+-			*lba = physical;
+-			return TRUE;
+-		}
++#define WUJI_VUD_BASE 0x40000000ULL
++#define WUJI_VUD_BLOCKS ((uint64_t)wuji_fill()->total_blocks)
++
++/* Called after the GPT match. Only the console writer can address the rows after the disk. */
++static const struct wuji_vud_segment *
++wuji_map_run(uint64_t v, uint32_t blocks, uint64_t *physical, uint32_t *run)
++{
++	const struct wuji_fill *f = wuji_fill();
++	for (unsigned i = 0; i < f->row_count; i++) {
++		const struct wuji_vud_segment *s = &f->row[i];
++		if (v < s->vblock) break;
++		uint64_t delta = v - s->vblock;
++		if (delta >= s->blocks) continue;
++		if ((uint64_t)s->pblock + s->blocks > wuji_userdata_blocks) return NULL;
++		*physical = wuji_userdata_first + s->pblock + delta;
++		*run = MIN(MIN(blocks, wuji_ufs.dma_blocks), (uint32_t)(s->blocks - delta));
++		return s;
+ 	}
+-	return FALSE;
++	return NULL;
+ }
+ 
+ static int
+ ufs_read_file_blocks(uint64_t file_block, uint32_t blocks, uint8_t *dst)
+ {
++	const uint64_t end = wuji_fill()->data_first - 1024;
++	if (file_block >= end || blocks > end - file_block) return EIO;
+ 	while (blocks) {
+ 		uint64_t lba;
+-		uint32_t run = 1;
+-
+-		if (!ufs_file_block_to_lba(file_block, &lba)) {
+-			return EIO;
+-		}
+-		for (unsigned i = 0; i < WUJI_UFS_EXTENT_COUNT; i++) {
+-			const struct wuji_ufs_extent *e = &wuji_ufs_extents[i];
+-
+-			if (file_block >= e->file_block && file_block < e->file_block + e->blocks) {
+-				run = (uint32_t)MIN((uint64_t)blocks, e->file_block + e->blocks - file_block);
+-				break;
+-			}
+-		}
+-		run = (uint32_t)MIN((uint64_t)run, (uint64_t)(DATA_BYTES / WUJI_UFS_BLOCK));
++		uint32_t run;
++		if (!wuji_map_run(file_block, blocks, &lba, &run)) return EIO;
+ 		int error = ufs_read_blocks(lba, run, dst);
+ 		if (error) {
+ 			return error;
+@@ -959,7 +934,7 @@ ufs_read_file_blocks(uint64_t file_block, uint32_t blocks, uint8_t *dst)
+ static int
+ wuji_ufs_open(__unused dev_t dev, int flags, __unused int devtype, __unused struct proc *p)
+ {
+-	if (!wuji_ufs.ready) {
++	if (!wuji_disk_ready()) {
+ 		return ENXIO;
+ 	}
+ 	if ((flags & FWRITE) != 0) {
+@@ -1001,7 +976,7 @@ wuji_ufs_strategy(struct buf *bp)
+ 	}
+ 	wb = wuji_ufs.win[w].blocks;
+ 
+-	if (!wuji_ufs.ready || wuji_ufs.bounce == NULL) {
++	if (!wuji_disk_ready() || wuji_ufs.bounce == NULL) {
+ 		buf_seterror(bp, ENXIO);
+ 		goto done;
+ 	}
+@@ -1144,7 +1119,7 @@ wuji_ufs_ioctl(dev_t dev, u_long cmd, caddr_t data, __unused int flag, __unused
+ static int
+ wuji_ufs_psize(__unused dev_t dev)
+ {
+-	if (!wuji_ufs.ready) {
++	if (!wuji_disk_ready()) {
+ 		return -1;
+ 	}
+ 	return (int)MIN(wuji_ufs.blocks * (WUJI_UFS_BLOCK / DEV_BSIZE), 0x7FFFFFFFULL);
+@@ -1902,7 +1877,8 @@ wuji_ufs_probe(void)
+ 	uint8_t cdb[10];
+ 	int error;
+ 
+-	wuji_userdata_first_valid = FALSE;
++	if (!wuji_fill_ready()) return ENXIO;
++	wuji_ufs.probed = TRUE;
+ 	wuji_ufs_device_blocks_valid = FALSE;
+ 	wuji_userdata_first = 0;
+ 	wuji_userdata_blocks = 0;
+@@ -2069,11 +2045,14 @@ wuji_ufs_probe(void)
+ 			uint64_t last = ufs_gpt_le64(e + 40);
+ 
+ 			if (first < first_usable || last < first || last > last_usable ||
+-			    last >= wuji_ufs_device_blocks ||
+-			    first != WUJI_USERDATA_EXPECTED_FIRST ||
+-			    last != WUJI_USERDATA_EXPECTED_LAST) {
++			    last >= wuji_ufs_device_blocks) {
+ 				return ENXIO;
+ 			}
++			if (first != wuji_fill()->part_first || last != wuji_fill()->part_last) {
++				extern void boot_reset_watchdog_stop(void) __attribute__((weak_import));
++				if (&boot_reset_watchdog_stop) boot_reset_watchdog_stop();
++				wuji_refuse("DISK", "The userdata partition does not match. Rebuild the image.");
++			}
+ 			wuji_userdata_first = first;
+ 			wuji_userdata_blocks = last - first + 1;
+ 			found = TRUE;
+@@ -2089,7 +2068,6 @@ wuji_ufs_probe(void)
+ 			return error;
+ 		}
+ 	}
+-	wuji_userdata_first_valid = TRUE;
+ 
+ 	/* Sanity check: the pinned image starts with the SHNGROOT manifest. */
+ 	error = ufs_read_file_blocks(0, 1, wuji_ufs.bounce);
+@@ -2170,7 +2148,8 @@ wuji_ufs_probe(void)
+ 		devfs_make_node(makedev(wuji_ufs.cmajor, 1), DEVFS_CHAR, UID_ROOT, GID_OPERATOR, 0640, "rwujiufs1");
+ 	}
+ 
+-	wuji_ufs.ready = TRUE;
++	os_atomic_store(&wuji_userdata_first_valid, TRUE, release);
++	os_atomic_store(&wuji_ufs.ready, TRUE, release);
+ 	kprintf("WUJI-UFS: %llu MiB pinned SHNGROOT OS, wujiufs0 major %d, read-only\n",
+ 	    (unsigned long long)((wuji_ufs.blocks * WUJI_UFS_BLOCK) >> 20), wuji_ufs.bmajor);
+ 	return 0;
+@@ -2185,9 +2164,8 @@ wuji_ufs_rootdev(dev_t *dev)
+ 
+ 	lck_mtx_lock(&wuji_ufs_lock);
+ 	if (!wuji_ufs.probed) {
+-		wuji_ufs.probed = TRUE;
+ 		error = wuji_ufs_probe();
+-	} else if (!wuji_ufs.ready) {
++	} else if (!wuji_disk_ready()) {
+ 		error = ENXIO;
+ 	}
+ 	if (error == 0) {
+@@ -2211,9 +2189,9 @@ wuji_ufs_mount_cryptex(void)
+ 	int alias_rc = ENXIO;
+ 	int cache_rc = ENOENT;
+ 
+-	if (!wuji_ufs.ready || !wuji_ufs.win[1].valid || wuji_ufs.win[1].blocks == 0) {
++	if (!wuji_disk_ready() || !wuji_ufs.win[1].valid || wuji_ufs.win[1].blocks == 0) {
+ 		printf("wuji_ufs: skip cryptex mount (ready=%d valid=%d blocks=%llu)\n",
+-		    wuji_ufs.ready, wuji_ufs.win[1].valid, (unsigned long long)wuji_ufs.win[1].blocks);
++		    wuji_disk_ready(), wuji_ufs.win[1].valid, (unsigned long long)wuji_ufs.win[1].blocks);
+ 		return 0;
+ 	}
+ 
+@@ -2518,7 +2496,7 @@ wuji_var_tmpfs_init(proc_t p)
+ 	int err = 0;
+ 	int created = 0;
+ 
+-	if (!wuji_ufs.ready) {
++	if (!wuji_disk_ready()) {
+ 		return 0;
+ 	}
+ 	{
+@@ -2931,14 +2909,6 @@ wuji_var_tmpfs_init(proc_t p)
+  */
+ /* 0037: /data/unixnu/wuji-con.img. UniXNU's BootLog (log=1) owns wuji-log.img, the last blocks of the virtual userdata disk;
+  * this console mirror writes its own file directly through the UFS transport, so it keeps going when BootLog cannot. */
+-static const struct wuji_ufs_extent wuji_log_extents[] = {
+-	{ 0ULL, 6608384ULL, 512ULL },
+-	{ 512ULL, 6672896ULL, 512ULL },
+-	{ 1024ULL, 6673920ULL, 512ULL },
+-	{ 1536ULL, 6717952ULL, 1024ULL },
+-	{ 2560ULL, 6719488ULL, 512ULL },
+-	{ 3072ULL, 6724608ULL, 5120ULL },
+-};
+ #define WUJI_LOG_FILE_BLOCKS 8192ULL
+ #define WUJI_LOG_RING_BLOCKS (WUJI_LOG_FILE_BLOCKS - 1)
+ #define WUJI_LOG_MEM_BYTES (1024ULL * 1024ULL)        /* osfmk/console/serial_console.c WUJI_LOG_RING_BYTES */
+@@ -2984,28 +2954,13 @@ ufs_write_blocks_fua(uint64_t lba, uint32_t blocks, const void *src)
+ static int
+ wuji_log_write(uint64_t file_block, uint32_t blocks, const uint8_t *src)
+ {
+-	if (!wuji_userdata_first_valid || file_block >= WUJI_LOG_FILE_BLOCKS || blocks > WUJI_LOG_FILE_BLOCKS - file_block) {
++	if (!wuji_disk_ready() || file_block >= WUJI_LOG_FILE_BLOCKS || blocks > WUJI_LOG_FILE_BLOCKS - file_block) {
+ 		return EINVAL;
+ 	}
+ 	while (blocks) {
+-		const struct wuji_ufs_extent *e = NULL;
+-		for (unsigned i = 0; i < sizeof(wuji_log_extents) / sizeof(wuji_log_extents[0]); i++) {
+-			if (file_block >= wuji_log_extents[i].file_block &&
+-			    file_block < wuji_log_extents[i].file_block + wuji_log_extents[i].blocks) {
+-				e = &wuji_log_extents[i];
+-				break;
+-			}
+-		}
+-		if (e == NULL) {
+-			return EINVAL;
+-		}
+-		uint32_t run = (uint32_t)MIN((uint64_t)blocks, e->file_block + e->blocks - file_block);
+-		run = MIN(run, wuji_ufs.dma_blocks);
+-		uint64_t first = wuji_userdata_first + e->part_block, lba = first + (file_block - e->file_block);
+-		/* inside this extent, inside userdata */
+-		if (lba < first || lba + run > first + e->blocks || e->part_block + e->blocks > wuji_userdata_blocks) {
+-			return EINVAL;
+-		}
++		uint64_t lba;
++		uint32_t run;
++		if (!wuji_map_run(WUJI_VUD_BLOCKS + file_block, blocks, &lba, &run)) return EINVAL;
+ 		int error = ufs_write_blocks_fua(lba, run, src);
+ 		if (error) {
+ 			return error;
+@@ -3105,8 +3060,8 @@ wuji_log_start(void)
+ 	if (on) {
+ 		(void)wuji_ufs_vready();   /* probes the controller when this runs before storage does */
+ 	}
+-	if (!on || wuji_log_on || !wuji_ufs.ready || !wuji_userdata_first_valid) {
+-		printf("wuji-log: off (arg %u, ufs %d)\n", on, wuji_ufs.ready);
++	if (!on || wuji_log_on || !wuji_disk_ready()) {
++		printf("wuji-log: off (arg %u, ufs %d)\n", on, wuji_disk_ready());
+ 		return;
+ 	}
+ 	wuji_log_buf = (uint8_t *)kalloc_data(DATA_BYTES, Z_WAITOK | Z_ZERO);
+@@ -3123,8 +3078,8 @@ wuji_log_start(void)
+ 	(void)PE_parse_boot_argn("wuji-tag", wuji_log_hdr.tag, sizeof(wuji_log_hdr.tag));
+ 	wuji_log_hdr.tag[sizeof(wuji_log_hdr.tag) - 1] = '\0';
+ 	wuji_log_on = TRUE;
+-	printf("wuji-log: console to /data/unixnu/wuji-con.img (userdata+%llu, %llu blocks), tag %s\n",
+-	    wuji_log_extents[0].part_block, WUJI_LOG_FILE_BLOCKS, wuji_log_hdr.tag[0] ? wuji_log_hdr.tag : "-");
++	printf("wuji-log: console to /data/unixnu/wuji-con.img (%llu blocks), tag %s\n",
++	    WUJI_LOG_FILE_BLOCKS, wuji_log_hdr.tag[0] ? wuji_log_hdr.tag : "-");
+ 	wuji_log_flush(FALSE);
+ 	thread_t thread = THREAD_NULL;
+ 	if (kernel_thread_start(wuji_log_thread, NULL, &thread) == KERN_SUCCESS) {
+@@ -3136,44 +3091,23 @@ wuji_log_start(void)
+  * wuji: the virtual userdata disk (VUD) that UniXNU's ShengUfs reads instead of a userdata partition (its wuji transport,
+  * WUJI_TRANSPORT in drivers/ShengUfs). The pinned root, vroot-table and log files of Android's /data are joined into one
+  * disk by the segment table of scripts/wuji-vud.py; LBA WUJI_VUD_BASE is its block 0. Below that base the LBA is a
+- * physical one, for reads only (ShengUfs's GPT checks). Only the log file's segments are writable.
++ * physical one, for reads only (ShengUfs's GPT checks). Only data, export and log segments are writable.
+  */
+-struct wuji_vud_segment {
+-	uint64_t vud_first;
+-	uint64_t part_first;          /* userdata-relative */
+-	uint64_t blocks;
+-	int      writable;
+-};
+-#include "wuji_vud.h"
+-#define WUJI_VUD_BASE 0x40000000ULL
+-
+-static const struct wuji_vud_segment *
+-wuji_vud_find(uint64_t vblock)
+-{
+-	for (unsigned i = 0; i < WUJI_VUD_SEGMENTS; i++) {
+-		if (vblock >= wuji_vud[i].vud_first && vblock - wuji_vud[i].vud_first < wuji_vud[i].blocks) {
+-			return &wuji_vud[i];
+-		}
+-	}
+-	return NULL;
+-}
+-
+ int wuji_ufs_vready(void);
+ int
+ wuji_ufs_vready(void)
+ {
+-	if (!wuji_ufs.ready) {
++	if (!wuji_disk_ready()) {
+ 		/* ShengUfs starts (bsd_init, after vfsinit) before IOFindBSDRoot would probe the controller. */
+ 		lck_mtx_lock(&wuji_ufs_lock);
+ 		if (!wuji_ufs.probed) {
+-			wuji_ufs.probed = TRUE;
+ 			int error = wuji_ufs_probe();
+ 			printf("wuji-vud: UFS probe %d, virtual userdata %llu blocks at LBA 0x%llx; dma %s\n", error, WUJI_VUD_BLOCKS, WUJI_VUD_BASE,
+ 			    wuji_ufs_dma_status);
+ 		}
+ 		lck_mtx_unlock(&wuji_ufs_lock);
+ 	}
+-	return wuji_ufs.ready && wuji_userdata_first_valid && wuji_ufs_device_blocks_valid;
++	return wuji_disk_ready() && wuji_ufs_device_blocks_valid;
+ }
+ 
+ int wuji_ufs_vgeometry(uint64_t *first, uint64_t *blocks);
+@@ -3195,15 +3129,7 @@ wuji_vud_run(uint64_t lba, uint32_t blocks, uint64_t *physical, uint32_t *run)
+ 	if (lba < WUJI_VUD_BASE || lba - WUJI_VUD_BASE >= WUJI_VUD_BLOCKS) {
+ 		return NULL;
+ 	}
+-	uint64_t v = lba - WUJI_VUD_BASE;
+-	const struct wuji_vud_segment *s = wuji_vud_find(v);
+-	if (s == NULL || s->part_first + s->blocks > wuji_userdata_blocks) {
+-		return NULL;
+-	}
+-	*run = (uint32_t)MIN((uint64_t)blocks, s->blocks - (v - s->vud_first));
+-	*run = MIN(*run, wuji_ufs.dma_blocks);
+-	*physical = wuji_userdata_first + s->part_first + (v - s->vud_first);
+-	return s;
++	return wuji_map_run(lba - WUJI_VUD_BASE, blocks, physical, run);
+ }
+ 
+ /*
+@@ -3294,7 +3220,7 @@ wuji_ufs_vwrite(uint64_t lba, uint32_t blocks, const void *src, int fua)
+ 		uint64_t physical;
+ 		uint32_t run;
+ 		const struct wuji_vud_segment *s = wuji_vud_run(lba, blocks, &physical, &run);
+-		if (s == NULL || !s->writable) {
++		if (s == NULL || s->vblock < wuji_fill()->data_first) {
+ 			printf("wuji-vud: write refused at VUD block %llu\n", lba - WUJI_VUD_BASE);
+ 			return EPERM;
+ 		}
+@@ -3555,7 +3481,7 @@ wuji_ufs_modem_read(uint8_t *const dst[4], const size_t size[4])
+ 	struct ufs_modem modem = { 0 };
+ 	uint64_t first[4] = { 0 };
+ 
+-	if (!wuji_ufs.ready || !ufs_slots_usable()) {   /* without the pool there is only slot 0 */
++	if (!wuji_disk_ready() || !ufs_slots_usable()) {   /* without the pool there is only slot 0 */
+ 		return ENXIO;
+ 	}
+ 	uint8_t *work = (uint8_t *)kalloc_data(9 * WUJI_UFS_BLOCK, Z_WAITOK | Z_ZERO);
+@@ -3759,7 +3685,7 @@ wuji_ufs_stall_text(char *out, size_t size)
+ 	    "commands %llu timeouts %llu, doorbell 0x%x is 0x%x hcs 0x%x",
+ 	    tid, tid ? wuji_cmd_owner_name : "-", held / 1000000, wuji_cmd_waiters, op ? "in flight" : "none", op & 0xff,
+ 	    wuji_cmd_op_lba, op_ns / 1000000, wuji_cmd_count, wuji_cmd_timeouts,
+-	    wuji_ufs.ready ? ufs_read(UFS_UTRLDBR) : 0, wuji_ufs.ready ? ufs_read(UFS_IS) : 0, wuji_ufs.ready ? ufs_read(UFS_HCS) : 0);
++	    wuji_disk_ready() ? ufs_read(UFS_UTRLDBR) : 0, wuji_disk_ready() ? ufs_read(UFS_IS) : 0, wuji_disk_ready() ? ufs_read(UFS_HCS) : 0);
+ }
+ 
+ /* 0038, 0082: write the console mirror once more, only when both locks are free. */
+diff --git a/config/newvers.pl b/config/newvers.pl
+index 443e76d..948e4ff 100755
+--- a/config/newvers.pl
++++ b/config/newvers.pl
+@@ -59,7 +59,7 @@ my $BUILD_DATE = `date`;
+ $BUILD_DATE =~ s/[\n\t]//g;
+ my $BUILD_CONFIG = "unknown";
+ $BUILD_CONFIG = $ENV{'CURRENT_KERNEL_CONFIG_LC'} if defined($ENV{'CURRENT_KERNEL_CONFIG_LC'});
+-my $BUILDER=`whoami`;
++my $BUILDER="wuji";
+ $BUILDER =~ s/[\n\t]//g;
+ my $RC_STRING = $ENV{'RC_ProjectNameAndSourceVersion'} . "~" . $ENV{'RC_ProjectBuildVersion'} if defined($ENV{'RC_XBS'});
+ 

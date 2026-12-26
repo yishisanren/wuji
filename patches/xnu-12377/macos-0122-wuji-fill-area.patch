@@ -5,8 +5,7 @@ of its own. bsd/dev/wuji_fill.c has an area for them, in __DATA_CONST, which the
 kernel. wuji_fill_check() looks at every number of it on the boot core, after corecrypto and before PE_init_iokit() starts a driver, and
 returns only when all of them fit. Otherwise wuji_refuse() writes the reason straight into the framebuffer, where it stands for 30 s, and
 resets the device: Android again. It starts the watchdog itself, also without wuji-autoreset.
-Nothing reads the area yet, and there is no script yet: this kernel always stops. Without macos-0081 the storage driver has 0006's tables of
-another tablet and refuses to probe.
+0123 connects the storage and graphics drivers to these checks.
 Not for iPadOS, which has none of the macos- patches.
 
 diff --git a/bsd/conf/files b/bsd/conf/files
@@ -188,7 +187,7 @@ index 88f05e4..3af7fe2 100644
  }
 +
 +/*
-+ * macos-0119: this kernel must not run here. Says why on the panel for 30 s, then Android again. For any time from arm_init on, interrupts off
++ * macos-0122: this kernel must not run here. Says why on the panel for 30 s, then Android again. For any time from arm_init on, interrupts off
 + * or not. The watchdog takes 32 s at most, so it is pinged meanwhile; it resets the device should anything here hang.
 + */
 +void wuji_refuse(const char *code, const char *why) __attribute__((noreturn));
@@ -225,7 +224,7 @@ index 1ee758f..6032236 100644
  	return 1;
  }
  
-+/* macos-0119: TEXT for wuji_refuse(), white on black, straight into the framebuffer. The panel's corners are round: three empty lines first. */
++/* macos-0122: TEXT for wuji_refuse(), white on black, straight into the framebuffer. The panel's corners are round: three empty lines first. */
 +void wuji_console_stop_show(const char *text);
 +void
 +wuji_console_stop_show(const char *text)

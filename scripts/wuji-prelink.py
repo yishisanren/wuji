@@ -239,6 +239,8 @@ class Component:
 def kernel_symbols(emit, wanted):
     """The kernel's global definitions of the wanted names, where they are in the collection. All that cannot be had are named at once."""
     native, found, problems = emit.native, defaultdict(set), []
+    if re.search(rb'/(?:Users/(?!Shared/unixnu-test|unixnu/Library/Logs/DiagnosticReports)|home/)', native.data):
+        stop('kernel contains local paths: rebuild with -ffile-prefix-map and strip -S')
     symbols, count, strings, _ = struct.unpack_from('<4I', native.data, native.command(LC_SYMTAB)[0] + 8)
     for at, kind, _, _, value in struct.iter_unpack('<IBBHQ', native.data[symbols:symbols + 16 * count]):
         if not kind & 0xe0 and kind & 0x0e == 0x0e:
