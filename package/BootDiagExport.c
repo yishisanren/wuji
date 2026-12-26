@@ -93,6 +93,7 @@ SYSCTL_PROC(_kern, OID_AUTO, unixnu_cpufreq_lut, CTLTYPE_OPAQUE | CTLFLAG_RD | C
 // The WiFi module's last 512 lines (WifiProbe.cpp), oldest first, each "<ms since its first line> <level> <text>"; ENOENT before the
 // first. The board log keeps only the lines each 2 s slot had room for. Read with `sysctl -n kern.unixnu_wifi_log`.
 #include "WifiLogExport.h"
+#include "WujiWifi.h"
 // wuji: the ring is on the heap (WujiWifiProbe.cpp), so the symbol is a pointer to its 512 lines.
 extern char (*native_wifi_text)[SHENG_WIFI_LOG_LINE] __attribute__((weak_import));
 extern volatile uint32_t native_wifi_text_n __attribute__((weak_import));
@@ -117,8 +118,7 @@ SYSCTL_PROC(_kern, OID_AUTO, unixnu_wifi_log, CTLTYPE_STRING | CTLFLAG_RD | CTLF
 extern int nw_awdl_diag_rxcfg(int set, int value) __attribute__((weak_import));
 static int unixnu_awdl_rxcfg SYSCTL_HANDLER_ARGS {
 #pragma unused(arg1, arg2)
-  unsigned awdl = 0;
-  if (!&nw_awdl_diag_rxcfg || !PE_parse_boot_argn("awdl", &awdl, sizeof awdl) || awdl != 1) return ENOTSUP;
+  if (!&nw_awdl_diag_rxcfg || !wuji_awdl_on()) return ENOTSUP;
   int value = nw_awdl_diag_rxcfg(0, 0);
   if (value < 0) return ENOENT;
   const int result = sysctl_handle_int(oidp, &value, 0, req);
@@ -134,8 +134,7 @@ SYSCTL_PROC(_kern, OID_AUTO, unixnu_awdl_rxcfg, CTLTYPE_INT | CTLFLAG_RW | CTLFL
 extern size_t sheng_wifi_awdl_diag_text(char *out, size_t cap) __attribute__((weak_import));
 static int unixnu_awdl_diag SYSCTL_HANDLER_ARGS {
 #pragma unused(oidp, arg1, arg2)
-  unsigned awdl = 0;
-  if (!&sheng_wifi_awdl_diag_text || !PE_parse_boot_argn("awdl", &awdl, sizeof awdl) || awdl != 1) return ENOTSUP;
+  if (!&sheng_wifi_awdl_diag_text || !wuji_awdl_on()) return ENOTSUP;
   const size_t capacity = 32 * 1024;     // 128 stays and what came during each
   char *text = IOMallocData(capacity);
   if (!text) return ENOMEM;
@@ -153,8 +152,7 @@ SYSCTL_PROC(_kern, OID_AUTO, unixnu_awdl_diag, CTLTYPE_STRING | CTLFLAG_RD | CTL
 extern int sheng_wifi_awdl_demand(int set, int rows) __attribute__((weak_import));
 static int unixnu_awdl_demand SYSCTL_HANDLER_ARGS {
 #pragma unused(arg1, arg2)
-  unsigned awdl = 0;
-  if (!&sheng_wifi_awdl_demand || !PE_parse_boot_argn("awdl", &awdl, sizeof awdl) || awdl != 1) return ENOTSUP;
+  if (!&sheng_wifi_awdl_demand || !wuji_awdl_on()) return ENOTSUP;
   int value = sheng_wifi_awdl_demand(0, 0);
   if (value < 0) return ENOENT;
   const int result = sysctl_handle_int(oidp, &value, 0, req);
@@ -330,7 +328,6 @@ SYSCTL_PROC(_kern, OID_AUTO, wuji_smooth, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOC
 #endif
 
 #include "WujiSleep.h"
-#include "WujiWifi.h"
 // kern.wuji_guard: write N and the tablet resets itself N seconds later unless 0 is written before; read the seconds left. For a script to
 // arm before a step that may cost it the console. kern.wuji_deadman: the same of the guard that org.unixnu.wuji-deadman keeps from running out.
 extern int boot_reset_guard(unsigned, uint32_t) __attribute__((weak_import));

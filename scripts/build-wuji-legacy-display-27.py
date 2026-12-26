@@ -10,10 +10,13 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
+import shlex
 import shutil
 import struct
 import subprocess
 import sys
+import tarfile
 from kernel_target import ARCH, IOS_VERSION, TRIPLE
 # The OS profile's build selects the class fixtures: the reviewed iPadOS 27 ones, or the macOS 27.3 ones that
 # gen-board-abi.py writes from the symbols of the macOS collection.
@@ -316,7 +319,7 @@ def compile_cpp(src, dst, extra=()):
         i += 1
     cmd += ['-Wall', '-Wextra', '-Werror', '-Wno-unused-parameter', '-Wno-unnecessary-virtual-specifier', '-Wno-c99-designator',
             '-Wno-reorder-init-list', '-Wno-deprecated-enum-enum-conversion', '-I', str(ROOT / '.cache/xnu-work/osfmk'), *extra]
-    run(cmd, cwd=r['directory'])
+    return run(cmd, cwd=r['directory'])
 
 
 def compile_c(src, dst, recipe='osfmk/DEVELOPMENT/startup.o.json', extra=()):
@@ -338,7 +341,7 @@ def compile_c(src, dst, recipe='osfmk/DEVELOPMENT/startup.o.json', extra=()):
         i += 1
     cmd += ['-Wall', '-Wextra', '-Werror', '-mgeneral-regs-only', '-I', str(ROOT / '.cache/xnu-work/osfmk'), '-I', str(ROOT / 'kits/wuji'),
             '-I', str(ROOT / 'kits/ArmSmmu4K'), *extra]
-    run(cmd, cwd=rc['directory'])
+    return run(cmd, cwd=rc['directory'])
 
 
 compile_cpp(source, OUT / 'LegacyDisplayProbe.o', ['-I', str(OUT)] if MACOS else [])
@@ -749,6 +752,111 @@ def data_const_strings(obj):
     Path(obj).write_bytes(b)
 
 
+def files_in(dependencies):
+    """The files that -MD names."""
+    return [f.replace('\\ ', ' ') for f in re.findall(r'(?:\\ |[^\s\\])+', dependencies.decode())][1:]
+
+
+KEXT_CLANG = run(['xcrun', '-f', 'clang'], text=True).strip()
+KEXT_RESOURCE = run([KEXT_CLANG, '-print-resource-dir'], text=True).strip()
+KEXT_FLAGS = ['-target', TRIPLE, '-mkernel', '-O2', '-std=gnu11', '-ffreestanding', '-fno-builtin', '-fno-common', '-fno-strict-aliasing', '-fstack-protector',
+              '-ftrivial-auto-var-init=zero', '-mgeneral-regs-only', '-fptrauth-calls', '-fptrauth-intrinsics', '-fptrauth-function-pointer-type-discrimination',
+              '-mbranch-protection=bti', '-DKERNEL', '-Wall', '-Wextra', '-Werror', '-nostdinc', '-isystem', KEXT_RESOURCE + '/include', '-I', str(ROOT / 'kits/wuji'),
+              '-I', str(ROOT / 'kits/ArmSmmu4K'), '-I', str(WUJI_DEVICE / 'components'), '-I', str(WUJI_DEVICE / 'components/include')]
+
+
+def compile_kext(src, dst, _recipe, extra):
+    """A C file of a component. XNU generates code the same way, but none of its headers and options is here, nor a path of this machine in the object:
+    gpl_source() gives away what makes the same one again. For it the command and what the compiler opened are noted as build-ath12k-wifi.py does."""
+    command = [KEXT_CLANG, '-c', *KEXT_FLAGS, *extra, '-MD', '-MF', '-', str(src), '-o', str(dst)]
+    dependencies = run(command)
+    if '-E' not in extra:
+        Path(dst).with_suffix('.inputs.json').write_text(json.dumps({'command': command, 'dependencies': files_in(dependencies)}))
+    return dependencies
+
+
+def interface(block, compiler, src, *recipe, flags):
+    """A hash of a component's header (package/WujiComponent.h) and of all that it includes of ours, which the kernel and the component share: as the
+    compiler names the files it opens (-MD) for this very source with the options of its real compilation, so wherever it finds them."""
+    dependencies = compiler(src, '/dev/null', *recipe, [*flags, '-E', '-MD', '-MF', '-', '-Wno-unused-command-line-argument'])
+    files, names, found = [Path(f) for f in files_in(dependencies)], [f'Wuji{block}Component.h'], b''
+    require(names[0] in [f.name for f in files], f'{src} does not include {names[0]}')
+    for name in names:
+        for text in [f.read_bytes() for f in files if f.name == name]:
+            conditions = b' '.join(re.findall(rb'^\s*#\s*(?:el)?if\w*(.*)', text.replace(b'\\\n', b''), re.M))
+            require(re.fullmatch(rb'(\W|\b(defined|__cplusplus|\w+_H)\b)*', conditions), f'{name} depends on a macro, which the hash does not show')
+            found += b'%s %d\n' % (name.encode(), len(text)) + text
+            names += sorted({Path(i.decode()).name for i in re.findall(rb'^\s*#\s*include\s*"([^"]+)"', text, re.M)}.difference(names))
+    return f'-DWUJI_{block.upper()}_INTERFACE=0x{hashlib.sha256(found).hexdigest()[:16]}ull'
+
+
+components, component_objects = {}, {}   # name: its archive's hash; its archive: its objects
+
+
+def component(block, name, objects, flags, kernel_flags, callers):
+    """macOS: these objects stay out of the kernel. It gets the table's side of theirs (package/Wuji*Component.c), and they become an archive for
+    wuji-prelink.py. flags: the component's, whose stand-ins for system headers the kernel's side, with kernel_flags, must not find. callers: whoever
+    else includes the shared header, a compiler with its arguments. All have to have the same headers."""
+    recipe = 'bsd/DEVELOPMENT/wuji_ufs.o.json'
+    kernel, kext = ROOT / f'kits/wuji/Wuji{block}Component.c', WUJI_DEVICE / f'components/{name}/Wuji{block}Kext.c'
+    shared = interface(block, compile_kext, kext, None, flags=flags)
+    for compiler, *what, options in ((compile_c, kernel, recipe, kernel_flags), *callers):
+        require(shared == interface(block, compiler, *what, flags=options), f'{what[0].name} is compiled with other headers than {kext.name}')
+    compile_c(kernel, OUT / f'{kernel.stem}.o', recipe, [*kernel_flags, shared])
+    objects = [bt_src / f'out/{kext.stem}.o', *objects]
+    compile_kext(kext, objects[0], None, [*flags, shared])
+    data_const_strings(OUT / f'Wuji{block}Component.o')
+    input_objects.append(OUT / f'Wuji{block}Component.o')
+    archive = bt_src / f'out/Wuji{name.title()}.a'   # bt_src is new in every build, so no member of an earlier one stays
+    run([llvm / 'llvm-ar', '--format=darwin', 'rcsD', archive, *objects])
+    components[name], component_objects[archive] = sha(archive), objects
+    print(f'component wuji.component.{name}: {archive} {components[name]}')
+
+
+GPL_ALSO = {'Ath12kWifi': 'tools/**/* deps/wpa_supplicant-*/COPYING', 'QcaBluetooth': 'tools/prepare-linux.py tools/source-lock.json LICENSES/*',
+            'package': 'qcom_iris/PROVENANCE.md', 'patches': 'Ath12kWifi/* QcaBluetooth/*', 'ath12k-wifi': 'rename.txt', 'components': 'exports.txt', 'kits/XnuPrelink': '*.py LICENSE',
+            'scripts': f'build-ath12k-wifi.py wuji-prelink.py wuji_component_check.py {Path(__file__).name}'}
+GPL_MAKEFILE = """# The source of three kernel components for macOS on this tablet: Wi-Fi, video decoder, Bluetooth. As a whole under the GPL, version 2 (COPYING).
+# "make -j8" compiles them, without a network, and compares them with the released ones; scripts/wuji-prelink.py puts them into a kernel collection.
+# CC is a clang that knows arm64e, LLVM the directory of llvm-ar and llvm-objcopy. The released ones are from %s; another may give other bytes.
+# The files are as the compiler read them. patches/, scripts/ and */tools/ made them, of the releases in */tools/source-lock.json and PROVENANCE.md.
+CC := $(shell xcrun -f clang)
+LLVM := $(shell brew --prefix llvm)/bin
+R := $(shell $(CC) -print-resource-dir)
+check: %s
+\tshasum -a 256 -c SHA256SUMS
+"""
+
+
+def gpl_source(place, archives, roots):
+    """What has to go with the components: every file that their compilers opened, what made those (GPL_ALSO), and a Makefile that gives the same bytes in
+    any place. roots: the directories that the files are in, by their names there; a file or an option from elsewhere is an error."""
+    names = {path: name for name, root in (*roots.items(), ('scripts', ROOT / 'scripts'), ('$(R)', KEXT_RESOURCE)) for path in (str(root), os.path.realpath(root))}
+    short = lambda text: re.sub('|'.join(map(re.escape, sorted(names, reverse=True))), lambda m: names[m[0]], text)  # noqa: E731
+    files = [str(ROOT / 'scripts/kernel_target.py'), *(str(p) for name, patterns in GPL_ALSO.items() for pattern in patterns.split()   # one that finds nothing stops at the copy
+                                                       for p in [*roots[name].glob(pattern)] or [roots[name] / pattern] if not p.is_dir() and p.suffix != '.pyc')]
+    rules = [GPL_MAKEFILE % (run([KEXT_CLANG, '--version'], text=True).split('\n')[0], ' '.join(a.name for a in archives))]
+    for archive, objects in archives.items():
+        rules.append(f'{archive.name}: {" ".join(f"{archive.stem}/{o.name}" for o in objects)}\n\t$(LLVM)/llvm-ar --format=darwin rcsD $@ $^\n')
+        for obj in objects:
+            raw = obj.parent / 'raw' / obj.name   # build-ath12k-wifi.py's, before it renames the symbols
+            record = json.loads((raw if raw.exists() else obj).with_suffix('.inputs.json').read_text())
+            files += record['dependencies']
+            *options, _, _, _, src, _, _ = record['command'][1:]
+            rules.append(f'{archive.stem}/{obj.name}:\n\t@mkdir -p $(@D)\n\t$(CC) {short(shlex.join([*options, src]))} -o $@\n'
+                         + '\t$(LLVM)/llvm-objcopy --redefine-syms=ath12k-wifi/rename.txt $@\n' * raw.exists())
+    require(not re.search(r"(?:[\s='\"]|\s-\w)/", ''.join(rules[1:])), 'an option of a component names a path from elsewhere')
+    for path in {os.path.normpath(f) for f in files if not f.startswith(KEXT_RESOURCE)}:
+        require(short(path)[0] != '/', f'{path} is in none of the directories of the GPL source')
+        (place / short(path)).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(path, place / short(path))
+    shutil.copyfile(roots['package'] / 'qcom_iris/LICENSE', place / 'COPYING')
+    (place / 'Makefile').write_text(''.join(rules))
+    (place / 'SHA256SUMS').write_text(''.join(f'{sha(a)}  {a.name}\n' for a in archives))
+    with tarfile.open(f'{place}.tar.xz', 'w:xz') as tar:
+        tar.add(place, place.name, filter=lambda entry: entry.replace(mtime=0, uid=0, gid=0, uname='', gname='', deep=False))
+
+
 # wuji sensors (kits/wuji/WujiSensors*.c, WujiSns*.c, QcomQrtr.c, wuji-f 0x40): the ADSP's IPC router and FastRPC file service on
 # WujiAudio.cpp's GLINK, and the SEE client on them. Cellular, experiments 1 to 5 and 7 and the service (kits/wuji/WujiMpss.c, boot-arg wuji-mpss):
 # kern.wuji_mpss starts and stops the modem, =3 with its files served (QcomTftp.c: its configuration), =4 to =6 with the IPA beside it, =7 dials and pings, =8 stays connected. The microphones (kits/wuji/WujiMic.c,
@@ -756,12 +864,11 @@ def data_const_strings(obj):
 # WujiCameraStream.c, boot-arg wuji-cam): kern.wuji_cam and, with WujiCameraService.cpp below, the service WujiCamera.
 # QcomQrtr.c is UniXNU-sheng's with lookups, DEL_CLIENT and a control callback added. The hardware clock
 # (kits/wuji/WujiRtc.c). No jump tables, and every literal in __DATA_CONST: __TEXT is full.
-# The video core (kits/wuji/WujiVideo.c): kern.wuji_video starts and stops its firmware. WUJI_VIDEO=1 on the build command line adds the
-# decoder, its self test and VideoToolbox's channel to it (kern.vt_paravirt), whose session code (kits/wuji/qcom_iris, PROVENANCE.md
-# there) is GPL-2.0-only: such a kernel is for the device of whoever built it and not to be passed on. Without it nothing of that is
-# compiled. WUJI_VIDEO_FAST=1 beside it, for a trial of its own: with several sessions the decoder's clock changes while it works.
-VIDEO = os.environ.get('WUJI_VIDEO') == '1'
-VIDEO_FAST = ['-DWUJI_VIDEO_FAST=1'] if os.environ.get('WUJI_VIDEO_FAST') == '1' else []
+# The video core (kits/wuji/WujiVideo.c): kern.wuji_video starts and stops its firmware. The decoder and its self test, whose session code
+# (kits/wuji/qcom_iris, PROVENANCE.md there) is GPL-2.0-only, are on macOS the component wuji.component.video, and the kernel always has
+# VideoToolbox's channel to it (kern.vt_paravirt). On iPadOS WUJI_VIDEO=1 on the build command line links all of it: such a kernel is for the
+# device of whoever built it and not to be passed on. Without it nothing of that is compiled.
+VIDEO = MACOS or os.environ.get('WUJI_VIDEO') == '1'
 for stem, recipe in (('WujiSensorsCore', 'osfmk/DEVELOPMENT/startup.o.json'), ('WujiSensors', 'osfmk/DEVELOPMENT/startup.o.json'),
                      ('WujiSnsCore', 'osfmk/DEVELOPMENT/startup.o.json'), ('QcomQrtr', 'osfmk/DEVELOPMENT/startup.o.json'),
                      ('QcomTftp', 'osfmk/DEVELOPMENT/startup.o.json'),
@@ -769,13 +876,14 @@ for stem, recipe in (('WujiSensorsCore', 'osfmk/DEVELOPMENT/startup.o.json'), ('
                      ('WujiCamera', 'bsd/DEVELOPMENT/wuji_ufs.o.json'), ('WujiCameraIsp', 'bsd/DEVELOPMENT/wuji_ufs.o.json'),
                      ('WujiCameraStream', 'bsd/DEVELOPMENT/wuji_ufs.o.json'),
                      ('WujiIpa', 'bsd/DEVELOPMENT/wuji_ufs.o.json'),     # kern.wuji_ipa: the modem's packet engine; kern.wuji_mpss=4 and up drive it too
-                     ('WujiVideo', 'bsd/DEVELOPMENT/wuji_ufs.o.json'),   # kern.wuji_video: the video core's firmware; WUJI_VIDEO=1: test clips decoded
+                     ('WujiMemory', 'bsd/DEVELOPMENT/wuji_ufs.o.json'),  # the kernel's memory and registers for the components
+                     ('WujiVideo', 'bsd/DEVELOPMENT/wuji_ufs.o.json'),   # kern.wuji_video: the video core's firmware; with the decoder test clips
                      ('WujiMic', 'bsd/DEVELOPMENT/wuji_ufs.o.json'), ('WujiRtc', 'osfmk/DEVELOPMENT/startup.o.json'),
                      *([('WujiTorch', 'bsd/DEVELOPMENT/wuji_ufs.o.json'),        # kern.wuji_torch: the rear flash LED
                         ('WujiHaptic', 'bsd/DEVELOPMENT/wuji_ufs.o.json'),       # kern.wuji_haptic: key-press haptics, with wuji-haptic=1
                         ('WujiDpAudio', 'bsd/DEVELOPMENT/wuji_ufs.o.json')] if MACOS else [])):     # kern.wuji_dpaudio: sound through the external display
     compile_c(ROOT / f'kits/wuji/{stem}.c', OUT / f'{stem}.o', recipe,
-              ['-fno-jump-tables', *(['-DWUJI_VIDEO=1', *VIDEO_FAST] if VIDEO and stem == 'WujiVideo' else [])])
+              ['-fno-jump-tables', f'-DWUJI_VIDEO={VIDEO:d}'])
     data_const_strings(OUT / f'{stem}.o')
     input_objects.append(OUT / f'{stem}.o')
 video_sources = []
@@ -783,13 +891,14 @@ if VIDEO:
     IRIS = ROOT / 'kits/wuji/qcom_iris'
     IRIS_LINUX = IRIS / 'deps/linux/drivers/media/platform/qcom/iris'
     iris_flags = ['-fno-jump-tables', '-I', str(IRIS / 'include'), '-I', str(IRIS / 'shim'), '-I', str(IRIS_LINUX),
-                  '-Wno-unused-parameter', '-Wno-sign-compare', *VIDEO_FAST]      # Linux's buffer calculator
+                  '-Wno-unused-parameter', '-Wno-sign-compare']      # Linux's buffer calculator
     video_sources = [ROOT / 'kits/wuji/WujiVideoDecode.c', ROOT / 'kits/wuji/WujiVideoMedia.c', *(IRIS / f'src/{n}.c' for n in ('IrisSession', 'IrisBuffers', 'IrisHfi')),
                      IRIS_LINUX / 'iris_vpu_buffer.c']
     for src in video_sources:
-        compile_c(src, OUT / f'{src.stem}.o', 'bsd/DEVELOPMENT/wuji_ufs.o.json', iris_flags)
-        data_const_strings(OUT / f'{src.stem}.o')
-        input_objects.append(OUT / f'{src.stem}.o')
+        (compile_kext if MACOS else compile_c)(src, OUT / f'{src.stem}.o', 'bsd/DEVELOPMENT/wuji_ufs.o.json', iris_flags)
+        if not MACOS:
+            data_const_strings(OUT / f'{src.stem}.o')
+            input_objects.append(OUT / f'{src.stem}.o')
     # VideoToolbox's channel. The two classes of WujiVtParavirt.cpp have Apple's names and register late, as WujiThermalLevel's do:
     # wuji_vt_publish runs the initializer taken out of __mod_init_func.
     channel = [ROOT / 'kits/wuji/WujiVtHost.cpp', ROOT / 'kits/wuji/WujiVtParavirt.cpp']
@@ -800,10 +909,14 @@ if VIDEO:
     for obj in (OUT / 'WujiVtHost.o', OUT / 'WujiVtParavirt.late.o'):
         data_const_strings(obj)
         input_objects.append(obj)
-    video_sources += [*channel, *(ROOT / f'kits/wuji/{n}.h' for n in ('WujiVideoMedia', 'WujiVt', 'WujiVtWire')),
+    if MACOS:
+        component('Video', 'video', [OUT / f'{src.stem}.o' for src in video_sources], iris_flags, [],
+                  [*((compile_kext, src, None, iris_flags) for src in video_sources[:2]), (compile_cpp, channel[0], ['-fno-jump-tables']),
+                   (compile_c, ROOT / 'kits/wuji/WujiVideo.c', 'bsd/DEVELOPMENT/wuji_ufs.o.json', ['-fno-jump-tables', '-DWUJI_VIDEO=1'])])
+    else:
+        print("video: decoder, self test and VideoToolbox's channel linked (GPL-2.0-only: not to be passed on)")
+    video_sources += [*channel, *(ROOT / f'kits/wuji/{n}.h' for n in ('WujiVt', 'WujiVtWire')),
                       *(p for p in sorted(IRIS.rglob('*')) if p.suffix == '.h')]
-    print("video: decoder, self test and VideoToolbox's channel linked (GPL-2.0-only: not to be passed on)" +
-          ('; ITS CLOCK CHANGES AT WORK' if VIDEO_FAST else '; the clock stays at 240 MHz'))
 qbt_flags = ['-I', str(bt_src / 'include'), '-I', str(bt_src / 'src'), '-I', str(bt_src / 'shim'), '-I', str(bt_src / 'out/linux'),
              '-Wno-sign-compare', '-Wno-unused-parameter', '-Wno-shadow']
 # The front end the OS's bluetoothd uses, as sheng's build-qca-bluetooth.py selects it: src/qbt_transport.c on iPadOS (UART.SK kernel
@@ -811,11 +924,20 @@ qbt_flags = ['-I', str(bt_src / 'include'), '-I', str(bt_src / 'src'), '-I', str
 # serves bluetoothd through it. qbt_geni.c stays out (WujiBt.cpp polls the FIFO).
 # It needs the bsd flags (skywalk, kern_control); its literals move to __DATA_CONST like the others, and its 16 KiB of FIFOs are
 # __DATA,__data (the native __DATA had 96 KiB of room before it: scratchpad sw-bt.md).
+# On macOS the files under the GPL stay out of the kernel: they are the component wuji.component.bluetooth, an archive for wuji-prelink.py.
+bt_component = []
 for src in ('src/qbt_core.c', 'src/qbt_linux.c', 'src/qbt_tty.c' if MACOS else 'src/qbt_transport.c', 'out/linux/btqca.c'):
     obj = BT_OUT / (Path(src).stem + '.o')
-    compile_c(bt_src / src, obj, 'bsd/DEVELOPMENT/wuji_ufs.o.json', qbt_flags)
+    gpl = MACOS and 'GPL' in (bt_src / src).read_text().split('\n', 1)[0]
+    (compile_kext if gpl else compile_c)(bt_src / src, obj, 'bsd/DEVELOPMENT/wuji_ufs.o.json', qbt_flags)
+    if gpl:
+        bt_component.append(obj)
+        continue
     data_const_strings(obj)
     input_objects.append(obj)
+if MACOS:
+    require(len(bt_component) == 3, 'three files of QcaBluetooth under the GPL')
+    component('Bt', 'bluetooth', bt_component, qbt_flags, ['-I', str(bt_src / 'include')], [(compile_cpp, ROOT / 'kits/wuji/WujiBt.cpp', ['-I', str(bt_src / 'include')])])
 for stem in ('Sm8850GeniUart', 'Sm8850Gcc'):
     compile_c(ROOT / f'kits/wuji/Sm8850Platform/{stem}.c', OUT / f'{stem}.o')
     input_objects.append(OUT / f'{stem}.o')
@@ -831,7 +953,7 @@ input_objects.append(OUT / 'WujiTouchCore.o')
 # v2 17cb:110e), the board's nw_abi callbacks (kits/wuji/WujiWifiProbe.cpp, sheng WifiProbe.cpp's shape) over the PCIe0/SMMU hardware
 # layer (kits/wuji/WujiWifi.c, bsd recipe), and sheng's WifiNet.cpp verbatim, whose classes register late (WujiWifiProbe.cpp runs its
 # initializer). wuji-f 0x2 survey/link, 0x2|0x20000 the stack. WifiFirmware.c is built by the source-storage recipe, not here.
-# ArmSmmu4K comes with the GPU objects, else it is built below.
+# ArmSmmu4K comes with the GPU objects, else it is built below. On macOS the module and WujiWifi.c are the component wuji.component.wifi.
 DEVICE = Path(os.environ.get('UNIXNU_DEVICE') or ROOT)
 WIFI = Path(os.environ.get('ATH12K_WIFI_DIR') or
             (ROOT / 'drivers/Ath12kWifi' if (ROOT / 'drivers/Ath12kWifi').is_dir() else DEVICE / 'drivers/Ath12kWifi'))
@@ -839,26 +961,35 @@ require((WIFI / 'include/nw_abi.h').exists(), 'Ath12kWifi module directory (boar
 WIFI_PATCHES = next((p for p in (ROOT / 'patches/Ath12kWifi', (ROOT / 'kits/wuji').resolve().parent / 'patches/Ath12kWifi')
                      if (p / 'series').is_file()), None)
 require(WIFI_PATCHES, 'patches/Ath12kWifi (WCN7860 support)')
-compile_c(ROOT / 'kits/wuji/WujiWifi.c', OUT / 'WujiWifi.o', 'bsd/DEVELOPMENT/wuji_ufs.o.json')
-compile_cpp(ROOT / 'kits/wuji/WujiWifiProbe.cpp', OUT / 'WujiWifiProbe.o', ('-I', str(WIFI / 'include'), '-I', str(ROOT / 'kits/wuji')))
-compile_cpp(ROOT / 'kits/wuji/WifiNet.cpp', OUT / 'WifiNet.o', ('-I', str(WIFI / 'include')))
-run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func', '--globalize-symbol=__GLOBAL__sub_I_WifiNet.cpp',
-     OUT / 'WifiNet.o', OUT / 'WifiNet.late.o'])
 # The component's first build fetches nothing new (deps are locked) but prepares and compiles 128 sources: no 300 s limit here.
 wifi_objects = [Path(line.split(' ', 1)[1]) for line in subprocess.check_output(
     ['python3', str(ROOT / 'scripts/build-ath12k-wifi.py'), str(WIFI), str(OUT / 'ath12k-wifi'), '--patches', str(WIFI_PATCHES)],
     text=True).splitlines() if line.startswith('OBJ ')]
 require(len(wifi_objects) > 100, 'Ath12kWifi objects')
-if MACOS:   # the two with the most literals, 53 KB, and the AWDL bridge: the kernel's __TEXT had 4.6 KB left in its hole, __DATA_CONST 109 KB
-    literal_heavy = [obj for obj in wifi_objects if obj.name in ('ath12k_wmi.o', 'ath12k_mac.o', 'nw_awdl_bridge.o')]
-    require(len(literal_heavy) == 3, 'the three Ath12kWifi objects whose literals move')
-    for obj in literal_heavy:
-        data_const_strings(obj)
-input_objects += [OUT / 'WujiWifi.o', OUT / 'WujiWifiProbe.o', OUT / 'WifiNet.late.o', *wifi_objects]
-if MACOS:   # awdl0 (AirDrop): UniXNU-sheng 639d6a0 package/WifiAwdl.cpp (but nw_wifi_country_get), on ShengEthernet.cpp's second controller; no classes
-    compile_cpp(ROOT / 'kits/wuji/WifiAwdl.cpp', OUT / 'WifiAwdl.o', ('-I', str(WIFI / 'include')))
+wifi_flags = ['-I', str(WIFI / 'out/wuji-src/include'), '-I', str(ROOT / 'kits/ArmSmmu4K')]   # the patched headers
+for name in ('nw_abi.h', 'nw_control.h', 'nw_control_endpoint.h'):   # which the module's own sources opened too, as its script notes, and ours find nowhere else
+    opened = {Path(p).resolve() for r in (OUT / 'ath12k-wifi/raw').glob('*.inputs.json') for p in json.loads(r.read_text())['dependencies'] if Path(p).name == name}
+    require(opened == {(Path(wifi_flags[1]) / name).resolve()} and not (ROOT / 'kits/wuji' / name).exists(), f'{name}: {opened}')
+(compile_kext if MACOS else compile_c)(ROOT / 'kits/wuji/WujiWifi.c', OUT / 'WujiWifi.o', 'bsd/DEVELOPMENT/wuji_ufs.o.json', wifi_flags)
+wifi_objects.insert(0, OUT / 'WujiWifi.o')
+# awdl0 (AirDrop), macOS: UniXNU-sheng 639d6a0 package/WifiAwdl.cpp (but nw_wifi_country_get), on ShengEthernet.cpp's second controller; no classes
+wifi_users = [ROOT / f'kits/wuji/{stem}.cpp' for stem in ('WujiWifiProbe', 'WifiNet', *(['WifiAwdl'] if MACOS else []))]
+for src in wifi_users:
+    compile_cpp(src, OUT / f'{src.stem}.o', wifi_flags)
+run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func', '--globalize-symbol=__GLOBAL__sub_I_WifiNet.cpp',
+     OUT / 'WifiNet.o', OUT / 'WifiNet.late.o'])
+input_objects += [OUT / 'WujiWifiProbe.o', OUT / 'WifiNet.late.o']
+if MACOS:
     data_const_strings(OUT / 'WifiAwdl.o')
     input_objects.append(OUT / 'WifiAwdl.o')
+    component('Wifi', 'wifi', wifi_objects, wifi_flags, wifi_flags, [(compile_kext, ROOT / 'kits/wuji/WujiWifi.c', None, wifi_flags),
+                                                                     *((compile_cpp, src, wifi_flags) for src in wifi_users)])
+    gpl_source(bt_src / 'out/wuji-gpl-source', component_objects, {   # as the archives, beside them
+        'Ath12kWifi': WIFI, 'ath12k-wifi': OUT / 'ath12k-wifi', 'QcaBluetooth': bt_src, 'package': ROOT / 'kits/wuji', 'ArmSmmu4K': ROOT / 'kits/ArmSmmu4K',
+        'kits/XnuPrelink': ROOT / 'kits/XnuPrelink', 'components': WUJI_DEVICE / 'components', 'patches': WUJI_DEVICE / 'patches', 'scripts': WUJI_DEVICE / 'scripts'})
+else:
+    data_const_strings(OUT / 'WujiWifi.o')
+    input_objects += wifi_objects
 # The audio service iOS's audio server plug-in opens (UniXNU-sheng 639d6a0 package/ShengAudioService.cpp verbatim, interface
 # ShengAudioAbi.h; the plug-in is sheng's hal/ShengAudioPlugIn.c in the addon). Its classes register late, as WifiNet.cpp's:
 # kits/wuji/WujiAudio.cpp publishService runs the initializer taken out of __mod_init_func. Its literals (class and property names)
@@ -1219,7 +1350,8 @@ sources = [
                                               'WujiSensors.c', 'WujiSensors.h', 'WujiSensorsCore.c', 'WujiSensorsCore.h')),
     hid_probe, ROOT / 'kits/wuji/ButtonProbe.cpp', ROOT / 'kits/wuji/TouchProbe.cpp', ROOT / 'kits/wuji/WujiTouchCore.c', ROOT / 'kits/wuji/WujiBacklight.cpp',
     ROOT / 'kits/wuji/WujiDisplayStandby.cpp', Path(__file__).resolve().with_name(f'hid-device-{BUILD}.json'),
-    ROOT / 'kits/wuji/WujiWifi.c', ROOT / 'kits/wuji/WujiWifiProbe.cpp', ROOT / 'kits/wuji/WujiLogScrub.h', ROOT / 'kits/wuji/WujiWifiPark.h', ROOT / 'kits/wuji/WifiNet.cpp', ROOT / 'scripts/build-ath12k-wifi.py',
+    ROOT / 'kits/wuji/WujiWifi.c', ROOT / 'kits/wuji/WujiWifiComponent.h', ROOT / 'kits/wuji/WujiMemory.c', ROOT / 'kits/wuji/WujiMemory.h',
+    ROOT / 'kits/wuji/WujiKernel.h', ROOT / 'kits/wuji/WujiWifiProbe.cpp', ROOT / 'kits/wuji/WujiLogScrub.h', ROOT / 'kits/wuji/WujiWifiPark.h', ROOT / 'kits/wuji/WifiNet.cpp', ROOT / 'scripts/build-ath12k-wifi.py',
     ROOT / 'kits/wuji/ShengAudioService.cpp', ROOT / 'kits/wuji/ShengAudioAbi.h', ROOT / 'kits/wuji/WujiAudio.cpp', ROOT / 'kits/wuji/WujiCarve.h',
     ROOT / 'kits/wuji/WujiThermalLevel.cpp', ROOT / 'kits/wuji/WujiThermalLevel.h',
     ROOT / 'kits/wuji/WujiMpss.c', ROOT / 'kits/wuji/WujiMpssCore.h', ROOT / 'kits/wuji/QcomTftp.c', ROOT / 'kits/wuji/QcomTftp.h',
@@ -1228,14 +1360,15 @@ sources = [
     ROOT / 'kits/wuji/WujiCamera.c', ROOT / 'kits/wuji/WujiCameraCore.h',
     ROOT / 'kits/wuji/WujiIpa.c', ROOT / 'kits/wuji/WujiIpa.h', ROOT / 'kits/wuji/WujiIpaCore.h',
     ROOT / 'kits/wuji/WujiIpaQmi.h', ROOT / 'kits/wuji/WujiIpaData.h', ROOT / 'kits/wuji/WujiCellQmi.h', ROOT / 'kits/wuji/WujiCell.h', ROOT / 'kits/wuji/WujiCellPing.h',
-    ROOT / 'kits/wuji/WujiVideo.c', ROOT / 'kits/wuji/WujiVideoCore.h', ROOT / 'kits/wuji/WujiVideo.h', *video_sources, ROOT / 'kits/wuji/WujiAudioPas.c', ROOT / 'kits/wuji/WujiAudio.h',
+    ROOT / 'kits/wuji/WujiComponent.h', ROOT / 'kits/wuji/WujiBtComponent.h', ROOT / 'kits/wuji/WujiVideoComponent.h', ROOT / 'kits/wuji/WujiVideoMedia.h', ROOT / 'kits/wuji/WujiVideo.c', ROOT / 'kits/wuji/WujiVideoCore.h', ROOT / 'kits/wuji/WujiVideo.h', *video_sources, ROOT / 'kits/wuji/WujiAudioPas.c', ROOT / 'kits/wuji/WujiAudio.h',
     ROOT / 'kits/wuji/WujiCameraIsp.c', ROOT / 'kits/wuji/WujiCameraIsp.h', ROOT / 'kits/wuji/WujiCameraRear.h',
     ROOT / 'kits/wuji/WujiCameraStream.c', ROOT / 'kits/wuji/WujiCameraService.cpp', ROOT / 'kits/wuji/WujiCameraProto.h',
     ROOT / 'kits/wuji/QcomRpmh.c', ROOT / 'kits/wuji/Sm8850Platform/Sm8850Rpmh.c', ROOT / 'kits/wuji/WujiWcnPower.c',
     WIFI / 'tools/source-lock.json', *sorted(WIFI_PATCHES.glob('*.patch')),
 ]
 if MACOS:
-    sources += [ROOT / f'kits/wuji/{name}' for name in ('WujiPmicGlink.cpp', 'WujiPmicGlink.h', 'WujiPmicGlinkCore.h', 'WujiDp.cpp', 'WujiDp.h', 'WujiDpHw.h', 'WujiDpProto.h', 'WujiMdpClock.c', 'WujiMdpClock.h', 'WujiDsiLink.c', 'WujiDsiLink.h')]
+    sources += [WUJI_DEVICE / f'components/{name}' for name in ('WujiKext.h', 'bluetooth/WujiBtKext.c', 'video/WujiVideoKext.c', 'wifi/WujiWifiKext.c')]
+    sources += [ROOT / f'kits/wuji/{name}' for name in ('WujiBtComponent.c', 'WujiVideoComponent.c', 'WujiWifiComponent.c', 'WujiPmicGlink.cpp', 'WujiPmicGlink.h', 'WujiPmicGlinkCore.h', 'WujiDp.cpp', 'WujiDp.h', 'WujiDpHw.h', 'WujiDpProto.h', 'WujiMdpClock.c', 'WujiMdpClock.h', 'WujiDsiLink.c', 'WujiDsiLink.h')]
     sources += [*(ROOT / f'kits/wuji/{name}' for name in ('WujiSleep.cpp', 'WujiSleep.h', 'WujiSleepCore.h', 'WujiPark.h', 'WujiTorch.c', 'WujiHaptic.c', 'WujiDpAudio.c')),
                 ROOT / 'kits/wuji/ShengEthernet.cpp', ROOT / 'kits/wuji/WifiAwdlIoucRing.h',
                 ROOT / 'kits/wuji/WifiAwdl.cpp', ROOT / 'kits/wuji/WifiAwdl.h', ROOT / 'kits/wuji/WifiAwdlCore.h', ROOT / 'kits/wuji/WifiAwdlDiag.h',
@@ -1250,6 +1383,7 @@ if MACOS:
     compiled_object_sha256=sha(obj),
     late_object_sha256=sha(late),
     archive_sha256=sha(archive),
+    component_sha256=components,
     owned_slots=owned,
     native_slots=native,
 ), indent=2) + '\n')

@@ -69,7 +69,7 @@
 #include "WujiBt.h"
 #include "Sm8850Platform/Sm8850GeniUart.h"
 #include "WujiWcnPower.h"
-#include "qbt.h"
+#include "WujiBtComponent.h"
 #include "qbt_transport.h"
 
 extern "C" {
@@ -1106,15 +1106,22 @@ void processWatch(void *, wait_result_t) {
         wuji_nap(32, 2000, 10000);
     }
 }
+// Without its component macOS has no Bluetooth core, and all is as without the bit.
+bool wanted(void) {
+    uint32_t features = 0;
+    static const char kArg[] DC = "wuji-f";
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+    if (!wuji_bt_there()) return false;
+#endif
+    return PE_parse_boot_argn(kArg, &features, sizeof features) && (features & WUJI_F_BLUETOOTH);
+}
 }
 
 // Late probe (LegacyDisplayProbe.cpp), before launchd: sheng_bluetooth_probe's order (address, then the worker, which creates the
 // core and registers the transport first), with the core and the transport set up here so both exist before launchd starts
 // BlueTool. Touches no hardware: the worker waits for wuji_bt_start.
 extern "C" void wuji_bt_early(void) {
-    uint32_t features = 0;
-    static const char kArg[] DC = "wuji-f";
-    if (!PE_parse_boot_argn(kArg, &features, sizeof features) || !(features & WUJI_F_BLUETOOTH)) return;
+    if (!wanted()) return;
     uint32_t expected = 0;
     if (!__atomic_compare_exchange_n(&gStarted, &expected, 1u, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return;
     native_bluetooth_stats[0] = 1;
@@ -1148,9 +1155,7 @@ extern "C" void wuji_bt_early(void) {
 
 // The feature thread's bluetooth step: the worker may now touch the hardware.
 extern "C" void wuji_bt_start(void) {
-    uint32_t features = 0;
-    static const char kArg[] DC = "wuji-f";
-    if (!PE_parse_boot_argn(kArg, &features, sizeof features) || !(features & WUJI_F_BLUETOOTH)) return;
+    if (!wanted()) return;
     wuji_bt_early();   // nothing when the late probe already ran it
     __atomic_store_n(&gHardware, 1u, __ATOMIC_RELEASE);
     wake(nullptr);

@@ -35,12 +35,10 @@ extern "C" {
 #include <kern/thread_call.h>
 #include <sys/systm.h>
 #include <stdarg.h>
-#include "nw_abi.h"
-#include "nw_control_endpoint.h"
 #include "WifiScan.h"
 #include "WifiScanResult.h"
 #include "WifiScanPolicy.h"
-#include "WujiWifi.h"
+#include "WujiWifiComponent.h"
 #include "WujiIdle.h"
 static_assert(SHENG_WIFI_SCAN_FREQUENCIES == NW_WIFI_SCAN_FREQUENCIES_MAX, "the frequencies a scan request carries");
 

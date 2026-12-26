@@ -106,7 +106,7 @@ extern "C" void sheng_wifi_net_client_opened(void);   // WifiNet.cpp
 extern "C" void sheng_wifi_awdl_interface(bool up);      // WifiAwdl.cpp: awdl0 went up or down (the record)
 extern "C" void sheng_wifi_awdl_admin(bool up);          // WifiAwdl.cpp: its schedule may run, or stops
 extern "C" bool sheng_awdl_get_is_public(int type);      // WifiAwdl.cpp: a request on awdl0 that tells nothing about who is near
-extern "C" uint32_t wuji_wifi_board_flags(void);         // WujiWifi.c: wuji-f
+#include "WujiWifi.h"
 class ShengWifiUserClient;
 static IOLock *gAwdlEventPipeLock = nullptr;
 static ShengWifiUserClient *gAwdlEventPipeClients = nullptr;
@@ -726,8 +726,7 @@ void worker(void *, wait_result_t)
         if (attached) controller->detach(parent);
         IOLog("ShengEthernet: not started (%d)\n", sheng_ethernet_state);
     } else {
-        unsigned awdl = 0;
-        if (PE_parse_boot_argn("awdl", &awdl, sizeof awdl) && awdl == 1) {
+        if (wuji_awdl_on()) {
             ShengEthernet *awdlCtrl = OSTypeAlloc(ShengEthernet);
             bool awdlAttached = false;
             if (awdlCtrl) awdlCtrl->isAwdl = true;

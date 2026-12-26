@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Copyright (c) 2026, UniXNU contributors. All rights reserved.
 //
-// VideoToolbox's channel to the video core (WUJI_VIDEO=1 only): the decoders behind it. A program's VideoToolbox sends what it would
+// VideoToolbox's channel to the video core (macOS, or WUJI_VIDEO=1): the decoders behind it. A program's VideoToolbox sends what it would
 // send the host of a virtual machine (WujiVtWire.h), WujiVtParavirt.cpp hands it on, and the answers come from here. The messages and
 // their answers follow kernel/VtHost.cpp of the OPPO Pad Mini port v0.5.1 (UniXNU/QcomIris, BSD-2-Clause-Patent) and what 26C5035r's own
 // framework does; the machine below is written anew: a few decoding sessions at a time (WujiVideoMedia.c), none taken from anybody.
@@ -27,8 +27,8 @@
 #include <mach/mach_time.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IOLocks.h>
-#include "WujiVideo.h"
-#include "WujiVideoMedia.h"
+#include "WujiLog.h"
+#include "WujiVideoComponent.h"
 #include "WujiVt.h"
 #include "WujiVtWire.h"
 

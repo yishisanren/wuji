@@ -13,17 +13,9 @@
  * next clip may run. It does not, or it reports a system error, or the SMMU a fault: nothing is freed and kern.wuji_video refuses until
  * the reboot, because the core may still write there.
  */
-#include <sys/param.h>
-#include <sys/systm.h>
-#include <sys/errno.h>
-#include <kern/clock.h>
-#include <mach/mach_time.h>
-#include <libkern/crc.h>
-#undef ALIGN                                    /* of the BSD headers; the shim below them has Linux's */
-#include <IOKit/IOLib.h>   // before the iris headers: their linux/types.h defines min and max only if nobody has
 #include "QcomIrisSession.h"
-#include "WujiAudio.h"
-#include "WujiVideo.h"
+#include "WujiKernel.h"
+#include "WujiVideoComponent.h"
 
 #define VD_CONST __attribute__((section("__DATA_CONST,__const")))
 static const char kDir[] VD_CONST = "../video-test";    /* below wuji_audio_file's /private/var/ngpu/firmware */
@@ -163,19 +155,18 @@ op_allocate(__unused void *context, uint32_t bytes, uint64_t *address, void **ha
 }
 static void op_release(__unused void *context, void *handle) {buffer_free(handle);}
 
-static uint64_t now_ns(void);
 static bool pump(void);
 static bool
 op_wait(__unused void *context, struct qcom_iris_session *s, unsigned milliseconds)
 {
-	const uint64_t until = now_ns() + milliseconds * 1000000ull;
+	const uint64_t until = wuji_video_now() + milliseconds * 1000000ull;
 
 	while (!wuji_video_is_lost()) {
 		(void)pump();
 		if (s->responded) {
 			break;
 		}
-		if (now_ns() >= until) {
+		if (wuji_video_now() >= until) {
 			VLOG("NO ANSWER to %s in %u ms", t.closing ? wuji_video_name(HFI_CMD_CLOSE) : wuji_video_name(HFI_CMD_STOP), milliseconds);
 			if (t.closing) {
 				wuji_video_autopsy();
@@ -412,14 +403,6 @@ picture_crc(const struct wuji_video_buffer *b)
 	return crc;
 }
 
-static uint64_t
-now_ns(void)
-{
-	uint64_t ns;
-	absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
-	return ns;
-}
-
 /* ---- a session ---- */
 /* What was handed over, one line a kind: the sizes are the first suspects. */
 static void
@@ -546,9 +529,9 @@ compare(void)
 		VLOG("an empty output buffer, flags %#x", f->hfi_flags);
 		return;
 	}
-	const uint64_t begin = now_ns();
+	const uint64_t begin = wuji_video_now();
 	const uint32_t crc = picture_crc(t.out[index]), place = t.pictures++;
-	t.compare_ns += now_ns() - begin;
+	t.compare_ns += wuji_video_now() - begin;
 	if (f->timestamp >= c->units || t.seen >> f->timestamp & 1) {
 		VLOG("picture %u: WRONG: unit %llu does not exist or came before", place, f->timestamp);
 		failed(EIO);
@@ -579,7 +562,7 @@ static int
 decode(void)
 {
 	const struct clip *c = &t.c;
-	const uint64_t begin = now_ns();
+	const uint64_t begin = wuji_video_now();
 	uint32_t given = 0, quiet = 0;
 	bool drained = false;
 	int r = 0;
@@ -622,7 +605,7 @@ decode(void)
 			r = qcom_iris_decoder_drain(&t.s);
 		}
 		quiet = any ? 0 : quiet + 1;
-		if (!r && (quiet >= VD_QUIET_MS || now_ns() - begin > VD_TOTAL_MS * 1000000ull)) {
+		if (!r && (quiet >= VD_QUIET_MS || wuji_video_now() - begin > VD_TOTAL_MS * 1000000ull)) {
 			uint32_t in = 0, out = 0;
 			for (uint32_t i = 0; i < VD_INPUTS; i++) {
 				in += t.in_turn[i] == Theirs;
@@ -694,13 +677,13 @@ wuji_video_decode(unsigned number)
 		wuji_audio_file_free(file, size);
 		return EINVAL;
 	}
-	const uint64_t begin = now_ns();
+	const uint64_t begin = wuji_video_now();
 	qcom_iris_session_init(&t.s, &kOps, &t.header_id, &t.packet_id, wuji_video_session_id(), false, t.c.codec, VD_PIPES);
 	r = start();
 	if (!r) {
 		r = decode();
 	}
-	const uint64_t ms = (now_ns() - begin) / 1000000;
+	const uint64_t ms = (wuji_video_now() - begin) / 1000000;
 	if (r) {
 		failed(r < 0 ? -r : r);
 	}

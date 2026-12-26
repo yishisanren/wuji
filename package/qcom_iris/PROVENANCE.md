@@ -1,8 +1,8 @@
 # qcom_iris: where it is from, and what was changed
 
 GPL-2.0-only (`LICENSE`), all of this directory. `WujiVideoDecode.c` and `WujiVideoMedia.c` one level up use it and have the
-same licence. Compiled only with
-`WUJI_VIDEO=1` (`scripts/build-wuji-legacy-display-27.py`); a kernel that links it is for the device of whoever built it: GPL-2.0-only
+same licence. On macOS they are the component `wuji.component.video`, beside the kernel; on iPadOS they are compiled only with
+`WUJI_VIDEO=1` (`scripts/build-wuji-legacy-display-27.py`), and a kernel that links it is for the device of whoever built it: GPL-2.0-only
 does not go together with XNU's APSL-2.0 and Apple's kexts in a binary that is passed on.
 
 Source: `board/opd2515/package/qcom_iris/` of the OPPO Pad Mini port's release v0.5.1, `opd2515-v0.5.1-src.tar.gz`, SHA-256
@@ -25,7 +25,7 @@ Not taken: `kernel/IrisMedia.cpp`, `src/{IrisCore,IrisIova,IrisMmu,IrisSystem,Ir
 ## One level up: VideoToolbox's channel
 
 These are from the same release's `kernel/`, which its own headers put under BSD-2-Clause-Patent, or new. They are not here because they
-are not GPL; they are compiled with `WUJI_VIDEO=1` only, like everything here.
+are not GPL; they are part of every macOS kernel, and of one for iPadOS with `WUJI_VIDEO=1`.
 
 | File | Licence | From | What is different, and why |
 |---|---|---|---|

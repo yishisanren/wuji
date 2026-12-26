@@ -8,6 +8,7 @@
 #include <libkern/c++/OSMetaClass.h>
 #include <libkern/c++/OSSerialize.h>
 #include <libkern/c++/OSData.h>
+#include <libkern/c++/OSKext.h>
 #include <kern/task.h>
 #include <kern/thread.h>
 #include "WujiLog.h"
@@ -843,6 +844,11 @@ void native_legacy_display_late_probe(void) {
     wuji_battery_start();
     wuji_usb_start();
     wuji_usb_xdci_start();
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+    // Our components in the boot collection (components/), before anything asks for one: 0 is started, 0xdc000001 is not in this collection.
+    static const char *const components[] = {"wuji.component.bluetooth", "wuji.component.video", "wuji.component.wifi", "wuji.component.sample"};
+    for (const char *name : components) WUJI_LOG("wuji: component %s 0x%x\n", name, OSKext::loadKextWithIdentifier(name, false));
+#endif
     // Before launchd and MobileGestaltHelper's cache rebuild (~61 s), as sheng publishes it at the late probe: Settings' Wi-Fi row.
     wuji_wifi_publish_mac();
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
