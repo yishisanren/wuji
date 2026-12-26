@@ -89,7 +89,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     for name in ('unixnu', 'os', 'outdir'):
         parser.add_argument(name, type=Path)
-    parser.add_argument('--gib', type=int, nargs='+', default=[15, 63, 95, 127, 255])
+    parser.add_argument('--gib', type=int, nargs='+', default=[63, 95, 127, 255])
     args = parser.parse_args()
     if os.geteuid() != 0 or any((args.outdir / f'macos-skeleton-{gib}.dbr').exists() for gib in args.gib):
         parser.error('run as root (the directories keep their owners), and not over a seed that exists: it is the identity of the volumes made from it')

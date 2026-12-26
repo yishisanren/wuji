@@ -1,113 +1,109 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MIT
-"""What a tablet needs from the computer before macOS boots on it for the first time.
-
-    wuji-first-boot.py disk UNIXNU SEED OUTDIR --names NAME [NAME ...] [--install]
-
-disk: the pinned files of the Data disk, through the adb in PATH, under Android as root. The window in them is made empty for SEED (a skeleton
-of wuji-skeleton-seed.py), so the kernel finds an overlay of that seed at the first boot already and `data-reset`, which would clear one that is
-in use, stays 0. Their positions, for the kernel's table, go to OUTDIR/NAME.json. A file is written only while it is called NAME.img.new; what
-has its final name is refused and never touched. Interrupted, the same command goes on."""
-import argparse, json, re, struct, subprocess, sys, zlib
+"""Installer library. Only the first addon gets ('setup/account.plist', 0o600, account(...)).
+create_disk writes temporary files only. Never use data-reset to initialize a disk."""
+import hashlib, json, os, plistlib, re, struct, uuid, zlib
 from pathlib import Path
 
 DIR, PIN, DEV = '/data/unixnu', '/data/local/tmp/pinfile', '/dev/block/by-name/userdata'
-B, SPARE, BIGGEST = 4096, 262144, 65536 * 256  # blocks: more in the files than the disk has pages (NativeUfs), and in one file of pinfile's
+B, SPARE, BIGGEST = 4096, 262144, 65536 * 256  # blocks: extra GiB in the window, and pinfile's maximum
 
 
-def tablet(command, data=b''):
-    done = subprocess.run(['adb', 'shell', '-T', f"su -c '{command}'"], input=data, capture_output=True)
-    if done.returncode:
-        raise SystemExit(f'On the tablet: {command}\n{(done.stderr or done.stdout).decode(errors="replace").strip()}')
-    return done.stdout
+def account(name: str, password: str) -> bytes:
+    """Same fields as make-macos-data-seed.py:add_user, without storing a password."""
+    if not re.fullmatch('[a-z][a-z0-9_-]{0,31}', name) or name in ('root', 'daemon', 'nobody', 'shared'):
+        raise ValueError('Invalid or reserved account name')
+    if not password or '\0' in password:
+        raise ValueError('A nonempty password without NUL is required')
+    salt, iterations = os.urandom(32), 50000
+    entropy = hashlib.pbkdf2_hmac('sha512', password.encode(), salt, iterations, 128)
+    shadow = plistlib.dumps({'SALTED-SHA512-PBKDF2': {'entropy': entropy, 'iterations': iterations, 'salt': salt}},
+                            fmt=plistlib.FMT_BINARY)
+    return plistlib.dumps({
+        'name': [name], 'realname': [name], 'uid': ['501'], 'gid': ['20'], 'home': ['/Users/' + name], 'shell': ['/bin/zsh'],
+        'generateduid': [str(uuid.uuid4()).upper()], 'passwd': ['********'], 'authentication_authority': [';ShadowHash;HASHLIST:<SALTED-SHA512-PBKDF2>'],
+        'ShadowHashData': [shadow], '_writers_passwd': [name], '_writers_realname': [name], '_writers_hint': [name]},
+        fmt=plistlib.FMT_BINARY)
 
 
-def expect(command, text, data=b''):
-    said = tablet(command, data).decode(errors='replace')
-    if text not in said:
-        raise SystemExit(f'On the tablet: {command}\nexpected: {text}\nit said: {said.strip()}')
-
-
-def layout(file, blocks):
-    """The JSON of pinfile extents, or None unless the file is whole. rawreadat makes the checks that a raw write makes: pinned, every
-    block allocated, one after the other, inside the partition, on nothing that another device maps."""
-    text = tablet(f'{PIN} extents {DIR}/{file} --json')
-    if json.loads(text)['size'] != blocks * B:
-        return None
-    try:
-        return text if len(tablet(f'{PIN} rawreadat {DIR}/{file} {DEV} 0 {B} 2>/dev/null')) == B else None
-    except SystemExit:
-        return None
-
-
-def window(pages, identity):
-    """Its header (encodeHeader of drivers/RamBlock/PersistOverlay.h) and a bitmap with no page in it."""
-    head = b'SHNGDATA' + struct.pack('<IIQ', 1, 64, pages) + bytes.fromhex(identity) + struct.pack('<I', 1)
+def window(seed, pages):
+    """DBRDISK1 and SHNGSEED2 as in SeedDisk.h. The header and empty bitmap follow PersistOverlay.h."""
+    if not 32 <= seed.stat().st_size <= 256 << 20:
+        raise ValueError('Invalid packed seed size')
+    blob = seed.read_bytes()
+    magic, version, page, size, count = struct.unpack_from('<8sIIQQ', blob)
+    cursor, end = 32 + 16 * count, 0
+    if (magic, version, page, size) != (b'DBRDISK1', 1, B, pages * B) or not 0 < count <= 65536 or cursor > len(blob):
+        raise ValueError('Invalid packed seed or wrong disk size')
+    identity = hashlib.sha256(b'SHNGSEED2' + struct.pack('<Q', size))
+    for at, length in struct.iter_unpack('<QQ', blob[32:cursor]):
+        if at < end or not length or (at | length) % B or at + length > size or cursor + length > len(blob):
+            raise ValueError('Invalid packed seed extent')
+        end = at + length
+        for index in range(at // B, end // B):
+            data = blob[cursor:cursor + B]
+            if any(data):
+                identity.update(struct.pack('<Q', index) + data)
+            cursor += B
+    if cursor != len(blob):
+        raise ValueError('Trailing packed seed bytes')
+    head = struct.pack('<8sIIQ32sI', b'SHNGDATA', 1, 64, pages, identity.digest(), 1)
     return (head + struct.pack('<I', zlib.crc32(head))).ljust(B * (1 + -(-pages // (8 * B))), b'\0')
 
 
-def disk(args):
-    sys.path.insert(0, str(args.unixnu / 'drivers/DarwinBoot/Test'))
-    import packed_ramdisk
-    facts, names = packed_ramdisk.inspect(args.seed)[0], args.names
-    pages = facts['bytes'] // B
-    new, blocks = window(pages, facts['sha256']), pages + SPARE
-    sizes = [min(BIGGEST, blocks - at) for at in range(0, blocks, BIGGEST)]
+def create_disk(seed: Path, outdir: Path, data_gib: int, adb) -> list[str]:
+    if data_gib not in (64, 96, 128, 256):
+        raise ValueError('Select 64, 96, 128 or 256 GiB')
+    blocks = data_gib << 18
+    new = window(seed, blocks - SPARE)
     at = SPARE * B - len(new)
-    if facts['bytes'] <= packed_ramdisk.PLAIN_HASH_LIMIT or len(sizes) != len(names) or len(set(names)) != len(names):
-        raise SystemExit(f'{facts["bytes"] >> 30} GiB needs {len(sizes)} names')
-    if not all(re.fullmatch('[a-z0-9-]+', n) for n in names) or any('macos-data' in n for n in names) and not args.install:
-        raise SystemExit('Refused: these are the names of the disk that is in use; only an installer has --install')
-    there = set(tablet(f'ls {DIR}').decode().split())
-    final, begun = [n for n in names if f'{n}.img' in there], [n for n in names if f'{n}.img.new' in there]
-    if names[0] in final or set(final) & set(begun):
-        raise SystemExit(f'Refused: {" ".join(final)} exist already, and no file with its final name is written')
+    sizes = {f'macos-data{i}': min(BIGGEST, blocks - start) for i, start in enumerate(range(0, blocks, BIGGEST))}
 
-    def head(): return tablet(f'{PIN} rawreadat {DIR}/{names[0]}.img.new {DEV} {at} {len(new)} 2>/dev/null')
-    if not final:
-        for name, size in zip(names, sizes):
-            if name in begun and layout(f'{name}.img.new', size) is None:
-                tablet(f'rm {DIR}/{name}.img.new')  # cut short while it was made: nothing was ever in it
-                begun.remove(name)
-        needed = sum(s for n, s in zip(names, sizes) if n not in begun) * B
-        free, unit = map(int, tablet(f'stat -f -c "%a %S" {DIR}').split())
-        if needed and free * unit < needed + (8 << 30):
-            raise SystemExit(f'{needed >> 30} GiB and 8 more for Android are needed, {free * unit >> 30} are free')
-        for name, size in zip(names, sizes):
-            if name not in begun:
-                expect(f'{PIN} create {DIR}/{name}.img.new {size // 256}', 'created ')
-        expect(f'head -c {SPARE * B} /dev/zero | {PIN} rawwrite {DIR}/{names[0]}.img.new {DEV} {SPARE} --yes', f'wrote {SPARE} blocks ')
-        if head() != bytes(len(new)):
-            raise SystemExit('The place of the window is not empty after it was cleared')
-        expect(f'{PIN} rawwriteat {DIR}/{names[0]}.img.new {DEV} {at} {packed_ramdisk.hashlib.sha256(bytes(B)).hexdigest()} --yes', 'wrote 4096 bytes ', new[:B])
-    if head() != new:
-        raise SystemExit('Refused: what is in the window is not what this seed needs')
-    was = {n: layout(f'{n}.img' if n in final else f'{n}.img.new', s) for n, s in zip(names, sizes)}
-    if None in was.values():
-        raise SystemExit('Refused: one of the files is not whole')
-    for name in [n for n in reversed(names) if n not in final]:  # the first one last: with its name the disk is complete
-        tablet(f'sync; [ ! -e {DIR}/{name}.img ] && mv {DIR}/{name}.img.new {DIR}/{name}.img && sync')
-    args.outdir.mkdir(parents=True, exist_ok=True)
-    for name, size in zip(names, sizes):
-        text = layout(f'{name}.img', size)
-        if text is None or json.loads(text)['extents'] != json.loads(was[name])['extents']:
-            raise SystemExit(f'{name}.img is not where it was before it got its name')
-        (args.outdir / f'{name}.json').write_bytes(text)
-    print(json.dumps(dict(identity=facts['sha256'], pages=pages, blocks=blocks, header_block=at // B, files=names)))
+    def tablet(cmd, data=b''):
+        return adb('shell', '-T', f"su -c '{cmd}'", input=data, binary=True, timeout=3600)
 
+    def expect(cmd, phrase, data=b''):
+        if phrase not in tablet(cmd, data):
+            raise OSError(f'pinfile did not confirm {phrase.decode().strip()}')
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    commands = parser.add_subparsers(required=True)
-    one = commands.add_parser('disk')
-    for name in ('unixnu', 'seed', 'outdir'):
-        one.add_argument(name, type=Path)
-    one.add_argument('--names', nargs='+', required=True)
-    one.add_argument('--install', action='store_true')
-    one.set_defaults(run=disk)
-    args = parser.parse_args()
-    args.run(args)
+    def layout(path, size):
+        text = tablet(f'if [ -f {path} ] && [ ! -L {path} ] && [ "$(stat -c %h {path})" = 1 ]; then {PIN} extents {path} --json; fi')
+        if not text:
+            raise ValueError(f'Expected a regular data file without other links: {path}')
+        info = json.loads(text)
+        if (info.get('file') != path or info.get('size') != size * B or not info.get('extents') or
+                len(tablet(f'{PIN} rawreadat {path} {DEV} 0 {B} 2>/dev/null')) != B):
+            raise ValueError(f'Incomplete or unpinned data file: {path}')
+        return text
 
+    there = set(tablet(f'ls -1 {DIR}').decode().splitlines())
+    if any(n.startswith('macos-data') and n.endswith('.img') for n in there):
+        raise FileExistsError('A macOS data disk already exists, refusing to overwrite it')
+    needed = sum(s for n, s in sizes.items() if f'{n}.img.new' not in there) * B
+    free, unit = map(int, tablet(f'stat -f -c "%a %S" {DIR}').split())
+    if needed and free * unit < needed + (8 << 30):
+        raise OSError('Insufficient space to keep 8 GiB free for Android')
+    was = {}
+    for name, size in sizes.items():
+        path = f'{DIR}/{name}.img.new'
+        if f'{name}.img.new' not in there:
+            expect(f'{PIN} create {path} {size // 256}', b'created ')
+        was[name] = json.loads(layout(path, size))['extents']
 
-if __name__ == '__main__':
-    main()
+    first = f'{DIR}/macos-data0.img.new'
+    read = f'{PIN} rawreadat {first} {DEV} {at} {len(new)} 2>/dev/null'
+    expect(f'head -c {SPARE * B} /dev/zero | {PIN} rawwrite {first} {DEV} {SPARE} --yes', f'wrote {SPARE} blocks '.encode())
+    if tablet(read) != bytes(len(new)):
+        raise OSError('Window header and bitmap did not read back as zeros')
+    expect(f'{PIN} rawwriteat {first} {DEV} {at} {hashlib.sha256(bytes(B)).hexdigest()} --yes', b'wrote 4096 bytes ', new[:B])
+    if tablet(read) != new:
+        raise OSError('Data window verification failed')
+    outdir.mkdir(parents=True, exist_ok=True)
+    for name in reversed(sizes):  # data0 last
+        path = f'{DIR}/{name}.img'
+        tablet(f'sync && [ ! -e {path} ] && mv -n {path}.new {path} && [ ! -e {path}.new ] && sync')
+        text = layout(path, sizes[name])
+        if json.loads(text)['extents'] != was[name]:
+            raise OSError(f'{name}.img moved during rename')
+        (outdir / f'{name}.json').write_bytes(text)
+    return list(sizes)
