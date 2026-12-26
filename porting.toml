@@ -223,10 +223,10 @@ evidence = [
 id = "storage"
 status = "implemented"
 components = ["AppleKeyStoreState", "RamBlock", "VerifiedRoot", "VirtioMmioBlock"]
-paths = ["patches/xnu-12377/0006-*", "patches/xnu-12377/0007-*", "patches/xnu-12377/0008-*", "patches/xnu-12377/0009-*", "patches/xnu-12377/0012-*", "patches/xnu-12377/0022-*", "patches/xnu-12377/0023-*", "patches/xnu-12377/0025-*", "patches/xnu-12377/0027-*", "patches/xnu-12377/0031-*", "patches/xnu-12377/0033-*", "patches/xnu-12377/0034-*", "patches/xnu-12377/0036-*", "patches/ShengUfs/*", "package/Source*.cpp", "package/Boot*", "package/Wifi*", "package/Bluetooth*", "package/CpuFreqSnapshot.h", "package/FairPlayDiagExport.h", "package/ShengAudioAbi.h", "package/TouchTrace.h", "package/Wn8030.h", "package/WujiSourceDefaults.c", "scripts/build-wuji-source-storage.py", "scripts/wuji-vud.py", "scripts/wuji-vroot-table.py", "scripts/read-sheng-log.py", "scripts/policies/ipados-27.0.1-24A446/OS/*", "scripts/policies/ipados-27.0.1-24A446/SystemOS/*", "configs/wuji_ipados27_defconfig", "package/KeyStoreProbe.cpp"]
+paths = ["patches/xnu-12377/0006-*", "patches/xnu-12377/0007-*", "patches/xnu-12377/0008-*", "patches/xnu-12377/0009-*", "patches/xnu-12377/0012-*", "patches/xnu-12377/0022-*", "patches/xnu-12377/0023-*", "patches/xnu-12377/0025-*", "patches/xnu-12377/0027-*", "patches/xnu-12377/0031-*", "patches/xnu-12377/0033-*", "patches/xnu-12377/0034-*", "patches/xnu-12377/0036-*", "patches/ShengUfs/*", "package/Source*.cpp", "package/Boot*", "package/Wifi*", "package/Bluetooth*", "package/CpuFreqSnapshot.h", "package/FairPlayDiagExport.h", "package/ShengAudioAbi.h", "package/TouchTrace.h", "package/Wn8030.h", "package/WujiSourceDefaults.c", "scripts/build-wuji-source-storage.py", "scripts/wuji-vud.py", "scripts/wuji-fill.py", "scripts/ios/check-image-tables.py", "patches/xnu-12377/macos-012[23]-*", "scripts/wuji-vroot-table.py", "scripts/read-sheng-log.py", "scripts/policies/ipados-27.0.1-24A446/OS/*", "scripts/policies/ipados-27.0.1-24A446/SystemOS/*", "configs/wuji_ipados27_defconfig", "package/KeyStoreProbe.cpp"]
 inputs = [
   "ufshc@1d84000, ufsphy@1d80000, SMMU stream 0x60.",
-  "GPT LUN0 userdata: LBA 5661992-123871226, 4096-byte LBAs (/dev/block/sda14).",
+  "iPadOS reference device, GPT LUN0 userdata: LBA 5661992-123871226, 4096-byte LBAs (/dev/block/sda14).",
   "Root image /data/unixnu/ipados27-root.img: an F2FS pinned file of 126 extents on sda14, so Android and its data are untouched.",
 ]
 configuration = [
@@ -274,6 +274,7 @@ next_action = [
   "If SpringBoard, ContainerManager or MobileInstallation reject tmpfs, restore the prelinked com.apple.filesystems.apfs (rebind its 4 vnop_*_desc slots), drop the 0007 and 0009 tmpfs paths and boot from RamBlock with a seed from make-data-seed.py and seed-data-skip-setup.py.",
 ]
 evidence = [
+  { kind = "source", reference = "scripts/wuji-fill.py", result = "macOS 26C5035r uses a post-link table for 64, 96, 128 or 256 GiB. Host tests matched 36q at all 3,472 disk extents and all 8,192 console blocks. Verify the files again before boot." },
   { kind = "source", reference = "patches/xnu-12377/0006-wuji-sm8850-ufs-root.patch", result = "SM8850 UFS root driver." },
   { kind = "source", reference = "patches/xnu-12377/0009-wuji-var-tmpfs.patch", result = "Writable /private/var and /private/preboot tmpfs." },
   { kind = "source", reference = "docs/HANDOFF.md", result = "Root, Cryptex and launchd results on the device." },
@@ -357,7 +358,7 @@ inputs = [
 ]
 configuration = [
   "CONFIG_XNU_NATIVE_ADRENO is not set. Adreno740 is selected only for the late-staged AGXAccelerator (embedded_components); the Adreno 840 hardware is package/WujiGpu.c (UniXNU-pudding pudding_gpu.c) with the user client WujiAdrenoUserClient.cpp (NativeAdreno ABI v2).",
-  "build-wuji-legacy-display-27.py embeds the four firmware files as wuji_gpu_fw.h (WUJI_GPU_FW, default a local capture directory outside the repository) in the build directory; without them the GPU objects are left out. ArmSmmu4K is the catalog kit (kits/ArmSmmu4K 83969cd) instead of the former copy in package/adreno.",
+  "On iPadOS build-wuji-legacy-display-27.py embeds the four firmware files as wuji_gpu_fw.h (WUJI_GPU_FW, default a local capture directory outside the repository) in the build directory; without them the GPU objects are left out. ArmSmmu4K is the catalog kit (kits/ArmSmmu4K 83969cd) instead of the former copy in package/adreno.",
   "Kernel arguments pudding_gpu=15, wuji-gpu-metal=1, gpu-addon=1, fb-gpu=1, fb-bgra=1, pandora_gpu_perf=9; the GPU interrupt is on by default and pandora_gpu_irq=0 keeps polling.",
 ]
 procedure = [
@@ -380,9 +381,10 @@ limits = [
   "The GPU runs at one level (500 MHz) by default; the gpu-hyper governor (wuji-f 0x10) and kern.wuji_gpu_test are not booted yet.",
 ]
 next_action = [
-  "Read the firmware from .cache/firmware/wuji-gpu (extract-files.py with the GPU section) and check it against firmware/gpu/manifest.json before embedding.",
+  "Check the GPU files against firmware/gpu/manifest.json before filling the macOS image or embedding them on iPadOS.",
 ]
 evidence = [
+  { kind = "source", reference = "patches/xnu-12377/macos-0123-wuji-disk-and-firmware.patch", result = "The macOS base compiled without firmware. Host checks found one copy each of GMU, SQE and ZAP after filling and rejected bad lengths, hashes and nonzero padding." },
   { kind = "source", reference = "package/WujiGpu.c", result = "Adreno 840v2 bring-up (pudding_gpu.c) with the zap PAS load and the interrupt filter." },
   { kind = "source", reference = "package/WujiGpuPerf.c", result = "GPU interrupt attach on SPI 300." },
   { kind = "source", reference = "scripts/build-wuji-legacy-display-27.py", result = "Firmware embedding and GPU object build." },

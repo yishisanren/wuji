@@ -15,10 +15,11 @@ pinned files (pinfile create; F2FS never moves them) and the kernel joins them b
     (unmapped export region)
     VUD last 8192 blocks          log file               BootLog's log window
 
-    scripts/wuji-vud.py ROOT.json VROOT.json LOG.json OS.vroot SystemOS.vroot[,App.vroot] OUTDIR [DATA.json[,DATA2.json...] [EXPORT.json]]
+    scripts/wuji-vud.py ROOT.json VROOT.json LOG.json OS.vroot SystemOS.vroot[,App.vroot] OUTDIR [DATA.json[,DATA2.json...] [EXPORT.json [CON.json]]]
 
 Only the log, data and export segments are writable. Several data files are joined in the order given. The optional 8th argument, the export file (256 MiB), backs BootLog's export region below the log window (diag=1 screenshots, crash reports, the unified log).
 
+With CON.json the output also describes the console file after the disk for wuji-fill.py.
 The JSON files are `pinfile extents FILE --json` (byte offsets, userdata-relative). Writes OUTDIR/wuji_vud.h for
 bsd/dev/wuji_ufs.c, OUTDIR/vroot.img (the vroot file's contents: manifest block and tables) and OUTDIR/vud.json.
 """
@@ -76,6 +77,8 @@ def slice_extents(rows, first, count):
 
 
 def main():
+    if not 7 <= len(sys.argv) <= 10:
+        raise SystemExit(__doc__)
     root_json, vroot_json, log_json, os_table, sys_table, outdir = sys.argv[1:7]
     store = joined(sys.argv[7].split(',')) if len(sys.argv) > 7 else None
     export = extents(sys.argv[8]) if len(sys.argv) > 8 else None
@@ -154,6 +157,15 @@ def main():
                   data_first=(total - RESERVE_BLOCKS - data_blocks) if store else None, segments=len(segments),
                   objects=[dict(name=n, offset=o, size=s, sha256=d.hex()) for n, o, s, d in objects],
                   vroot_img_bytes=len(vroot_img), vroot_img_sha256=hashlib.sha256(vroot_img).hexdigest())
+    if len(sys.argv) == 10:
+        con, length = extents(sys.argv[9])
+        paths = sys.argv[7].split(',')
+        sizes = [json.loads(Path(p).read_bytes())['size'] for p in paths]
+        if length != LOG_BLOCKS or sizes not in [[g << 30 for g in tier] for tier in ((64,), (64,32), (64,64), (64,)*4)]:
+            raise SystemExit('expected a 32 MiB console and 64, 96, 128 or 256 GiB of data')
+        rows = [s[:3] for s in segments] + [(total+f,p,n) for f,p,n in con]
+        record.update(version=1, rows=rows, segments=len(rows),
+                      files=dict(data=[Path(p).stem for p in paths], con=Path(sys.argv[9]).stem))
     (out / 'vud.json').write_text(json.dumps(record, indent=2) + '\n')
     print(json.dumps(record))
 
