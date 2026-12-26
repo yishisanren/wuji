@@ -533,6 +533,7 @@ def module(top, root, flags, script, wifi, out, option, patches):
     raw, objects = Path(out) / 'raw', [Path(out) / f'{n}.o' for n in ('ath12k_wmi', 'ath12k_mac', 'nw_awdl_bridge', *(f'part{i}' for i in range(125)))]
     raw.mkdir(parents=True, exist_ok=True)
     text = '#include "nw_abi.h"\n#include "nw_control_endpoint.h"\n#include <stdbool.h>\nstruct nw_wifi_stats nw_wifi_stats; volatile uint64_t nw_wifi_where[4]; const char *nw_text(void) {return "a literal";}\n'
+    text += 'uint32_t nw_control_held;\n'  # src-0006, defined by nw_control.c in the module
     text += ''.join(f'{kind} {name}{parameters} {{{"" if kind == "void" else "return 0;"}}}\n' for name, (kind, parameters, _) in functions(top).items() if name.startswith('nw_'))
     write(raw / 'module.c', text)
     for source, obj in ((raw / 'module.c', objects[0]), (top / 'empty.c', objects[1])):
@@ -1258,6 +1259,7 @@ int PE_parse_boot_argn(const char *name, void *to, int bytes) {
     did.asked++; if (bytes != 4) abort(); if (value < 0) return 0; memcpy(to, &v, 4); return 1;}
 void sheng_wifi_wake(void) {did.wakes++;}
 int sheng_wifi_net_power(void) {return power;}
+enum { AwdlCheck }; bool wuji_awdl_pair(void) {return false;} bool sheng_wifi_awdl_park(int) {return false;}
 bool wuji_sleep_holds(void) {return false;}
 }
 typedef int kern_return_t, wait_result_t; typedef struct thread *thread_t; enum {KERN_SUCCESS};
@@ -1402,7 +1404,7 @@ int main(int argc, char **argv) {
 }
 '''
 WIFI_EVENTS = {'through': '每个函数的参数和返回值', 'boot': '开机', 'awdl': 'awdl0 和它的三个系统参数', 'sleep': '睡眠、醒来', 'counts': '诊断读计数、kern.wuji_wifi_park'}
-ZERO = ['nw_wifi_bss_count', 'nw_wifi_teardown_pending', 'nw_wifi_step', 'nw_wifi_park_mgmt', 'nw_wifi_awdl_diag_text', 'nw_ath12k_power_save', 'wuji_wifi_held', 'wuji_wifi_board_decodes', 'wuji_wifi_board_fault']   # nothing there, nothing to do
+ZERO = ['nw_wifi_tx_room', 'nw_wifi_bss_count', 'nw_wifi_teardown_pending', 'nw_wifi_step', 'nw_wifi_park_mgmt', 'nw_wifi_awdl_diag_text', 'nw_ath12k_power_save', 'wuji_wifi_held', 'wuji_wifi_board_decodes', 'wuji_wifi_board_fault']   # nothing there, nothing to do
 WIFI_STRUCTURES = ['lx_platform', 'nw_board', 'nw_wifi_stats', 'nw_buffer_stats', 'nw_bss_info', 'nw_wifi_status', 'nw_wifi_events', 'nw_wifi_awdl_status', 'nw_wifi_awdl_action_meta', 'nw_wifi_awdl_events',
                    'nw_control_transport', 'nw_control_stats', 'wuji_wifi_ep', 'wuji_wifi_arena', 'ArmSmmu4KIo', 'ArmSmmu4KRange', 'ArmSmmu4KConfig', 'ArmSmmu4KResult', 'ArmSmmu4KContextConfig',
                    'ArmSmmu4KProgramResult', 'ArmSmmu4KStream', 'ArmSmmu4KStreamState', 'ArmSmmu4KStreamResult', 'QcomRpmhResource']
@@ -1638,6 +1640,8 @@ MUTATIONS = [
     ('wifi: the diagnosis with another struct', 'package/BootLog.c', 'uint32_t stage, scans, frames, beacons, bss_seen; int last_err;', 'uint32_t stage, scans, beacons, frames, bss_seen; int last_err;', 'wifi: kernel names'),
     ('wifi: the sleep waits without the Wi-Fi', 'package/WujiWifiPark.h', 'return !(wuji_wifi_board_flags() & WUJI_F_WIFI) || (native', 'return (native', 'wifi: absent sleep'),
     ('wifi: a function not listed', W, '    F(void, nw_wifi_poll, (void), (), ) \\\n', '', 'wifi: kernel names'),
+    ('wifi: transmit room missing', W, '    F(unsigned, nw_wifi_tx_room, (void), (), 0) \\\n', '', 'wifi: kernel names'),
+    ('wifi: room callback missing', W, '    F(void, nw_wifi_set_tx_room, (void (*cb)(void)), (cb), ) \\\n', '', 'wifi: kernel names'),
     ('wifi: arguments mixed up', W, '(ssid, len, mhz, count)', '(ssid, count, mhz, len)', 'wifi: good through'),
     ('wifi: a result without the component', W, '(maximum), maximum)', '(maximum), 0)', 'wifi: absent through'),
     ('wifi: no error without the component', W, '(ep), ENOTSUP)', '(ep), 0)', 'wifi: absent through'),

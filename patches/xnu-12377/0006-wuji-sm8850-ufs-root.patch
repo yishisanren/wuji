@@ -15,7 +15,7 @@ new file mode 100644
 index 0000000..5dd06aa
 --- /dev/null
 +++ b/bsd/dev/wuji_ufs.c
-@@ -0,0 +1,1493 @@
+@@ -0,0 +1,1496 @@
 +/*
 + * WUJI SM8850 UFS ROOT (read-only block device on pinned SHNGROOT APFS image)
 + *
@@ -88,6 +88,10 @@ index 0000000..5dd06aa
 +#define UFS_UTRLBAU             0x54
 +#define UFS_UTRLDBR             0x58
 +#define UFS_UTRLRSR             0x60
++#define UFS_UTMRLBA             0x70
++#define UFS_UTMRLBAU            0x74
++#define UFS_UTMRLDBR            0x78
++#define UFS_UTMRLRSR            0x80
 +#define UFS_UICCMD              0x90
 +
 +#define UFS_IS_UCCS             (1U << 10)
@@ -1103,26 +1107,24 @@ index 0000000..5dd06aa
 +
 +	wuji_ufs.dma_blocks = DATA_BYTES / WUJI_UFS_BLOCK;
 +	wuji_ufs.diag_cmds = 24;
-+
-+	{
-+		uint64_t fw_list = ((uint64_t)ufs_read(UFS_UTRLBAU) << 32) |
-+		    (uint64_t)ufs_read(UFS_UTRLBA);
-+
-+		wuji_ufs_hex("ufs: fw list", fw_list);
-+		if (fw_list != 0 && (fw_list & 0xfffU) == 0 &&
-+		    fw_list != 0xffffffffffffffffULL) {
-+			/*
-+			 * The request list the bootloader handed over is the one
-+			 * region this controller's DMA is known to reach: a fresh
-+			 * kernel buffer reset the system on the first command.
-+			 * Use 16 KiB of it as our descriptor bank, 8 KiB data.
-+			 */
-+			ctrl_va = ml_io_map(fw_list, WUJI_UFS_FW_LIST_BYTES);
-+			ctrl_pa = fw_list;
-+			wuji_ufs.dma_blocks = 2;
-+			wuji_fbcon_mark("ufs: reusing firmware list\n");
-+		}
++	static const char lists[] __attribute__((section("__DATA_CONST,__const"))) =
++	    "wuji-ufs: utrl=%08x:%08x dbr=%x rsr=%x utmrl=%08x:%08x dbr=%x rsr=%x\n";
++	static const char bank[] __attribute__((section("__DATA_CONST,__const"))) =
++	    "wuji-ufs: ctrl_pa=0x%llx fb=%u\n";
++	const uint32_t hi = ufs_read(UFS_UTRLBAU), lo = ufs_read(UFS_UTRLBA);
++	const uint64_t fw_list = ((uint64_t)hi << 32) | lo;
++	wuji_ufs_hex("ufs: fw list", fw_list);
++	printf(lists, hi, lo, ufs_read(UFS_UTRLDBR), ufs_read(UFS_UTRLRSR),
++	    ufs_read(UFS_UTMRLBAU), ufs_read(UFS_UTMRLBA), ufs_read(UFS_UTMRLDBR), ufs_read(UFS_UTMRLRSR));
++	if (fw_list != 0 && (fw_list & 0xfffU) == 0 && fw_list != 0xffffffffffffffffULL) {
++		/* This DMA region works where a fresh buffer once reset the system
++		 * on the first command. Use 16 KiB for descriptors, 8 KiB for data. */
++		ctrl_va = ml_io_map(fw_list, WUJI_UFS_FW_LIST_BYTES);
++		ctrl_pa = fw_list;
++		wuji_ufs.dma_blocks = 2;
++		wuji_fbcon_mark("ufs: reusing firmware list\n");
 +	}
++	const unsigned fallback = ctrl_va == 0;
 +	if (ctrl_va == 0) {
 +		if (kmem_alloc_contig(kernel_map, &ctrl_va, CTRL_BYTES, 0x3fff, 0, 0,
 +		    KMA_DATA, VM_KERN_MEMORY_BSD) != KERN_SUCCESS) {
@@ -1137,6 +1139,7 @@ index 0000000..5dd06aa
 +	}
 +	wuji_ufs.ctrl = (uint8_t *)ctrl_va;
 +	wuji_ufs.ctrl_pa = ctrl_pa;
++	printf(bank, (unsigned long long)wuji_ufs.ctrl_pa, fallback);
 +	wuji_ufs.data = wuji_ufs.ctrl + DATA_OFF;
 +	wuji_ufs.data_pa = ctrl_pa + DATA_OFF;
 +

@@ -140,7 +140,7 @@ mutant $L '    noteLevel(level, done ? 0u : kGateKept | level);' '    if (done) 
 mutant $L '    noteLevel(level, done ? 0u : kGateAsleep | kGateKept | level);' '    noteLevel(level, 0u);'
 mutant $L 'gWritten ? (uint32_t)native_backlight_stats[2] & kMaxLevel : kDefaultLevel;' '(uint32_t)native_backlight_stats[2] & kMaxLevel;'
 mutant $L 'gWritten ? (uint32_t)native_backlight_stats[2] & kMaxLevel : kDefaultLevel;' 'native_backlight_stats[2] ? (uint32_t)native_backlight_stats[2] & kMaxLevel : kDefaultLevel;'
-mutant $L '    if ((gGate & kGateKept) && (!lit' '    if (false && (!lit'
+mutant $L '    } else if (gGate & kGateKept) level = gGate & kMaxLevel;' '    }'
 mutant $L '    const bool done = level == shown || kickLevel(level);' '    const bool done = lit || kickLevel(level);'
 mutant $L '    gGate |= kGateAsleep;' '    gGate = kGateAsleep;'
 mutant $L '    gGate &= ~kGateAsleep;' ''

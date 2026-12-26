@@ -9,6 +9,7 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include <sys/errno.h>
 #include <string.h>
 
 #include "nw_abi.h"
@@ -498,6 +499,8 @@ struct sheng_awdl_ioctl_state {
   uint8_t power_before_sleep; /* the power wanted: what the last request said, also one made while the system slept */
   uint8_t system_asleep;      /* between sheng_awdl_system_sleep and the wake: a power request is noted, not carried out */
   uint8_t sleeping;
+  uint8_t parked, park_on, park_off, park_template; /* 1 frozen, 2 isolated. An off clears services even if followed by on. */
+  uint16_t pending_tlvs;
   uint8_t sync_enabled;
   uint8_t sync_requested;
   uint8_t btle_state;
@@ -750,6 +753,7 @@ static inline SHENG_AWDL_NOINLINE void sheng_awdl_clear_traffic_and_services(str
   st->active_advertiser_count = 0u;
   st->userspace_service_count = 0u;
   if (clear_services) {
+    st->park_template = 0;
     st->service_tlvs_len = 0u;
     st->active_service_count = 0u;
     st->service_params_len = 0u;
@@ -1075,6 +1079,7 @@ static inline SHENG_AWDL_NOINLINE void sheng_awdl_svc_kinds(struct sheng_awdl_io
 static inline SHENG_AWDL_NOINLINE void sheng_awdl_push_service_tlvs(
     struct sheng_awdl_ioctl_state *st, const struct sheng_awdl_ops *ops) {
   if (!st || !ops || !ops->set_service_tlvs) return;
+  st->park_template = 0;
   uint8_t *out = st->service_tlvs_scratch;
   const size_t cap = sizeof(st->service_tlvs_scratch);
   struct sheng_awdl_svc_rec r;
@@ -1251,6 +1256,17 @@ static inline SHENG_AWDL_NOINLINE void sheng_awdl_refresh_country(struct sheng_a
   }
 }
 
+static inline SHENG_AWDL_NOINLINE void sheng_awdl_power_down(const struct sheng_awdl_ops *ops, int quiesce) {
+  if (quiesce && ops->sleep_quiesce) ops->sleep_quiesce(ops->ctx);
+  if (quiesce && ops->wake_worker) ops->wake_worker(ops->ctx);
+  if (ops->set_link) ops->set_link(ops->ctx, 0);
+  if (ops->post_event) {
+    uint32_t avail = 0u;
+    ops->post_event(ops->ctx, SHENG_A80211_EV_POWER_CHANGED, NULL, 0u);
+    ops->post_event(ops->ctx, SHENG_A80211_EV_DRIVER_AVAILABLE, &avail, sizeof(avail));
+  }
+}
+
 /* Immediate synchronous sleep quiesce (< 1 ms): tears down AWDL schedule/ROC,
  * clears traffic/service/advertiser state, drops link, and posts
  * kEvPowerChanged + APPLE80211_M_DRIVER_AVAILABLE. */
@@ -1267,14 +1283,8 @@ static inline SHENG_AWDL_NOINLINE void sheng_awdl_handle_sleep(struct sheng_awdl
   st->oper_mode = SHENG_AWDL_OPER_MODE_AUTO;
   sheng_awdl_clear_traffic_and_services(st, ops, 1, 0);
   st->sleep_acks++;
-  if (ops->sleep_quiesce) ops->sleep_quiesce(ops->ctx);
-  if (ops->wake_worker) ops->wake_worker(ops->ctx);
-  if (ops->set_link) ops->set_link(ops->ctx, 0);
-  if (ops->post_event) {
-    uint32_t avail = 0u;
-    ops->post_event(ops->ctx, SHENG_A80211_EV_POWER_CHANGED, NULL, 0u);
-    ops->post_event(ops->ctx, SHENG_A80211_EV_DRIVER_AVAILABLE, &avail, sizeof(avail));
-  }
+  if (st->parked) st->park_off = 1;
+  else sheng_awdl_power_down(ops, 1);
 }
 
 /* The system goes to sleep; sheng_awdl_handle_wake ends it. (sheng_awdl_handle_sleep alone is also Wi-Fi switched off.) */
@@ -1305,6 +1315,7 @@ static const struct sheng_awdl_use kShengAwdlUse[SHENG_AWDL_BY_N] SHENG_AWDL_DC 
 /* The rows that keep awdl0's schedule running now, one bit each; 0: it does not run. */
 static inline SHENG_AWDL_NOINLINE uint32_t sheng_awdl_in_use(struct sheng_awdl_ioctl_state *st) {
   uint32_t kinds[SHENG_AWDL_KIND_N], by = 0u;
+  if (st->parked) return 0u;
   if (!st->power_on || st->sleeping || st->oper_mode == SHENG_AWDL_OPER_MODE_SUSPENDED) return 0u;
   sheng_awdl_svc_kinds(st, kinds);
   const uint32_t n[SHENG_AWDL_BY_N] = { st->sync_requested, st->explicit_awdl_active, kinds[SHENG_AWDL_KIND_LOOK],
@@ -1343,7 +1354,7 @@ static inline SHENG_AWDL_NOINLINE void sheng_awdl_sync_hardware(struct sheng_awd
    * (0=AUTO, 1=MANUAL, 2=SUSPENDED) separate from the driver enable flag. */
   uint32_t drv_mode = want ? 1u : 0u;
   if (ops->configure) ops->configure(ops->ctx, want, drv_mode, st->mac);
-  if (want && (st->service_tlvs_len > 0u || st->service_params_len >= 12u)) {
+  if (want && !st->park_template && (st->service_tlvs_len > 0u || st->service_params_len >= 12u)) {
     sheng_awdl_push_service_tlvs(st, ops);
   }
   if (ops->wake_worker) ops->wake_worker(ops->ctx);
@@ -1377,10 +1388,12 @@ static inline void sheng_awdl_handle_wake(struct sheng_awdl_ioctl_state *st,
   sheng_awdl_sync_hardware(st, ops);
 }
 
-static inline void sheng_awdl_handle_radio_power(struct sheng_awdl_ioctl_state *st,
+static inline SHENG_AWDL_NOINLINE void sheng_awdl_handle_radio_power(struct sheng_awdl_ioctl_state *st,
                                                  const struct sheng_awdl_ops *ops,
                                                  int on) {
   if (!st || !ops) return;
+  if (st->parked == 2) return;
+  if (st->parked) { st->park_on = !!on; if (on) return; }
   if (st->system_asleep) {
     st->power_before_sleep = on ? 1u : 0u;
     return;
@@ -1448,6 +1461,7 @@ static inline SHENG_AWDL_NOINLINE int sheng_awdl_handle_ioctl(struct sheng_awdl_
                                           int32_t *req_val, uint32_t *req_len,
                                           uint8_t *buf, uint32_t buf_cap) {
   if (!st || !ops || !err || !req_val || !req_len) return 22;
+  if (st->parked == 2) return ENETDOWN;
 
   /* Cleanly decline genuine NAN queries (not advertised on WCN7850) so wifip2pd
    * stays on pure software AWDL without retry storms. */
@@ -1723,6 +1737,7 @@ static inline SHENG_AWDL_NOINLINE int sheng_awdl_handle_ioctl(struct sheng_awdl_
        * with full Sync/Election/DataPathState/ServiceParams headers on scheduled PSF/MIF frames. */
       if (!is_delete && !is_local && data_len >= 3u &&
           (size_t)data_len <= sizeof(st->service_tlvs_scratch) - 16u && ops->tx_action) {
+        if (st->parked) return ENETDOWN; /* keep the pending broadcast intact */
         uint8_t *af = st->service_tlvs_scratch;
         memset(af, 0, 16u);
         af[0] = 0x7fu; af[1] = 0x00u; af[2] = 0x17u; af[3] = 0xf2u;
@@ -1798,6 +1813,7 @@ static inline SHENG_AWDL_NOINLINE int sheng_awdl_handle_ioctl(struct sheng_awdl_
             off += rl;
           }
           if (ext_len > 0u) {
+            if (st->parked) st->park_template = 1;
             (void)ops->set_service_tlvs(ops->ctx, extracted, ext_len);
           }
         }

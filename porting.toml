@@ -128,12 +128,14 @@ procedure = [
   "Boot and read the PANDORA CPU frequency report and per-CPU entry lines on the console.",
 ]
 findings = [
+  "The touch edge trial uses ArmCpu waitClear for both RWP and ISACTIVER after disabling the line. The pin stays routed if either times out.",
   "Cross-core wakeups: with armcpu-self-ipi=1 alone, 8 of 11 source-storage boots stopped within a second of storage start: every thread that sleeps on a timer (the Gunyah watchdog pinger, BootLog, the console mirror, the autoreset thread) never ran again while APFS kept reading; smp=0 ran 10 minutes clean. XNU sends no IPI to a core while SIGPdisabled is set and clears it at the core's first IPI, which the self-SGI never delivers here (ICC_SGI1R_EL1 generates nothing under Gunyah). As Typeun/myron-device (SM8850) runs it: armcpu-spi-ipi=1 (software-pended SPIs 1008+core), armcpu-ipi-clearpend=1 (patches/ArmCpu/wuji-ipi-clearpend.patch: GICD_ICPENDR after each SPI IPI, else it re-fires) and wuji-clear-sigp=1 (0040: SIGPdisabled cleared on every running core), and no armcpu-self-ipi. armcpu-spi-ipi alone still hung 1 of 2 boots. scripts/build-wuji-patched.py replaces the tree's ArmCpu link with the patched copy before component:ArmCpu.",
   "The first boot without armcpu-self-ipi (spi-ipi, clearpend, clear-sigp) stopped before the console mirror's first write and stayed there for 900 s: nothing pings or arms a watchdog before bsd_init. 0013 took UniXNU-sheng's sheng_sigp_recover without its companion zzzzzzzzzz-sheng-sigp-reinit-assert: a recovery that enables a core still on its way through processor_cpu_reinit trips assert_ml_cpu_signal_is_enabled(false), live in this DEVELOPMENT kernel, before any log exists. 0041 applies that patch unchanged and 0040 counts its clears as recoveries; 0042 arms the Gunyah watchdog (30 s) before PE_init_iokit so such a stop returns to Android. With them 3 of 3 boots ran the full 600 s (apfs-14-sigpassert) with no PANDORA THERMAL warning; the armcpu-self-ipi boots logged hot cores up to 105 C.",
   "0043 takes the rest of UniXNU-sheng's zzzz-sheng-ipados27-bringup.patch that 0013 left out, unchanged: the user PAC-fault mask at T0SZ_USER (sleh.c), idle-time SIGPdisabled recovery and the secondary-start write-back (arm64/cpu.c), bindfs vfs_vget, the exc-name user exception dump and the advisory Edge matrix check. 3 of 3 boots ran full length (apfs-15-shengrest); the DockFolderViewService, chronod and duetexpertd exits are unchanged. The dump shows DockFolderViewService faulting on a NULL base (far 0x10, ESR 0x92000005) at one shared-cache PC on every launch: a user-space null dereference, not a kernel fault decision.",
   "XNU masks MPIDR to Aff1:Aff0; the Prime cores differ only in Aff2, so 0003 widens the mask to Aff2:Aff1:Aff0.",
   "0003 only widens the MPIDR masks; it does not start cores. Without smp=1 ArmCpu::probe declines every secondary /cpus nub, so the e832e2c boot showed cpu1..cpu7 and defaults busy and unmatched in IOKit (IOKit busy 2) after launchd started, and the PANDORA CPU lines report only the device-tree topology. smp=1 lets ArmCpu claim the nubs and start the cores with PSCI CPU_ON, and armcpu-self-ipi=1 sends each starting core its own SGI 0, as UniXNU-sheng (iPadOS 27) and UniXNU-pudding (SM8850, 8 of 8 cores online) run.",
   "Under Gunyah the kernel uses the virtual timer only (0005).",
+  "ArmCpu lends the touch trial a separate masked edge slot. The power key keeps its own level slot. Hardware routing remains unverified.",
   "pandora_cpu_inited only range-checked the CPU number, so the frequency thread bound itself to cpu6 before it ever started and stayed blocked (no at 3 s line after PANDORA IDLE). 0014 also requires the processor state to be idle to running, as UniXNU-pudding does; 0013 recovers a started core whose SIGPdisabled flag was left set.",
   "wuji_cpu.c was compiled out by an #if defined(PANDORA) guard, leaving pandora_cpu_init() unresolved for bsd_init.c; cb97792 builds it unconditionally and the kernel links.",
   "On the 6938096 boot the governor ran (both domains set) and logged busy, frequency and temperature lines every 2 s, which pushed every other line off the console. 0015 sets the interval from boot argument pandora_cpu_log (seconds, default 60).",
@@ -181,6 +183,7 @@ procedure = [
   "Compare the UEFI memory map with the ADT memory nodes and the page count XNU reports on each firmware change.",
 ]
 findings = [
+  "Without stage metadata this checker refuses sleep with AWDL, short reset timers or memory below 4 GiB.",
   "24A446 uses 48 bootstrap table pages and the revised kmem budget. Verified 3,145,728 pages on the 16 GB tablet. The 12 GB SKU needs its own verified layout.",
   "An access at FAR 0xD887C000 raised an external abort; the TZ XPU range is unusable, so the kernel load window starts at 0xE0000000.",
   "The memory node dram-base is aligned to the 0xE0000000 HLOS_XNU window (be35b97).",
@@ -223,7 +226,7 @@ evidence = [
 id = "storage"
 status = "implemented"
 components = ["AppleKeyStoreState", "RamBlock", "VerifiedRoot", "VirtioMmioBlock"]
-paths = ["patches/xnu-12377/0006-*", "patches/xnu-12377/0007-*", "patches/xnu-12377/0008-*", "patches/xnu-12377/0009-*", "patches/xnu-12377/0012-*", "patches/xnu-12377/0022-*", "patches/xnu-12377/0023-*", "patches/xnu-12377/0025-*", "patches/xnu-12377/0027-*", "patches/xnu-12377/0031-*", "patches/xnu-12377/0033-*", "patches/xnu-12377/0034-*", "patches/xnu-12377/0036-*", "patches/ShengUfs/*", "package/Source*.cpp", "package/Boot*", "package/Wifi*", "package/Bluetooth*", "package/CpuFreqSnapshot.h", "package/FairPlayDiagExport.h", "package/ShengAudioAbi.h", "package/TouchTrace.h", "package/Wn8030.h", "package/WujiSourceDefaults.c", "scripts/build-wuji-source-storage.py", "scripts/wuji-vud.py", "scripts/wuji-fill.py", "scripts/ios/check-image-tables.py", "patches/xnu-12377/macos-012[23]-*", "scripts/wuji-vroot-table.py", "scripts/read-sheng-log.py", "scripts/policies/ipados-27.0.1-24A446/OS/*", "scripts/policies/ipados-27.0.1-24A446/SystemOS/*", "configs/wuji_ipados27_defconfig", "package/KeyStoreProbe.cpp"]
+paths = ["package/tests/wuji_ufs_handoff_host.py", "patches/xnu-12377/0006-*", "patches/xnu-12377/0007-*", "patches/xnu-12377/0008-*", "patches/xnu-12377/0009-*", "patches/xnu-12377/0012-*", "patches/xnu-12377/0022-*", "patches/xnu-12377/0023-*", "patches/xnu-12377/0025-*", "patches/xnu-12377/0027-*", "patches/xnu-12377/0031-*", "patches/xnu-12377/0033-*", "patches/xnu-12377/0034-*", "patches/xnu-12377/0036-*", "patches/ShengUfs/*", "package/Source*.cpp", "package/Boot*", "package/Wifi*", "package/Bluetooth*", "package/CpuFreqSnapshot.h", "package/FairPlayDiagExport.h", "package/ShengAudioAbi.h", "package/TouchTrace.h", "package/Wn8030.h", "package/WujiSourceDefaults.c", "scripts/build-wuji-source-storage.py", "scripts/wuji-vud.py", "scripts/wuji-fill.py", "scripts/ios/check-image-tables.py", "patches/xnu-12377/macos-012[23]-*", "scripts/wuji-vroot-table.py", "scripts/read-sheng-log.py", "scripts/policies/ipados-27.0.1-24A446/OS/*", "scripts/policies/ipados-27.0.1-24A446/SystemOS/*", "configs/wuji_ipados27_defconfig", "package/KeyStoreProbe.cpp"]
 inputs = [
   "ufshc@1d84000, ufsphy@1d80000, SMMU stream 0x60.",
   "iPadOS reference device, GPT LUN0 userdata: LBA 5661992-123871226, 4096-byte LBAs (/dev/block/sda14).",
@@ -241,6 +244,7 @@ procedure = [
   "Boot with rd=wujiufs0 and confirm the root mount, the Cryptex mount and the launchd start on the console.",
 ]
 findings = [
+  "The en0 power request and awdl0 resume now take the same lock on images with both sleep and AWDL. The boot disk and its mount order are unchanged.",
   "Persistent Data as UniXNU-sheng runs it (data-persist=2; data-reset=1 for a fresh install): RamBlock serves a Data disk above 2 GiB only through the persistent store, and make-data-seed.py makes at least 3 GiB, so RAM-only Data refused every write (containermanagerd: SQLITE_IOERR_FSYNC, usermanagerd: no persona manifest). The store is the pinned file /data/unixnu/wuji-data.img (8200 MiB) mapped just below the 1 GiB reserve of the virtual userdata disk (scripts/wuji-vud.py DATA.json, 284 segments), writable like the log. With it /private/var holds the system containers and SpringBoard, Dock folders and Control Center extensions run (smp=0 boot, 10 minutes). package/BootReset.c no longer probes the SM8550 SPMI arbiter unless reset-probe=1; wuji returns through PSCI and the Gunyah watchdog.",
   "Observed on the device (docs/HANDOFF.md): wujiufs0 (9168 MiB SHNGROOT) mounts Rave24A446.J817J818J820J821OS with 223,361 files and no errors.",
   "A 4 MiB tmpfs on /private/preboot with /dev/wujiufs1 mounted on /private/preboot/Cryptexes/OS makes the native /System/Cryptexes/OS link resolve; dyld_cache returns 0.",
@@ -275,7 +279,7 @@ next_action = [
 ]
 evidence = [
   { kind = "source", reference = "scripts/wuji-fill.py", result = "macOS 26C5035r uses a post-link table for 64, 96, 128 or 256 GiB. Host tests matched 36q at all 3,472 disk extents and all 8,192 console blocks. Verify the files again before boot." },
-  { kind = "source", reference = "patches/xnu-12377/0006-wuji-sm8850-ufs-root.patch", result = "SM8850 UFS root driver." },
+  { kind = "source", reference = "patches/xnu-12377/0006-wuji-sm8850-ufs-root.patch", result = "Before mapping the inherited transfer list, log both list bases and their doorbells and run/stop states. Then log the selected control bank and whether it needed a contiguous allocation." },
   { kind = "source", reference = "patches/xnu-12377/0009-wuji-var-tmpfs.patch", result = "Writable /private/var and /private/preboot tmpfs." },
   { kind = "source", reference = "docs/HANDOFF.md", result = "Root, Cryptex and launchd results on the device." },
 ]
@@ -284,7 +288,7 @@ evidence = [
 id = "display"
 status = "implemented"
 components = ["GopFramebuffer"]
-paths = ["patches/xnu*/0001-*", "scripts/build-wuji-legacy-display-27.py", "scripts/legacy-display-24A446.json", "package/LegacyDisplayProbe.cpp"]
+paths = ["patches/xnu*/0001-*", "scripts/build-wuji-legacy-display-27.py", "scripts/legacy-display-24A446.json", "package/LegacyDisplayProbe.cpp", "package/WujiBacklight.cpp", "package/WujiDisplayStandby.cpp", "package/tests/wuji_brightness_host.py", "package/tests/wuji_rate_*"]
 inputs = [
   "Tianma RM693A0 AMOLED, DSC command mode, 1600x2560.",
   "UEFI GOP framebuffer at 0xFC800000, 32 bpp, stride 6400.",
@@ -299,6 +303,7 @@ procedure = [
   "Boot and confirm the console, then SpringBoard presentation on the GOP framebuffer.",
 ]
 findings = [
+  "A power press samples the off sequence at the physical edge and the HID release. A blank, system sleep or a panel still waking prevents a new sleep request. A zero backlight target alone affects the CPU governor and leaves input active.",
   "LegacyDisplayProbe starts the Wi-Fi worker at the earlier slot and preserves the display, Bluetooth and speaker schedule.",
   "Observed on the device (docs/HANDOFF.md): IOMobileFramebufferLegacy::start succeeds and the default IOSurface is 1600x2560, stride 6400, 16384000 bytes.",
   "native_legacy_display_late_probe starts the software AES provider (wuji_software_aes_probe) before the keystore probe, so AppleImage4 can finish on defaults.",
@@ -325,14 +330,14 @@ evidence = [
   { kind = "source", reference = "scripts/build-wuji-legacy-display-27.py", result = "iPadOS 27 legacy display archive." },
   { kind = "source", reference = "docs/HANDOFF.md", result = "Legacy framebuffer start on the device." },
   { kind = "source", reference = "package/WujiDisplayStandby.cpp", result = "Panel standby FSM (UniXNU-sheng PR #183 hooks) with the RM693A0 DCS sequence." },
-  { kind = "source", reference = "package/WujiBacklight.cpp", result = "AppleARMBacklight over DSI0 DCS 0x51." },
+  { kind = "source", reference = "package/WujiBacklight.cpp", result = "AppleARMBacklight over DSI0 DCS 0x51. macOS wakes at the latest nonzero goal and preserves fades across rate changes." },
 ]
 
 [[area]]
 id = "input"
 status = "planned"
 components = []
-paths = ["firmware/touch/**", "package/*Touch*", "package/*Hid*", "patches/**/*touch*"]
+paths = ["firmware/touch/**", "package/*Touch*", "package/*Hid*", "patches/**/*touch*", "package/tests/wuji_touch_edge_host.py", "package/ButtonProbe.cpp", "package/WujiSleep.h", "package/tests/wuji_power_host.py"]
 inputs = [
   "Goodix gt9976n_thp on QUPv3 SPI at 30 MHz (vendor 0x27c6, product 0x0200 touch, 0x0210 stylus); reset GPIO 7, interrupt GPIO 158 (0x9e), coordinate range 16000x25600.",
   "Touch configuration goodix_config.cfgb (56 KiB) extracted from the device.",
@@ -340,7 +345,10 @@ inputs = [
 ]
 configuration = ["Kernel argument offline-key-events=1."]
 procedure = ["Port the SPI touch driver into IOHIDFamily using data-a-live pandora_touch.c and the UniXNU-sheng hid-device-24A446.json layout, then the PON and GPIO keys after UniXNU-pudding pudding_keys.c."]
-findings = ["The touch GPIOs and coordinate range were checked against the live DTB; no input driver is selected yet."]
+findings = [
+  "The touch GPIOs and coordinate range were checked against the live DTB. On macOS, wuji_idle bit 256 requests one lit trial of GPIO 158 via PDC 104 and INTID 647. Read the edge counter after both GIC waits. A mask timeout ends the trial without a second wait or a route change. This route still needs board evidence.",
+  "wuji_power_host.py exercises HID hold, zero brightness during a fade, cancellation and late display sleep with and without system sleep. PON wake setup still requires wuji-sleep=1 or 2.",
+]
 completion = ["Touch contacts and the volume and power keys reach the HID event system with correct coordinates."]
 limits = ["The touch configuration is not committed or listed with a hash in proprietary-files.txt."]
 next_action = ["Add goodix_config.cfgb with its SHA-256 to proprietary-files.txt and start the SPI touch driver."]
@@ -395,7 +403,7 @@ evidence = [
 id = "network"
 status = "implemented"
 components = ["Ath12kWifi"]
-paths = ["scripts/wuji-wifi-queue.py", "package/*Wifi*", "patches/**/*wifi*", "patches/Ath12kWifi/*", "firmware/peach/**", "scripts/build-ath12k-wifi.py", "scripts/stage-wifi-firmware.py", "scripts/build-wifi-userspace.py", "scripts/stage-wifi-runtime.py"]
+paths = ["package/ShengEthernet.cpp", "package/tests/awdl_board_host.cpp", "package/tests/awdl_bridge_host.c", "scripts/check-en0-pull-host.py", "scripts/check-awdl-bridge-host.py", "scripts/check-wifi-awdl-host.py", "scripts/check-wuji-component-sides-host.py", "scripts/wuji-wifi-queue.py", "package/*Wifi*", "patches/**/*wifi*", "patches/Ath12kWifi/*", "firmware/peach/**", "scripts/build-ath12k-wifi.py", "scripts/stage-wifi-firmware.py", "scripts/build-wifi-userspace.py", "scripts/stage-wifi-runtime.py"]
 inputs = [
   "Qualcomm WCN7860 Peach v2 Wi-Fi/Bluetooth combo (PCI 17cb:110e; Android cnss-peach supported-ids 0x110e) on PCIe0, pcie@1c00000 (parf 0x1c00000, dm_core 0x4_0000_0000, MEM32 0x40300000 + 0x3d00000); iommu-map RID 0x100 -> apps SMMU SID 0x1401; msi0 = GIC SPI 141, msi-map to gic_its.",
   "Board wiring from wuji's Android devicetree, equal to UniXNU-pudding's Xiaomi 17 (same SM8850 + WCN7860): WLAN_EN TLMM 16, sw-ctrl 18, wlan-sw-ctrl 19, host-sol 204, dev-sol 205, PERST 102, CLKREQ 103, WAKE 104; rails on apps RSC DRV 2: L3G_E0, L3K_E1, L2G_E0, S2J_E1, S8F_E0, S7F_E0, S1J_E1.",
@@ -412,6 +420,8 @@ procedure = [
   "Power, PCIe0 link and BAR0 (milestone 1), BHI and the own SMMU context (milestone 2a) on WujiWifi.c; then the official stack: MHI, QMI, firmware ready, scan. Wi-Fi takes the WCN supplies from package/WujiWcnPower.c (shared with Bluetooth 0x80), then drives WLAN_EN.",
 ]
 findings = [
+  "On macOS with awdl=1 and wuji-sleep=1 or 2, the Wi-Fi worker freezes an idle awdl0 and rechecks every DMA ring after disabling bus mastering. The component and the board must agree on the new busy and park calls.",
+  "With wuji-en0-pull=1, ShengEthernet queries transmit space and WifiNet registers a wakeup through the Wi-Fi component table. With no component there is no space. Source patch 0008 counts AWDL TLVs by class and subtype only for frames whose own rejection reason is AWDL_WHY_TLV.",
   "Start Wi-Fi earlier and post a completion for idle cached scans. ram12-scan-1 dequeued 47 of 47 requests. The UI cache had 15 records. Association remains a separate test.",
   "Observed on the device (apfs-110, wuji-f 0x10280eb): rails on, WLAN_EN high; PCIe Gen3 x2, PARF LTSSM 0x111; bus 1 device 0: vendor 0x17cb device 0x110e; BAR0 0x40400000; BHI ee 0 (PBL); milestone 1 PASS: WCN7860 0x110e17cb on PCIe0. Then SID 0x1401 -> bank 79 slot 9 ASID 1, IOVA 0x20000000/0x920000 at pa 0x912238000; firmware stage 0: 7471168 bytes, 14 AMSS segments; BHI SBL download 0; 20 ms after BHI: ee 1 MHI state 1; milestone 2a PASS: Peach in SBL.",
   "apfs-111 (every feature on, Wi-Fi at about 145 s): milestone 1 passed again, then stopped in own SMMU context for SID 0x1401 (phase 3): 12. The 9.1 MiB physically contiguous arena failed: vm_page_find_contiguous(num=2336) scanned 1199434 pages and found none with 456122 pages wired. This is fragmentation late in boot, not an address limit; the context's translation makes physical contiguity unnecessary. The arena is now built from single pages mapped through the own context.",
@@ -574,6 +584,7 @@ procedure = [
   "Stage the audio firmware (scripts/stage-audio-firmware.py) into the Data addon, boot with wuji-f 0x42204af and read the audio: lines (expected ladder: amplifiers loaded -> ADSP started -> SPF ready -> SMMU -> PRM 3072000 Hz -> graphs -> on (muted) -> unmuted -> tone done -> down). Back to look mode: 0x2600af.",
 ]
 findings = [
+  "ButtonProbe shares the HID report with the volume keys. Only the power bit extends the hold. Unused display sleep requests expire after 5 seconds. Cancelling a live request permits recovery from a delayed blank for 10 seconds.",
   "Observed on the device (apfs-109, apfs-111, look mode): audio: adsp survey items 0x30c sk 0xffffffff ours 0 theirs 0, so the boot loaders leave the ADSP off and wuji must start it; no PAS, ARC or BCM line has been logged yet.",
   "Amplifier bus on apfs-111: SE4 fw 0x301 if_disable 0 dma_mode 0 (FIFO interface not fused off, so Android drives this SE in FIFO or SE-DMA mode), GPI stream 0xb6 one to one, then ev type=0x22 code=16 on 0x34 and gpii 1 ch 0 timeout on 0x37: amplifiers answering 0. Look mode never releases the reset GPIOs 114 and 69, so the NACK proves nothing about the parts.",
   "The SCM path wuji's ADSP start uses (one global lock and WAITQ handling) is the one the GPU zap load runs on every boot (zap shader (PAS 13) -> 0); on SM8850 two concurrent SCM callers wedged TrustZone in data-a-live's pandora bring-up.",

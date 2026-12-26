@@ -36,7 +36,19 @@ BROKEN = [
     (DIAG, '  return nw_awdl_is_action_frame(frame, len);', '  return awdl_diag_why(frame, len) == AWDL_WHY_OK;', 'off'),
     (DIAG, '  if (f[1] & 0x40u) return AWDL_WHY_PROT;\n', '', 'gates'),
     (DIAG, '  if (n > NW_AWDL_MAX_FRAME_LEN) return AWDL_WHY_LONG;\n', '', 'gates'),
-    (DIAG, 'in[src][awdl_diag_why(frame, len)]++', 'in[0][awdl_diag_why(frame, len)]++', 'gates'),
+    (DIAG, 'in[src][why]++', 'in[0][why]++', 'gates'),
+    (DIAG, '    if (why == AWDL_WHY_TLV) awdl_diag_tlv(g, frame, len);\n', '', 'gates'),
+    (DIAG, 'tl - r == 4u ? 3u :', '0 ? 3u :', 'gates'),
+    (DIAG, 'r == 1u && c ? 2u :', 'r == 1u ? 2u :', 'gates'),
+    (DIAG, 'r == 1u && c ? 2u :', '0 ? 2u :', 'gates'),
+    (DIAG, 'c ? 5u : 4u', '4u', 'gates'),
+    (DIAG, 'l - o > 1u ? p[o + 1u] : 0u', '0u', 'gates'),
+    (DIAG, '(p[o] | (l - o > 1u ? p[o + 1u] : 0u)) ? 1u : 0u', '0u', 'gates'),
+    (DIAG, 'f[30] == NW_AWDL_SUBTYPE_PSF ? 6u : f[30] == NW_AWDL_SUBTYPE_MIF ? 7u : 8u', 'f[30] == NW_AWDL_SUBTYPE_PSF ? 6u : 8u', 'gates'),
+    (DIAG, 'f[30] == NW_AWDL_SUBTYPE_PSF ? 6u : f[30] == NW_AWDL_SUBTYPE_MIF ? 7u : 8u', 'f[30] == NW_AWDL_SUBTYPE_MIF ? 7u : 8u', 'gates'),
+    (DIAG, '  if (g->tlv[6] | g->tlv[7] | g->tlv[8]) { awdl_diag_text_tlv(b, sizeof(b), g); awdl_diag_say(d, b); }\n', '', 'text'),
+    (DIAG, '  if (g->tlv[6] | g->tlv[7] | g->tlv[8]) { awdl_diag_text_tlv(b, sizeof(b), g); awdl_diag_say(d, b); }', '  { awdl_diag_text_tlv(b, sizeof(b), g); awdl_diag_say(d, b); }', 'text'),
+    (DIAG, '    awdl_diag_text_tlv(b, sizeof(b), g); AWDL_DIAG_OUT("%s\\n", b);\n', '', 'text'),
     (DIAG, 'bad_fcs ? AWDL_WHY_FCS : AWDL_WHY_DECAP', 'bad_shape ? AWDL_WHY_DECAP : AWDL_WHY_FCS', 'gates'),
     (BRIDGE, '  awdl_diag_ended(reason);\n', '', 'rocs'),
     (BRIDGE, '  awdl_diag_filter(mode, rc);\n', '', 'rocs'),
@@ -118,6 +130,9 @@ BROKEN = [
     (BRIDGE, '  if (!scan_id) {\n    if (!g_awdl_radio.noid++)', '  if (!scan_id && !g_awdl_radio.roc_id) {\n    if (!g_awdl_radio.noid++)', 'noid'),
     # the filter's own way back
     (BRIDGE, '  awdl_restore_filter();\n  if (!g_awdl_radio.stop_ms) return;\n', '  if (!g_awdl_radio.stop_ms) return;\n  awdl_restore_filter();\n', 'filter'),
+    (BRIDGE, 'g_awdl_radio.roc_lost || g_awdl_radio.roc_until_ms', 'g_awdl_radio.roc_until_ms', 'park-busy'),
+    (BRIDGE, 'g_awdl_radio.stop_ms != 0u || g_awdl_radio.filter_owed;', 'g_awdl_radio.stop_ms != 0u;', 'park-busy'),
+    (BRIDGE, 'void nw_awdl_park_drain(void) { awdl_drain(); }', 'void nw_awdl_park_drain(void) {}', 'park-busy'),
     (BRIDGE, '  g_awdl_radio.retry_wait_ms *= 2u;\n', '', 'filter'),
     (BRIDGE, '  if (g_awdl_radio.retry_wait_ms > NW_AWDL_FILTER_RETRY_MAX_MS) g_awdl_radio.retry_wait_ms = NW_AWDL_FILTER_RETRY_MAX_MS;\n', '', 'filter'),
     (BRIDGE, '      if (left < maximum) maximum = (unsigned)left;\n', '', 'filter'),
@@ -616,7 +631,7 @@ def main():
     if prepared:
         must(bridge(OUT / 'whole', patched, [*flags, '-DWUJI_RIG', rig(src, OUT / 'rig.o')]))
     cases = [(OUT / 'bridge', c) for c in ('off', 'gates', 'rocs', 'runtimes', 'stall', 'text', 'stop', 'down-first', 'quick', 'late', 'whose', 'lost', 'noid', 'power', 'filter', 'midway', 'gate', 'orders',
-                                       'match', 'gone', 'owed', 'restore', 'held', 'marked', 'rescue', 'heals', 'user', 'roams', 'often', 'not-ours', 'timeout', 'ways', 'rate', 'filters', 'signal', 'follow', 'aim', 'country', 'seen', 'nomem')] + [(OUT / 'whole', c) for c in WHOLE if prepared] + [(OUT / 'asked', 'asked')] + [(OUT / 'requests', c) for c in ('notes', 'demand')]
+                                       'match', 'gone', 'owed', 'restore', 'held', 'marked', 'rescue', 'heals', 'user', 'roams', 'often', 'not-ours', 'timeout', 'ways', 'rate', 'filters', 'signal', 'follow', 'aim', 'country', 'seen', 'nomem', 'park-busy')] + [(OUT / 'whole', c) for c in WHOLE if prepared] + [(OUT / 'asked', 'asked')] + [(OUT / 'requests', c) for c in ('notes', 'demand')]
     exe_of = {case: exe for exe, case in cases}
     with ThreadPoolExecutor(max_workers=min(8, os.cpu_count() or 2)) as pool:
         for exe, case, result in pool.map(lambda c: (*c, run([*c])), cases):

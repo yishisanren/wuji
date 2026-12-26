@@ -157,7 +157,7 @@ diff --git a/src/nw_awdl_bridge.c b/src/nw_awdl_bridge.c
 +static void awdl_stop_done(const char *unsure) {
 +  if (!g_awdl_radio.stop_ms) return;
 +  const unsigned took = (unsigned)(lx_now_ms() - g_awdl_radio.stop_ms), n = ++g_awdl_radio.stops;
-+  g_awdl_radio.stop_ms = 0u;
++  lx_shared_spin_lock(&g_awdl_lock); g_awdl_radio.stop_ms = 0u; lx_shared_spin_unlock(&g_awdl_lock);
 +  if (g_awdl_radio.cut_off) {
 +    g_awdl_radio.cut_off = false; g_awdl_radio.cut++;
 +    lx_log(6, "awdl: stop %u ended by power-off after %u ms, not seen on the home channel", n, took);
@@ -290,8 +290,8 @@ diff --git a/src/nw_awdl_bridge.c b/src/nw_awdl_bridge.c
    }
    awdl_hw_teardown_p2p_device(rt);
 +  if (rt->rx_filter_mode != 0) awdl_owe_filter();
-+  g_awdl_radio.stop_ms = stop_ms;
    lx_shared_spin_lock(&g_awdl_lock);
++  g_awdl_radio.stop_ms = stop_ms;
    WRITE_ONCE(g_awdl_rt, NULL);
    lx_shared_spin_unlock(&g_awdl_lock);
 @@ -1044,6 +1188,42 @@ static void awdl_destroy_runtime(struct nw_awdl_runtime *rt) {

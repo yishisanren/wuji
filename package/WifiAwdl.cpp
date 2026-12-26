@@ -46,6 +46,7 @@ extern "C" void native_wifi_logf(int level, const char *fmt, ...);
 extern "C" void sheng_wifi_wake(void);
 extern "C" int sheng_awdl_kev_post(struct kev_msg *) __asm__("_kev_post_msg");
 extern "C" void sheng_bt_set_awdl_coex(int active) __attribute__((weak_import));
+extern "C" volatile uint32_t wuji_wifi_parked;
 SYSCTL_DECL(_kern);
 extern "C" void proc_selfname(char *buf, int size);
 // KERNEL_PRIVATE in <net/kpi_interface.h>; signatures as in bsd/net/kpi_interface.c.
@@ -66,7 +67,8 @@ struct apple80211req_awdl {
 static_assert(sizeof(apple80211req_awdl) == 40 && __builtin_offsetof(apple80211req_awdl, req_data) == 32,
               "apple80211req layout");
 
-IOLock *gAwdlLock;
+IOLock *gAwdlLock, *gPairLock;   // shared with en0 before either interface accepts requests
+bool gAwdlAttached;
 bool gAwdlStarted;            // set (release) once everything below exists; nothing is freed after that
 int gAwdlRadioOff;            // en0's last power request was "off"; it may come before awdl0 is there
 sheng_awdl_ioctl_state *gAwdlState;
@@ -168,6 +170,7 @@ void opsWakeWorker(void *) {
   sheng_wifi_wake();
 }
 int opsTxAction(void *, const uint8_t *dst_mac, uint32_t freq_mhz, const uint8_t *action_body, size_t len) {
+  if (gAwdlState->parked) return ENETDOWN;
   // Linux's numbers in, Darwin's out. 0 only if the frame was taken: whoever asked hears of anything else.
   switch (nw_wifi_awdl_tx_action(dst_mac, freq_mhz, action_body, len)) {
     case 0: return 0;
@@ -179,6 +182,8 @@ int opsTxAction(void *, const uint8_t *dst_mac, uint32_t freq_mhz, const uint8_t
   }
 }
 int opsSetServiceTlvs(void *, const uint8_t *tlvs, size_t len) {
+  // All three writers use the same scratch buffer. One denotes an explicit empty advertisement.
+  if (gAwdlState->parked) { gAwdlState->pending_tlvs = (uint16_t)(len + 1); return 0; }
   return nw_wifi_awdl_set_service_tlvs(tlvs, len);
 }
 
@@ -299,7 +304,7 @@ void onAwdlRx(const uint8_t *eth, size_t len) {
 }
 
 void onAwdlStateChanged(const struct nw_wifi_awdl_status *status) {
-  if (!status) return;
+  if (!status || (gPairLock && __atomic_load_n(&gAwdlState->parked, __ATOMIC_ACQUIRE))) return;
   uint32_t cur = __atomic_load_n(&gAwdlStateLogCount, __ATOMIC_RELAXED);
   if (cur < kAwdlDiagLogLimit &&
       __atomic_compare_exchange_n(&gAwdlStateLogCount, &cur, cur + 1u, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
@@ -371,7 +376,9 @@ int awdlOutput(mbuf_t m) {
       err = ENOMEM;
     } else {
       if (mbuf_copydata(m, 0, len, flat) == 0) {
-        int rc = nw_wifi_awdl_tx(flat, len);
+        if (gPairLock) IOLockLock(gPairLock);
+        int rc = gAwdlState->parked ? -100 : nw_wifi_awdl_tx(flat, len);
+        if (gPairLock) IOLockUnlock(gPairLock);
         if (rc == 0) {
           gAwdlTxCount++;
           if (ifp) ifnet_stat_increment_out(ifp, 1, static_cast<uint32_t>(len), 0);
@@ -542,6 +549,7 @@ extern "C" void sheng_wifi_awdl_interface(bool up) {
 
 // While awdl0 is down its schedule does not run, whatever is asked for. No lock here either.
 extern "C" void sheng_wifi_awdl_admin(bool up) {
+  if (gPairLock && (!gAwdlState || __atomic_load_n(&gAwdlState->parked, __ATOMIC_ACQUIRE) == 2)) return;
   nw_wifi_awdl_admin(up);
   sheng_wifi_wake();
 }
@@ -569,17 +577,17 @@ extern "C" int sheng_wifi_awdl_demand(int set, int rows) {
 
 extern "C" bool sheng_awdl_get_is_public(int type) { return sheng_awdl_public_get(type) != 0; }
 
+static void clearAwdlNodes() {
+  if (!gAwdlNodeLock || !gAwdlNodes) return;
+  IOLockLock(gAwdlNodeLock); sheng_awdl_nodes_clear(gAwdlNodes); IOLockUnlock(gAwdlNodeLock);
+  drainAwdlNodes();
+}
 extern "C" void sheng_wifi_awdl_sleep_quiesce(void) {
   if (!__atomic_load_n(&gAwdlStarted, __ATOMIC_ACQUIRE)) return;
   IOLockLock(gAwdlLock);
   sheng_awdl_system_sleep(gAwdlState, &kAwdlOps);
   IOLockUnlock(gAwdlLock);
-  if (gAwdlNodeLock && gAwdlNodes) {
-    IOLockLock(gAwdlNodeLock);
-    sheng_awdl_nodes_clear(gAwdlNodes);
-    IOLockUnlock(gAwdlNodeLock);
-    drainAwdlNodes();
-  }
+  clearAwdlNodes();
   awdlLog(6, "wifi-awdl: synchronous sleep quiesce complete");
 }
 
@@ -592,12 +600,7 @@ extern "C" void sheng_wifi_awdl_radio_power(int on) {
   on = !__atomic_load_n(&gAwdlRadioOff, __ATOMIC_SEQ_CST);
   sheng_awdl_handle_radio_power(gAwdlState, &kAwdlOps, on);
   IOLockUnlock(gAwdlLock);
-  if (!on && gAwdlNodeLock && gAwdlNodes) {
-    IOLockLock(gAwdlNodeLock);
-    sheng_awdl_nodes_clear(gAwdlNodes);
-    IOLockUnlock(gAwdlNodeLock);
-    drainAwdlNodes();
-  }
+  if (!on) clearAwdlNodes();
 }
 
 // Wi-Fi was switched off before gAwdlStarted: carried out here, unless it is on again by now.
@@ -607,24 +610,73 @@ static void catchUpWithRadio() {
   IOLockUnlock(gAwdlLock);
 }
 
+extern "C" bool wuji_awdl_pair(void) {
+  unsigned s = 0;
+  return wuji_awdl_on() && PE_parse_boot_argn("wuji-sleep", &s, sizeof s) && (s == 1 || s == 2);
+}
+extern "C" void sheng_wifi_awdl_prepare(void) { if (wuji_awdl_pair()) gPairLock = IOLockAlloc(); }
+extern "C" bool sheng_wifi_awdl_switch(bool *power, bool on, void (*drop)(void)) {
+  if (!gPairLock) return false;
+  IOLockLock(gPairLock);
+  const bool started = __atomic_load_n(&gAwdlStarted, __ATOMIC_ACQUIRE);
+  if (started && gAwdlState->parked == 2) { IOLockUnlock(gPairLock); return true; }
+  const bool parked = __atomic_load_n(&wuji_wifi_parked, __ATOMIC_SEQ_CST) != 0;
+  nw_wifi_status raw{}; if (!parked) nw_wifi_status_get(&raw);
+  const bool change = parked || on != *power || (on && raw.state == NW_STA_OFF);
+  if (change) {
+    __atomic_store_n(power, on, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&gAwdlRadioOff, !on, __ATOMIC_SEQ_CST);
+    if (!parked) { if (!on) drop(); nw_wifi_power(on); sheng_wifi_wake(); }
+    if (started) sheng_awdl_handle_radio_power(gAwdlState, &kAwdlOps, on);
+  }
+  IOLockUnlock(gPairLock);
+  if (started && change && !on) clearAwdlNodes();
+  return true;
+}
+extern "C" bool sheng_wifi_awdl_park(enum AwdlPark step) {
+  if (!gPairLock || !__atomic_load_n(&gAwdlStarted, __ATOMIC_ACQUIRE)) return true;
+  IOLockLock(gPairLock);
+  auto *s = gAwdlState;
+  bool busy = !gAwdlAttached || s->parked == 2;
+  if (step == AwdlIsolate && s->parked != 2) {
+    __atomic_store_n(&s->parked, 2, __ATOMIC_RELEASE);
+    s->power_on = s->sync_enabled = s->sync_requested = 0; s->sleeping = 1;
+    sheng_awdl_power_down(&kAwdlOps, false);
+  } else if (!busy && step == AwdlThaw && s->parked == 1) {
+    __atomic_store_n(&s->parked, 0, __ATOMIC_RELEASE);
+    if (s->park_off) sheng_awdl_power_down(&kAwdlOps, true);
+    if (s->pending_tlvs && opsSetServiceTlvs(nullptr, s->pending_tlvs > 1 ? s->service_tlvs_scratch : nullptr, s->pending_tlvs - 1))
+      (void)opsSetServiceTlvs(nullptr, nullptr, 0);   // never restart with a withdrawn record
+    if (s->park_on && !gAwdlRadioOff && !s->power_on) sheng_awdl_handle_radio_power(s, &kAwdlOps, 1);
+    else sheng_awdl_sync_hardware(s, &kAwdlOps);
+    s->park_off = s->park_on = s->pending_tlvs = 0;
+  } else if (!busy && step <= AwdlFreeze) {
+    busy = sheng_awdl_in_use(s) || s->sync_enabled || nw_wifi_awdl_busy();
+    if (!busy && step == AwdlFreeze) __atomic_store_n(&s->parked, 1, __ATOMIC_RELEASE);
+  }
+  IOLockUnlock(gPairLock);
+  if (step == AwdlIsolate) clearAwdlNodes();
+  return busy;
+}
+
 extern "C" void sheng_wifi_awdl_start(const uint8_t primary_mac[6]) {
   unsigned enabled = 0;
   if (!PE_parse_boot_argn("awdl", &enabled, sizeof enabled) || enabled != 1) return;
-  if (gAwdlStarted || !primary_mac) return;
+  if (gAwdlStarted || !primary_mac || (gPairLock && __atomic_load_n(&wuji_wifi_parked, __ATOMIC_SEQ_CST) == 2)) return;
   uint8_t ethMac[6];
   if (!sheng_ethernet_awdl_mac(ethMac)) {   // no awdl0; once there it stays, so the attach below cannot fail
     awdlLog(4, "wifi-awdl: awdl0 ShengEthernet controller not ready");
     return;
   }
 
-  gAwdlLock = IOLockAlloc();
+  gAwdlLock = wuji_awdl_pair() ? gPairLock : IOLockAlloc();
   if (!gAwdlLock) {
     awdlLog(3, "wifi-awdl: lock allocation failed");
     return;
   }
   gAwdlState = static_cast<sheng_awdl_ioctl_state *>(IOMallocData(sizeof(*gAwdlState)));
   if (!gAwdlState) {
-    IOLockFree(gAwdlLock);
+    if (!gPairLock) IOLockFree(gAwdlLock);
     gAwdlLock = nullptr;
     awdlLog(3, "wifi-awdl: state allocation failed");
     return;
@@ -645,7 +697,7 @@ extern "C" void sheng_wifi_awdl_start(const uint8_t primary_mac[6]) {
 
   // Started before the first request can come in: a power-off or a sleep right after the attach must not be missed.
   __atomic_store_n(&gAwdlStarted, true, __ATOMIC_SEQ_CST);
-  if (IOService::getPMRootDomain()) {
+  if (!gPairLock && IOService::getPMRootDomain()) {
     (void)registerSleepWakeInterest(awdlSleepInterest, nullptr, nullptr);
   }
   catchUpWithRadio();
@@ -665,8 +717,10 @@ extern "C" void sheng_wifi_awdl_start(const uint8_t primary_mac[6]) {
   }
   IOLockLock(gAwdlLock);
   uint32_t avail = gAwdlState->power_on;
-  IOLockUnlock(gAwdlLock);
-  postAwdlEvent(nullptr, SHENG_A80211_EV_DRIVER_AVAILABLE, &avail, sizeof avail);
+  if (!gPairLock) IOLockUnlock(gAwdlLock);
+  else gAwdlAttached = true;
+  if (!gPairLock || gAwdlState->parked != 2) postAwdlEvent(nullptr, SHENG_A80211_EV_DRIVER_AVAILABLE, &avail, sizeof avail);
+  if (gPairLock) IOLockUnlock(gAwdlLock);
   awdlLog(6, "wifi-awdl: started awdl0 mac=%02x:%02x:%02x:%02x:%02x:%02x",
           gAwdlState->mac[0], gAwdlState->mac[1], gAwdlState->mac[2],
           gAwdlState->mac[3], gAwdlState->mac[4], gAwdlState->mac[5]);

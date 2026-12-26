@@ -36,6 +36,13 @@
 #include "AppsSmmuLock.h"
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
 #include <IOKit/pwr_mgt/RootDomain.h>
+#include "WujiSleep.h"
+extern "C" int32_t wuji_idle;
+extern "C" bool wuji_display_lit(uint32_t *);
+extern "C" int armcpu_edge_take(uint32_t, void (*)(void *), uint32_t *, uint64_t *) __attribute__((weak_import));
+extern "C" bool armcpu_edge_mask(bool) __attribute__((weak_import));
+extern "C" int armcpu_spi_mask(uint32_t, bool) __attribute__((weak_import));
+extern "C" int armcpu_spi_give_back(uint32_t) __attribute__((weak_import));
 extern "C" bool wuji_display_dark(void);   // WujiDisplayStandby.cpp
 extern "C" bool wuji_user_input(void);     // ButtonProbe.cpp
 #endif
@@ -557,7 +564,7 @@ bool dark(uint32_t mask) {
     const bool began = mask && !down;
     down = mask != 0;
     if (began) (void)wuji_user_input();
-    if (began && (drop = wuji_display_dark())) {
+    if (began && (drop = wuji_input_dark())) {
         const uint64_t now = mach_absolute_time();
         uint64_t half = 0;
         nanoseconds_to_absolutetime(500ull * NSEC_PER_MSEC, &half);
@@ -831,6 +838,81 @@ bool scanned(const uint8_t *grid) {
     if (const int err = gdixWrite(0x10274, cmd, sizeof cmd)) WUJI_LOG("wuji touch: frequency %u asked for, SPI %d\n", s.want, err);
     return false;
 }
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+// One lit trial per boot. The cached IC-info is zero unless the boot read succeeded.
+uint32_t gestureAddr(const uint8_t *b) {
+    auto u16 = [](const uint8_t *p) {return unsigned(p[0] | p[1] << 8);};
+    auto u32 = [](const uint8_t *p) {uint32_t v; __builtin_memcpy(&v, p, 4); return v;};
+    const unsigned len = u16(b);
+    if (len < 15 || len > 256 || b[3] != 2) return 0;
+    unsigned sum = 0, addr = 0, end = 0;
+    for (unsigned i = 0; i < len - 2; i++) sum += b[i];
+    if ((sum & 65535) != u16(b + len - 2)) return 0;
+    for (unsigned i = 12; i < len - 2; i += b[i]) {
+        const uint8_t *p = b + i;
+        if (*p < 4 || *p > len - 2 - i) return 0;
+        const unsigned type = u32(p) >> 20;
+        if (type == 0x78) {
+            if (end || *p != 32 || u32(p+4) != 0x10274 || u32(p+10) != 0x10284 || u32(p+16) != 0x10318 || !u16(p+20)) return 0;
+            end = u32(p+16) + u16(p+20);
+        } else if (type == 0xa0) {
+            if (addr || *p != 24 || u32(p+4) != kFrameAddr || !(addr = u32(p+11))) return 0;
+        }
+    }
+    return end && addr >= end && addr <= kFrameAddr - 42 ? addr : 0;
+}
+constexpr unsigned kTouchLine = 647, kPin104 = 0x2b0;
+Window gPdc;
+unsigned gPhase, gEdges, gSaved; // 0 waiting, 1/3 counting, 2 masked, 4 finished
+void touchEdge(void *) {if (__atomic_add_fetch(&gEdges, 1u, __ATOMIC_RELEASE) >= 256) (void)armcpu_spi_mask(kTouchLine, true);}
+void probeEnd(int why) {
+    bool drained = !gPhase || (why != 8 && armcpu_edge_mask(true));
+    bool restored = !gPhase;
+    if (gPhase && drained) {
+        if (why != 5 && rd(gPdc, kPin104) != gSaved) wr(gPdc, kPin104, gSaved);
+        restored = (why == 5 || rd(gPdc, kPin104) == gSaved) && !armcpu_spi_give_back(kTouchLine);
+    }
+    WUJI_LOG("wuji touch: edge end %d phase %u drained %u restored %u\n", why, gPhase, drained, restored);
+    if (gPdc.map) gPdc.map->release();
+    gPhase = 4;
+}
+void probeTick(unsigned frame) {
+    static unsigned epoch, first;
+    static uint64_t started;
+    if (gPhase == 4) return;
+    const bool asked = __atomic_load_n(&wuji_idle, __ATOMIC_RELAXED) & 256;
+    if (!gPhase && !asked) return;
+    uint32_t off;
+    if (!asked || frame > 65535 || wuji_sleep_holds() || wuji_display_dark() || !wuji_display_lit(&off) ||
+        (gPhase && off != epoch)) return probeEnd(1);
+    if (!gPhase) {
+        unsigned addr = gestureAddr(gInfo), back = 0;
+        uint64_t router = 0;
+        if (!addr || !&armcpu_edge_take || !&armcpu_edge_mask || !&armcpu_spi_mask || !&armcpu_spi_give_back) return probeEnd(2);
+        if (!mapWindow(gPdc, 0x0b220000, 0x2000) || rd(gPdc, 0x1000) < 0x30200 || ((gSaved = rd(gPdc, kPin104)) & 8)) return probeEnd(3);
+        if (armcpu_edge_take(kTouchLine, touchEdge, &back, &router)) return probeEnd(4);
+        gPhase = 1; epoch = off;
+        if (back != 0xa005 || router || rd(gPdc, kPin104) != gSaved) return probeEnd(5);
+        const unsigned pin = (gSaved & ~15u) | 0x0a;
+        wr(gPdc, kPin104, pin);
+        if (rd(gPdc, kPin104) != pin) return probeEnd(6);
+        WUJI_LOG("wuji touch: edge 647 pin104 %#x -> %#x info %#x\n", gSaved, pin, addr);
+    } else {
+        uint64_t ns; absolutetime_to_nanoseconds(mach_absolute_time() - started, &ns);
+        if (__atomic_load_n(&gEdges, __ATOMIC_ACQUIRE) >= 256) return probeEnd(7);
+        if (ns < 1000000000) return;
+        if (!armcpu_edge_mask(true)) return probeEnd(8);
+        WUJI_LOG("wuji touch: edge %u ms %u irq %u frames %u\n", gPhase, unsigned(ns/1000000), __atomic_load_n(&gEdges, __ATOMIC_ACQUIRE), (frame-first)&65535);
+        if (gPhase == 3) return probeEnd(0);
+        ++gPhase;
+    }
+    first = frame; started = mach_absolute_time();
+    __atomic_store_n(&gEdges, 0u, __ATOMIC_RELAXED);
+    if (gPhase != 2 && !armcpu_edge_mask(false)) probeEnd(9);
+}
+#else
+void probeTick(unsigned) {}
+#endif
 // The running loop: a frame whenever the IRQ line is low; while touched every frame, otherwise at most 60 a second (apfs-45 read every frame the panel made, about 120 a
 // second, each 3402 bytes with the CPU spinning on the DMA: the tablet ran hot); the grid's range every 2 s.
 void touchLoop() {
@@ -855,7 +937,8 @@ void touchLoop() {
     uint64_t firstFrame, wokeAt = 0; nanoseconds_to_absolutetime(1500ull * 1000 * 1000, &firstFrame);
     for (int waking = 0;;) {
         // lastIndex stays: the frame of before the sleep, which may still be there with its line low, is no sign of life.
-        if (wuji_park_point(&gPark, [] {if (gActive) liftAll();})) {looks = 0; wokeAt = lastNew = lastTouch = mach_absolute_time(); waking = 1;}
+        if (wuji_park_point(&gPark, [] {probeTick(0x10000); if (gActive) liftAll();})) {looks = 0; wokeAt = lastNew = lastTouch = mach_absolute_time(); waking = 1;}
+        probeTick(lastIndex);
         if (waking && mach_absolute_time() - wokeAt > firstFrame) {
             if (waking == 1) {touchRevive(); waking = 2; lastIndex = 0x10000u; wokeAt = mach_absolute_time();}
             else {waking = 0; gWoke = -1;}

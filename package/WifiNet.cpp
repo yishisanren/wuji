@@ -35,6 +35,7 @@ extern "C" {
 #include <kern/thread_call.h>
 #include <sys/systm.h>
 #include <stdarg.h>
+#include "WifiAwdl.h"
 #include "WifiScan.h"
 #include "WifiScanResult.h"
 #include "WifiScanPolicy.h"
@@ -52,8 +53,14 @@ extern "C" bool sheng_ethernet_wifi_attach(int (*output)(mbuf_t), int (*request)
 extern "C" void sheng_ethernet_wifi_link(bool up);
 extern "C" void sheng_ethernet_wifi_speed(uint64_t bps);
 extern "C" ifnet_t sheng_ethernet_ifnet(void);
+extern "C" void sheng_ethernet_wifi_room(void);
+extern "C" void sheng_ethernet_wifi_park(bool parked);
+extern "C" void nw_wifi_set_tx_room(void (*cb)(void));   // patches/Ath12kWifi/src-0007 (keeps nw_abi.h unchanged)
+extern "C" volatile bool sheng_ethernet_pull;     // wuji-en0-pull=1: the stack queues en0's frames
+extern "C" volatile uint32_t sheng_ethernet_held;
 #else
 #define SHENG_WIFI_ETHERNET 0
+constexpr bool sheng_ethernet_pull = false;
 #endif
 extern "C" void sheng_wifi_awdl_radio_power(int on) __attribute__((weak_import));
 extern "C" volatile uint32_t wuji_wifi_trim;   // WujiWifiProbe.cpp: the WiFi thread gives the cached packet buffers back
@@ -209,6 +216,7 @@ void post_link(bool up) {
   gLinkUpMs = up ? continuous_ms() : 0;
 #if SHENG_WIFI_ETHERNET
   sheng_ethernet_wifi_link(up);   // the family posts the link events and sets the interface's flags
+  if (sheng_ethernet_pull) sheng_ethernet_wifi_room();
 #else
   if (!gIf) return;
   ifnet_set_flags(gIf, up ? IFF_RUNNING : 0, IFF_RUNNING);
@@ -446,6 +454,13 @@ void age_rx_spares() {
   if (batches == seen) free_rx_list(__atomic_exchange_n(&gRxSpareParked, static_cast<mbuf_t>(nullptr), __ATOMIC_ACQ_REL));
   seen = batches;
 }
+#if SHENG_WIFI_ETHERNET
+uint64_t en0_counted() {   // with wuji-en0-pull=1: the frames en0 is said to have received
+  struct ifnet_stats_param stats; memset(&stats, 0, sizeof stats);
+  if (sheng_ethernet_pull && gIf) ifnet_stat(gIf, &stats);
+  return stats.packets_in;
+}
+#endif
 void flush_rx() {
   if (gRxHead) {
     mbuf_t packets = gRxHead; const uint32_t count = gRxPendingPackets, bytes = gRxPendingBytes;
@@ -453,6 +468,7 @@ void flush_rx() {
     struct ifnet_stat_increment_param inc{}; inc.packets_in = count; inc.bytes_in = bytes;
     const uint64_t began = rx_now();
 #if defined(SHENG_WIFI_ETHERNET) && SHENG_WIFI_ETHERNET
+    const uint64_t counted = en0_counted();
     const errno_t error = ifnet_input(gIf, packets, nullptr);
     (void)inc;
 #else
@@ -466,7 +482,8 @@ void flush_rx() {
 #if defined(SHENG_WIFI_ETHERNET) && SHENG_WIFI_ETHERNET
       // IOEthernetInterface attaches a host-only Skywalk compat nexus (IFCAP_SKYWALK set without nx_netif_compat_receive), so
       // dlil_input_sync skips dlil_input_stats_sync and leaves ifi_ipackets at 0 unless incremented here like if_output.
-      ifnet_stat_increment_in(gIf, count, bytes, 0);
+      // With wuji-en0-pull=1 nx_netif_compat_receive() is there from en0's first address on, and has counted them by now.
+      if (en0_counted() == counted) ifnet_stat_increment_in(gIf, count, bytes, 0);
 #endif
       gRxFrames += count;
     }
@@ -632,7 +649,9 @@ errno_t if_output(ifnet_t ifp, mbuf_t m) {
       if (gTxRefused++ < 8) log(6, "wifi-net: a frame was dropped (queue full)");
       error = wifi_tx_errno(result);
     } else {
-      if (ifp) ifnet_stat_increment_out(ifp, 1, static_cast<uint32_t>(length), 0);
+      // with wuji-en0-pull=1 IONetworkInterface::dequeueOutputPackets() already counted obytes (txByteCount)
+      // while passing txPackets=0 from untouched _driverStats; add only the packet here so neither doubles.
+      if (ifp) ifnet_stat_increment_out(ifp, 1, sheng_ethernet_pull ? 0 : static_cast<uint32_t>(length), 0);
       if (wakeNeeded) sheng_wifi_wake();
       return 0;
     }
@@ -644,7 +663,7 @@ errno_t if_output(ifnet_t ifp, mbuf_t m) {
 #ifndef SHENG_WIFI_TX_HOST_TEST
 void if_event_stub(ifnet_t, const struct kev_msg *) {}
 #if SHENG_WIFI_ETHERNET
-int ethernet_output(mbuf_t m) { return if_output(gIf, m); }
+int ethernet_output(mbuf_t m) { return if_output(gIf ? gIf : sheng_ethernet_pull ? sheng_ethernet_ifnet() : nullptr, m); }
 #endif
 
 // ---- Apple80211 ----
@@ -742,7 +761,11 @@ int apple80211(bool set, apple80211req &rq) {
     if (const uint32_t parked = __atomic_load_n(&wuji_wifi_parked, __ATOMIC_SEQ_CST);
         parked && (type == kScanReq || type == kScanReqMultiple || type == kAssociate || type == kDisassociate || type == kDeauth)) return parked == 1 ? EBUSY : ENETDOWN;
     switch (type) {
-    case kPower: { uint32_t in[6]; if (copy_in(rq, in, sizeof in)) return EFAULT; const bool next = in[2] != 0; gUserJoin = true; nw_wifi_status raw; nw_wifi_status_get(&raw); if (next == gPower && (!next || raw.state != NW_STA_OFF)) { log(6, "wifi-net: power set %u (unchanged, state %u)", in[2], raw.state); post_event(kEvPowerChanged, nullptr, 0); return 0; } __atomic_store_n(&gPower, next, __ATOMIC_SEQ_CST); log(6, "wifi-net: power set %u", in[2]); if (__atomic_load_n(&wuji_wifi_parked, __ATOMIC_SEQ_CST)) { post_event(kEvPowerChanged, nullptr, 0); return 0; } if (!gPower) disconnect_user(); nw_wifi_power(gPower); if (sheng_wifi_awdl_radio_power) sheng_wifi_awdl_radio_power(gPower ? 1 : 0); sheng_wifi_wake(); post_event(kEvPowerChanged, nullptr, 0); return 0; }
+    case kPower: { uint32_t in[6]; if (copy_in(rq, in, sizeof in)) return EFAULT; const bool next = in[2] != 0; gUserJoin = true;
+#if SHENG_WIFI_ETHERNET
+      if (sheng_wifi_awdl_switch(&gPower, next, disconnect_user)) { post_event(kEvPowerChanged, nullptr, 0); return 0; }
+#endif
+      nw_wifi_status raw; nw_wifi_status_get(&raw); if (next == gPower && (!next || raw.state != NW_STA_OFF)) { log(6, "wifi-net: power set %u (unchanged, state %u)", in[2], raw.state); post_event(kEvPowerChanged, nullptr, 0); return 0; } __atomic_store_n(&gPower, next, __ATOMIC_SEQ_CST); log(6, "wifi-net: power set %u", in[2]); if (__atomic_load_n(&wuji_wifi_parked, __ATOMIC_SEQ_CST)) { post_event(kEvPowerChanged, nullptr, 0); return 0; } if (!gPower) disconnect_user(); nw_wifi_power(gPower); if (sheng_wifi_awdl_radio_power) sheng_wifi_awdl_radio_power(gPower ? 1 : 0); sheng_wifi_wake(); post_event(kEvPowerChanged, nullptr, 0); return 0; }
     case kScanReq: case kScanReqMultiple: {
       if (!gPower) return ENETDOWN;
       if (gLinkSuppressed) {
@@ -1091,6 +1114,9 @@ void log_traffic() {
   log(6, "wifi-net: en0 address %s, packets in %llu out %llu; frames to the stack %u, refused %u (last %d)", text, static_cast<unsigned long long>(stats.packets_in),
       static_cast<unsigned long long>(stats.packets_out), gRxFrames, gRxErrors, gRxLastError);
   log(6, "wifi-net: tx %s", tx);
+#if SHENG_WIFI_ETHERNET
+  if (sheng_ethernet_pull) log(6, "wifi-net: en0 sends from the stack's queue, held back %u times", __atomic_load_n(&sheng_ethernet_held, __ATOMIC_RELAXED));
+#endif
   log(6, "wifi-net: in arp %u ip4 %u dhcp %u ip6 %u other %u", gKindsIn.arp, gKindsIn.ip4, gKindsIn.dhcp, gKindsIn.ip6, gKindsIn.other);
   log(6, "wifi-net: out arp %u ip4 %u dhcp %u ip6 %u other %u", gKindsOut.arp, gKindsOut.ip4, gKindsOut.dhcp, gKindsOut.ip6, gKindsOut.other);
   log(6, "wifi-net: input stalls %u, kicks %u, cleared after a kick %u, longest %u s", gStall.count, gStall.kicks, gStall.cleared, gStall.longest);
@@ -1285,6 +1311,7 @@ extern "C" void sheng_wifi_net_start(const uint8_t mac[6]) {
   if (!attached) { log(3, "wifi-net: no Ethernet controller (ethernet=1) to carry the module's frames"); return; }
   gIf = sheng_ethernet_ifnet();
   nw_wifi_set_events(&gEvents);
+  if (sheng_ethernet_pull) nw_wifi_set_tx_room(sheng_ethernet_wifi_room);
   { uint32_t aj = 0; PE_parse_boot_argn("wifi-aj", &aj, sizeof aj);
     thread_t t = nullptr; if (aj && kernel_thread_start(autoJoin, nullptr, &t) == KERN_SUCCESS) thread_deallocate(t);
     t = nullptr; if (kernel_thread_start(trafficLog, nullptr, &t) == KERN_SUCCESS) thread_deallocate(t); }
@@ -1321,14 +1348,23 @@ extern "C" void sheng_wifi_net_start(const uint8_t mac[6]) {
 // ---- the chip put aside for a while (WujiWifiPark.h) ----
 extern "C" int sheng_wifi_net_power(void) {return __atomic_load_n(&gPower, __ATOMIC_SEQ_CST);}
 extern "C" void sheng_wifi_net_park(int parked) {
-  if (parked) disconnect_user();
+  if (parked) {
 #if SHENG_WIFI_ETHERNET
-  else if (gPower) post_driver_available();
+    if (sheng_ethernet_pull) sheng_ethernet_wifi_park(true);
 #endif
-  else post_event(kEvPowerChanged, nullptr, 0);
+    disconnect_user();
+  } else {
+#if SHENG_WIFI_ETHERNET
+    if (sheng_ethernet_pull) sheng_ethernet_wifi_park(false);
+    if (gPower) post_driver_available();
+    else
+#endif
+    post_event(kEvPowerChanged, nullptr, 0);
+  }
 }
 // ---- the whole machine's sleep (WujiSleep.cpp) ----
 extern "C" bool wuji_awdl_there(void) {
+  if (wuji_awdl_pair()) return sheng_wifi_awdl_park(AwdlCheck);
   static const char name[] __attribute__((section("__DATA_CONST,__const"))) = "awdl0";
   ifnet_t ifp = nullptr;
   if (ifnet_find_by_name(name, &ifp)) return false;

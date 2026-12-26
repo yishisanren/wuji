@@ -167,7 +167,7 @@ static inline struct sheng_disp_standby_decision sheng_disp_standby_plan(
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
 // For the CPU governor (xnu's bsd/dev/wuji_cpu.c, macos-0112), which takes no lock: one more each time the panel is to go dark or light, so odd while it is
 // dark, whoever asked for that, and another number after a darkness that began and ended between two looks.
-extern "C" {volatile uint32_t wuji_display_turns;}
+extern "C" {volatile uint32_t wuji_display_turns, wuji_off_turns;}
 #endif
 namespace {
 // Every string kept out of the kernel's full __TEXT (WujiLog.h): DC("text") is a constant in __DATA_CONST.
@@ -262,6 +262,9 @@ StandbyState *volatile gState;
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
 // After every change of one of these four. Caller holds st->lock.
 __attribute__((noinline)) void turnLocked(const StandbyState *st) {
+    // On wake both hints can outlast wantOff. Backlight zero alone still allows input.
+    const bool off = st->wantOff || st->inSystemSleep || st->held || st->hints == 3u;
+    if (off != (wuji_off_turns & 1u)) __atomic_store_n(&wuji_off_turns, wuji_off_turns + 1u, __ATOMIC_RELEASE);
     const bool dark = st->wantOff || st->inSystemSleep || st->held || (st->hints & 2u);
     if (dark == (wuji_display_turns & 1u)) return;
     __atomic_store_n(&wuji_display_turns, wuji_display_turns + 1u, __ATOMIC_RELEASE);
@@ -1196,6 +1199,16 @@ extern "C" void sheng_display_standby_probe(void) {
 }
 
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+// A press can put the display to sleep only if it stays lit through the delayed HID release.
+extern "C" uint32_t wuji_power_turn(void) {
+    StandbyState *st = __atomic_load_n(&gState, __ATOMIC_ACQUIRE);
+    if (!st || !st->lock) return 0;
+    IOLockLock(st->lock);
+    const bool moving = st->state != SHENG_DISP_STATE_AWAKE && st->state != SHENG_DISP_STATE_FAULTED;
+    const uint32_t turn = wuji_off_turns | (moving || __atomic_load_n(&st->unlit, __ATOMIC_ACQUIRE));
+    IOLockUnlock(st->lock);
+    return turn;
+}
 // WujiTorch.c: the panel is known to be lit, by a standby that would switch it off, and nobody has asked for it to go dark; from the request on,
 // not from when it is off. No after a wake that failed. Nobody sleeps with the lock, and every frame takes it: taken is not dark, so this one waits.
 // offs: how often it has been asked so far.

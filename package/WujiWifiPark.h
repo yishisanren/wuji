@@ -52,6 +52,7 @@ void parkBarrier() {__asm__ volatile("dsb sy" ::: "memory");}
 [[noreturn]] void parkIsolate(const char *where, int error) {
     const int open = wuji_wifi_board_isolate();
     gDbi[kMsiMask0 / 4] = 0xffffffffu; parkBarrier();
+    if (wuji_awdl_pair()) sheng_wifi_awdl_park(AwdlIsolate);
     __atomic_store_n(&wuji_wifi_parked, 2u, __ATOMIC_SEQ_CST);
     native_wifi_mhi[0] = (uint32_t)-31;
     unsigned first = 0, changed = 1;
@@ -120,6 +121,7 @@ void parkRadio(const char *how, uint64_t from) {
         return !nw_wifi_teardown_pending() && (now.state != NW_STA_OFF || !sheng_wifi_net_power());
     })) parkIsolate(K("the radio"), ETIMEDOUT);
     sheng_wifi_net_park(0);
+    if (wuji_awdl_pair()) sheng_wifi_awdl_park(AwdlThaw);
     parkNote(K("result %s; radio %s %llu ms after"), how, on ? K("on") : K("off, as the user has it"), pNow() - from);
 }
 // Out of the loop of every other day. It returns with the Wi-Fi as it was. 0 s: the machine's sleep.
@@ -138,11 +140,14 @@ __attribute__((noinline)) void park(unsigned seconds, bool l1) {
     // Not at every step, for it takes several locks.
     bool off = false;
     uint64_t look = 0;
-    if (!parkUntil(5000, [&] {
+    const bool paired = wuji_awdl_pair();
+    const bool ready = parkUntil(5000, [&] {
         const bool waits = nw_wifi_park_mgmt();
         if (!waits || pNow() >= look) {off = parkLet() || (!seconds && wuji_sleep_called_off()); look = pNow() + 50;}
         return off || !waits;
-    }) || off) {
+    }) && !off;
+    if (!ready || (paired && sheng_wifi_awdl_park(AwdlFreeze))) {
+        if (ready) parkNote(K("refused: awdl"));
         __atomic_store_n(&wuji_wifi_parked, 0u, __ATOMIC_SEQ_CST);
         nw_wifi_status now{}; nw_wifi_status_get(&now);
         if ((now.state != NW_STA_OFF) == (sheng_wifi_net_power() != 0)) {parkNote(K("result refused: busy, and the network was left alone")); return;}
@@ -160,7 +165,7 @@ __attribute__((noinline)) void park(unsigned seconds, bool l1) {
     int refused = idle ? 0 : -EBUSY;
     if (idle) {
         gHealthAt = ~0ull;                             // it would turn the bus master on again; the board is checked here instead
-        refused = nw_wifi_park(line, sizeof line);
+        refused = nw_wifi_park(line, sizeof line, paired);
         parkNote(K("stop %d: %s"), refused, line);
         if (refused && refused != -EBUSY) parkIsolate(K("the stop"), refused);
     }
@@ -174,7 +179,8 @@ __attribute__((noinline)) void park(unsigned seconds, bool l1) {
         gDbi[kMsiStatus0 / 4] = late; parkBarrier();
         if (gDbi[kMsiStatus0 / 4]) parkIsolate(K("interrupts off"), EIO);
         parkNote(K("off in %llu ms, interrupts %08x dropped"), pNow() - from, late);
-        if (parkWatch(seconds)) parkIsolate(K("the watch"), EIO);
+        if (paired && nw_wifi_park_busy(line, sizeof line)) { refused = -EBUSY; parkNote(K("not empty after master off: %s"), line); }
+        else if (parkWatch(seconds)) parkIsolate(K("the watch"), EIO);
         from = pNow();
         error = wuji_wifi_board_recheck(1);
         if (!error && (gDbi[kMsiAddrLo / 4] != low || gDbi[kMsiAddrHi / 4] != high || gDbi[kMsiEnable0 / 4] != enable)) error = EIO;
@@ -222,7 +228,8 @@ extern "C" int wuji_wifi_park_command(const char *text) {
     unsigned seconds = 0;
     for (; *text; ++text) if (*text < '0' || *text > '9' || (seconds = seconds * 10 + (unsigned)(*text - '0')) > 3600) return EINVAL;
     if (!seconds) return EINVAL;
-    if (wuji_awdl_on()) return ENOTSUP;                // the monitor's ring is never empty then
+    if (!wuji_awdl_pair()) { if (wuji_awdl_on()) return ENOTSUP; }
+    else if (sheng_wifi_awdl_park(AwdlCheck)) { WUJI_LOG("wuji wifi: park: %u s refused: awdl\n", seconds); return EBUSY; }
     if (!sheng_wifi_net_power()) return ENETDOWN;
     return parkRequest(seconds);
 }

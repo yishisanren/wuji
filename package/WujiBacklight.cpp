@@ -114,8 +114,21 @@ bool kickLevel(uint32_t level) {
 }
 
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+// One work loop and one fade timer. A wake retires both the running fade and a request still waiting on that loop.
+constexpr uint64_t kCovered = 1ull << 62;
+uint32_t gTarget;   // last nonzero goal, never an intermediate step
+bool gRetired, gRetry;
+void noteGoal(uint32_t goal) {
+    if (goal) gTarget = goal;
+}
+void retireFade() {   // FIFO held. Leave the standby hint to the work loop even for a covered request.
+    const uint64_t pending = __atomic_fetch_or(&gRequest, kCovered, __ATOMIC_ACQ_REL);
+    noteGoal((uint32_t)(pending >> 16) & kMaxLevel);
+    gRetired = true;
+}
 // After a write, under the same lock. gate: what is still to be written, 0: nothing, the panel has it.
 void noteLevel(uint32_t level, uint32_t gate) {
+    gRetry = gate != 0;
     if (!gate) {
         native_backlight_stats[2] = (int32_t)level;
         gWritten = true;
@@ -124,13 +137,16 @@ void noteLevel(uint32_t level, uint32_t gate) {
 }
 #endif
 
-// Called only from the work loop.
+// On macOS the caller holds the FIFO for the look at the fade and the write. Release before logging.
 bool sendLevel(uint32_t level, bool last) {
-    if (!gDsi || !gCmdMode || !gFifo) return false;
-    if (gStalled && !last) return false;
-    if (level > kMaxLevel) level = kMaxLevel;
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+    if (!gDsi || !gCmdMode || (gStalled && !last)) {IOLockUnlock(gFifo); return false;}
+#else
+    if (!gDsi || !gCmdMode || !gFifo || (gStalled && !last)) return false;
     IOLockLock(gFifo);
-    if (gGate & kGateAsleep) {   // the panel sleeps: the wake writes the newest level kept here
+#endif
+    if (level > kMaxLevel) level = kMaxLevel;
+    if (gGate & kGateAsleep) {   // a rate change keeps this step, a wake takes the goal
         gGate = kGateAsleep | kGateKept | level;
         native_backlight_stats[8] = native_backlight_stats[8] + 1;
         IOLockUnlock(gFifo);
@@ -140,12 +156,11 @@ bool sendLevel(uint32_t level, bool last) {
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
     noteLevel(level, done ? 0u : kGateKept | level);
     IOLockUnlock(gFifo);
-    gStalled = !done;
 #else
     IOLockUnlock(gFifo);
-    gStalled = !done;
     if (done) native_backlight_stats[2] = (int32_t)level;
 #endif
+    gStalled = !done;
     if (native_backlight_stats[15] <= 8 || !done)
         WUJI_LOG("wuji backlight: dcs 51 level 0x%x %s\n", level, done ? DC("ok") : DC("timed out"));
     return done;
@@ -161,18 +176,27 @@ class WujiBacklight : public IOService {
     uint64_t start, period;
 
     static uint64_t now() {return mach_absolute_time();}
-    void setLevel(uint32_t value, bool last) {(void)sendLevel(value, last);}
 
     static void requestFired(OSObject *owner, IOTimerEventSource *) {
         WujiBacklight *self = static_cast<WujiBacklight *>(owner);   // see impersonate()
         if (!self) return;
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+        IOLockLock(gFifo);
+#endif
         const uint64_t pending = __atomic_exchange_n(&gRequest, 0ull, __ATOMIC_ACQUIRE);
-        gStalled = false;   // a new request tries the DSI again after a timeout
-        if (pending >> 63) {
-            const uint32_t goal = (uint32_t)(pending >> 16) & 0xffff;
-            self->beginFade(goal, (uint32_t)pending & 0xffff);
-            wuji_display_standby_hint(2, goal == 0);
+        const uint32_t goal = (uint32_t)(pending >> 16) & 0xffff;
+        bool run = pending >> 63;
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+        run = run && !(pending & kCovered);
+        if (run) {
+            noteGoal(goal);
+            if (gWritten && (gRetired || !gGate)) self->level = (uint32_t)native_backlight_stats[2];
+            gRetired = false;
         }
+        IOLockUnlock(gFifo);
+#endif
+        if (run) {gStalled = false; self->beginFade(goal, (uint32_t)pending & 0xffff);}
+        if (pending >> 63) wuji_display_standby_hint(2, goal == 0);
     }
     static void fadeStep(OSObject *owner, IOTimerEventSource *sender) {
         WujiBacklight *self = static_cast<WujiBacklight *>(owner);
@@ -181,7 +205,15 @@ class WujiBacklight : public IOService {
         uint32_t next = self->to;
         if (elapsed < self->period)
             next = (uint32_t)((int64_t)self->from + ((int64_t)self->to - (int64_t)self->from) * (int64_t)elapsed / (int64_t)self->period);
-        if (next != self->level) {self->setLevel(next, next == self->to); self->level = next;}
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+        IOLockLock(gFifo);
+        if (gRetired) {IOLockUnlock(gFifo); return;}
+        if (next != self->level || (gRetry && next == self->to)) {
+            if (sendLevel(next, next == self->to)) self->level = next;
+        } else IOLockUnlock(gFifo);
+#else
+        if (next != self->level) {(void)sendLevel(next, next == self->to); self->level = next;}
+#endif
         if (next != self->to) sender->setTimeoutMS(kStepMs);
     }
     void beginFade(uint32_t goal, uint32_t milliseconds) {
@@ -436,15 +468,17 @@ extern "C" bool wuji_backlight_panel_sleep(void) {
     return true;
 }
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
-// The gate opens, and the panel has the newest level before anything newer can go out: the one kept meanwhile, never 0 after a wake; else shown, which
-// the wake has just written; else (~0, the panel's refresh rate was changed) the last one once more, as Android does 3 ms after every change of rate.
+// A wake finishes on the newest nonzero goal. A rate switch (~0) repeats the current step, even zero, and leaves the fade alone.
 // false: that write timed out; the gate stays closed and keeps the level for the next try, or for wuji_backlight_panel_give_up.
 extern "C" bool wuji_backlight_panel_open(uint32_t shown) {
     if (!gFifo) return false;
     const bool lit = shown <= kMaxLevel;
     IOLockLock(gFifo);
     uint32_t level = lit ? shown : gWritten ? (uint32_t)native_backlight_stats[2] & kMaxLevel : kDefaultLevel;
-    if ((gGate & kGateKept) && (!lit || (gGate & kMaxLevel))) level = gGate & kMaxLevel;
+    if (lit) {
+        retireFade();
+        if (gTarget) level = gTarget;
+    } else if (gGate & kGateKept) level = gGate & kMaxLevel;
     const bool done = level == shown || kickLevel(level);
     noteLevel(level, done ? 0u : kGateAsleep | kGateKept | level);
     IOLockUnlock(gFifo);
@@ -455,6 +489,8 @@ extern "C" void wuji_backlight_panel_give_up(void) {
     if (!gFifo) return;
     IOLockLock(gFifo);
     gGate &= ~kGateAsleep;
+    retireFade();
+    gRetry = true;
     IOLockUnlock(gFifo);
 }
 #else
@@ -468,13 +504,22 @@ extern "C" uint32_t wuji_backlight_panel_wake(void) {
     return kept;
 }
 #endif
-// The level to light a woken panel with: the one kept while it slept, else the last one written, never 0 (the standby wrote 51 00 00
-// before display off; a 0 from a fade-out would leave a woken panel dark until the next brightness request), else the DT default.
+// macOS: prefer the goal even before its first step. The FIFO-locked open takes a final look after 0x29.
 extern "C" uint32_t wuji_backlight_wake_level(void) {
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+    if (!gFifo) return kDefaultLevel;
+    IOLockLock(gFifo);
+    // Remember even a queued goal: its timer may see a later zero in the same slot before 0x29.
+    noteGoal((uint32_t)(__atomic_load_n(&gRequest, __ATOMIC_ACQUIRE) >> 16) & kMaxLevel);
+    const uint32_t target = gTarget;
+    IOLockUnlock(gFifo);
+    return target ? target : kDefaultLevel;
+#else
     const uint32_t kept = __atomic_load_n(&gGate, __ATOMIC_ACQUIRE);
     if ((kept & kGateKept) && (kept & kMaxLevel)) return kept & kMaxLevel;
     const uint32_t last = (uint32_t)native_backlight_stats[2] & kMaxLevel;
     return last ? last : kDefaultLevel;
+#endif
 }
 // Read-only DSI0 register for the standby's audit rows: only the registers this file already uses (CTRL 0x4, COMMAND_MODE_DMA_CTRL 0x3c,
 // INT_CTRL 0x110, 0x390), and for WujiDsiLink.c the status and error words. ~0 when DSI0 is not mapped or the register is not one of them.

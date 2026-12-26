@@ -347,10 +347,20 @@ static bool fifoKick(const uint32_t *w, unsigned count, uint32_t, bool lowPower)
     return done;
 }
 static bool sendLevel(uint32_t level, bool last);
+#ifndef OLD
+static volatile uint64_t gRequest;
+#endif
 #include "backlight.inc"
 #undef DC
 #define kMaxLevel kPanelMaxLevel              // WujiDisplayStandby.cpp has its own
-static void setLevel(uint32_t level) {(void)sendLevel(level, true);}
+static void setLevel(uint32_t level) {
+#ifndef OLD
+    IOLockLock(gFifo);
+    noteGoal(level);
+    gRetired = false;
+#endif
+    (void)sendLevel(level, true);
+}
 static bool gBusy;                            // an external display
 static bool gHangs;                           // which does not stop
 static unsigned gQuiesced, gResumed;
@@ -3338,6 +3348,7 @@ static void trace(const char *rates) {
 
 int main(int argc, char **argv) {
 #ifndef OLD
+    noteGoal(gLevel);   // the 0x400 already on the panel at the start of each scenario
     linkLoad(REF);
     linkReset();
     gMayRead = [] {return gGuard || linkSeen();};

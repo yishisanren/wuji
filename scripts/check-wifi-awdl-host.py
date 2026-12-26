@@ -1335,7 +1335,10 @@ LINK = r"""
 #include <thread>
 typedef struct mbuf *mbuf_t;
 typedef int IOReturn;
-struct IONetworkInterface;
+struct IOLock;
+struct IONetworkInterface { void startOutputThread() {} void stopOutputThread() {} void flushOutputQueue() {} };
+static void IOLockLock(IOLock *) {}
+static void IOLockUnlock(IOLock *) {}
 enum { kIOReturnSuccess = 0 };
 static int (*volatile gWifiOutput)(mbuf_t); static int (*volatile gAwdlOutput)(mbuf_t);
 static int (*volatile gWifiRequest)(unsigned long, void *); static int (*volatile gAwdlRequest)(unsigned long, void *);
@@ -1348,7 +1351,11 @@ static void (*gMeanwhile)();
 static std::atomic<int> gAdmin, gAsked; static void sheng_wifi_awdl_admin(bool up) { if (gMeanwhile) { auto now = gMeanwhile; gMeanwhile = nullptr; now(); } static std::atomic<unsigned> next{7}; static thread_local unsigned seed = next.fetch_add(2654435761u); pause(seed); gAdmin = up; pause(seed); }
 #define override
 struct ShengEthernet {
-    bool isAwdl = false; volatile bool enabled = false; std::atomic<int> told{-1};
+    IONetworkInterface *interface = nullptr;
+    IOLock *pullLock = nullptr;
+    bool isAwdl = false; volatile bool enabled = false; volatile bool parked = false; bool pullRunning = false; std::atomic<int> told{-1};
+    bool pulls() const { return false; }
+    void syncPullLocked(IONetworkInterface *) {}
     void link(bool up) { static std::atomic<unsigned> next{1}; static thread_local unsigned seed = next.fetch_add(2654435761u); pause(seed); told = up; pause(seed); }
 @CLASS@
 };
@@ -1430,7 +1437,8 @@ def body_of(text, start):   # from the line that has start to the closing brace 
 def link_source(text, change=lambda part: part):
     def body(start):
         return body_of(text, start)
-    inside = "".join(body(s) for s in ("IOReturn enable(IONetworkInterface *)", "IOReturn disable(IONetworkInterface *)", "void syncLink()", "void syncAdmin()"))
+    inside = "".join(body(s) for s in ("void setEnabled(bool on, IONetworkInterface *from)", "IOReturn enable(IONetworkInterface *from)",
+                                       "IOReturn disable(IONetworkInterface *from)", "void syncLink()", "void syncAdmin()"))
     want = re.search(r"^ *bool wantLink\(\) const .*\n", text, re.M).group(0)
     free = "".join(body(s) for s in ('bool sheng_ethernet_wifi_attach(int (*output)', "void sheng_ethernet_wifi_link(bool up)",
                                      'bool sheng_ethernet_awdl_attach(int (*output)', "void sheng_ethernet_awdl_link(bool up)"))
@@ -1490,7 +1498,7 @@ def main():
             if good:
                 print(r.stdout, end="")
         text = (ROOT / "package/WifiAwdl.cpp").read_text()
-        parts = "".join(body_of(text, s) for s in ('extern "C" void sheng_wifi_awdl_radio_power(int on) {', "static void catchUpWithRadio() {"))
+        parts = "".join(body_of(text, s) for s in ("static void clearAwdlNodes() {", 'extern "C" void sheng_wifi_awdl_radio_power(int on) {', "static void catchUpWithRadio() {"))
         latest = "  on = !__atomic_load_n(&gAwdlRadioOff, __ATOMIC_SEQ_CST);\n"
         old = "  if (__atomic_load_n(&gAwdlRadioOff, __ATOMIC_SEQ_CST)) sheng_wifi_awdl_radio_power(0);\n"   # as it was: replays a stale "off"
         replay = parts[:parts.index("static void catchUpWithRadio() {")] + "static void catchUpWithRadio() {\n" + old + "}\n"
@@ -1615,6 +1623,26 @@ def main():
         raise SystemExit("FAIL: ShengEthernet.cpp must accept APPLE80211_IOC_GATEWAY_ADDRESS (450) SET on en0 when awdl=1")
     if re.search(r"\bvirtual\b", eth_src):
         raise SystemExit("FAIL: ShengEthernet.cpp must not declare new virtual methods (vtable ABI lock)")
+    if "configureOutputPullModel(" not in eth_src or 'PE_parse_boot_argn("wuji-en0-pull"' not in eth_src:
+        raise SystemExit("FAIL: ShengEthernet.cpp must gate configureOutputPullModel behind wuji-en0-pull=1")
+    if "!isAwdl && PE_parse_boot_argn(\"wuji-en0-pull\"" not in eth_src:
+        raise SystemExit("FAIL: ShengEthernet.cpp must never enable pull model on awdl0")
+    for pull_tok in ("outputStart(", "startOutputThread()", "stopOutputThread()", "flushOutputQueue()",
+                     "signalOutputThread()", "sheng_ethernet_wifi_park(", "nw_wifi_tx_room()"):
+        if pull_tok not in eth_src:
+            raise SystemExit(f"FAIL: ShengEthernet.cpp missing pull-model piece {pull_tok}")
+    if "if (sheng_ethernet_pull) sheng_ethernet_wifi_park(true)" not in net_src or \
+            "if (sheng_ethernet_pull) sheng_ethernet_wifi_park(false)" not in net_src:
+        raise SystemExit("FAIL: WifiNet.cpp sheng_wifi_net_park must halt/restart pull queue only when pull is enabled")
+    if "if (sheng_ethernet_pull) nw_wifi_set_tx_room(sheng_ethernet_wifi_room);" not in net_src:
+        raise SystemExit("FAIL: WifiNet.cpp must register tx_room via nw_wifi_set_tx_room when pull is enabled")
+    if "gIf ? gIf : sheng_ethernet_pull ? sheng_ethernet_ifnet() : nullptr" not in net_src:
+        raise SystemExit("FAIL: WifiNet.cpp ethernet_output must leave gIf untouched when pull is off")
+    if "sheng_ethernet_pull ? 0 : static_cast<uint32_t>(length)" not in net_src:
+        raise SystemExit("FAIL: WifiNet.cpp if_output must not double-count obytes in pull mode")
+    cell_src = (ROOT / "package/WujiCell.cpp").read_text()
+    if "configureOutputPullModel" in cell_src:
+        raise SystemExit("FAIL: WujiCell.cpp must stay on legacy outputPacket path")
     print("PASS: WifiAwdl.cpp & ShengEthernet.cpp static invariants check")
 
 

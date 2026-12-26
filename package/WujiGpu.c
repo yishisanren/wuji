@@ -4193,7 +4193,7 @@ pandora_gpu_check_handles(int client, const uint64_t *handle, const uint64_t *io
 	lck_mtx_unlock(&gpu_lock);
 }
 
-/* wuji: the ring is one FIFO, so what an app queues ahead is what the desktop waits for: a third-party keyboard's model queued ten submissions of
+/* wuji: the ring is one FIFO, so what an app queues ahead is what the desktop waits for: an input method's model queued ten submissions of
  * seconds each and no frame was drawn for 50 s. An app has at most three submissions on the ring, and one once it was seen to wait
  * more than 50 ms for its own; the display's process is not held. With gpu_lock held, given up while waiting: 0, or EBADF when the
  * client was closed meanwhile. Off with wuji-gpu-pace=0.

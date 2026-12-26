@@ -11,6 +11,7 @@
 #undef ENOBUFS
 enum { EINVAL = 22, EAGAIN = 35, EMSGSIZE = 40, ENETDOWN = 50, ENOBUFS = 55 };
 extern "C" int nw_wifi_awdl_tx_action(const uint8_t *dst_mac, uint32_t freq_mhz, const uint8_t *action_body, size_t len);
+static sheng_awdl_ioctl_state state, *gAwdlState = &state;
 #include "tx_action.inc"
 
 static unsigned g_woken;

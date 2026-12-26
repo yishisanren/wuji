@@ -339,7 +339,7 @@ diff --git a/src/nw_awdl_bridge.c b/src/nw_awdl_bridge.c
    } else if (state > 0) {
      g_awdl_rescue.quiet_ms += past;
    }
-@@ -1628,24 +1699,64 @@ static void awdl_rescue(void) {
+@@ -1628,24 +1699,72 @@ static void awdl_rescue(void) {
        lx_log(4, "awdl: en0 hears again, but no stays for %u s: rejoined too often", (unsigned)((NW_AWDL_REJOIN_EVERY_MS - (now - last)) / 1000u));
      }
    }
@@ -385,6 +385,14 @@ diff --git a/src/nw_awdl_bridge.c b/src/nw_awdl_bridge.c
 +  d->reaping = false;
 +  if (n > (int)d->reap_most) d->reap_most = (uint32_t)n;
 +}
++void nw_awdl_park_drain(void) { awdl_drain(); }
++int nw_wifi_awdl_busy(void) {
++  if (!g_awdl_lock_init) return 0;
++  lx_shared_spin_lock(&g_awdl_lock);
++  const int b = g_awdl_rt != NULL || g_awdl_cfg.enable || g_awdl_radio.roc_id != 0u ||
++                g_awdl_radio.roc_lost || g_awdl_radio.roc_until_ms != 0u || g_awdl_radio.stop_ms != 0u || g_awdl_radio.filter_owed;
++  lx_shared_spin_unlock(&g_awdl_lock); return b;
++}
 +/* What waits when en0 has a new association was received for another access point or with other keys; what comes in after that is its own. The
 + * ring keeps its order, so a count is enough (nw_awdl_diag_mpdu()), however many looks it takes. */
 +void nw_awdl_ring_joined(void) {
@@ -409,7 +417,7 @@ diff --git a/src/nw_awdl_bridge.c b/src/nw_awdl_bridge.c
    awdl_apply_config_if_needed();
    awdl_settle_stop();
    struct nw_awdl_runtime *rt = READ_ONCE(g_awdl_rt);
-@@ -1684,6 +1795,9 @@ void nw_awdl_bridge_step(void) {
+@@ -1684,6 +1803,9 @@ void nw_awdl_bridge_step(void) {
        awdl_log_tlv_list("rx", rt->action_scratch, flen, &meta);
      }
      uint64_t sync_before = rt->proto.sync_rx_seq;
@@ -419,7 +427,7 @@ diff --git a/src/nw_awdl_bridge.c b/src/nw_awdl_bridge.c
      (void)nw_awdl_proto_ingest_rx(&rt->proto, &meta, rt->action_scratch, flen, now_ms);
      action_rx_cb = g_awdl_events.action_rx;
      awdl_diag_ingest_locked(&rt->proto, &meta, flen, is_self, sync_before,
-@@ -1787,6 +1901,7 @@ void nw_awdl_bridge_step(void) {
+@@ -1787,6 +1909,7 @@ void nw_awdl_bridge_step(void) {
    idle_ch2 = rt->proto.idle_chanseq[2];
    rt->proto.current_slot_freq_mhz = slot_freq;
    ch6_active = nw_awdl_proto_ch6_active(&rt->proto, now_ms) ? 1 : 0;
@@ -427,7 +435,7 @@ diff --git a/src/nw_awdl_bridge.c b/src/nw_awdl_bridge.c
    if (rt->af_tx_count > 0u) {
      af_head_freq = rt->af_tx_slots[rt->af_tx_head].freq_mhz;
    }
-@@ -1952,9 +2067,7 @@ void nw_awdl_bridge_step(void) {
+@@ -1952,9 +2075,7 @@ void nw_awdl_bridge_step(void) {
    bool roc_ready = rt->hw_roc_active && rt->hw_roc_ready && rt->hw_roc_freq_mhz != 0u;
    bool on_awdl_channel = roc_ready && (awdl_only || rt->hw_roc_freq_mhz != rt->last_home_freq_mhz);
    bool monvdev_cont = rt->p2p_started && coex.connected && (rxcfg_now & NW_AWDL_RXCFG_MONVDEV) != 0;
@@ -438,7 +446,7 @@ diff --git a/src/nw_awdl_bridge.c b/src/nw_awdl_bridge.c
    if (rt->p2p_started) {
      awdl_hw_set_rx_filter(rt, want_rx_mode);
    }
-@@ -2092,9 +2205,13 @@ void nw_awdl_bridge_step(void) {
+@@ -2092,9 +2213,13 @@ void nw_awdl_bridge_step(void) {
                             (req_now_ms - rt->last_offchan_roc_end_ms) < (uint64_t)min_gap;
          bool isolated_slot = (slot_freq != 0u && target_freq == slot_freq && next_slot_freq != target_freq);
          bool skip_late_slot = isolated_slot && !idle_discovery && slot_rem_ms < NW_AWDL_MIN_LAUNCH_SLOT_MS;
@@ -453,7 +461,7 @@ diff --git a/src/nw_awdl_bridge.c b/src/nw_awdl_bridge.c
            uint32_t req_dwell = target_dwell;
            if (idle_discovery && !coex.sta_active && !coex.high_throughput &&
                req_dwell < NW_AWDL_IDLE_DISCOVERY_DWELL) {
-@@ -2112,13 +2229,18 @@ void nw_awdl_bridge_step(void) {
+@@ -2112,13 +2237,18 @@ void nw_awdl_bridge_step(void) {
            } else if (req_dwell < NW_AWDL_MIN_ROC_DWELL) {
              req_dwell = NW_AWDL_MIN_ROC_DWELL;
            }
@@ -475,7 +483,7 @@ diff --git a/src/nw_awdl_bridge.c b/src/nw_awdl_bridge.c
              if (target_freq == NW_AWDL_SOCIAL_CH_6_MHZ) {
                rt->last_ch6_roc_ms = req_now_ms;
              }
-@@ -2129,12 +2251,7 @@ void nw_awdl_bridge_step(void) {
+@@ -2129,12 +2259,7 @@ void nw_awdl_bridge_step(void) {
               * transmit with full dwell margin instead of waiting for the next slot. */
              nw_awdl_bridge_drain_scan_events();
              if (rt->p2p_started && rt->rx_filter_mode < 0) {
@@ -489,7 +497,7 @@ diff --git a/src/nw_awdl_bridge.c b/src/nw_awdl_bridge.c
              }
            }
          }
-@@ -2304,6 +2421,10 @@ void nw_awdl_bridge_step(void) {
+@@ -2304,6 +2429,10 @@ void nw_awdl_bridge_step(void) {
  
  unsigned nw_awdl_bridge_next_wait_ms(unsigned maximum) {
    struct nw_awdl_runtime *rt = READ_ONCE(g_awdl_rt);
@@ -500,7 +508,7 @@ diff --git a/src/nw_awdl_bridge.c b/src/nw_awdl_bridge.c
    if (!rt) {
      lx_shared_spin_lock(&g_awdl_lock);
      bool dirty = g_awdl_cfg.dirty;
-@@ -2377,7 +2498,10 @@ void nw_wifi_awdl_set_events(const struct nw_wifi_awdl_events *ev) {
+@@ -2377,7 +2506,10 @@ void nw_wifi_awdl_set_events(const struct nw_wifi_awdl_events *ev) {
    if (ev) g_awdl_events = *ev;
    else memset(&g_awdl_events, 0, sizeof(g_awdl_events));
    lx_shared_spin_unlock(&g_awdl_lock);
@@ -512,7 +520,7 @@ diff --git a/src/nw_awdl_bridge.c b/src/nw_awdl_bridge.c
  }
  
  /* Told to stop: this runtime goes, also when a start follows before the worker looks. What waits to be sent goes at once, and nothing
-@@ -2437,6 +2561,7 @@ static bool awdl_wanted_locked(void) { return g_awdl_cfg.enable && !g_awdl_admin
+@@ -2437,6 +2569,7 @@ static bool awdl_wanted_locked(void) { return g_awdl_cfg.enable && !g_awdl_admin
  
  int nw_wifi_awdl_tx(const uint8_t *eth, size_t len) {
    if (!eth || len < 14u || len > NW_AWDL_MAX_ETH_FRAME) return -EINVAL;

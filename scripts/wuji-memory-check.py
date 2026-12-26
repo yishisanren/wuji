@@ -86,19 +86,22 @@ def memreserve(fdt):
 
 
 def check_arguments(data):
-    """The machine's sleep stops neither the neighbours' Wi-Fi nor the memory below 4 GiB, which nobody has seen asleep."""
+    """This check cannot verify a trial's board, firmware or kernel."""
     lines = re.findall(rb'\nargs = "([^"\n]*)"', data)
     if len(lines) != 1:
         raise SystemExit(f'REJECT: {len(lines)} lines of arguments')
     given = lines[0].decode().split()
     # The kernel takes 02, 0x2 and the bare name for numbers as well, and one of two: each is there once, as it is compared below.
-    for name, value in (('wuji-sleep', '0|[1-9][0-9]*'), ('awdl', '0|[1-9][0-9]*'), ('wuji-outside', '.*')):
+    for name, value in (('wuji-sleep', '[012]'), ('awdl', '[01]'), ('wuji-outside', '.*')):
         said = [a for a in given if a.split('=')[0] == name]
         if len(said) > 1 or said and not re.fullmatch(f'{name}=({value})', said[0]):
             raise SystemExit(f'REJECT: {" ".join(said)}: once, and a plain number')
-    given = set(given)
-    if given & {'wuji-sleep=1', 'wuji-sleep=2'} and (no := given & {'wuji-outside=adopt', 'awdl=1'}):
-        raise SystemExit(f'REJECT: wuji-sleep with {" and ".join(sorted(no))}')
+    if set(given) & {'wuji-sleep=1', 'wuji-sleep=2'}:
+        if set(given) & {'awdl=1', 'wuji-outside=check', 'wuji-outside=adopt', 'wuji-stage=C', 'wuji-stage=D'}:
+            raise SystemExit('REJECT: this image cannot combine sleep with AWDL or memory below 4 GiB')
+        timers = [a for a in given if a.split('=')[0] == 'wuji-autoreset']
+        if timers and timers != ['wuji-autoreset=14400']:
+            raise SystemExit('REJECT: unverified sleep timer')
 
 
 def check_boot(image, serial):

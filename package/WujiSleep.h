@@ -23,6 +23,9 @@ static inline bool wuji_sleep_called_off(void) {return false;}   /* no WujiSleep
 #endif
 #ifdef __cplusplus
 /* Whoever uses the tablet, macOS only. ButtonProbe.cpp counts: each press of the power key, each touch, "key 0". */
+extern volatile uint32_t wuji_off_turns;
+static inline bool wuji_input_dark(void) {return __atomic_load_n(&wuji_off_turns, __ATOMIC_ACQUIRE) & 1u;}
+uint32_t wuji_power_turn(void);  /* odd also during the panel's wake */
 extern volatile uint32_t wuji_inputs;
 bool wuji_user_input(void);                         /* one more. What asks for a dark display or a sleep is off by that; true: something did */
 bool wuji_sleep_give_up(void);                      /* WujiSleep.cpp, for the one above; true: a round is on its way, down or up */

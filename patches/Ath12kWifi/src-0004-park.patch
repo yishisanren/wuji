@@ -30,7 +30,7 @@ diff --git a/src/nw_wifi.c b/src/nw_wifi.c
 + * before. -EBUSY: the chip is as it was, and may be asked again. Any other error: nobody knows what it does now, and it must be kept off the memory. */
 +enum { PARK_MS = 1500, PARK_PM_UP = BIT(2) | BIT(3), PARK_PM_M3 = BIT(5),    /* one answer of the firmware or of MHI; MHI_PM_M0, _M2, _M3 of the MHI core's internal.h */
 +       PARK_STATUS = 0x48, PARK_SYSERR = BIT(2), PARK_EE = 0x28 };           /* MHISTATUS, MHISTATUS_SYSERR_MASK, BHI_EXECENV of its common.h */
-+void lx_irq_raise_all(void);
++void lx_irq_raise_all(void); void nw_awdl_park_drain(void);
 +/* What waits in a ring for the one that empties it. Reads alone: ath12k's own count moves the driver's copy of the head, whose change tells the reaper to
 + * wait for the descriptors. */
 +static int park_ring(struct ath12k_base *ab, u32 id) {
@@ -97,7 +97,7 @@ diff --git a/src/nw_wifi.c b/src/nw_wifi.c
 +int nw_wifi_park_still(char *b, int n) {
 +  struct mhi_controller *mhi = ath12k_pci_priv(ath12k_ah_to_ar(g_hw->priv, 0)->ab)->mhi_ctrl; u32 status, ee; const bool sound = park_sound(mhi, &status, &ee);
 +  snprintf(b, n, "mhi %d ee %x status %08x", status >> 8 & 255, ee, status); return sound && (status >> 8 & 255) == MHI_STATE_M3 ? 0 : -EIO; }
-+int nw_wifi_park(char *b, int n) {
++int nw_wifi_park(char *b, int n, int awdl) {
 +  struct ath12k *ar = ath12k_ah_to_ar(g_hw->priv, 0); struct ath12k_base *ab = ar->ab; const u64 from = lx_now_ms(), until = from + 2 * PARK_MS;
 +  b[0] = 0;
 +  if (ath12k_ar_to_ah(ar)->state != ATH12K_HW_STATE_OFF || !test_bit(ATH12K_FLAG_REGISTERED, &ab->dev_flags) || test_bit(ATH12K_FLAG_RECOVERY, &ab->dev_flags)) return -EBUSY;
@@ -107,7 +107,7 @@ diff --git a/src/nw_wifi.c b/src/nw_wifi.c
 +  if (r) return r;
 +  for (;;) {
 +    /* what came before the firmware's answer is taken as always; only then are the interrupts off, and it is asked again */
-+    while (nw_wifi_park_busy(NULL, 0) && lx_now_ms() < until) msleep(5);
++    while (nw_wifi_park_busy(NULL, 0) && lx_now_ms() < until) { if (awdl) nw_awdl_park_drain(); msleep(5); }
 +    ath12k_hif_irq_disable(ab); ath12k_hif_ce_irq_disable(ab);
 +    timer_delete_sync(&ab->rx_replenish_retry);             /* it would wake the device, and the copy engines' interrupt may have set it */
 +    r = nw_wifi_park_busy(NULL, 0) ? -EBUSY : park_mhi(ab, true, b + o, n - o);

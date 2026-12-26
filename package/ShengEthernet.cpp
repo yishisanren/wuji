@@ -27,6 +27,7 @@
 #include <kern/task.h>
 #include <kern/thread.h>
 #include <sys/errno.h>
+#include <sys/kpi_mbuf.h>
 #include <sys/proc.h>
 #include <sys/systm.h>
 #include <net/kpi_interface.h>
@@ -62,6 +63,11 @@ static int (*volatile gAwdlRequest)(unsigned long, void *);
 static int (*volatile gAwdlKernelRequest)(unsigned long, void *, void *, uint32_t);
 static volatile bool gAwdlLink;
 static volatile bool gAwdlEnabled;
+// wuji-en0-pull=1, and the family took it: the stack queues en0's frames, and its own thread brings them to outputStart(). The system puts its
+// channel in front of en0 only then, which QUIC needs (AirDrop, work/t480). WifiNet.cpp counts the frames differently with it. awdl0 stays as it is.
+extern "C" volatile bool sheng_ethernet_pull = false;
+extern "C" volatile uint32_t sheng_ethernet_held = 0;   // times the module's queue was full
+extern "C" unsigned nw_wifi_tx_room(void);              // the module, patches/Ath12kWifi/src-0007
 
 #define SHENG_SIOCSA80211 0x802869c8UL   // _IOW('i', 200, struct apple80211req)
 #define SHENG_SIOCGA80211 0xc02869c9UL   // _IOWR('i', 201, struct apple80211req)
@@ -563,6 +569,7 @@ class ShengEthernet : public IOEthernetController {
     OSDeclareDefaultStructors(ShengEthernet)
     IOEthernetInterface *interface = nullptr;
     const IONetworkMedium *medium = nullptr;
+    IOLock *pullLock = nullptr;
     uint8_t address[6] = {};
 public:
     bool isAwdl = false;
@@ -579,6 +586,19 @@ public:
         }
         return made;
     }
+    bool configureInterface(IONetworkInterface *made) override {
+        if (!IOEthernetController::configureInterface(made)) return false;
+        unsigned pull = 0;
+        if (!isAwdl && PE_parse_boot_argn("wuji-en0-pull", &pull, sizeof pull) && pull == 1) {
+            pullLock = IOLockAlloc();
+            if (pullLock) {
+                sheng_ethernet_pull = made->configureOutputPullModel(0, 0, 0, 0, 0) == kIOReturnSuccess;   // the system's own queue length and scheduling
+                if (!sheng_ethernet_pull) { IOLockFree(pullLock); pullLock = nullptr; }
+            }
+        }
+        return true;
+    }
+    bool pulls() const { return !isAwdl && sheng_ethernet_pull; }
     IOReturn getHardwareAddress(IOEthernetAddress *out) override {
         if (!out) return kIOReturnBadArgument;
         memcpy(out->bytes, address, sizeof address);
@@ -599,14 +619,41 @@ public:
             : static_cast<UInt32>(kChecksumIP | kChecksumTCP | kChecksumUDP | kChecksumTCPIPv6 | kChecksumUDPIPv6);
         return kIOReturnSuccess;
     }
-    IOReturn enable(IONetworkInterface *) override {
-        enabled = true;
+    // shortcut: ignores startOutputThread/stopOutputThread errors (e.g. 10s halt timeout or detach); step 2 (ruling-t4r2) propagates failure to park() and tracks confirmed state before daily use.
+    void syncPullLocked(IONetworkInterface *target) {
+        if (!target) return;
+        const bool want = __atomic_load_n(&enabled, __ATOMIC_ACQUIRE) && !__atomic_load_n(&parked, __ATOMIC_ACQUIRE);
+        if (want && !pullRunning) {
+            pullRunning = true;
+            target->startOutputThread();
+        } else if (!want && pullRunning) {
+            pullRunning = false;
+            target->stopOutputThread();
+            target->flushOutputQueue();
+        }
+    }
+    void setEnabled(bool on, IONetworkInterface *from) {
+        if (!pulls() || !pullLock) { __atomic_store_n(&enabled, on, __ATOMIC_RELEASE); return; }
+        IOLockLock(pullLock);
+        __atomic_store_n(&enabled, on, __ATOMIC_RELEASE);
+        syncPullLocked(from ? from : interface);
+        IOLockUnlock(pullLock);
+    }
+    void setParked(bool on) {
+        if (!pulls() || !pullLock) { __atomic_store_n(&parked, on, __ATOMIC_RELEASE); return; }
+        IOLockLock(pullLock);
+        __atomic_store_n(&parked, on, __ATOMIC_RELEASE);
+        syncPullLocked(interface);
+        IOLockUnlock(pullLock);
+    }
+    IOReturn enable(IONetworkInterface *from) override {
+        setEnabled(true, from);   // before the link: it throws away what is queued until then
         if (isAwdl) { sheng_wifi_awdl_interface(true); syncAdmin(); }
         syncLink();
         return kIOReturnSuccess;
     }
-    IOReturn disable(IONetworkInterface *) override {
-        enabled = false;
+    IOReturn disable(IONetworkInterface *from) override {
+        setEnabled(false, from);
         if (isAwdl) { sheng_wifi_awdl_interface(false); syncAdmin(); }
         syncLink();
         return kIOReturnSuccess;
@@ -628,6 +675,23 @@ public:
         return ENOBUFS;
     }
 #ifndef SHENG_WIFI_TX_HOST_TEST
+    // shortcut: disconnect wakes outputStart without fencing queued/in-flight old-link frames by epoch; step 2 (ruling-t4r2) halts/flushes or tags epoch before dequeue if en0 AirDrop proves out.
+    IOReturn outputStart(IONetworkInterface *from, IOOptionBits) override {
+        if (!__atomic_load_n(&enabled, __ATOMIC_ACQUIRE) || __atomic_load_n(&parked, __ATOMIC_ACQUIRE))
+            return kIOReturnOffline;   // disable() / park() waits for this thread
+        const unsigned room = __atomic_load_n(&gWifiOutput, __ATOMIC_ACQUIRE) ? nw_wifi_tx_room() : 1;
+        if (!room) { __atomic_fetch_add(&sheng_ethernet_held, 1u, __ATOMIC_RELAXED); return kIOReturnNoResources; }
+        mbuf_t next = nullptr;
+        const IOReturn result = from->dequeueOutputPackets(room < 32 ? room : 32, &next);
+        while (mbuf_t packet = next) { next = mbuf_nextpkt(packet); mbuf_setnextpkt(packet, nullptr); outputPacket(packet, nullptr); }
+        return result;
+    }
+    void roomAgain() const {
+        if (pulls() && interface &&
+            __atomic_load_n(&enabled, __ATOMIC_ACQUIRE) &&
+            !__atomic_load_n(&parked, __ATOMIC_ACQUIRE))
+            interface->signalOutputThread();
+    }
     uint64_t linkSpeedBps = 1000ULL * 1000 * 1000;
     void link(bool up) {
         if (up) setLinkStatus(kIONetworkLinkValid | kIONetworkLinkActive, medium, linkSpeedBps);
@@ -655,6 +719,8 @@ public:
     ifnet_t bsdIfnet() const {return interface ? interface->getIfnet() : nullptr;}
     void copyAddress(uint8_t out[6]) const { memcpy(out, address, sizeof address); }
     volatile bool enabled = false;
+    volatile bool parked = false;
+    bool pullRunning = false;
     IOReturn setPromiscuousMode(bool) override { return kIOReturnSuccess; }
     IOReturn setMulticastMode(bool) override { return kIOReturnSuccess; }
     IOReturn setMulticastList(IOEthernetAddress *, UInt32) override { return kIOReturnSuccess; }
@@ -684,7 +750,10 @@ bool ShengEthernet::start(IOService *provider)
     if (!ok || !medium || !setSelectedMedium(medium)) return false;
     setProperty("IOBuiltin", true);
     setProperty("IOClassNameOverride", "IO80211Controller");
-    if (!attachInterface(reinterpret_cast<IONetworkInterface **>(&interface), false)) return false;
+    if (!attachInterface(reinterpret_cast<IONetworkInterface **>(&interface), false)) {
+        if (pullLock) { IOLockFree(pullLock); pullLock = nullptr; sheng_ethernet_pull = false; }
+        return false;
+    }
     if (isAwdl) {
         interface->setProperty("IOClassNameOverride", "IO80211P2PInterface");
         interface->setProperty("IO80211VirtualInterfaceRole", "AirLink");
@@ -701,6 +770,7 @@ bool ShengEthernet::start(IOService *provider)
 void ShengEthernet::stop(IOService *provider)
 {
     if (interface) {detachInterface(interface); OSSafeReleaseNULL(interface);}
+    if (pullLock) {IOLockFree(pullLock); pullLock = nullptr;}
     IOEthernetController::stop(provider);
 }
 
@@ -758,7 +828,7 @@ extern "C" bool sheng_ethernet_wifi_attach(int (*output)(mbuf_t), int (*request)
     gWifiLink = false;
     gWifiRequest = request;
     gWifiKernelRequest = kernelRequest;
-    gWifiOutput = output;
+    __atomic_store_n(&gWifiOutput, output, __ATOMIC_RELEASE);
     if (controller->enabled) controller->syncLink();   // a request may already have come in and raised the link
     return true;
 }
@@ -774,6 +844,18 @@ extern "C" void sheng_ethernet_wifi_speed(uint64_t bps)
 {
     ShengEthernet *controller = gController;
     if (controller) controller->updateSpeed(bps);
+}
+// The module's full queue has room again, or a network is there: the frames that wait with the stack may come.
+extern "C" void sheng_ethernet_wifi_room(void)
+{
+    ShengEthernet *controller = gController;
+    if (controller) controller->roomAgain();
+}
+// WujiWifiPark.h (via WifiNet.cpp): halt and flush the pull queue before radio power-off, restart after unpark.
+extern "C" void sheng_ethernet_wifi_park(bool parked)
+{
+    ShengEthernet *controller = gController;
+    if (controller) controller->setParked(parked);
 }
 // The interface's ifnet: none until the network configuration has named the interface (IONetworkStack attaches it then).
 extern "C" ifnet_t sheng_ethernet_ifnet(void)

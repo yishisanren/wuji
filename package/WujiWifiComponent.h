@@ -24,6 +24,8 @@
     F(void, nw_wifi_buffer_stats_get, (struct nw_buffer_stats *out), (out), ) \
     F(void, nw_wifi_buffer_pool_trim, (void), (), ) \
     F(void, nw_wifi_set_events, (const struct nw_wifi_events *ev), (ev), ) \
+    F(unsigned, nw_wifi_tx_room, (void), (), 0) \
+    F(void, nw_wifi_set_tx_room, (void (*cb)(void)), (cb), ) \
     F(int, nw_wifi_scan, (const uint8_t *ssid, size_t len), (ssid, len), -1) \
     F(int, nw_wifi_scan_frequencies, (const uint8_t *ssid, size_t len, const uint32_t *mhz, size_t count), (ssid, len, mhz, count), -1) \
     F(int, nw_wifi_bss_count, (void), (), 0) \
@@ -64,7 +66,8 @@
     F(void, nw_wifi_control_stats_get, (struct nw_control_stats *stats), (stats), ) \
     F(int, nw_wifi_park_mgmt, (void), (), 0) \
     F(int, nw_wifi_park_busy, (char *b, int n), (b, n), -1) \
-    F(int, nw_wifi_park, (char *b, int n), (b, n), -1) \
+    F(int, nw_wifi_awdl_busy, (void), (), -1) \
+    F(int, nw_wifi_park, (char *b, int n, int awdl), (b, n, awdl), -1) \
     F(int, nw_wifi_park_still, (char *b, int n), (b, n), -1) \
     F(int, nw_wifi_unpark, (char *b, int n), (b, n), -1) \
     F(size_t, nw_wifi_awdl_diag_text, (char *out, size_t cap), (out, cap), 0) \

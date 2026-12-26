@@ -14,16 +14,18 @@ China's default schedule leaves slot 3 out: no Mac is on channel 149 then.
 diff --git a/include/nw_awdl_bridge.h b/include/nw_awdl_bridge.h
 --- a/include/nw_awdl_bridge.h
 +++ b/include/nw_awdl_bridge.h
-@@ -27,6 +27,8 @@ void nw_awdl_bridge_shutdown(void);
+@@ -27,6 +27,10 @@ void nw_awdl_bridge_shutdown(void);
  typedef int (*nw_awdl_hw_rx_filter_fn)(void *hw_ctx, int mode);
  void nw_awdl_bridge_register_rx_filter(nw_awdl_hw_rx_filter_fn fn, void *hw_ctx);
  void nw_awdl_bridge_notify_country(const char cc[2]);
 +/* The country that goes on air (TLV 0x0C), or would: what the board tells the system has to be the same. "XX": not known. */
 +void nw_wifi_awdl_country_get(char cc[2]);
++int nw_wifi_awdl_busy(void);
++void nw_awdl_park_drain(void);
  
  /* Lock-free fast-path predicates called by patched ath12k TX/RX/ROC paths. */
  int nw_awdl_bridge_is_active(void);
-@@ -120,7 +122,7 @@ struct nw_awdl_ua_stats {
+@@ -120,7 +124,7 @@ struct nw_awdl_ua_stats {
    uint32_t rxd_self_retry, rxd_self_dup;    /* self-addressed frames with the Retry bit / repeating SA + sequence */
    uint8_t rxd_self_last_sa[3];              /* first 3 bytes of the last self-addressed frame's SA */
    uint32_t txd_uc, txd_group;               /* AWDL data frames submitted */
@@ -156,7 +158,7 @@ diff --git a/src/nw_awdl_bridge.c b/src/nw_awdl_bridge.c
      lx_shared_spin_unlock(&g_awdl_lock);
    }
  }
-@@ -1777,6 +1804,10 @@ void nw_awdl_bridge_step(void) {
+@@ -1785,6 +1812,10 @@ void nw_awdl_bridge_step(void) {
    /* 1. Drain latched ath12k WMI scan events into nw_roc_engine. */
    nw_awdl_bridge_drain_scan_events();
  
@@ -167,7 +169,7 @@ diff --git a/src/nw_awdl_bridge.c b/src/nw_awdl_bridge.c
    /* 2. Drain captured AWDL Action frames into protocol engine and board callback. */
    struct nw_awdl_rx_meta meta;
    size_t flen = 0;
-@@ -1796,8 +1827,6 @@ void nw_awdl_bridge_step(void) {
+@@ -1804,8 +1835,6 @@ void nw_awdl_bridge_step(void) {
      }
      uint64_t sync_before = rt->proto.sync_rx_seq;
      if (g_awdl_diag && !is_self) g_awdl_diag->signal[meta.rssi_dbm != 0]++;
@@ -176,7 +178,7 @@ diff --git a/src/nw_awdl_bridge.c b/src/nw_awdl_bridge.c
      (void)nw_awdl_proto_ingest_rx(&rt->proto, &meta, rt->action_scratch, flen, now_ms);
      action_rx_cb = g_awdl_events.action_rx;
      awdl_diag_ingest_locked(&rt->proto, &meta, flen, is_self, sync_before,
-@@ -1836,8 +1865,6 @@ void nw_awdl_bridge_step(void) {
+@@ -1844,8 +1873,6 @@ void nw_awdl_bridge_step(void) {
      if (rx_cb && elen >= 14u) rx_cb(rt->decap_scratch, elen);
    }
  
@@ -185,7 +187,7 @@ diff --git a/src/nw_awdl_bridge.c b/src/nw_awdl_bridge.c
    uint32_t active_home_freq = (coex.connected && coex.home_freq_mhz != 0u) ? coex.home_freq_mhz : 0u;
  
    /* 4. Sync live regulatory country code, expire stale peers, evaluate current
-@@ -1873,8 +1900,9 @@ void nw_awdl_bridge_step(void) {
+@@ -1881,8 +1908,9 @@ void nw_awdl_bridge_step(void) {
    void (*state_cb)(const struct nw_wifi_awdl_status *) = NULL;
    struct nw_wifi_awdl_status snap;
    lx_shared_spin_lock(&g_awdl_lock);
@@ -197,7 +199,7 @@ diff --git a/src/nw_awdl_bridge.c b/src/nw_awdl_bridge.c
    if (live_cc[0] >= 'A' && live_cc[0] <= 'Z' && live_cc[1] >= 'A' && live_cc[1] <= 'Z' &&
        !(live_cc[0] == 'X' && live_cc[1] == 'X') &&
        (live_cc[0] != rt->last_country[0] || live_cc[1] != rt->last_country[1])) {
-@@ -1888,7 +1916,6 @@ void nw_awdl_bridge_step(void) {
+@@ -1896,7 +1924,6 @@ void nw_awdl_bridge_step(void) {
      rt->last_home_freq_mhz = active_home_freq;
      rt->idle_sweep_count = 0u;
    }

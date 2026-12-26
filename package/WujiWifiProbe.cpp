@@ -557,6 +557,7 @@ namespace {
 void netStart() {
     struct nw_wifi_status status; nw_wifi_status_get(&status);
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+    sheng_wifi_awdl_prepare();
     sheng_wifi_net_start(status.mac);
     sheng_wifi_awdl_start(status.mac);   // WifiAwdl.cpp: awdl0, with boot-arg awdl=1
 #else

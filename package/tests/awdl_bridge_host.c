@@ -225,6 +225,28 @@ static void case_gates(void) {
   }
   nw_awdl_diag_early(3, 1, 1); nw_awdl_diag_early(2, 0, 1); nw_awdl_diag_early(4, 0, 0);
   EQ(g->in[3][AWDL_WHY_FCS], 1); EQ(g->in[3][AWDL_WHY_DECAP], 0); EQ(g->in[2][AWDL_WHY_DECAP], 1); EQ(total(g, AWDL_WHY_FCS) + total(g, AWDL_WHY_DECAP), 2);
+  /* TLV failure breakdown: only "record past the end" (MIF, c=0 overflow) tripped AWDL_WHY_TLV above. */
+  EQ(g->tlv[0] + g->tlv[1] + g->tlv[2] + g->tlv[3] + g->tlv[5], 0); EQ(g->tlv[4], AWDL_SRC_N); EQ(g->tlv[6], 0); EQ(g->tlv[7], AWDL_SRC_N); EQ(g->tlv[8], 0);
+  uint8_t base[NW_AWDL_MAX_FRAME_LEN], tf[NW_AWDL_MAX_FRAME_LEN]; const size_t bn = peer_frame(base, false);
+#define TLV_CASE(st, len, ...) do { memset(tf, 0, sizeof(tf)); memcpy(tf, base, bn); tf[30] = (st); __VA_ARGS__; \
+  EQ(nw_awdl_classify_rx_frame(tf, (len), 5745, -50, 1, NULL), NW_MGMT_RX_MALFORMED); \
+  EQ(nw_awdl_diag_gate(AWDL_SRC_MON, tf, (len), 5745), nw_awdl_is_action_frame(tf, (len))); } while (0)
+  TLV_CASE(NW_AWDL_SUBTYPE_PSF, bn + 1u, tf[bn] = 0u);                                                                /* p0: 1B zero pad */
+  TLV_CASE(NW_AWDL_SUBTYPE_MIF, bn + 2u, tf[bn] = 0u; tf[bn + 1u] = 0u);                                              /* p0: 2B zero pad */
+  TLV_CASE(NW_AWDL_SUBTYPE_PSF, bn + 4u, memset(tf + bn, 0, 4u));                                                     /* p0: 4B zero pad */
+  TLV_CASE(1u, NW_AWDL_MIN_ACTION_FRAME_LEN + 1u, tf[NW_AWDL_MIN_ACTION_FRAME_LEN] = 0u);                             /* p0: 1B zero body at c=0 */
+  TLV_CASE(NW_AWDL_SUBTYPE_PSF, bn + 1u, tf[bn] = 0x15u);                                                             /* p1: 1B non-zero tail */
+  TLV_CASE(1u, bn + 2u, tf[bn] = 0u; tf[bn + 1u] = 1u);                                                               /* p1: 2nd byte non-zero */
+  TLV_CASE(NW_AWDL_SUBTYPE_PSF, bn + 4u, tf[bn] = 0xde; tf[bn + 1u] = 0xad; tf[bn + 2u] = 0xbe; tf[bn + 3u] = 0xef);  /* f4: 4B FCS tail after valid TLVs */
+  TLV_CASE(NW_AWDL_SUBTYPE_MIF, bn + 7u, tf[bn] = 0x12; tf[bn + 1u] = 8u; tf[bn + 2u] = 0u);                          /* m4: last TLV short by 4B */
+  TLV_CASE(NW_AWDL_SUBTYPE_PSF, bn + 4u, tf[bn] = 0x12; tf[bn + 1u] = 5u; tf[bn + 2u] = 0u; tf[bn + 3u] = 0xaa);      /* m4 beats f4 when r=1 and tl=5 */
+  TLV_CASE(2u, NW_AWDL_MIN_ACTION_FRAME_LEN + 4u, tf[40] = 0xde; tf[41] = 0u; tf[42] = 0x20; tf[43] = 0xef);          /* o0 beats f4 when c=0 */
+  TLV_CASE(5u, bn + 10u, tf[bn] = 0x12; tf[bn + 1u] = 20u; tf[bn + 2u] = 0u);                                         /* ov: mid-stream overflow != 4B */
+#undef TLV_CASE
+  EQ(g->tlv[0], 4); EQ(g->tlv[1], 2); EQ(g->tlv[2], 1); EQ(g->tlv[3], 2); EQ(g->tlv[4], AWDL_SRC_N + 1u); EQ(g->tlv[5], 1);
+  EQ(g->tlv[6], 5); EQ(g->tlv[7], AWDL_SRC_N + 2u); EQ(g->tlv[8], 4);
+  EQ(g->tlv[0] + g->tlv[1] + g->tlv[2] + g->tlv[3] + g->tlv[4] + g->tlv[5], total(g, AWDL_WHY_TLV));
+  EQ(g->tlv[6] + g->tlv[7] + g->tlv[8], total(g, AWDL_WHY_TLV));
 }
 
 static bool home(void) { return !radio_away() && hw.state == DRV_IDLE; }
@@ -396,10 +418,19 @@ static void case_text(void) {
   boot(); nw_wifi_awdl_set_events(&kEvents); EQ(logged("diag on, wuji-src "), 1); g_system = unwatched;
   g_beacons = g_data = true; hw.ready_ms = 40;
   for (int i = 0; i < 6; i++) { nw_wifi_awdl_configure(1, 1, kMac); for (int j = 0; j < 40; j++) send((unsigned)j % 6u, j & 1 ? 3 : 0, NULL); run(15000); nw_wifi_awdl_configure(0, 0, kMac); run(200); }
+  EQ(logged(" tlv g"), 0);
   g_data = g_beacons = false; run(30000);
   struct awdl_diag *d = g_awdl_diag;                              /* the longest numbers a day can make */
   g_now += 80000000u; d->line = 99000;
-  for (unsigned g = 0; g <= AWDL_DIAG_GENS; g++) for (unsigned s = 0; s < AWDL_SRC_N; s++) for (unsigned w = 0; w < AWDL_WHY_N; w++) d->gen[g].in[s][w] = 90000;
+  for (unsigned g = 0; g <= AWDL_DIAG_GENS; g++) {
+    for (unsigned s = 0; s < AWDL_SRC_N; s++) for (unsigned w = 0; w < AWDL_WHY_N; w++) d->gen[g].in[s][w] = 90000;
+    for (unsigned k = 0; k < 9u; k++) d->gen[g].tlv[k] = 540000;
+  }
+  nw_wifi_awdl_configure(1, 1, kMac); worker();
+  { uint8_t tf[NW_AWDL_MAX_FRAME_LEN] = { 0 }; const size_t bn = peer_frame(tf, false); tf[bn] = 0u; deliver(AWDL_SRC_MON, tf, bn + 1u, 5745); }
+  run(200); nw_wifi_awdl_configure(0, 0, kMac); run(200);
+  EQ(logged(" tlv g"), 1); CHECK(logged(" tlv g7 p1/0 f0 m0 o0/0 st 1/0/0") == 1);
+  { char b[160]; if (awdl_diag_text_tlv(b, sizeof(b), &d->gen[AWDL_DIAG_GENS]) > 87) FAIL("%zu: %s", strlen(b), b); }
   nw_wifi_awdl_configure(1, 1, kMac); run(120000);
 #ifdef WUJI_TRY
   for (unsigned i = 0; i < AWDL_DIAG_ROCS; i++) for (unsigned k = 0; k < 2u * AWDL_RX_N; k++) d->roc[i].rx[k / AWDL_RX_N][k % AWDL_RX_N] = 65535;
@@ -407,6 +438,8 @@ static void case_text(void) {
   const size_t n = nw_wifi_awdl_diag_text(t, sizeof(t));
   CHECK(n > 4000 && n < sizeof(t) - 1024 && strlen(t) == n && t[n - 1] == '\n');
   CHECK(strstr(t, "wuji-src ") == t && strstr(t, "runtime on") && strstr(t, " (now)") && strstr(t, "g0 from "));
+  CHECK(strstr(t, "\ntlv g0 p540000/540000 f540000 m540000 o540000/540000 st 540000/540000/540000\n"));
+  CHECK(strstr(t, "\ntlv g7 p1/0 f0 m0 o0/0 st 1/0/0\n"));
   unsigned rocs = 0; for (char *p = t; (p = strstr(p, "\n#")); p++) rocs++;
   EQ(rocs, AWDL_DIAG_ROCS);
   EQ(nw_wifi_awdl_diag_text(small, sizeof(small)), sizeof(small) - 1); EQ(strlen(small), sizeof(small) - 1);
@@ -1263,6 +1296,20 @@ static void case_orders(void) {
   }
   EQ(g_awdl_radio.unsure, 0); CHECK(stops > 50 && hw.requests > 300);
 }
+static void case_park_busy(void) {         /* M2: roc_lost/filter_owed/stop_ms + M6: park drain respects g_awdl_started */
+  running(); CHECK(nw_wifi_awdl_busy());
+  CHECK(until(away, 3000)); hw.mute_stop = hw.no_ready = true;
+  stop_it(1); start_it(1); next_stay(); /* old stay moves to roc_lost */
+  hw.mute_stop = false; stop_it(1); worker(); run(2000);
+  CHECK(!g_awdl_rt && !g_awdl_cfg.enable && !g_awdl_radio.roc_id && !g_awdl_radio.roc_until_ms && !g_awdl_radio.stop_ms && !g_awdl_radio.filter_owed);
+  CHECK(g_awdl_radio.roc_lost && nw_wifi_awdl_busy());
+  hw.no_ready = false; start_it(1); hw.scans = 0; next_stay(); CHECK(until(away, 300)); stop_it(1); run(200);
+  CHECK(!g_awdl_radio.roc_lost && !nw_wifi_awdl_busy());
+  hw.filter_rc = -5; power(false); awdl_owe_filter(); CHECK(nw_wifi_awdl_busy()); /* Wi-Fi off with filter debt */
+  hw.filter_rc = 0; power(true); run(500); CHECK(!nw_wifi_awdl_busy());
+  g_awdl_ring.full = true; nw_awdl_park_drain(); CHECK(!g_awdl_ring.full); /* awdl=1: drains */
+  g_awdl_started = 0; g_awdl_ring.full = true; nw_awdl_park_drain(); CHECK(g_awdl_ring.full); /* awdl=0: zero-op */
+}
 #endif
 #endif
 
@@ -1317,6 +1364,7 @@ int main(int argc, char **argv) {
   else if (!strcmp(argv[1], "country")) case_country();
   else if (!strcmp(argv[1], "seen")) case_seen();
   else if (!strcmp(argv[1], "nomem")) case_nomem();
+  else if (!strcmp(argv[1], "park-busy")) case_park_busy();
 #ifdef WUJI_RIG
   else if (!strcmp(argv[1], "flood")) case_flood();
   else if (!strcmp(argv[1], "dry")) case_dry();

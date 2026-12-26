@@ -357,13 +357,13 @@ left alone, a line taken is shared with nobody, one given back reads as it was f
    if (readback != nullptr) {
      *readback = ((read32 (gDist, 0x80 + word) & bit) ? 1U : 0U) | ((read32 (gDist, 0x100 + word) & bit) ? 2U : 0U) |
                  (((read32 (gDist, cfg) >> shift) & 1U) << 2) |
-@@ -1361,6 +1516,64 @@
+@@ -1361,6 +1516,94 @@
    IOLockUnlock (lock); return result;
  }
  
 +// wuji: a level line for one owner alone, who turns it on himself (armcpu_spi_mask). Nothing is written unless it is his: NotReady before the
 +// GIC is up, ExclusiveAccess if it has a handler or is on already. What the distributor held is kept, and armcpu_spi_give_back puts it back.
-+static struct { uint32_t intid, slot, group, priority, config; uint64_t router; } gSpiTaken;
++static struct { uint32_t intid, slot, group, priority, config; uint64_t router; } gSpiTaken, gSpiEdge;
 +
 +static void spiLine (uint32_t intid, uint32_t *group, uint32_t *priority, uint32_t *config, uint64_t *router)
 +{
@@ -373,7 +373,7 @@ left alone, a line taken is shared with nobody, one given back reads as it was f
 +  *router = read64 (gDist, 0x6000 + 8 * intid);
 +}
 +
-+extern "C" IOReturn armcpu_spi_take (uint32_t intid, void (*handler) (void *), void *context, uint32_t *readback, uint64_t *router)
++static IOReturn spiTake (bool edge, uint32_t intid, void (*handler) (void *), void *context, uint32_t *readback, uint64_t *router)
 +{
 +  if (gDist == 0 || armcpu_gic_ready == 0) { return kIOReturnNotReady; }
 +  if (intid < 32 || intid >= 1020) { return kIOReturnBadArgument; }
@@ -381,14 +381,41 @@ left alone, a line taken is shared with nobody, one given back reads as it was f
 +  if (lock == nullptr) { return kIOReturnNoResources; }
 +  IOLockLock (lock);
 +  IOReturn result = kIOReturnExclusiveAccess;
-+  if (gSpiTaken.intid == 0 && (read32 (gDist, 0x100 + (intid / 32) * 4) & (1U << (intid % 32))) == 0) {
-+    auto was = gSpiTaken;
++  auto &owner = edge ? gSpiEdge : gSpiTaken;
++  const unsigned word = intid / 32 * 4, bit = 1U << (intid % 32);
++  if (!owner.intid && !(read32 (gDist, 0x100 + word) & bit) &&
++      (!edge || !((read32 (gDist, 0x200 + word) | read32 (gDist, 0x300 + word)) & bit))) {
++    auto was = owner;
 +    spiLine (intid, &was.group, &was.priority, &was.config, &was.router);
 +    was.slot = __atomic_load_n (&gSpiUsed, __ATOMIC_ACQUIRE);
-+    result = spiAttachUnlocked (intid, false, handler, context, readback, router, false);
-+    if (result == kIOReturnSuccess) { was.intid = intid; gSpiTaken = was; }
++    result = spiAttachUnlocked (intid, edge, handler, context, readback, router, false);
++    if (result == kIOReturnSuccess) { was.intid = intid; owner = was; }
 +  }
 +  IOLockUnlock (lock); return result;
++}
++
++extern "C" IOReturn armcpu_spi_take (uint32_t id, void (*fn) (void *), void *ctx, uint32_t *back, uint64_t *router)
++{ return spiTake (false, id, fn, ctx, back, router); }
++extern "C" IOReturn armcpu_edge_take (uint32_t id, void (*fn) (void *), uint32_t *back, uint64_t *router)
++{ return spiTake (true, id, fn, nullptr, back, router); }
++
++static bool edgeClear (unsigned word, uint32_t bit)
++{
++  write32 (gDist, 0x280 + word, bit); // masked edges still latch
++  __asm__ volatile ("dsb sy" ::: "memory");
++  return !(read32 (gDist, 0x200 + word) & bit);
++}
++// The edge owner alone, in thread context. Stop delivery before draining the ISR.
++extern "C" bool armcpu_edge_mask (bool mask)
++{
++  const unsigned id = gSpiEdge.intid, word = id / 32 * 4, bit = 1U << (id % 32);
++  if (!id || (!mask && !edgeClear (word, bit))) return false;
++  write32 (gDist, (mask ? 0x180 : 0x100) + word, bit);
++  __asm__ volatile ("dsb sy" ::: "memory");
++  if (!mask) return (read32 (gDist, 0x100 + word) & bit) != 0;
++  return waitClear (gDist, 0, 1U << 31) &&
++         !(read32 (gDist, 0x100 + word) & bit) &&
++         waitClear (gDist, 0x300 + word, bit);
 +}
 +
 +// Success only if the line is off and reads as it did before. Its slot stays used up: this is for a start that failed, once.
@@ -397,11 +424,14 @@ left alone, a line taken is shared with nobody, one given back reads as it was f
 +  IOLock *lock = spiRegistrationLock ();
 +  if (lock == nullptr) { return kIOReturnNoResources; }
 +  IOLockLock (lock);
-+  const auto was = gSpiTaken;
++  const bool edge = gSpiEdge.intid == intid;
++  auto &owner = edge ? gSpiEdge : gSpiTaken;
++  const auto was = owner;
 +  if (intid == 0 || was.intid != intid) { IOLockUnlock (lock); return kIOReturnNotFound; }
 +  const uint32_t word = (intid / 32) * 4, bit = 1U << (intid % 32), cfg = 0xc00 + (intid / 16) * 4, shift = (intid % 16) * 2;
 +  write32 (gDist, 0x180 + word, bit);
-+  const bool off = waitClear (gDist, 0, 1U << 31) && (read32 (gDist, 0x100 + word) & bit) == 0;
++  const bool off = edge ? armcpu_edge_mask (true) && edgeClear (word, bit) :
++                         waitClear (gDist, 0, 1U << 31) && (read32 (gDist, 0x100 + word) & bit) == 0;
 +  if (off) {                                       // a line that may still be on keeps its handler, which turns it off
 +    __atomic_store_n (&gSpiRoutes[intid], 0U, __ATOMIC_RELEASE);
 +    gSpi[was.slot].id = 0;
@@ -410,7 +440,7 @@ left alone, a line taken is shared with nobody, one given back reads as it was f
 +    write8 (gDist, 0x400 + intid, static_cast<uint8_t> (was.priority));
 +    write32 (gDist, 0x80 + word, (read32 (gDist, 0x80 + word) & ~bit) | (was.group != 0 ? bit : 0));
 +    __asm__ volatile ("dsb sy" ::: "memory");
-+    gSpiTaken = {};
++    owner = {};
 +  }
 +  uint32_t group, priority, config;
 +  uint64_t router;
@@ -422,11 +452,11 @@ left alone, a line taken is shared with nobody, one given back reads as it was f
  // Level summary sources acknowledge their own pin/peripheral status. Keep all
  // handlers until platform shutdown, so IRQ dispatch needs no locks or allocation.
  extern "C" IOReturn armcpu_spi_share (uint32_t intid, void (*handler) (void *), void *context)
-@@ -1369,6 +1582,7 @@
+@@ -1369,6 +1612,7 @@
    IOLock *lock = spiRegistrationLock ();
    if (lock == nullptr) { return kIOReturnNoResources; }
    IOLockLock (lock);
-+  if (gSpiTaken.intid == intid) { IOLockUnlock (lock); return kIOReturnExclusiveAccess; }   // armcpu_spi_take: one owner
++  if (gSpiTaken.intid == intid || gSpiEdge.intid == intid) { IOLockUnlock (lock); return kIOReturnExclusiveAccess; }   // armcpu_spi_take: one owner
    const uint32_t used = __atomic_load_n (&gSpiUsed, __ATOMIC_ACQUIRE);
    bool found = false; IOReturn result = kIOReturnSuccess;
    for (uint32_t slot = 0; slot < used; ++slot) {
