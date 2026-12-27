@@ -1,0 +1,117 @@
+wuji: require owner stamp in wuji-con.img block 8191 before storage publish
+
+Shrink the console ring to 8190 blocks (WUJI_LOG_RING_BLOCKS), forbid
+wuji_log_write from touching block >= 8191, and verify the owner stamp
+(magic, version, padding, self SHA-256, wuji_fill()->row_sha256, and raw
+userdata block 0 SHA-256) in wuji_ufs_probe() right after GPT match and
+before SHNGROOT read, ready publication, or any write.
+
+--- a/bsd/dev/wuji_ufs.c
++++ b/bsd/dev/wuji_ufs.c
+@@ -38,6 +38,7 @@
+ #include <kern/clock.h>
+ #include <kern/thread.h>
+ #include <kern/sched_prim.h>
++#include <libkern/crypto/sha2.h>
+ 
+ #include "wuji_fill.h"
+ 
+@@ -1951,6 +1952,70 @@
+ 	return 0;
+ }
+ 
++/* ---- owner stamp check (block 8191 of wuji-con.img) ------------------- */
++#define WUJI_STAMP_BLOCK   8191ULL
++#define WUJI_STAMP_VERSION 1U
++
++static __attribute__((minsize)) bool
++wuji_stamp_sha_eq(const uint8_t want[32], const void *data, size_t len)
++{
++	SHA256_CTX ctx;
++	uint8_t have[SHA256_DIGEST_LENGTH];
++	SHA256_Init(&ctx);
++	SHA256_Update(&ctx, data, len);
++	SHA256_Final(have, &ctx);
++	return memcmp(have, want, sizeof(have)) == 0;
++}
++
++static __attribute__((minsize)) const char *
++wuji_stamp_verdict(void)
++{
++	uint64_t lba = 0;
++	uint32_t run = 0;
++	uint8_t *buf = wuji_ufs.bounce, *head = buf + WUJI_UFS_BLOCK;
++	if (!wuji_map_run(WUJI_VUD_BLOCKS + WUJI_STAMP_BLOCK, 1, &lba, &run) || run != 1) {
++		return "owner stamp: unmapped";
++	}
++	if (ufs_read_blocks(lba, 1, buf) != 0) {
++		return "owner stamp: read failed";
++	}
++	if (memcmp(buf, "WUJISTMP", 8) != 0) {
++		uint8_t z = 0;
++		for (uint32_t i = 0; i < 8; i++) { z |= buf[i]; }
++		return z == 0 ? "owner stamp: missing" : "owner stamp: bad magic";
++	}
++	if (ufs_gpt_le32(buf + 8) != WUJI_STAMP_VERSION || ufs_gpt_le32(buf + 12) != 0) {
++		return "owner stamp: unsupported version";
++	}
++	for (uint32_t i = 112; i < WUJI_UFS_BLOCK; i++) {
++		if (buf[i] != 0) { return "owner stamp: bad padding"; }
++	}
++	if (!wuji_stamp_sha_eq(buf + 80, buf, 80)) {
++		return "owner stamp: corrupt";
++	}
++	if (memcmp(buf + 16, wuji_fill()->row_sha256, 32) != 0) {
++		return "owner stamp: table mismatch";
++	}
++	if (ufs_read_blocks(wuji_userdata_first, 1, head) != 0) {
++		return "owner stamp: head read failed";
++	}
++	if (!wuji_stamp_sha_eq(buf + 48, head, WUJI_UFS_BLOCK)) {
++		return "owner stamp: head changed";
++	}
++	return NULL;
++}
++
++static __attribute__((minsize)) void
++wuji_stamp_check(void)
++{
++	const char *why = wuji_stamp_verdict();
++	if (why != NULL) {
++		extern void boot_reset_watchdog_stop(void) __attribute__((weak_import));
++		if (&boot_reset_watchdog_stop) boot_reset_watchdog_stop();
++		wuji_refuse("OWNER-STAMP", why);
++	}
++}
++
+ /* ---- probe and registration ------------------------------------------- */
+ 
+ static int
+@@ -2153,6 +2218,8 @@
+ 		}
+ 	}
+ 
++	wuji_stamp_check();
++
+ 	/* Sanity check: the pinned image starts with the SHNGROOT manifest. */
+ 	error = ufs_read_file_blocks(0, 1, wuji_ufs.bounce);
+ 	if (error) {
+@@ -2994,7 +3061,8 @@
+ /* 0037: /data/unixnu/wuji-con.img. UniXNU's BootLog (log=1) owns wuji-log.img, the last blocks of the virtual userdata disk;
+  * this console mirror writes its own file directly through the UFS transport, so it keeps going when BootLog cannot. */
+ #define WUJI_LOG_FILE_BLOCKS 8192ULL
+-#define WUJI_LOG_RING_BLOCKS (WUJI_LOG_FILE_BLOCKS - 1)
++#define WUJI_LOG_RING_BLOCKS (WUJI_STAMP_BLOCK - 1)
++_Static_assert(WUJI_STAMP_BLOCK == WUJI_LOG_FILE_BLOCKS - 1, "stamp occupies last block of wuji-con.img");
+ #define WUJI_LOG_MEM_BYTES (1024ULL * 1024ULL)        /* osfmk/console/serial_console.c WUJI_LOG_RING_BYTES */
+ #define WUJI_LOG_MEM_SAFE (WUJI_LOG_MEM_BYTES - 64 * 1024)
+ 
+@@ -3038,7 +3106,7 @@
+ static int
+ wuji_log_write(uint64_t file_block, uint32_t blocks, const uint8_t *src)
+ {
+-	if (!wuji_disk_ready() || file_block >= WUJI_LOG_FILE_BLOCKS || blocks > WUJI_LOG_FILE_BLOCKS - file_block) {
++	if (!wuji_disk_ready() || file_block >= WUJI_STAMP_BLOCK || blocks > WUJI_STAMP_BLOCK - file_block) {
+ 		return EINVAL;
+ 	}
+ 	while (blocks) {

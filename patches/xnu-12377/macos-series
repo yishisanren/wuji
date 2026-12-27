@@ -119,3 +119,6 @@ macos-0120-wuji-dark-governor-log.patch
 macos-0121-wuji-big-core-retention.patch
 macos-0122-wuji-fill-area.patch
 macos-0123-wuji-disk-and-firmware.patch
+macos-0124-wuji-outside-table-gate.patch
+macos-0125-wuji-outside-late-audit.patch
+macos-0126-wuji-owner-stamp.patch

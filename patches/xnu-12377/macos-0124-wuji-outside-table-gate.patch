@@ -1,0 +1,198 @@
+wuji: validate tier-1 outside memory table before handoff audit stub (phase 1, no device reads)
+
+--- a/osfmk/arm64/machine_routines.c
++++ b/osfmk/arm64/machine_routines.c
+@@ -2352,6 +2352,7 @@
+ #define ML_OUTSIDE_CHECK        (strcmp(ml_outside_choice, "check") == 0)
+ #define ML_OUTSIDE_ADOPT        (strcmp(ml_outside_choice, "adopt") == 0)
+ static struct outside_check ml_outside_check;
++static const char *ml_outside_audit_why;
+ static LCK_GRP_DECLARE(ml_outside_check_grp, "outside_check");
+ static LCK_MTX_DECLARE(ml_outside_check_lock, &ml_outside_check_grp);
+ 
+@@ -2435,6 +2436,7 @@
+ 	}
+ 	at += scnprintf(text + at, size - at, " refused %u from 0x%llx skipped %u%s", ml_outside_memory_refused,
+ 	    ml_outside_memory_first_refused, ml_outside_memory_skipped, arm_vm_outside_fault);
++	if (ml_outside_audit_why != NULL) { at += scnprintf(text + at, size - at, " audit %s", ml_outside_audit_why); }
+ 	if (pictures != 0) {
+ 		at += scnprintf(text + at, size - at, " dp 0x%llx-0x%llx", pictures, pictures + bytes);
+ 	}
+@@ -2484,6 +2486,9 @@
+ 	}
+ }
+ 
++/* Phase 1 stub: no device register reads; refuses with 0 pages until hardware audit lands. */
++__startup_func static bool ml_outside_handoff_audit(const char **why) { *why = "unverified"; return false; }
++
+ __startup_func
+ static void
+ ml_adopt_outside_memory(void)
+@@ -2491,22 +2496,38 @@
+ 	const boot_args * const args = (const boot_args *)PE_state.bootArgs;
+ 	const uint64_t usable = args->memSizeActual ? args->memSizeActual : args->memSize;
+ 	extern uint32_t vm_page_excluded_pages;
++	extern void wuji_refuse(const char *code, const char *why) __attribute__((noreturn));
+ 	pmap_paddr_t base, end;
+-	uint32_t adopted = 0, refused = 0, skipped = 0;
+-	uint64_t first_refused = 0;
+-
+-	/* Before the first page is mapped or read: the whole table, or none of it. */
+-	for (unsigned int i = 0; (ML_OUTSIDE_ADOPT || ML_OUTSIDE_CHECK) && arm_vm_outside_range(i, &base, &end); i++) {
+-		refused += (uint32_t)atop(end - base);
+-		if (first_refused == 0 && outside_never(base, end)) {
+-			first_refused = MAX(base, OUTSIDE_NEVER_BASE);
+-		}
++	uint32_t adopted = 0, refused = 0, skipped = 0, sleep_v = 0;
++	uint64_t first_refused = 0, dp_bytes = 0, runs[64][2];
++	unsigned int count = 0;
++	ml_outside_audit_why = NULL;
++
++	/* Default args (A/B/E/F): skip all C/D table and audit gates; identical to 36t. */
++	if (!ML_OUTSIDE_ADOPT && !ML_OUTSIDE_CHECK) { goto report; }
++	const char *why = outside_args_check(PE_boot_args());
++	if (!why && PE_parse_boot_argn("wuji-sleep", &sleep_v, sizeof(sleep_v)) && sleep_v != 0) { why = "sleep"; }
++	if (!why && (args->physBase != 0x886004000ULL || args->memSize != 0x379e00000ULL ||
++	    vm_page_excluded_pages != 34052U || usable != 0x3718fc000ULL)) { why = "not-16g"; }
++	while (arm_vm_outside_range(count, &base, &end)) {
++		if (count == 64) { why = why ?: "table-fault"; break; }
++		runs[count][0] = base; runs[count][1] = end; count++;
++	}
++	const char *twhy = outside_table_check(runs, count, arm_vm_dp_low(&dp_bytes), dp_bytes, arm_vm_outside_fault,
++	    arm_vm_outside_base, arm_vm_outside_end, &refused, &first_refused);
++	if (twhy && (!why || strcmp(twhy, "redline") == 0)) { why = twhy; }
++	if (why != NULL) {
++		ml_outside_audit_why = why;
++		if (first_refused != 0 && strcmp(why, "redline") == 0) {
++			printf("memory outside the span: *** THE TABLE LISTS THE SECURE WORLD'S 0x%llx, nothing is mapped or adopted ***\n", first_refused);
++		} else { printf("outside-audit: refused-0 why=%s refused=%u from=0x%llx\n", why, refused, first_refused); }
++		goto report;
+ 	}
+-	if (first_refused != 0) {
+-		printf("memory outside the span: *** THE TABLE LISTS THE SECURE WORLD'S 0x%llx, nothing is mapped or adopted ***\n", first_refused);
++	if (!ml_outside_handoff_audit(&why)) {
++		ml_outside_audit_why = why ?: "unverified";
++		printf("outside-audit: refused-0 why=%s\n", ml_outside_audit_why);
+ 		goto report;
+ 	}
+-	refused = 0;
+ 
+ 	if (!ML_OUTSIDE_ADOPT) {
+ 		if (ML_OUTSIDE_CHECK && arm_vm_outside_end != 0) {
+@@ -2524,15 +2545,11 @@
+ 
+ 			const kern_return_t kr = pmap_adopt_outside_page(pn, true);
+ 
+-			if (kr == KERN_PROTECTION_FAILURE) {
+-				/* Another owner's memory: the rest of the run is left alone, so a run costs one refused load. */
+-				refused += (uint32_t)atop(end - pa);
+-				first_refused = first_refused ?: pa;
+-				break;
+-			}
+ 			if (kr != KERN_SUCCESS) {
+-				skipped++;
+-				continue;
++				if (kr == KERN_PROTECTION_FAILURE) { refused += (uint32_t)atop(end - pa); first_refused = first_refused ?: pa; }
++				else { skipped++; }
++				if (adopted != 0) { wuji_refuse("OUTSIDE-PARTIAL", "partial outside adoption cannot be undone"); }
++				ml_outside_audit_why = "probe-fail"; goto report;
+ 			}
+ 			vm_page_create_canonical(pn);
+ 			adopted++;
+--- a/osfmk/arm64/outside_check.h
++++ b/osfmk/arm64/outside_check.h
+@@ -12,14 +12,90 @@
+ #define OUTSIDE_CHECK_PAGE_SIZE 4096
+ #define OUTSIDE_CHECK_WORDS     (OUTSIDE_CHECK_PAGE_SIZE / 8)
+ 
+-/* The secure world's: a touch there ends the system, and no fault says so first. A table that lists any of it is wrong, and none of it is used. */
++/* Red lines (TZ/XPU 117.625 MiB, unowned 144 MiB, high lcp_dare 96 MiB) and tier-1 16 GB bounds (114,560 max, 112,512 min, 752 MiB span). */
+ #define OUTSIDE_NEVER_BASE      0xd8800000ULL
+ #define OUTSIDE_NEVER_END       0xdfda0000ULL
++#define OUTSIDE_NEVER2_BASE     0xf3800000ULL
++#define OUTSIDE_NEVER2_END      0xfc800000ULL
++#define OUTSIDE_HIGH_NEVER_BASE 0x880000000ULL
++#define OUTSIDE_HIGH_NEVER_END  0x886000000ULL
++#define OUTSIDE_T1_DP_BASE      0xe0000000ULL
++#define OUTSIDE_T1_DP_BYTES     (2ULL * 5120 * 2880 * 4)
++#define OUTSIDE_T1_MIN_PAGES    112512U
++#define OUTSIDE_T1_MAX_SPAN     0x2f000000ULL
+ 
+-static inline bool
+-outside_never(uint64_t base, uint64_t end)
++static inline uint64_t
++outside_never_at(uint64_t base, uint64_t end)
+ {
+-	return base < OUTSIDE_NEVER_END && end > OUTSIDE_NEVER_BASE;
++	static const uint64_t red[3][2] = {{OUTSIDE_NEVER_BASE, OUTSIDE_NEVER_END},
++	    {OUTSIDE_NEVER2_BASE, OUTSIDE_NEVER2_END}, {OUTSIDE_HIGH_NEVER_BASE, OUTSIDE_HIGH_NEVER_END}};
++	for (unsigned int i = 0; i < 3; i++) {
++		if (base < red[i][1] && end > red[i][0]) { return base > red[i][0] ? base : red[i][0]; }
++	}
++	return 0;
++}
++static inline bool outside_never(uint64_t base, uint64_t end) { return outside_never_at(base, end) != 0; }
++
++/* C/D boot-args: wuji-sleep absent or single "=0", wuji-dp-low=1 once, wuji-outside once. */
++static inline const char *
++outside_args_check(const char *args)
++{
++	unsigned int sn = 0, dn = 0, on = 0;
++	if (args == NULL) { return "args"; }
++	for (const char *p = args; *p != '\0'; ) {
++		while (*p == ' ' || *p == '\t') { p++; }
++		if (*p == '\0') { break; }
++		const char *s = p;
++		while (*p != '\0' && *p != ' ' && *p != '\t') { p++; }
++		const unsigned int n = (unsigned int)(p - s);
++		if ((n == 10 && !memcmp(s, "wuji-sleep", 10)) || (n > 10 && !memcmp(s, "wuji-sleep=", 11))) {
++			if (++sn > 1 || n != 12 || memcmp(s, "wuji-sleep=0", 12)) { return "sleep"; }
++		} else if ((n == 11 && !memcmp(s, "wuji-dp-low", 11)) || (n > 11 && !memcmp(s, "wuji-dp-low=", 12))) {
++			if (++dn > 1 || n != 13 || memcmp(s, "wuji-dp-low=1", 13)) { return "dp-low"; }
++		} else if ((n == 12 && !memcmp(s, "wuji-outside", 12)) || (n > 12 && !memcmp(s, "wuji-outside=", 13))) {
++			if (++on > 1) { return "dup-arg"; }
++		}
++	}
++	return dn != 1 ? "dp-low" : on != 1 ? "dup-arg" : NULL;
++}
++
++/* Validate final arm_vm_outside_range table before device audit or candidate page access; NULL on pass. */
++static inline const char *
++outside_table_check(const uint64_t (*runs)[2], unsigned int count, uint64_t dp_base, uint64_t dp_bytes, const char *fault,
++    uint64_t span_base, uint64_t span_end, uint32_t *refused_out, uint64_t *first_refused_out)
++{
++	static const uint64_t blk[4][3] = {{0xc4800000ULL, 0xc6800000ULL, 0}, {0xc9f00000ULL, 0xcb700000ULL, 1},
++	    {0xcb7ff000ULL, 0xd77ff000ULL, 1}, {0xe7080000ULL, 0xf3800000ULL, 0}};
++	uint32_t pages[4] = {0, 0, 0, 0}, total = 0;
++	uint64_t prev = 0, red_at = 0, out_at = 0;
++	const char *why = (fault && fault[0]) ? "table-fault" : (dp_base != OUTSIDE_T1_DP_BASE || dp_bytes != OUTSIDE_T1_DP_BYTES) ? "dp-low" : !count ? "empty" : NULL;
++
++	for (unsigned int i = 0; i < count; i++) {
++		const uint64_t base = runs[i][0], end = runs[i][1];
++		if (end > base && !red_at) { red_at = outside_never_at(base, end); }
++		if (end <= base || ((base | end) & (OUTSIDE_CHECK_PAGE_SIZE - 1)) || (prev && base <= prev)) {
++			why = why ?: (end <= base ? "wrap" : ((base | end) & (OUTSIDE_CHECK_PAGE_SIZE - 1)) ? "align" : "order");
++			continue;
++		}
++		prev = end;
++		const uint64_t np64 = (end - base) / OUTSIDE_CHECK_PAGE_SIZE;
++		if (np64 > UINT32_MAX - total) { why = why ?: "wrap"; continue; }
++		const uint32_t np = (uint32_t)np64;
++		total += np;
++		unsigned int k = 0;
++		for (; k < 4; k++) { if (base >= blk[k][0] && end <= blk[k][1]) { pages[k] += np; break; } }
++		if (k == 4 && !out_at) { out_at = base; }
++	}
++	if (red_at) { *refused_out = total; *first_refused_out = red_at; return "redline"; }
++	if (why) { *refused_out = total; return why; }
++	if (out_at) { *refused_out = total; *first_refused_out = out_at; return "outside-t1"; }
++	if (span_end <= span_base || span_base > runs[0][0] || span_end < runs[count - 1][1] ||
++	    span_base < blk[0][0] || span_end > blk[3][1] || (span_end - span_base) > OUTSIDE_T1_MAX_SPAN) { *refused_out = total; return "span"; }
++	for (unsigned int k = 0; k < 4; k++) {
++		if (blk[k][2] && pages[k] != (uint32_t)((blk[k][1] - blk[k][0]) / OUTSIDE_CHECK_PAGE_SIZE)) { *refused_out = total; return "missing-whole"; }
++	}
++	if (total < OUTSIDE_T1_MIN_PAGES) { *refused_out = total; return "missing-conv"; }
++	return NULL;
+ }
+ 
+ struct outside_check {

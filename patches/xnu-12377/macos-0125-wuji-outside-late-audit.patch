@@ -1,0 +1,183 @@
+wuji: late UFS/SMMU/USB handoff audit in wuji_ufs_adopt and EARLY_BOOT C pre-fill
+
+--- a/bsd/dev/wuji_ufs.c
++++ b/bsd/dev/wuji_ufs.c
+@@ -1521,8 +1521,9 @@
+ 	unsigned attempt;
+ 	uint32_t cb;
+ 
+-	ufs_smmu_base = (volatile uint8_t *)ml_io_map(WUJI_UFS_SMMU_PA,
+-	    WUJI_UFS_SMMU_SIZE);
++	if (ufs_smmu_base == NULL) {
++		ufs_smmu_base = (volatile uint8_t *)ml_io_map(WUJI_UFS_SMMU_PA, WUJI_UFS_SMMU_SIZE);
++	}
+ 	if (ufs_smmu_base == NULL) {
+ 		return "map";
+ 	}
+@@ -1651,6 +1652,85 @@
+ 	return 0;
+ }
+ 
++/* ---- late handoff audit for C/D (before fw_list map, SMMU write, ctrl clear or disk I/O) ---- */
++extern bool arm_vm_outside_range(unsigned int index, uint64_t *base, uint64_t *end);
++extern uint8_t ml_outside_mode, ml_outside_late_bits;
++
++static inline uint32_t wuji_r32(volatile uint8_t *b, uint32_t o) { return *(volatile uint32_t *)(b + o); }
++
++static __attribute__((minsize)) bool
++wuji_outside_hit(uint64_t base, uint32_t len)
++{
++	uint64_t r0, r1;
++	if (!base || !len) { return false; }
++	if (base > ~4095ULL - len) { return true; }
++	const uint64_t lo = base & ~4095ULL, hi = (base + len + 4095ULL) & ~4095ULL;
++	for (unsigned int i = 0; arm_vm_outside_range(i, &r0, &r1); i++) {
++		if (lo < r1 && hi > r0) { return true; }
++	}
++	return false;
++}
++
++static __attribute__((minsize)) void
++wuji_ufs_outside_audit(uint64_t utrl)
++{
++	const uint8_t mode = ml_outside_mode;
++	if (!mode) { return; }
++	uint8_t bits = 42;
++	volatile uint8_t *const hc = wuji_ufs.hc;
++	const uint64_t utmrl = wuji_r32(hc, UFS_UTMRLBA) | ((uint64_t)wuji_r32(hc, UFS_UTMRLBAU) << 32);
++	if ((wuji_r32(hc, UFS_HCE) & 1U) && !(wuji_r32(hc, UFS_UTRLDBR) | wuji_r32(hc, UFS_UTMRLDBR) | (wuji_r32(hc, UFS_UTMRLRSR) & 1U)) &&
++	    !((wuji_r32(hc, UFS_CAP) & (1U << 30)) && (wuji_r32(hc, 0x380) & 1U)) && (utrl || !(wuji_r32(hc, UFS_UTRLRSR) & 1U)) &&
++	    !wuji_outside_hit(utrl, WUJI_UFS_FW_LIST_BYTES) && !wuji_outside_hit(utmrl, 4096)) { bits ^= 3U; }
++	volatile uint8_t *sm = ufs_smmu_base;
++	if (!sm) { sm = ufs_smmu_base = (volatile uint8_t *)ml_io_map(WUJI_UFS_SMMU_PA, WUJI_UFS_SMMU_SIZE); }
++	if (sm) {
++		const uint32_t cr0 = wuji_r32(sm, 0), idr0 = wuji_r32(sm, 0x20), idr1 = wuji_r32(sm, 0x24), idr2 = wuji_r32(sm, 0x28);
++		const uint32_t nsmr = idr0 & 0xffU, banks = idr1 & 0xffU, pages = 1U << (((idr1 >> 28) & 7U) + 1);
++		if ((cr0 & 0x401U) == 0x400U && (idr0 & (1U << 30)) && (idr2 & (1U << 12)) && !(idr1 >> 31) &&
++		    nsmr - 1U < 128U && banks - 1U < 128U && (pages + banks) <= 256U) {
++			uint32_t i = 0;
++			for (; i < nsmr; i++) {
++				if (!(wuji_r32(sm, 0x800 + 4 * i) >> 31)) { continue; }
++				const uint32_t s2cr = wuji_r32(sm, 0xc00 + 4 * i), type = (s2cr >> 16) & 3U, cb = s2cr & 0xffU;
++				if (type == 1U) { continue; }
++				if (type || cb >= banks || (((wuji_r32(sm, 0x1000 + 4 * cb) >> 16) & 3U) != 1U) ||
++				    (wuji_r32(sm, (pages + cb) * 4096U) & 1U)) { break; }
++			}
++			if (i == nsmr) { bits ^= 12U; }
++		}
++	}
++	volatile uint8_t *const gcc = (volatile uint8_t *)ml_io_map(0x00139000ULL, 4096);
++	if (gcc) {
++		if (((wuji_r32(gcc, 0x018) | wuji_r32(gcc, 0x090) | ~wuji_r32(gcc, 0x004)) >> 31) ||
++		    !(wuji_r32(gcc, 0x008) & (1U << 16)) || (wuji_r32(gcc, 0x000) & 1U)) {
++			bits ^= 48U;
++		} else {
++			volatile uint8_t *const dwc = (volatile uint8_t *)ml_io_map(0x0a60c000ULL, 4096);
++			if (dwc) {
++				const uint32_t id = wuji_r32(dwc, 0x120) >> 16, n = (wuji_r32(dwc, 0x144) >> 15) & 63U;
++				if ((id == 0x3331U || id == 0x5533U) && ((wuji_r32(dwc, 0x110) & 0x3000U) == 0x2000U) &&
++				    !(wuji_r32(dwc, 0x704) >> 31) && (wuji_r32(dwc, 0x70c) & (1U << 22)) && n - 1U < 32U) {
++					uint32_t i = 0;
++					for (; i < n; i++) {
++						const uint64_t addr = wuji_r32(dwc, 0x400 + 16 * i) | ((uint64_t)wuji_r32(dwc, 0x404 + 16 * i) << 32);
++						const uint32_t siz = wuji_r32(dwc, 0x408 + 16 * i) & 0xffffU;
++						if ((wuji_r32(dwc, 0x40c + 16 * i) & 0xfffcU) || (!addr && siz) ||
++						    wuji_outside_hit(addr, siz > 4096U ? siz : 4096U)) { break; }
++					}
++					if (i == n) { bits ^= 48U; }
++				}
++			}
++		}
++	}
++	ml_outside_late_bits = bits;
++	if (bits != 21U && mode == 2U) {
++		extern void boot_reset_watchdog_stop(void) __attribute__((weak_import));
++		if (&boot_reset_watchdog_stop) { boot_reset_watchdog_stop(); }
++		wuji_refuse("OUTSIDE-LATE", "late handoff check failed");
++	}
++}
++
+ /* ---- adopt the controller --------------------------------------------- */
+ 
+ static int
+@@ -1697,6 +1777,7 @@
+ 	wuji_ufs_hex("ufs: fw list", fw_list);
+ 	printf(lists, hi, lo, ufs_read(UFS_UTRLDBR), ufs_read(UFS_UTRLRSR),
+ 	    ufs_read(UFS_UTMRLBAU), ufs_read(UFS_UTMRLBA), ufs_read(UFS_UTMRLDBR), ufs_read(UFS_UTMRLRSR));
++	wuji_ufs_outside_audit(fw_list);
+ 	if (fw_list != 0 && (fw_list & 0xfffU) == 0 && fw_list != 0xffffffffffffffffULL) {
+ 		/* This DMA region works where a fresh buffer once reset the system
+ 		 * on the first command. Use 16 KiB for descriptors, 8 KiB for data. */
+--- a/osfmk/arm64/machine_routines.c
++++ b/osfmk/arm64/machine_routines.c
+@@ -2353,6 +2353,7 @@
+ #define ML_OUTSIDE_ADOPT        (strcmp(ml_outside_choice, "adopt") == 0)
+ static struct outside_check ml_outside_check;
+ static const char *ml_outside_audit_why;
++uint8_t ml_outside_late_bits, ml_outside_mode;  /* UFS[1:0], SMMU[3:2], USB[5:4]; mode 0/1(C)/2(D) */
+ static LCK_GRP_DECLARE(ml_outside_check_grp, "outside_check");
+ static LCK_MTX_DECLARE(ml_outside_check_lock, &ml_outside_check_grp);
+ 
+@@ -2437,6 +2438,11 @@
+ 	at += scnprintf(text + at, size - at, " refused %u from 0x%llx skipped %u%s", ml_outside_memory_refused,
+ 	    ml_outside_memory_first_refused, ml_outside_memory_skipped, arm_vm_outside_fault);
+ 	if (ml_outside_audit_why != NULL) { at += scnprintf(text + at, size - at, " audit %s", ml_outside_audit_why); }
++	if (ML_OUTSIDE_CHECK || ML_OUTSIDE_ADOPT) {
++		static const char *const st[4] = {"na", "ok", "fault", "na"};
++		const uint8_t b = ml_outside_late_bits;
++		at += scnprintf(text + at, size - at, " late ufs=%s smmu=%s usb=%s", st[b & 3], st[(b >> 2) & 3], st[(b >> 4) & 3]);
++	}
+ 	if (pictures != 0) {
+ 		at += scnprintf(text + at, size - at, " dp 0x%llx-0x%llx", pictures, pictures + bytes);
+ 	}
+@@ -2486,9 +2492,6 @@
+ 	}
+ }
+ 
+-/* Phase 1 stub: no device register reads; refuses with 0 pages until hardware audit lands. */
+-__startup_func static bool ml_outside_handoff_audit(const char **why) { *why = "unverified"; return false; }
+-
+ __startup_func
+ static void
+ ml_adopt_outside_memory(void)
+@@ -2501,7 +2504,7 @@
+ 	uint32_t adopted = 0, refused = 0, skipped = 0, sleep_v = 0;
+ 	uint64_t first_refused = 0, dp_bytes = 0, runs[64][2];
+ 	unsigned int count = 0;
+-	ml_outside_audit_why = NULL;
++	ml_outside_audit_why = NULL; ml_outside_mode = 0; ml_outside_late_bits = 0;
+ 
+ 	/* Default args (A/B/E/F): skip all C/D table and audit gates; identical to 36t. */
+ 	if (!ML_OUTSIDE_ADOPT && !ML_OUTSIDE_CHECK) { goto report; }
+@@ -2523,18 +2526,17 @@
+ 		} else { printf("outside-audit: refused-0 why=%s refused=%u from=0x%llx\n", why, refused, first_refused); }
+ 		goto report;
+ 	}
+-	if (!ml_outside_handoff_audit(&why)) {
+-		ml_outside_audit_why = why ?: "unverified";
+-		printf("outside-audit: refused-0 why=%s\n", ml_outside_audit_why);
+-		goto report;
+-	}
+-
+ 	if (!ML_OUTSIDE_ADOPT) {
+ 		if (ML_OUTSIDE_CHECK && arm_vm_outside_end != 0) {
+ 			ml_outside_check_map();
+ 			refused = ml_outside_check.refused;
+ 			first_refused = ml_outside_check.first_refused;
+ 			skipped = ml_outside_check.skipped;
++			if (outside_check_may_fill(&ml_outside_check)) {
++				for (unsigned int i = 0; arm_vm_outside_range(i, &base, &end); i++) { outside_check_fill(&ml_outside_check, base, end, 1); }
++				ml_outside_check.round = ml_outside_check.fills = 1;
++				ml_outside_mode = 1;
++			}
+ 		}
+ 		goto report;
+ 	}
+@@ -2557,6 +2559,7 @@
+ 	}
+ 	if (adopted != 0) {
+ 		const uint64_t bytes = ptoa_64(adopted);
++		ml_outside_mode = 2;
+ 
+ 		max_mem += bytes;
+ 		max_mem_actual += bytes;

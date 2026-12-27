@@ -12,6 +12,7 @@
 #include <sys/fcntl.h>
 #include <sys/kauth.h>
 #include <sys/sysctl.h>
+#include <kern/locks.h>
 #include <IOKit/IOLib.h>
 #include <pexpert/pexpert.h>
 #include "Sm8850Platform/Sm8850Rpmh.h"
@@ -351,6 +352,38 @@ SNS_TEXT(d_guard, "Seconds until the tablet resets itself, 0: not armed");
 SYSCTL_PROC(_kern, OID_AUTO, wuji_guard, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0 /* BR_GUARD_USER */, wuji_guard, "I", d_guard);
 SYSCTL_PROC(_kern, OID_AUTO, wuji_deadman, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 6 /* BR_GUARD_DEADMAN */, wuji_guard, "I", d_guard);
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+extern int wuji_spmi_read8(uint32_t ppid, uint8_t reg, uint8_t *value);
+extern int wuji_spmi_write8(uint32_t ppid, uint8_t reg, uint8_t value);
+LCK_GRP_DECLARE(wuji_next_grp, "wuji_next");
+LCK_MTX_DECLARE(wuji_next_lock, &wuji_next_grp);
+static int wuji_next SYSCTL_HANDLER_ARGS {
+#pragma unused(arg1, arg2)
+  uint8_t cell = 0;
+  int value = 0, err = 0;
+  lck_mtx_lock(&wuji_next_lock);
+  if (req->oldptr) {
+    if (wuji_spmi_read8(0x071, 0x48, &cell)) { err = EIO; goto out; }
+    value = cell == 0x1a;
+  }
+  err = sysctl_handle_int(oidp, &value, 0, req);
+  if (err || !req->newptr) goto out;
+  if (value != 0 && value != 1) { err = EINVAL; goto out; }
+  if (wuji_spmi_read8(0x071, 0x48, &cell)) { err = EIO; goto out; }
+  if (value == 1) {
+    if (cell == 0x1a) goto out;
+    if (cell != 0) { err = EBUSY; goto out; }
+    if (!wuji_spmi_write8(0x071, 0x48, 0x1a) && !wuji_spmi_read8(0x071, 0x48, &cell) && cell == 0x1a) goto out;
+    err = EIO;
+    if (wuji_spmi_read8(0x071, 0x48, &cell)) goto out;
+  }
+  // Clear only our marker, including a failed write that nevertheless landed.
+  if (cell == 0x1a && (wuji_spmi_write8(0x071, 0x48, 0) || wuji_spmi_read8(0x071, 0x48, &cell) || cell != 0)) err = EIO;
+out:
+  lck_mtx_unlock(&wuji_next_lock);
+  return err;
+}
+SNS_TEXT(d_next, "Next boot target in sdam@7100@0x48: 1=macOS (0x1a), 0=clear 0x1a (root only)");
+SYSCTL_PROC(_kern, OID_AUTO, wuji_next, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, wuji_next, "I", d_next);
 // kern.wuji_kmem: who holds the kernel's address ranges, a line for each (patch macos-0114).
 extern int wuji_kmem_text(char *, size_t);
 #define WUJI_KMEM_TEXT 1024
