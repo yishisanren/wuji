@@ -268,6 +268,40 @@ extern "C" const OSMetaClass *native_source_storage_parent(void)
     return storageParent;
 }
 
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+// NativeRamBlock drains writes under flushRw, then commits the dirty presence bitmap.
+// A Data write racing this last barrier invalidates the power-off decision.
+extern "C" volatile uint64_t native_data_persist_syncs;
+extern "C" volatile uint64_t native_data_flushes;
+extern "C" uint64_t wuji_ufs_data_writes(void);
+extern "C" volatile uint32_t native_data_persist_state;
+static IOBlockStorageDevice *dataDisk;
+static uint64_t dataWrites, dataCommits;
+static bool dataDiskReady() {
+    const uint32_t state = native_data_persist_state;
+    return state == 2 || state == 3;  // NativeRamBlock::attachStore: resumed or freshly initialized
+}
+extern "C" int wuji_data_disk_changed(void) {
+    return !dataDiskReady() || dataWrites != wuji_ufs_data_writes() ||
+        dataCommits != __atomic_load_n(&native_data_persist_syncs, __ATOMIC_ACQUIRE);
+}
+extern "C" int wuji_data_disk_sync(void) {
+    auto disk = __atomic_load_n(&dataDisk, __ATOMIC_ACQUIRE);
+    if (!disk || !dataDiskReady()) return kIOReturnNotReady;
+    // First drain writers already holding flushRw. Then require a quiet barrier.
+    // With no unflushed writes the confirmation takes the lock but sends no I/O.
+    if (disk->doSynchronize(0, 0, 0) != kIOReturnSuccess) return kIOReturnIOError;
+    for (unsigned attempt = 1; attempt < 3; ++attempt) {
+        dataWrites = wuji_ufs_data_writes();
+        dataCommits = __atomic_load_n(&native_data_persist_syncs, __ATOMIC_ACQUIRE);
+        const auto flushes = __atomic_load_n(&native_data_flushes, __ATOMIC_ACQUIRE);
+        if (disk->doSynchronize(0, 0, 0) != kIOReturnSuccess || !dataDiskReady()) return kIOReturnIOError;
+        if (!wuji_data_disk_changed() && flushes == __atomic_load_n(&native_data_flushes, __ATOMIC_ACQUIRE)) return 0;
+    }
+    return kIOReturnBusy;
+}
+#endif
+
 // The Data seed the loader placed in /chosen/memory-map. Its disk starts after UFS, whose store window
 // keeps the changed pages of the seed when the board enables persistence.
 static void start_data_disk(IOService *provider)
@@ -280,6 +314,9 @@ static void start_data_disk(IOService *provider)
     if (!disk) panic("SourceStorage: cannot allocate the Data disk");
     const char *step = !disk->init() ? "init" : !disk->attach(provider) ? "attach" : !disk->start(provider) ? "start" : nullptr;
     if (step) panic("SourceStorage: Data disk %s failed", step);
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+    __atomic_store_n(&dataDisk, static_cast<IOBlockStorageDevice *>(disk), __ATOMIC_RELEASE);
+#endif
     printf("SourceStorage: Data disk started\n");
 }
 

@@ -1,0 +1,407 @@
+wuji macOS: keep the first accepted power action. A held halt drains the
+Data overlay, console and UFS before SYSTEM_OFF. Never unmount on this path.
+A separate callout resets on stalls, even before watchdog pings stop.
+
+--- a/bsd/kern/kern_xxx.c
++++ b/bsd/kern/kern_xxx.c
+@@ -71,6 +71,7 @@
+ #include <pexpert/pexpert.h>
+ #include <kern/sched_prim.h>
+ #include <kern/clock.h>
++#include <kern/thread_call.h>
+ #include <kern/thread.h>
+ 
+ /* Abnormal exits, written by proc_prepareexit (bsd/kern/kern_exit.c). */
+@@ -412,10 +413,25 @@
+ 
+ extern void delay(int usec);
+ 
++/* The first accepted action wins, including the entire delay before a serial or guard reset. */
++enum { WUJI_NONE, WUJI_RESET, WUJI_HALT };
++int wuji_power_latch(int halt);
++int
++wuji_power_latch(int halt)
++{
++	static int action;
++	int prior = WUJI_NONE;
++	(void)__atomic_compare_exchange_n(&action, &prior, halt ? WUJI_HALT : WUJI_RESET, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
++	return prior;
++}
++
+ void wuji_snapshot(void);
+ void
+ wuji_snapshot(void)
+ {
++	if (wuji_power_latch(0) != WUJI_NONE) {
++		return;
++	}
+ 	extern volatile int wuji_console_frozen;
+ 	extern thread_t volatile wuji_console_owner;
+ 	wuji_console_owner = current_thread();
+@@ -489,7 +505,7 @@
+  * firmware offers it, else SYSTEM_RESET; the log is flushed to UFS first.
+  */
+ volatile int wuji_snapshot_taken;
+-static volatile uint64_t wuji_reboot_asked_ns;
++static uint64_t wuji_reboot_asked_ns;
+ static int wuji_autoreset_secs;
+ 
+ static uint64_t
+@@ -520,47 +536,132 @@
+ 
+ /* wuji (kits/wuji/BootReset.c): no ping of the hardware watchdog from here on, and no guard is armed or taken back: a reset that was asked for
+  * comes, within 30 s even if the thread that does it gets stuck on its way. Any context, no lock. */
+-extern void boot_reset_watchdog_stop(void) __attribute__((weak_import));
+-
+-static void __attribute__((noreturn))
+-wuji_autoreset_now(const char *why)
+-{
+-	if (&boot_reset_watchdog_stop) {
+-		boot_reset_watchdog_stop();
+-	}
++extern void boot_reset_watchdog_stop(void);
++
++extern void boot_reset_finish(int off) __attribute__((noreturn));
++extern int wuji_log_flush_final(void);
++extern int wuji_sync_volumes(void);
++extern int wuji_data_disk_sync(void);
++extern int wuji_data_disk_changed(void);
++extern int wuji_ufs_sleep_quiesce(uint32_t ms);
++
++static void
++wuji_stop_devices(void)
++{
+ 	if (&wuji_audio_quiesce) {
+ 		wuji_audio_quiesce();
+ 	}
+ 	if (&wuji_cell_reset) {
+ 		wuji_cell_reset();
+ 	}
+-	const int64_t reset2 = (int64_t)wuji_psci(0x8400000aULL, 0xc4000012ULL, 0);
++}
++
++static void
++wuji_autoreset_now(const char *why)
++{
++	if (wuji_power_latch(0) == WUJI_HALT) {
++		return;
++	}
++	boot_reset_watchdog_stop();
++	wuji_stop_devices();
++	const int64_t reset2 = (int32_t)wuji_psci(0x8400000aULL, 0xc4000012ULL, 0);
+ 	printf("wuji-autoreset: %s at %llu s; PSCI %s (features %lld)\n", why,
+ 	    (unsigned long long)(wuji_uptime_ns() / NSEC_PER_SEC), reset2 >= 0 ? "SYSTEM_RESET2 warm" : "SYSTEM_RESET",
+ 	    (long long)reset2);
+ 	printf("wuji-autoreset: end of log\n");
+-	extern void wuji_log_flush_final(void);
+-	wuji_log_flush_final();
++	(void)wuji_log_flush_final();
+ 	delay(200 * 1000);
+-	if (reset2 >= 0) {
+-		(void)wuji_psci(0xc4000012ULL, 0, 0);
+-	}
+-	(void)wuji_psci(0x84000009ULL, 0, 0);
+-	for (;;) {
+-		__asm__ volatile ("wfe");
+-	}
++	boot_reset_finish(0);
+ }
+ 
+ void wuji_autoreset_note_reboot(void);
+ void
+ wuji_autoreset_note_reboot(void)
+ {
+-	if (&boot_reset_watchdog_stop) {
++	if (wuji_power_latch(0) != WUJI_HALT) {
+ 		boot_reset_watchdog_stop();
+-	}
+-	if (wuji_reboot_asked_ns == 0) {
+-		wuji_reboot_asked_ns = wuji_uptime_ns();
+-	}
++		(void)os_atomic_cmpxchg(&wuji_reboot_asked_ns, 0, wuji_uptime_ns(), release);
++	}
++}
++
++/* An independent callout can reset even if a filesystem, log mutex or UFS command never returns. */
++static void
++wuji_power_timeout(__unused void *arg, void *stage)
++{
++	printf("wuji-power: %s timeout, resetting\n", (const char *)stage);
++	boot_reset_finish(0);
++}
++
++static uint64_t
++wuji_power_arm(thread_call_t timer, uint32_t ms, const char *stage, uint64_t limit)
++{
++	uint64_t deadline;
++	clock_interval_to_deadline(ms, NSEC_PER_MSEC, &deadline);
++	deadline = MIN(deadline, limit);
++	thread_call_enter1_delayed(timer, (void *)stage, deadline);
++	return deadline;
++}
++
++static void
++wuji_power_check(thread_call_t timer, uint64_t deadline, const char *stage)
++{
++	if (!thread_call_cancel(timer) || mach_absolute_time() >= deadline) {
++		wuji_power_timeout(NULL, (void *)stage);
++	}
++}
++
++/* The winning syscall is a sleepable thread. It does not depend on the autoreset thread starting. */
++static void __attribute__((noreturn))
++wuji_power_off(int opt)
++{
++	thread_call_t timer = thread_call_allocate(wuji_power_timeout, NULL);
++	if (timer == NULL) {
++		printf("wuji-power: no timer, resetting\n");
++		boot_reset_finish(0);
++	}
++	/* A guard can stop pings during device shutdown. Include even that time in the 14 s budget. */
++	const uint64_t limit = wuji_power_arm(timer, 13500, "prepare", UINT64_MAX);
++	const int off = (int32_t)wuji_psci(0x8400000aULL, 0x84000008ULL, 0) >= 0;
++	wuji_stop_devices();
++	wuji_reboot_replay();
++	wuji_reboot_held = 1;
++	int error = 0;
++	if (!off) {
++		printf("wuji-power: SYSTEM_OFF unsupported, resetting\n");
++	} else {
++		if (!(opt & RB_NOSYNC)) {
++			error = wuji_sync_volumes();
++		}
++		if (error) {
++			printf("wuji-power: volume sync %d, resetting\n", error);
++		} else if ((error = wuji_data_disk_sync()) != 0) {
++			printf("wuji-power: Data sync %d, resetting\n", error);
++		} else {
++			printf("wuji-power: opt 0x%x Data synced, SYSTEM_OFF pending UFS flush\n", opt);
++		}
++	}
++	wuji_power_check(timer, limit, "prepare");
++
++	uint64_t due = wuji_power_arm(timer, 2000, "log", limit);
++	boot_reset_watchdog_stop();
++	printf("wuji-autoreset: end of log\n");
++	const int log_error = wuji_log_flush_final();
++	wuji_power_check(timer, due, "log");
++	if (log_error) {
++		printf("wuji-power: log %d, resetting\n", log_error);
++	}
++	if (!off || error || log_error) {
++		boot_reset_finish(0);
++	}
++	due = wuji_power_arm(timer, 3500, "UFS", limit);
++	error = wuji_ufs_sleep_quiesce(3000);
++	wuji_power_check(timer, due, "UFS");
++	/* Success holds the command lock. No further disk access, even if SYSTEM_OFF returns. */
++	if (error || wuji_data_disk_changed()) {
++		printf("wuji-power: UFS error %d or late Data write, resetting\n", error);
++		boot_reset_finish(0);
++	}
++	boot_reset_finish(1);
+ }
+ 
+ static void
+@@ -602,13 +703,11 @@
+ 		if (snapshot_ns && now - snapshot_ns >= 10 * NSEC_PER_SEC) {
+ 			wuji_autoreset_now("crash-loop snapshot");
+ 		}
+-		if (wuji_reboot_asked_ns && now - wuji_reboot_asked_ns >= 5 * NSEC_PER_SEC) {
++		const uint64_t asked = os_atomic_load(&wuji_reboot_asked_ns, acquire);
++		if (asked && now >= asked && now - asked >= 5 * NSEC_PER_SEC) {
+ 			wuji_autoreset_now("user space asked for a reboot");
+ 		}
+ 		if (now >= (uint64_t)wuji_autoreset_secs * NSEC_PER_SEC) {
+-			if (&boot_reset_watchdog_stop) {
+-				boot_reset_watchdog_stop();     /* before the log */
+-			}
+ 			/* No snapshot: PE_initialize_console writes memory that is read-only by now, and the panic took the place of the reset. */
+ 			wuji_autoreset_now("timeout");
+ 		}
+@@ -664,12 +763,34 @@
+ #endif
+ 	}
+ 
+-	/*
+-	 * wuji bring-up: name who asks for the reboot and why (launchd passes its reason in msg), then hold the caller
+-	 * instead of unmounting, so the console keeps the screen before it (boot argument wuji-hold-reboot=0 reboots).
+-	 * The 6d639da boot rebooted from user space at the Apple logo and panicked unmounting.
+-	 */
+-	{
++	if (uap->opt & RB_PANIC && uap->msg != USER_ADDR_NULL) {
++		message = (char *)kalloc_data(kPanicStringMaxLen, Z_WAITOK | Z_ZERO);
++		if (!message) {
++			return ENOMEM;
++		}
++		int copy_error = copyinstr(uap->msg, (void *)message, kPanicStringMaxLen, (size_t *)&dummy);
++		if (copy_error != 0 && copy_error != ENAMETOOLONG) {
++			strncpy(message, "user space RB_PANIC message copyin failed", kPanicStringMaxLen - 1);
++		} else {
++			message[kPanicStringMaxLen - 1] = '\0';
++		}
++	}
++
++#if CONFIG_MACF
++#if (DEVELOPMENT || DEBUG)
++	if (uap->opt & RB_PANIC) {
++		/* on dev/debug kernels: allow anyone to call panic */
++		goto skip_cred_check;
++	}
++#endif
++
++	error = mac_system_check_reboot(current_cached_proc_cred(p), uap->opt);
++#if (DEVELOPMENT || DEBUG)
++skip_cred_check:
++#endif
++#endif
++	/* Hold only after both authorization checks. A panic always goes to reboot_kernel. */
++	if (!error && !(uap->opt & RB_PANIC)) {
+ 		char why[256] = "";
+ 		int hold = 1;
+ 		size_t got = 0;
+@@ -678,18 +799,16 @@
+ 		}
+ 		why[sizeof(why) - 1] = '\0';
+ 		(void)PE_parse_boot_argn("wuji-hold-reboot", &hold, sizeof(hold));
+-		/* Only the first request speaks: launchd asks again from other threads, and each replay scrolled the last away. */
+-		static SInt32 wuji_reboot_calls;
+-		const bool first_call = OSIncrementAtomic(&wuji_reboot_calls) == 0;
+-		if (first_call || !hold) {
++		const int halt = wuji_autoreset_secs > 0 && (uap->opt & (RB_HALT | RB_UPSDELAY)) != 0;
++		const bool first_call = !hold || !wuji_power_latch(halt);
++		if (first_call) {
+ 			printf("wuji-reboot: %s[%d] opt 0x%x: %s\n", p->p_name, proc_getpid(p), uap->opt, why[0] ? why : "(no message)");
+ 		}
+-		/* Held or not, nothing plays from here: the amplifiers into reset (idempotent, every call). */
+-		if (&wuji_audio_quiesce) {
+-			wuji_audio_quiesce();
+-		}
+-		if (&wuji_cell_reset && !(uap->opt & RB_PANIC)) {
+-			wuji_cell_reset();
++		if (first_call) {
++			if (hold && halt) {
++				wuji_power_off(uap->opt);
++			}
++			wuji_stop_devices();
+ 		}
+ 		if (hold) {
+ 			if (first_call) {
+@@ -706,32 +825,6 @@
+ 		}
+ 	}
+ 
+-	if (uap->opt & RB_PANIC && uap->msg != USER_ADDR_NULL) {
+-		message = (char *)kalloc_data(kPanicStringMaxLen, Z_WAITOK | Z_ZERO);
+-		if (!message) {
+-			return ENOMEM;
+-		}
+-		int copy_error = copyinstr(uap->msg, (void *)message, kPanicStringMaxLen, (size_t *)&dummy);
+-		if (copy_error != 0 && copy_error != ENAMETOOLONG) {
+-			strncpy(message, "user space RB_PANIC message copyin failed", kPanicStringMaxLen - 1);
+-		} else {
+-			message[kPanicStringMaxLen - 1] = '\0';
+-		}
+-	}
+-
+-#if CONFIG_MACF
+-#if (DEVELOPMENT || DEBUG)
+-	if (uap->opt & RB_PANIC) {
+-		/* on dev/debug kernels: allow anyone to call panic */
+-		goto skip_cred_check;
+-	}
+-#endif
+-
+-	error = mac_system_check_reboot(current_cached_proc_cred(p), uap->opt);
+-#if (DEVELOPMENT || DEBUG)
+-skip_cred_check:
+-#endif
+-#endif
+ 	if (!error) {
+ 		OSBitOrAtomic(P_REBOOT, &p->p_flag);  /* No more signals for this proc */
+ 		error = reboot_kernel(uap->opt, message);
+--- a/bsd/dev/wuji_ufs.c
++++ b/bsd/dev/wuji_ufs.c
+@@ -3131,7 +3131,9 @@
+ wuji_log_flush(boolean_t final)
+ {
+ 	lck_mtx_lock(&wuji_log_lock);
+-	wuji_log_flush_body(final);
++	if (!wuji_log_hdr.final) {
++		wuji_log_flush_body(final);
++	}
+ 	lck_mtx_unlock(&wuji_log_lock);
+ }
+ 
+@@ -3183,13 +3185,19 @@
+ 	}
+ }
+ 
+-void wuji_log_flush_final(void);
+-void
++int wuji_log_flush_final(void);
++int
+ wuji_log_flush_final(void)
+ {
+-	if (wuji_log_on) {
+-		wuji_log_flush(TRUE);
+-	}
++	if (!wuji_log_on) {
++		return 0;
++	}
++	lck_mtx_lock(&wuji_log_lock);
++	const uint32_t errors = wuji_log_hdr.errors;
++	wuji_log_flush_body(TRUE);
++	const int result = wuji_log_hdr.errors == errors ? 0 : EIO;
++	lck_mtx_unlock(&wuji_log_lock);
++	return result;
+ }
+ 
+ static void
+@@ -3360,6 +3368,14 @@
+ 	return 0;
+ }
+ 
++static uint64_t wuji_data_write_seq;
++uint64_t wuji_ufs_data_writes(void);
++uint64_t
++wuji_ufs_data_writes(void)
++{
++	return os_atomic_load(&wuji_data_write_seq, acquire);
++}
++
+ int wuji_ufs_vwrite(uint64_t lba, uint32_t blocks, const void *src, int fua);
+ int
+ wuji_ufs_vwrite(uint64_t lba, uint32_t blocks, const void *src, int fua)
+@@ -3368,13 +3384,19 @@
+ 	if (!wuji_ufs_vready() || src == NULL) {
+ 		return EIO;
+ 	}
++	const struct wuji_fill *f = wuji_fill();
+ 	while (blocks) {
+ 		uint64_t physical;
+ 		uint32_t run;
+ 		const struct wuji_vud_segment *s = wuji_vud_run(lba, blocks, &physical, &run);
+-		if (s == NULL || s->vblock < wuji_fill()->data_first) {
++		if (s == NULL || s->vblock < f->data_first) {
+ 			printf("wuji-vud: write refused at VUD block %llu\n", lba - WUJI_VUD_BASE);
+ 			return EPERM;
++		}
++		/* The checked fill rows separate Data from export and BootLog. Count once before
++		 * taking either kind of slot, even if the request later stalls between chunks. */
++		if (in == src && s->vblock - f->data_first < f->data_blocks) {
++			os_atomic_inc(&wuji_data_write_seq, acq_rel);
+ 		}
+ 		if (ufs_slots_usable()) {
+ 			int error = ufs_slot_rw(physical, run, (uint8_t *)(uintptr_t)in, TRUE, fua != 0);
+@@ -3861,6 +3883,10 @@
+ 		printf("wuji-stall: the mirror's writer is stuck, the mirror is not written\n");
+ 		return;
+ 	}
++	if (wuji_log_hdr.final) {
++		lck_mtx_unlock(&wuji_log_lock);
++		return;
++	}
+ 	if (wuji_cmd_trylock()) {
+ 		wuji_cmd_unlock();
+ 		wuji_log_flush_body(FALSE);

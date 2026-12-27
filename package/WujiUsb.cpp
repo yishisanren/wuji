@@ -9,11 +9,10 @@
 // (WujiUsbXdci.cpp, wuji-f 0x100, from UniXNU-sheng's drivers/QcomDwc3): it drives the same controller and refuses to start with 0x1.
 //
 // Order, as pandora's pu_probe and pu_serial, one kernel thread:
-//  1. Survey, reads only, each region named before its first access (TouchProbe.cpp next()): GCC USB30_PRIM (five clocks, BCR,
-//     GDSC); only with core and iface clocks running, the power domain up and the reset released, the DWC3 global and device
+//  1. Survey, each region named before its first access (TouchProbe.cpp next()): GCC USB30_PRIM (five clocks, BCR,
+//     GDSC); only with clocks running, the power domain up and the reset released, the DWC3 global and device
 //     registers twice 100 ms apart (an event count or state that moves means someone still runs it) and QSCRATCH; then the APPS SMMU
-//     entry of stream 0x40 and its bank. The eUSB2 PHY (0x88e3000), its NXP repeater (I2C 0x4f) and the QMP PHY (0x88e8000) are not
-//     read: their clocks are not ours to check (pandora_usb.c does the same); ABL's fastboot leaves them trained.
+//     entry of stream 0x40 and its bank. The inherited-state check needs no new mappings for PHYs or their supplies.
 //  2. Unless WUJI_F_USB_AUDIT: one physically contiguous, cacheable 52 KiB buffer (DMA arena + core context: no static arrays in the
 //     kernel's __DATA), below 4 GiB if possible, and wuji_usb_cdc_init: the module's inherited-state checks, halt, SMMU plan (no write
 //     on wuji: stream 0x40 already selects pass-through bank 4, WujiUsbSoc.h), PHY keep-awake and software VBUS, core reset, run.
@@ -21,8 +20,8 @@
 //     open, restarting from the oldest kept line at each open (serve), and serves controller events: 1 ms passes while anything
 //     moves, 10 ms when idle, 50 ms after 5 s without a host (no interrupt: the DWC3 IRQ is not ours). Interrupts are masked
 //     only inside one pass (bounded by the core's own 10 ms command timeouts).
-//     macOS: a controller that is found off is brought up first (WujiUsbCold.h, boot argument wuji-usb-cold); one that is on, as after fastboot,
-//     is taken as it always was.
+//     macOS: bring up a controller found off or left idle without its settings (WujiUsbCold.h, boot argument wuji-usb-cold).
+//     A configured or active device is taken as it always was. Audit is read-only.
 //  4. kern.wuji_usbhost (WujiUsb.h): the host role and the single steps towards it, done by this same thread between two passes: hostRound,
 //     autoTurn. Without a request that is one load a pass.
 #include <IOKit/IOLib.h>
@@ -192,7 +191,7 @@ void next(const char *what, uint64_t pa, unsigned ms) {
 void fail(int step) {wuji_usb_stats[0] = (uint32_t)-step; WUJI_LOG("wuji usb: step %d failed\n", step);}
 
 // pandora_usb.c pu_dwc3 (offsets from 0xa600000).
-void dwcDump(const char *when) {
+void dwcDump(const char *when, bool save) {
     WUJI_LOG("wuji usb: dwc3 %s: GSNPSID %08x GCTL %08x GSTS %08x GUSB2PHYCFG %08x GUSB3PIPECTL %08x DCFG %08x DCTL %08x DEVTEN %08x "
              "DSTS %08x DALEPENA %08x GEVNT %08x:%08x size %08x count %08x HWPARAMS0 %08x HWPARAMS3 %08x\n", when,
              rd(gDwc, 0xc120), rd(gDwc, 0xc110), rd(gDwc, 0xc118), rd(gDwc, 0xc200), rd(gDwc, 0xc2c0), rd(gDwc, 0xc700),
@@ -200,6 +199,13 @@ void dwcDump(const char *when) {
              rd(gDwc, 0xc408), rd(gDwc, 0xc40c), rd(gDwc, 0xc140), rd(gDwc, 0xc14c));
     WUJI_LOG("wuji usb: qscratch %s: GENERAL_CFG %08x HS_PHY_CTRL %08x SS_PHY_CTRL %08x PWR_EVNT_IRQ_STAT %08x\n", when,
              rd(gDwc, 0xf8808), rd(gDwc, 0xf8810), rd(gDwc, 0xf8830), rd(gDwc, 0xf8858));
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+    WUJI_LOG("wuji usb: %s: GUCTL1 %08x Cgctl %08x\n", when, rd(gDwc, 0xc11c), rd(gDwc, 0xf8828));
+#endif
+    if (save) {
+        wuji_usb_stats[1] = rd(gDwc, 0xc120); wuji_usb_stats[2] = rd(gDwc, 0xc110);
+        wuji_usb_stats[3] = rd(gDwc, 0xc704); wuji_usb_stats[4] = rd(gDwc, 0xc70c);
+    }
 }
 
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
@@ -223,6 +229,8 @@ wuji_usb_cold::Cold<ColdIo> gCold;      // with wuji_port0_take held
 uint32_t gColdArg = 1;                  // wuji-usb-cold. 0: a controller that is off stays off; 1: it is brought up; 2, 3: test images only, Cold::off
 bool gStartPort;                        // the USB thread's: wuji_usb_start took the port, before the display could
 void startPortGive() {if (gStartPort) wuji_port0_give(); gStartPort = false;}
+WUJI_USB_TEXT(kAfterCold, "after cold start");
+int refused() {WUJI_LOG("wuji usb: handoff refused, no takeover\n"); return -2;}
 #else
 void startPortGive() {}
 #endif
@@ -237,12 +245,16 @@ bool clocksOn() {
     // pandora's gate before reading the controller, plus CFG_GDSCR.POWER_UP_COMPLETE (bit 16), which QcomUsbInspectInherited checks.
     return !((core & kClkOff) || (iface & kClkOff) || !(gdscr & (1u << 31)) || !(cfg & (1u << 16)) || (bcr & 1u));
 }
-int survey() {
+__attribute__((minsize)) int survey() {
     if (!mapWindow(gGcc, kGcc, kGccBytes)) return -1;
     next(kWhatGcc, kGcc, 1200);
     bool on = clocksOn();
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+    const auto power = gCold.powerState();
+    if (power == gCold.Unsafe) return refused();
+    on = power == gCold.Up;
     if (gStartPort && !(gFlags & WUJI_F_USB_AUDIT) && (on ? gColdArg == 2 || gColdArg == 3 : gColdArg != 0)) {
+        if (!on) WUJI_LOG("wuji usb: handoff off or held in reset, cold start\n");
         gPlatform.cold = gCold.start(on ? gColdArg : 0);
         on = clocksOn() && gPlatform.cold;
     }
@@ -251,13 +263,36 @@ int survey() {
         WUJI_LOG("wuji usb: core or iface clock off, power domain off or reset held: the controller is not read\n");
         return -2;
     }
-    if (!mapWindow(gDwc, kDwc, kDwcBytes)) return -3;
+    if (!gDwc.va && !mapWindow(gDwc, kDwc, kDwcBytes)) return -3;
     next(kWhatDwc, kDwc + 0xc000, 1200);
-    dwcDump(kAtStart);
-    wuji_usb_stats[1] = rd(gDwc, 0xc120); wuji_usb_stats[2] = rd(gDwc, 0xc110);
-    wuji_usb_stats[3] = rd(gDwc, 0xc704); wuji_usb_stats[4] = rd(gDwc, 0xc70c);
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+    if (gCold.powerState() != gCold.Up) return refused();
+    const bool inspect = !gPlatform.cold && !(gFlags & WUJI_F_USB_AUDIT) && gColdArg <= 1;
+    const int first = inspect ? gCold.inherited() : 0;
+#endif
+    dwcDump(kAtStart, true);
     IOSleep(100);
-    dwcDump(kLater);
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+    if (gCold.powerState() != gCold.Up) return refused();
+#endif
+    dwcDump(kLater, false);
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+    if (inspect) {
+        const int last = gCold.inherited();
+        if (first == gCold.Invalid || last == gCold.Invalid || (first > 0 && last > 0 && first != last)) return refused();
+        if (first > 0 && last > 0) {
+            if (!gStartPort || !gColdArg) return refused();
+            WUJI_LOG("wuji usb: handoff idle, missing settings, cold start (%d rings)\n", last);
+            gPlatform.cold = gCold.start(0, last);
+            if (!gPlatform.cold || !clocksOn() || gCold.powerState() != gCold.Up) return refused();
+            dwcDump(kAfterCold, true);
+        } else if (first == gCold.Configured && last == gCold.Configured) {
+            WUJI_LOG("wuji usb: handoff configured, CDC takeover\n");
+        } else {
+            WUJI_LOG("wuji usb: warning: incomplete but active or changing, CDC takeover\n");
+        }
+    }
+#endif
     if (!mapWindow(gSmmu, kSmmu, kSmmuBytes)) return -4;
     next(kWhatSmmu, kSmmu, 1200);   // as the other regions: long enough for wuji_ufs.c to copy the line before a possible hang
     // TouchProbe.cpp smmuDump: the stream match registers and the bank they select (SMMUv2: banks from (1 << (NUMPAGENDXB + 1))
@@ -1335,6 +1370,13 @@ void run() {
     p.gcc_va = (uintptr_t)gGcc.va; p.usb_va = (uintptr_t)gDwc.va; p.smmu_va = (uintptr_t)gSmmu.va;
     p.sleep_ms = IOSleep;
     next(kWhatTakeover, kDwc + 0xc704, 1200);
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+    // Interrupts are still enabled. Require the exclusive, untranslated route that makes QcomUsbBypassPlan a no-op.
+    if (p.cold && (wuji_usb_bank_on(gSmmu.va, nullptr, nullptr, true) != UsbBankOk || wuji_usb_bank().route.bank != kFirstBank)) {
+        WUJI_LOG("wuji usb: cold handoff refused: SMMU bank 4 not ready\n");
+        fail(4); return;
+    }
+#endif
     const int up = wuji_usb_cdc_init(&p);
     status(up ? kStarted : kRefused);
     if (!up) {fail(6); return;}

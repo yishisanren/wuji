@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: MIT
-// Board power transitions and opt-in reset diagnostics. Normal macOS shutdown
-// uses the platform callback; BootLog arguments control diagnostic reset paths.
+// Board power transitions for held requests and the platform callback.
 #include <kern/clock.h>
 #include <kern/thread.h>
 #include <mach/mach_time.h>
@@ -45,9 +44,41 @@ static int platform_power_invoke(uint32_t fid) {
   IOLog("[power] PSCI %x returned %lld\n", fid, (long long)status);
   return -1;
 }
+extern int wuji_power_latch(int halt);
+void boot_reset_watchdog_stop(void);
+void boot_reset_finish(int off) __attribute__((noreturn));
+
+// Also called from the deadline handler. Never go back to the disk: slot 0 may be locked.
+void boot_reset_finish(int off) {
+  static unsigned entered;
+  if (!__atomic_exchange_n(&entered, 1, __ATOMIC_ACQ_REL)) {
+    boot_reset_watchdog_stop();
+    if (off) {
+      const int rc = (int32_t)psci(BootPowerOff, 0);
+      IOLog("[power] SYSTEM_OFF returned %d, resetting\n", rc);
+    }
+    if ((int32_t)psci(PsciFeatures, PsciSystemReset2_64) >= 0) (void)psci(PsciSystemReset2_64, 0);
+    (void)psci(BootPowerReset, 0);
+    IOLog("[power] reset returned, waiting for watchdog\n");
+  }
+  for (;;) __asm__ volatile("wfe");
+}
 extern void wuji_torch_restart(void);   // WujiTorch.c
 static int platform_halt_restart(unsigned type) {
-  if (type == kPEHaltCPU || type == kPERestartCPU) wuji_torch_restart();   // not in a panic, whose types and notices come here too
+  const int halt = type == kPEHaltCPU || type == kPEUPSDelayHaltCPU;
+  if (halt || type == kPERestartCPU) {
+    if (wuji_power_latch(halt)) {
+      for (;;) __asm__ volatile("wfe");  // the owner is already finishing
+    }
+    boot_reset_watchdog_stop();
+    wuji_torch_restart();
+    if (halt) {
+      if (!platform_off_available) IOLog("[power] SYSTEM_OFF unsupported, resetting\n");
+      boot_reset_finish(platform_off_available);
+    }
+    if (platform_reset_available) (void)platform_power_invoke(BootPowerReset);
+    boot_reset_finish(0);
+  }
   IOLog("[power] platform request %u off=%d reset=%d\n", type,
         platform_off_available, platform_reset_available);
   return boot_power_dispatch(type, platform_off_available, platform_reset_available,

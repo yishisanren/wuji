@@ -688,6 +688,7 @@ configuration = [
 ]
 procedure = ["Boot and read the wuji soccp: and wuji battery: lines; the BootLog battery row follows the published values."]
 findings = [
+  "macOS: held HALT and UPS requests flush local volumes (unless NOSYNC), the Data overlay, console and UFS before PSCI SYSTEM_OFF. Any failure falls back to reset. Hardware power-off and charging remain unverified.",
   "Sleep and watchdogd are disabled for bring-up; the hooks only satisfy link requirements.",
   "Panel standby follows GopFramebuffer's display power hooks (display area: WujiDisplayStandby.cpp, disp-standby=2); system sleep/wake darkening (sheng) is deferred until wuji has platform sleep.",
   "Observed on the device with f4c38b8 (apfs-112): wuji soccp: doorbells by interrupt (attach 0); slave-kernel 0x206; GLINK version agreed after 0 ms; channel PMIC_RTR_SOCCP_APPS up at 36.1 s; wuji battery: cycle 1 (ids qti) status=4 capacity=10000 (answers 21, errors 0, timeouts 0); published: 100%, 4502 mV, 40 mA, plugged in. The SOCCP channel came up the same way on apfs-106 to apfs-111, and apfs-111 kept answering (cycle 3: 57 answers, 0 errors).",
@@ -700,7 +701,7 @@ completion = ["Battery level is reported and sleep and wake work."]
 limits = [
   "No platform sleep: sleep-disabled = 1 and the power key only drives panel standby.",
   "Charger control and battery health are read-only through battmgr; nothing is written back.",
-  "There is no real power-off: the low-battery guard and Settings > Shut Down both end in 0035's warm reset to Android. A real shutdown waits for UniXNU-aston's read-only unmount patch to be proven on wuji in its own boot.",
+  "On iPadOS there is no real power-off: the low-battery guard and Settings > Shut Down both end in 0035's warm reset to Android. A real shutdown waits for UniXNU-aston's read-only unmount patch to be proven on wuji in its own boot.",
 ]
 next_action = [
   "Implement platform sleep (the official platform-sleep path) after the buttons move to interrupts, and record the suspend and resume lines.",

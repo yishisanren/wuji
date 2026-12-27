@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Copyright (c) 2026, the authors of UniXNU-baldur and those named in its package/BaldurUsb/UPSTREAM. All rights reserved.
-// The primary USB controller from cold (WujiUsb.cpp, macOS): after a boot from storage the firmware has its power domain off (work/t527/plan.md).
+// The primary USB controller from cold (WujiUsb.cpp, macOS): the firmware may leave the domain off or a powered but unconfigured device.
 // Steps, order, times and the USB 2 PHY's table are UniXNU-baldur's BaldurUsbCore.h and BaldurUsbRails.h (13738e0a: Lenovo Y700 gen 5, the same
 // SoC, controller, PHYs and repeater); S9 and S12 also this tablet's own UEFI driver, UsbConfigDxe 0x76bc to 0x77b8. Logic only: WujiUsb.cpp and
 // work/t527/host include it, each with its own Io underneath.
@@ -32,7 +32,7 @@ enum : uint32_t {
     PhyDomain = 0x18,                                                                                                               // GccPhy
     RefSs = 0x4c, RefHs = 0x5c,                                                                                                     // Tcsr
     Gsbuscfg0 = 0xc100, Gsbuscfg1 = 0xc104, Gctl = 0xc110, Guctl1 = 0xc11c, Gsnpsid = 0xc120, Guctl = 0xc12c, Gusb2phycfg = 0xc200,  // Dwc
-    Gusb3pipectl = 0xc2c0, Gtxfifosiz0 = 0xc300, Grxfifosiz0 = 0xc380, Gevntsiz0 = 0xc408, Guctl3 = 0xc60c, Gfladj = 0xc630, Dctl = 0xc704,
+    Ghwparams1 = 0xc144, Gusb3pipectl = 0xc2c0, Gtxfifosiz0 = 0xc300, Grxfifosiz0 = 0xc380, Gevntsiz0 = 0xc408, Guctl3 = 0xc60c, Gfladj = 0xc630, Dctl = 0xc704,
     Devten = 0xc708, Dsts = 0xc70c, Dalepena = 0xc720, Unknown0 = 0xd010, General = 0xf8808, Cgctl = 0xf8828,
 };
 constexpr uint32_t kOff = 1u << 31, kRun = 1u << 31, kReset = 1u << 30, kHalted = 1u << 22, kRate = 0x371f, kMaster200MHz = 0x105, kDwc31 = 0x33313130;
@@ -143,10 +143,66 @@ template <class Io> struct Cold {
                  rd(Gcc, RcgUtmi), rd(Gcc, RcgUtmi + 4), rd(Gcc, RcgAux), rd(Gcc, RcgAux + 4), rd(PinAux, 0), rd(PinAux, 4));
         return allowed == 0xf || no(0, allowed);           // the firmware may have switched the controller off
     }
-    bool on() {
+    // A domain in transition is neither permission to read DWC3 nor permission to reset it.
+    enum Power {Unsafe, Down, Up};
+    Power powerState() {
+        for (unsigned us = 0;; us += 10) {
+            const uint32_t d = rd(Gcc, Gdscr), cfg = rd(Gcc, CfgGdscr);
+            if (d & 2u) return Unsafe;
+            if ((d >> 31) == ((cfg >> 16) & 1u) && (d >> 31) != (d & 1u)) {
+                if ((d & 1u) || (rd(Gcc, Bcr) & 1u)) return Down;
+                break;
+            }
+            if (us >= 5000) return Unsafe;
+            io.pause(10);
+        }
         uint32_t clocks = 0;
         for (uint8_t b : kBranch) clocks |= rd(Gcc, b);
-        return !(clocks & kOff) && (rd(Gcc, Gdscr) >> 31) && (rd(Gcc, CfgGdscr) & 1u << 16) && !(rd(Gcc, Bcr) & 1u) && rd(Allowed, 0) == 0xf;
+        return (clocks & kOff) ? Unsafe : Up;
+    }
+    bool on() {return powerState() == Up && rd(Allowed, 0) == 0xf;}
+
+    // A positive result is the number of idle interrupters on an incomplete device. Never stop a live one here.
+    enum {Invalid = -2, Busy = -1, Configured = 0};
+    int inherited(bool masked = false) {
+        const uint32_t ctl = rd(Dwc, Gctl), dev = rd(Dwc, Dctl), phy = rd(Dwc, Gusb2phycfg), pipe = rd(Dwc, Gusb3pipectl);
+        const int count = (rd(Dwc, Ghwparams1) >> 15) & 63;
+        if (rd(Dwc, Gsnpsid) != kDwc31 || (ctl & (3u << 12 | 1u << 11)) != 2u << 12 || (dev & kReset) || ((phy | pipe) >> 31) ||
+            !count || count > 32) return Invalid;
+        // S12 below. Ignore unrelated bits: fastboot and our cold start differ in PIPE[18].
+        if ((ctl & 1u) && (pipe & 0x08000400) == 0x08000400 && (phy & 0x3c08) == 0x2400 &&
+            (rd(Dwc, Guctl1) & 0x81e00000) == 0x81600000) return Configured;
+        // H2:973 had GEVNTADR 0457953d:0272700b in an empty ring. Only its size and pending bytes matter.
+        for (int i = 0; i < count; i++) {
+            const uint32_t off = Gevntsiz0 + 16 * i, size = rd(Dwc, off);
+            if ((size & 0xffff) || (rd(Dwc, off + 4) & 0xfffc) || (masked && !(size >> 31))) return Busy;
+        }
+        // Recheck at the end of the scan too: up to 32 pairs of reads since the first DCTL.
+        if (masked && !on()) return Invalid;
+        const uint32_t last = rd(Dwc, Dctl);
+        if (last & kReset) return Invalid;
+        if (((dev | last) & kRun) || !(rd(Dwc, Dsts) & kHalted) || rd(Dwc, Devten) || rd(Dwc, Dalepena)) return Busy;
+        return count;
+    }
+    bool collapse() {
+        const uint32_t was = rd(Gcc, Gdscr);
+        if (was & 2u) return no(14, was);
+        io.wr(Gcc, Gdscr, was | 1u);
+        for (unsigned us = 0;; us += 10) {
+            const uint32_t d = rd(Gcc, Gdscr), cfg = rd(Gcc, CfgGdscr);
+            if ((d & 0x80000003) == 1 && !(cfg & 1u << 16)) return true;
+            if (us >= 5000) return no(14, d, cfg);
+            io.pause(10);
+        }
+    }
+    bool park(int count) {
+        if (!on() || inherited() != count) return no(14);
+        io.wr(Dwc, Devten, 0);
+        io.wr(Dwc, Dalepena, 0);
+        for (int i = 0; i < count; i++) io.wr(Dwc, Gevntsiz0 + 16 * i, 1u << 31);
+        if (!on() || inherited(true) != count) return no(14);
+        seen |= 1u << Dwc;       // survey already named and accessed this window
+        return collapse();
     }
 
     // A source changes only while its root runs: held on for it, as none of the branches needs to be.
@@ -161,7 +217,6 @@ template <class Io> struct Cold {
     }
     static bool same(uint32_t cfg, uint32_t want) {return (cfg & kRate) == want || (!want && (cfg & kRate) == 1);}      // a divider of 0 and of 1: both none
     bool power() {
-        if (found.domain & 2u) return no(4, found.domain);          // the hardware's to switch
         set(Gcc, Gdscr, 1, 0);
         if (!wait(Gcc, CfgGdscr, 1u << 16, 1u << 16, 5000, 10) || !wait(Gcc, Gdscr, 1u << 31, 1u << 31, 5000, 10)) return no(4, rd(Gcc, Gdscr), rd(Gcc, CfgGdscr));
         COLD_LOG("S4: the domain is on: %08x %08x", rd(Gcc, Gdscr), rd(Gcc, CfgGdscr));
@@ -181,6 +236,7 @@ template <class Io> struct Cold {
         if (!io.map(Dwc)) return no(8);
         COLD_LOG("S8: domain, clocks and reference are on; the display's aux clocks %08x %08x", rd(Gcc, ClkAux), rd(Gcc, ClkComAux));
         soon(Dwc);
+        if (!on()) return no(8);
         const uint32_t id = rd(Dwc, Gsnpsid);
         if (id != kDwc31) return no(8, id);
         return open = true;
@@ -251,7 +307,7 @@ template <class Io> struct Cold {
         return ((role >> 12 & 3u) == 2 && (phy & (0xfu << 10 | 1u << 3)) == 9u << 10) || no(12, role, phy);
     }
     // As it was found, consumers first. The supplies stay: the display may be on them.
-    void undo() {
+    bool undo() {
         if (open && on() && !(rd(Dwc, Dctl) & kReset)) (void)halt();       // a reset that has not ended: it stands still, and nothing else in it is to be touched
         open = false;
         if (found.hs & 1u) set(GccHs, 0, 0, 1);
@@ -263,18 +319,18 @@ template <class Io> struct Cold {
         if ((rd(Gcc, RcgUtmi + 4) ^ found.source[1]) & kRate) (void)turn(RcgUtmi, found.source[1]);
         if ((rd(Gcc, RcgMaster + 4) ^ found.source[0]) & kRate) (void)turn(RcgMaster, found.source[0]);
         if (found.bcr & 1u) set(Gcc, Bcr, 0, 1);
-        if (found.domain & 1u) {
-            set(Gcc, Gdscr, 0, 1);
-            (void)wait(Gcc, Gdscr, 1u << 31, 0, 5000, 10);
-        }
+        if ((found.domain & 1u) && !collapse()) return false;
         COLD_LOG("undone: domain %08x master %08x reference %08x", rd(Gcc, Gdscr), rd(Gcc, 0x18), rd(Tcsr, RefHs));
+        return true;
     }
-    bool attempt() {
+    bool attempt(bool &retry) {
         open = false;
         found = {rd(Gcc, Gdscr), rd(Gcc, Bcr), {}, {rd(Gcc, RcgMaster + 4), rd(Gcc, RcgUtmi + 4)}, rd(Tcsr, RefHs), rd(GccHs, 0)};
+        // Supplies and retries can take seconds. Never reset a controller that came up in the meantime.
+        if (powerState() != Down) return no(4, found.domain);
         for (unsigned i = 0; i < kBranches; i++) found.branch[i] = rd(Gcc, kBranch[i]);
         if (power() && core()) return true;
-        undo();
+        retry = undo();
         return false;
     }
 
@@ -307,16 +363,18 @@ template <class Io> struct Cold {
     }
 
     // With wuji_port0_take held. level: 0, or off()'s. True: the controller is a silent device, and wuji_usb_cdc_init may have it.
-    __attribute__((noinline)) bool start(unsigned level) {      // or it is made part of its caller, and not small
+    __attribute__((noinline)) bool start(unsigned level, int idle = 0) {
         bool up = false;
         for (unsigned n = 1; !up && n <= 3; n++) {
             if (n > 1) io.pause(2000000);
             if (const int error = io.guard(60)) return no(0, (uint32_t)error);     // without a reset nothing is touched
             // What waits for others or is refused will not be better a second later.
-            const bool ready = n > 1 || ((!level || (phySupply(10000) && look() && off(level))) && phySupply(10000) && look() && rail(kRail[1]) && rail(kRail[2]) && repeater());
-            up = ready && attempt();
+            const bool ready = n > 1 || ((!level || (phySupply(10000) && look() && off(level))) && phySupply(10000) && look() &&
+                                         rail(kRail[1]) && rail(kRail[2]) && repeater() && (!idle || park(idle)));
+            bool retry = false;
+            up = ready && attempt(retry);
             if (const int error = io.guard(0)) return no(13, (uint32_t)error);     // the reset is on its way
-            if (!ready) return false;
+            if (!up && !retry) return false;
             COLD_LOG("attempt %u: %s", n, up ? kUp : kDown);
         }
         return up;
