@@ -91,6 +91,7 @@ struct wuji_usb_cdc_platform {
     void *arena;
     uint64_t arena_pa;
     void (*sleep_ms)(unsigned msec);    /* wuji: IOSleep; only with interrupts on */
+    uint32_t cold;                      /* wuji: brought up by WujiUsbCold.h, no boot loader ran it: its reset takes as long as on a later start */
 };
 
 /* For the log: whether the host configured the device and opened the port (DTR), and the core's own counters (dwc3_snapshot,

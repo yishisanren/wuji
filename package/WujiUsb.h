@@ -19,6 +19,9 @@ extern "C" {
 #endif
 // Call once from a thread that may block (LegacyDisplayProbe.cpp native_legacy_display_late_probe). Starts its own kernel thread
 // and returns at once; does nothing unless wuji-f has WUJI_F_USB.
+// macOS: it takes wuji_port0_take before it returns and gives it back once the port is served, or will not be. Boot argument wuji-usb-cold, for a
+// controller that is found off, as after a boot from storage (WujiUsbCold.h): not there or 1: it is brought up; 0: it stays off, and there is no
+// USB; 2, 3: TEST IMAGES ONLY, never in one that is to stay: also one that is on is switched off first.
 void wuji_usb_start(void);
 // [0] step (negative: failed there), [1] GSNPSID, [2] GCTL, [3] DCTL, [4] DSTS at the survey, [5] link (1 configured, 2 DTR,
 // bits 2 and up: how many times the host opened the port), [6] passes, [7] bytes skipped because the console ring lapped the
@@ -55,6 +58,9 @@ int wuji_usbhost_command(const char *text);
  * PHY's USB 3 half again, so the controller takes its PIPE clock from the UTMI side from here on, until the next boot, whatever its role. So it
  * does after the first host role, too. */
 void wuji_usb_pipe_utmi(void);
+/* macOS. The supply of the port's PHYs, before one that was found off is touched; wuji_port0_take held. Voted for once a boot, so 0 at once after
+ * the first time; the next boot's mark is gone then (WujiUsbCold.h). Else an errno, and the PHY is to be left alone. */
+int wuji_usb_phy_supply(void);
 void wuji_usbhost_text(char *out, size_t size);
 #ifdef __cplusplus
 }

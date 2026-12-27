@@ -21,6 +21,8 @@
 //     open, restarting from the oldest kept line at each open (serve), and serves controller events: 1 ms passes while anything
 //     moves, 10 ms when idle, 50 ms after 5 s without a host (no interrupt: the DWC3 IRQ is not ours). Interrupts are masked
 //     only inside one pass (bounded by the core's own 10 ms command timeouts).
+//     macOS: a controller that is found off is brought up first (WujiUsbCold.h, boot argument wuji-usb-cold); one that is on, as after fastboot,
+//     is taken as it always was.
 //  4. kern.wuji_usbhost (WujiUsb.h): the host role and the single steps towards it, done by this same thread between two passes: hostRound,
 //     autoTurn. Without a request that is one load a pass.
 #include <IOKit/IOLib.h>
@@ -45,6 +47,8 @@
 #include "WujiPmicGlink.h"
 #include "WujiPmicGlinkCore.h"
 #include "WujiUsbRole.h"
+#include "WujiUsbCold.h"
+#include "Sm8850Platform/Sm8850Rpmh.h"
 #endif
 
 extern "C" {
@@ -64,6 +68,9 @@ extern "C" uint32_t wuji_dpu_flags(void) __attribute__((weak_import));   // Wuji
 extern "C" bool wuji_dpu_ready(void) __attribute__((weak_import));
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
 extern "C" void wuji_cpu_idle_hold(int hold);       // patch macos-0103, wuji_cpu_idle.c: WFI only while held
+extern "C" int wuji_spmi_read8(uint32_t ppid, uint8_t reg, uint8_t *value);       // ButtonProbe.cpp
+extern "C" int wuji_spmi_write8(uint32_t ppid, uint8_t reg, uint8_t value);
+extern "C" int wuji_next_clear(uint8_t *was);        // BootDiagExport.c
 constexpr bool kAutoAtStart = true;             // true: as if "auto" had been written to kern.wuji_usbhost at the start
 #endif
 
@@ -146,6 +153,7 @@ WUJI_USB_TEXT(kDevice, "device");
 WUJI_USB_TEXT(kRole, "; role %s, port %s, auto %s, middle %s, tail %s, typec %d, PORTSC %08x %08x, devices %u hid %u disks %u, seen %d, "
               "last error %d at %s, returned: %s, left behind %u%s");
 WUJI_USB_TEXT(kRestart, ": no host role before a restart");
+WUJI_USB_TEXT(kWhatCold, "what the cold start needs");
 #endif
 WUJI_USB_TEXT(kStageStart, "port starting");
 WUJI_USB_TEXT(kStageHost, "waiting for the host");
@@ -194,19 +202,53 @@ void dwcDump(const char *when) {
              rd(gDwc, 0xf8808), rd(gDwc, 0xf8810), rd(gDwc, 0xf8830), rd(gDwc, 0xf8858));
 }
 
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+struct ColdIo {                         // WujiUsbCold.h
+    Window own[wuji_usb_cold::Wins];
+    Window &at(wuji_usb_cold::Win w) {return w == wuji_usb_cold::Gcc ? gGcc : w == wuji_usb_cold::Dwc ? gDwc : own[w];}
+    bool map(wuji_usb_cold::Win w) {return at(w).va || mapWindow(at(w), wuji_usb_cold::kPlace[w].pa, wuji_usb_cold::kPlace[w].bytes);}
+    uint32_t rd(wuji_usb_cold::Win w, uint32_t off) {return ::rd(at(w), off);}
+    void wr(wuji_usb_cold::Win w, uint32_t off, uint32_t v) {::wr(at(w), off, v);}
+    void pause(uint32_t us) {if (us < 1000) IODelay(us); else IOSleep(us / 1000);}
+    void soon(uint32_t pa) {next(kWhatCold, pa, 1200);}
+    int guard(uint32_t s) {return &boot_reset_guard ? boot_reset_guard(BR_GUARD_USB, s) : BR_GUARD_NOBODY;}
+    int unmark(uint8_t *was) {return wuji_next_clear(was);}
+    int known(const char *rail) {QcomRpmhResource r; return wuji_rpmh_find(rail, &r);}
+    int vote(const char *rail, uint32_t mv) {return wuji_rpmh_vrm_on(rail, mv, 7);}     // 7: high power
+    int drop(const char *rail) {return wuji_rpmh_vrm_enable(rail, 0);}
+    int get(uint32_t ppid, uint8_t reg, uint8_t *v) {return wuji_spmi_read8(ppid, reg, v);}
+    int put(uint32_t ppid, uint8_t reg, uint8_t v) {return wuji_spmi_write8(ppid, reg, v);}
+};
+wuji_usb_cold::Cold<ColdIo> gCold;      // with wuji_port0_take held
+uint32_t gColdArg = 1;                  // wuji-usb-cold. 0: a controller that is off stays off; 1: it is brought up; 2, 3: test images only, Cold::off
+bool gStartPort;                        // the USB thread's: wuji_usb_start took the port, before the display could
+void startPortGive() {if (gStartPort) wuji_port0_give(); gStartPort = false;}
+#else
+void startPortGive() {}
+#endif
+
 // Step 1. Returns 0 when the controller may be taken over.
-int survey() {
-    if (!mapWindow(gGcc, kGcc, kGccBytes)) return -1;
-    next(kWhatGcc, kGcc, 1200);
+bool clocksOn() {
     // pandora_usb.c pu_clk: core 0x018, iface 0x090, aggr 0x094, utmi 0x02c, sleep 0x028; BCR 0, GDSCR 4, CFG_GDSCR 8.
     const uint32_t core = rd(gGcc, 0x018), iface = rd(gGcc, 0x090), aggr = rd(gGcc, 0x094), utmi = rd(gGcc, 0x02c),
                    sleep = rd(gGcc, 0x028), bcr = rd(gGcc, 0x000), gdscr = rd(gGcc, 0x004), cfg = rd(gGcc, 0x008);
     WUJI_LOG("wuji usb: clocks core %08x iface %08x aggr %08x utmi %08x sleep %08x; BCR %08x GDSCR %08x CFG_GDSCR %08x\n",
              core, iface, aggr, utmi, sleep, bcr, gdscr, cfg);
     // pandora's gate before reading the controller, plus CFG_GDSCR.POWER_UP_COMPLETE (bit 16), which QcomUsbInspectInherited checks.
-    if ((core & kClkOff) || (iface & kClkOff) || !(gdscr & (1u << 31)) || !(cfg & (1u << 16)) || (bcr & 1u)) {
-        WUJI_LOG("wuji usb: core or iface clock off, power domain off or reset held: the controller is not read (it needs its own "
-                 "power-up: GDSC, clocks, eUSB2 PHY and repeater, not in this milestone)\n");
+    return !((core & kClkOff) || (iface & kClkOff) || !(gdscr & (1u << 31)) || !(cfg & (1u << 16)) || (bcr & 1u));
+}
+int survey() {
+    if (!mapWindow(gGcc, kGcc, kGccBytes)) return -1;
+    next(kWhatGcc, kGcc, 1200);
+    bool on = clocksOn();
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+    if (gStartPort && !(gFlags & WUJI_F_USB_AUDIT) && (on ? gColdArg == 2 || gColdArg == 3 : gColdArg != 0)) {
+        gPlatform.cold = gCold.start(on ? gColdArg : 0);
+        on = clocksOn() && gPlatform.cold;
+    }
+#endif
+    if (!on) {
+        WUJI_LOG("wuji usb: core or iface clock off, power domain off or reset held: the controller is not read\n");
         return -2;
     }
     if (!mapWindow(gDwc, kDwc, kDwcBytes)) return -3;
@@ -945,8 +987,8 @@ int enterHost(unsigned port, HostStep &reached) {
     if (!op || !waitClear(op + 4, 1u << 11, 100)) return EIO;
     uint32_t portsc[2];
     (void)onBus(op, portsc);
-    HOST_LOG("host role: GCTL %#x GENERAL_CFG %#x USBSTS %#x PORTSC %#x %#x\n", rd(gDwc, kGctl), rd(gDwc, kGeneral), rd(gDwc, op + 4),
-             portsc[0], portsc[1]);
+    HOST_LOG("host role: GCTL %#x GENERAL_CFG %#x USBSTS %#x PORTSC %#x %#x; GUCTL %#x GUCTL1 %#x GUCTL3 %#x GFLADJ %#x\n", rd(gDwc, kGctl), rd(gDwc, kGeneral),
+             rd(gDwc, op + 4), portsc[0], portsc[1], rd(gDwc, 0xc12c), rd(gDwc, kGuctl1), rd(gDwc, 0xc60c), rd(gDwc, 0xc630));
     mine.give();
     stage(kStageDriver);
     if (const int driver = wuji_xhci_enter()) {HOST_LOG("AppleUSBXHCI not started, step %d\n", driver); return EIO;}
@@ -1243,6 +1285,7 @@ void serve() {
         if (kAutoAtStart) (void)setAuto(true, true);
 #endif
     }
+    startPortGive();                    // from here on wuji_usb_pipe_utmi finds the controller served
     for (;;) {
         if (s.pass() < 0) {
             // The host may have been told that the last round was good: a tablet that then has no port comes back by itself. Before anything
@@ -1278,27 +1321,30 @@ void serve() {
     IOLockUnlock(gHostLock);
 }
 
-void worker(void *, wait_result_t) {
+void run() {
     wuji_usb_stats[0] = 1;
     int r = survey();
-    if (r) {fail(-r); thread_terminate(current_thread()); return;}
+    if (r) {fail(-r); return;}
     if (gFlags & WUJI_F_USB_AUDIT) {
         WUJI_LOG("wuji usb: survey only (wuji-f %#x)\n", gFlags);
-        thread_terminate(current_thread());
         return;
     }
     wuji_usb_stats[0] = 2;
     wuji_usb_cdc_platform &p = gPlatform;
-    if (!arena(p)) {fail(5); thread_terminate(current_thread()); return;}
+    if (!arena(p)) {fail(5); return;}
     p.gcc_va = (uintptr_t)gGcc.va; p.usb_va = (uintptr_t)gDwc.va; p.smmu_va = (uintptr_t)gSmmu.va;
     p.sleep_ms = IOSleep;
     next(kWhatTakeover, kDwc + 0xc704, 1200);
     const int up = wuji_usb_cdc_init(&p);
     status(up ? kStarted : kRefused);
-    if (!up) {fail(6); thread_terminate(current_thread()); return;}
+    if (!up) {fail(6); return;}
     wuji_usb_stats[0] = 3;
     WUJI_LOG("wuji usb: USB serial console up: VID 0x1209 PID 0x316d; on the Mac: cat /dev/cu.usbmodem*\n");
     serve();
+}
+void worker(void *, wait_result_t) {
+    run();
+    startPortGive();
     thread_terminate(current_thread());
 }
 }  // namespace
@@ -1312,9 +1358,15 @@ extern "C" void wuji_usb_start(void) {
     gFlags = flags;
     WUJI_LOG("wuji usb: start (wuji-f %#x)\n", flags);
     __atomic_store_n(&gHostLock, IOLockAlloc(), __ATOMIC_RELEASE);     // kern.wuji_usbhost is there already
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+    static const char cold[] __attribute__((section("__DATA_CONST,__const"))) = "wuji-usb-cold";
+    (void)PE_parse_boot_argn(cold, &gColdArg, sizeof gColdArg);
+    gStartPort = !wuji_port0_take(0);   // here, as the display starts after this and could be at the PHY before survey() knows how the controller is
+#endif
     thread_t thread = nullptr;
-    if (kernel_thread_start(worker, nullptr, &thread) == KERN_SUCCESS) thread_deallocate(thread);
-    else WUJI_LOG("wuji usb: no thread\n");
+    if (kernel_thread_start(worker, nullptr, &thread) == KERN_SUCCESS) {thread_deallocate(thread); return;}
+    WUJI_LOG("wuji usb: no thread\n");
+    startPortGive();
 }
 
 // kern.wuji_usbhost (BootDiagExport.c). Any thread; only leaves the request for the USB thread.
@@ -1417,6 +1469,7 @@ extern "C" void wuji_usb_pipe_utmi(void) {
     IOLockUnlock(gHostLock);
     if (now) WUJI_LOG("wuji usb: the PIPE clock comes from the UTMI side from now on: the display takes the QMP PHY\n");
 }
+extern "C" int wuji_usb_phy_supply(void) {return gCold.phySupply(0) ? 0 : EIO;}
 extern "C" uint32_t wuji_usb_read(uint32_t at) {return at < kDwc ? rd(gGcc, (uint32_t)(at - kGcc)) : rd(gDwc, (uint32_t)(at - kDwc));}
 #endif
 extern "C" void wuji_usbhost_text(char *out, size_t size) {

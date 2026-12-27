@@ -122,9 +122,9 @@ struct Out {
     }
     static bool runs(uint32_t cbcr) { return pmic::clockRuns(rd(Dispcc, cbcr)); }
     // Source and dividers. The update can wait for the branch to be on, so whether it has happened is rcgTook()'s to say.
-    bool rcg(uint32_t cmd, uint32_t mask, uint32_t cfg, const Pixel0Mnd *mnd) {
-        const uint32_t was = rd(Dispcc, cmd + 4);
-        Undo *u = note(Dispcc, cmd, ~0u, was, Undo::Rcg);   // once in a stage
+    bool rcg(uint32_t cmd, uint32_t mask, uint32_t cfg, const Pixel0Mnd *mnd, Win w = Dispcc) {
+        const uint32_t was = rd(w, cmd + 4);
+        Undo *u = note(w, cmd, ~0u, was, Undo::Rcg);   // once in a stage
         if (!u) return false;
         u->ratio = mnd;
         if (mnd) for (unsigned i = 0; i < 3; ++i) u->mnd[i] = rd(Dispcc, cmd + 8 + 4 * i);
@@ -132,13 +132,13 @@ struct Out {
             const uint32_t v[3] = {mnd->mReg, mnd->nReg, mnd->dReg};
             for (unsigned i = 0; i < 3; ++i) wr(Dispcc, cmd + 8 + 4 * i, (rd(Dispcc, cmd + 8 + 4 * i) & ~0xffffu) | v[i]);
         }
-        wr(Dispcc, cmd + 4, (was & ~mask) | cfg);
-        wr(Dispcc, cmd, rd(Dispcc, cmd) | kRcgCmdUpdate);
-        (void)wait(Dispcc, cmd, kRcgCmdUpdate, 0, 1000, 10);
+        wr(w, cmd + 4, (was & ~mask) | cfg);
+        wr(w, cmd, rd(w, cmd) | kRcgCmdUpdate);
+        (void)wait(w, cmd, kRcgCmdUpdate, 0, 1000, 10);
         return true;
     }
-    static bool rcgTook(uint32_t cmd, uint32_t mask, uint32_t cfg) {
-        return wait(Dispcc, cmd, kRcgCmdUpdate, 0, 2000, 10) && (rd(Dispcc, cmd + 4) & mask) == cfg;
+    static bool rcgTook(uint32_t cmd, uint32_t mask, uint32_t cfg, Win w = Dispcc) {
+        return wait(w, cmd, kRcgCmdUpdate, 0, 2000, 10) && (rd(w, cmd + 4) & mask) == cfg;
     }
     void undoOne(const Undo &u) {
         uint32_t is;
@@ -146,14 +146,14 @@ struct Out {
             if (u.ratio) for (unsigned i = 0; i < 3; ++i) wr(Dispcc, u.off + 8 + 4 * i, u.mnd[i]);
             // The branches are off by now, and an update waits for something to run: the root itself, as Linux' clk_rcg2_shared_disable has it. The
             // source of until now still runs.
-            wr(Dispcc, u.off, rd(Dispcc, u.off) | kRcgCmdRootEnable);
-            (void)wait(Dispcc, u.off, kRcgCmdRootOff, 0, 500, 1);
-            wr(Dispcc, u.off + 4, u.old);
-            wr(Dispcc, u.off, rd(Dispcc, u.off) | kRcgCmdUpdate);
-            const bool took = wait(Dispcc, u.off, kRcgCmdUpdate, 0, 2000, 10);
-            wr(Dispcc, u.off, rd(Dispcc, u.off) & ~kRcgCmdRootEnable);
+            wr(u.win, u.off, rd(u.win, u.off) | kRcgCmdRootEnable);
+            (void)wait(u.win, u.off, kRcgCmdRootOff, 0, 500, 1);
+            wr(u.win, u.off + 4, u.old);
+            wr(u.win, u.off, rd(u.win, u.off) | kRcgCmdUpdate);
+            const bool took = wait(u.win, u.off, kRcgCmdUpdate, 0, 2000, 10);
+            wr(u.win, u.off, rd(u.win, u.off) & ~kRcgCmdRootEnable);
             if (!took) { stuck = true; fail("a clock source does not go back", u.off); return; }
-            is = rd(Dispcc, u.off + 4);
+            is = rd(u.win, u.off + 4);
         } else {
             const uint32_t mask = u.mask;
             is = rd(u.win, u.off);
@@ -223,8 +223,21 @@ struct Out {
         }
         return c.khz || fail("the MDP clock cannot be told", c.cmd, c.cfg, c.mode);
     }
+    // The PHY's AUX source from the crystal. Its branches are off: the root is held on for the change, as undoOne has it.
+    bool phyAuxSource() {
+        const uint32_t cmd = kGccUsb3AuxRcg & 0xfff;
+        if ((rd(GccUsb, cmd + 4) & 0x371fu) <= 1) return true;
+        wr(GccUsb, cmd, rd(GccUsb, cmd) | kRcgCmdRootEnable);
+        (void)wait(GccUsb, cmd, kRcgCmdRootOff, 0, 500, 1);
+        const bool took = rcg(cmd, 0x371f, 0, nullptr, GccUsb) && rcgTook(cmd, 0x371f, 0, GccUsb);
+        wr(GccUsb, cmd, rd(GccUsb, cmd) & ~kRcgCmdRootEnable);
+        return took;
+    }
     // Stage 1, first half: the AUX clock, the PHY's domain and clocks, and the lanes' shape. two lanes: the PHY's common part is not reset.
-    bool phyOn(bool fourLanes, bool reversed) {
+    // But a PHY that is found cold, as after a boot from storage, has never been set up by a boot loader: its resets are released, once it has power,
+    // and its common part is reset for two lanes as well. cold: the includer's, only called then. false: its supply, or it is left alone; true: right
+    // before that reset for two lanes, as nobody may take a clock from the PHY.
+    bool phyOn(bool fourLanes, bool reversed, bool (*cold)(bool reset) = nullptr) {
         reverse = reversed;
         four = fourLanes;
         if (!begin() || !displayOn()) return false;
@@ -238,21 +251,37 @@ struct Out {
         if (!clockOn(Dispcc, kCcDptx0AuxCbcr)) return fail("AUX clock", rd(Dispcc, kCcDptx0AuxCbcr));
 
         const uint32_t resets[3] = {rd(GccPhy, 0x0), rd(GccPhy, 0x4), rd(GccPhy, 0x8)};   // USB3_PHY, USB3PHY_PHY, USB3_DP_PHY
-        if ((resets[0] | resets[1] | resets[2]) & 1) return fail("the PHY is held in reset", resets[0], resets[1], resets[2]);
         const uint32_t at = kGccUsb3PhyGdsc & 0xfff, gdscr = rd(GccPhy, at), cfg = rd(GccPhy, at + 4);
         const pmic::Block domain = pmic::domain(gdscr, cfg);
         if ((domain && domain != pmic::BlockDomain) || (gdscr & 2)) return fail("PHY domain is not ours to hold", gdscr, cfg);
-        if (domain || (gdscr & 1)) {             // OPPO's gives up here: its boot loader leaves the domain on
+        const bool held = (resets[0] | resets[1] | resets[2]) & 1, off = domain || (gdscr & 1);
+        bool fresh = held || off || !(rd(Tcsr, kTcsrUsb3Clkref & 0xfff) & 1);    // the reference: on after fastboot; off after a boot from storage, whose domain was seen on
+        if (fresh && cold && !cold(false)) return fail("the PHY's supply");
+        if (off) {                               // OPPO's gives up here: its boot loader leaves the domain on
             set(GccPhy, at, 1, 0);
             if (!wait(GccPhy, at + 4, 1u << 16, 1u << 16, 2000, 10) || !wait(GccPhy, at, kGdscPwrOnBit, kGdscPwrOnBit, 2000, 10))
                 return fail("PHY domain", rd(GccPhy, at), rd(GccPhy, at + 4));
         }
+        if (held) {
+            for (uint32_t i = 0; i < 3; ++i) if (resets[i] & 1) set(GccPhy, 4 * i, 1, 0);
+            pause(20);
+        }
+        if (fresh && !phyAuxSource()) return fail("PHY AUX clock source", rd(GccUsb, (kGccUsb3AuxRcg & 0xfff) + 4));
         set(Tcsr, kTcsrUsb3Clkref & 0xfff, 1, 1);
         if (!clockOn(GccUsb, kGccUsb3AuxCbcr & 0xfff)) return fail("PHY AUX clock", rd(GccUsb, kGccUsb3AuxCbcr & 0xfff));
         if (!clockOn(GccUsb, kGccUsb3ComAuxCbcr & 0xfff)) return fail("PHY common AUX clock", rd(GccUsb, kGccUsb3ComAuxCbcr & 0xfff));
 
         if (!mark(MarkPhy)) return fail("log");
-        const QmpComPlan plan = planQmpComForDp(rd(Qmp, kComPhyModeCtrl), !four, reverse, false);
+        const uint32_t common[2] = {rd(Qmp, kComSwReset), rd(Qmp, kComPwrDownCtrl)};
+        if (!fresh && ((common[0] & 1) || !(common[1] & 1))) {
+            fresh = true;
+            if (cold && !cold(false)) return fail("the PHY's supply", common[0], common[1]);
+        }
+        QmpComPlan plan = planQmpComForDp(rd(Qmp, kComPhyModeCtrl), !four, reverse, false);
+        if (fresh && !plan.needComReset) {
+            plan.needComReset = true;
+            if (cold) (void)cold(true);
+        }
         put(Qmp, kComPwrDownCtrl, 0x01);
         if (plan.needComReset) {
             put(Qmp, kComResetOvrdCtrl, 0x0a);

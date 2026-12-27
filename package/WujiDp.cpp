@@ -663,10 +663,15 @@ const char *enter() {
     wuji_port0_give();
     return on ? "no reset can be armed" : dark;
 }
-// With the port: four lanes reset the PHY's part that USB 3 shares.
+// With the port: four lanes reset the PHY's part that USB 3 shares, and so do two if it was found cold.
+bool coldPhy(bool reset) {
+    if (!reset) return !wuji_usb_phy_supply();
+    wuji_usb_pipe_utmi();
+    return true;
+}
 bool phy(bool four, bool reversed) {
     if (four) wuji_usb_pipe_utmi();
-    return gOut->out.phyOn(four, reversed);
+    return gOut->out.phyOn(four, reversed, coldPhy);
 }
 int lanes(bool four, bool reversed) {
     fresh();

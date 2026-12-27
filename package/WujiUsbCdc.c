@@ -577,10 +577,11 @@ int wuji_usb_cdc_init(const struct wuji_usb_cdc_platform *wp)
     platform.read32 = core_read; platform.write32 = core_write;
     platform.delay_us = delay_us; platform.dma_sync = dma_sync;
     platform.barrier = barrier; platform.trace = core_trace;
-    platform.sleep_ms = sleep_ms; platform.again = native.again;
+    platform.sleep_ms = sleep_ms; platform.again = native.again || wp->cold;
     identity.vid = QUD_USB_VID; identity.pid = QUD_USB_PID;
     identity.manufacturer = id_manufacturer; identity.product = id_product; identity.serial = id_serial;
     native.core = (struct dwc3 *)(void *)native.context;
+    if (wp->cold && !native.awake) unmask(flags);   /* wuji: the SMMU is through; sleep_ms sleeps from here on */
     ret = dwc3_init(native.context, NATIVE_CONTEXT_BYTES, &platform, &identity, native.dma_cpu,
                     dma_device, DWC3_DMA_BYTES);
     if (ret || native.status.io_failed) {

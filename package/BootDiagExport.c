@@ -356,6 +356,18 @@ extern int wuji_spmi_read8(uint32_t ppid, uint8_t reg, uint8_t *value);
 extern int wuji_spmi_write8(uint32_t ppid, uint8_t reg, uint8_t value);
 LCK_GRP_DECLARE(wuji_next_grp, "wuji_next");
 LCK_MTX_DECLARE(wuji_next_lock, &wuji_next_grp);
+// WujiUsbCold.h: before what could hang, so that the reset does not lead back here. 0: 0x1a is not there (any more), and nothing else was
+// written; else it may still be. wuji-next.sh sets it again once macOS has run for a while.
+int wuji_next_clear(uint8_t *was);
+int wuji_next_clear(uint8_t *was) {
+  uint8_t cell = 0;
+  lck_mtx_lock(&wuji_next_lock);
+  int err = wuji_spmi_read8(0x071, 0x48, &cell) ? EIO : 0;
+  *was = cell;
+  if (!err && cell == 0x1a && (wuji_spmi_write8(0x071, 0x48, 0) || wuji_spmi_read8(0x071, 0x48, &cell) || cell != 0)) err = EIO;
+  lck_mtx_unlock(&wuji_next_lock);
+  return err;
+}
 static int wuji_next SYSCTL_HANDLER_ARGS {
 #pragma unused(arg1, arg2)
   uint8_t cell = 0;
