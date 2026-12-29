@@ -2,7 +2,8 @@
 /*
  * wuji's video core (Iris 4, two pipes): its firmware started and stopped, and what a decoder needs of the platform. No service.
  *
- * kern.wuji_video, write-only, root only. Until it is written nothing here runs: no power, no vote, no file, no thread.
+ * kern.wuji_video, write-only, root only. Until it is written nothing here runs (no power, no vote, no file, no thread), except that on
+ * macOS wuji_video_init() once clears boot-left-on GCC video AXI0/AXI1 clocks (0x32018, 0x3202c) when video domains and PLLs are verified off.
  *   =1  power, the signed firmware (TrustZone's PAS service, id 9), its queues, SYS_INIT, and the version it answers, in the log
  *   =2  the firmware stopped, the core's power off
  *   =31, 32, 33  with the firmware on: a test clip decoded and every picture compared (WujiVideoDecode.c), =3 all of them, up to the
@@ -1380,6 +1381,67 @@ wuji_video_busy(void)
 	return busy;
 }
 
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX && !defined(WUJI_VIDEO_HOST_TEST)
+/* Clear boot-left-on gcc_video_axi{0,1}_clk (0x32018, 0x3202c) on macOS when video GDSCs and PLLs are verified off,
+ * matching Linux clk_disable_unused() so WujiDeepMedia observes the true idle hardware state. */
+static void
+clear_boot_axi(void)
+{
+	if (!window(&vi.gcc, VI_GCC_PA, VI_GCC_BYTES)) {
+		return;
+	}
+	const vm_offset_t reg_bus  = vi.gcc + (0x32004u + 0x100000u - (uint32_t)VI_GCC_PA);
+	const vm_offset_t reg_xo   = vi.gcc + (0x32040u + 0x100000u - (uint32_t)VI_GCC_PA);
+	const vm_offset_t reg_axi0 = vi.gcc + (0x32018u + 0x100000u - (uint32_t)VI_GCC_PA);
+	const vm_offset_t reg_axi1 = vi.gcc + (0x3202cu + 0x100000u - (uint32_t)VI_GCC_PA);
+	const uint32_t a0 = load32(reg_axi0);
+	const uint32_t a1 = load32(reg_axi1);
+	if (a0 == 0xffffffffu || a1 == 0xffffffffu) {
+		VLOG("boot idle: skip (axi0 %#x axi1 %#x)", a0, a1);
+		return;
+	}
+	if (((a0 | a1) & 1u) == 0) {
+		return;
+	}
+	const uint32_t bus = load32(reg_bus);
+	const uint32_t xo  = load32(reg_xo);
+	if ((bus & 1u) == 0 || (bus & V_BIT31) != 0 || (xo & 1u) == 0 || (xo & V_BIT31) != 0) {
+		VLOG("boot idle: skip (bus %#x xo %#x)", bus, xo);
+		return;
+	}
+	if (!window(&vi.io, VID_PA, VID_BYTES)) {
+		return;
+	}
+	/* Off state per WujiVideoCore.h: SW_COLLAPSE=1, HW_CONTROL=0, PWR_ON(bit31)=0, CFG2 PWR_ON(bit16)=0. */
+	const uint32_t mvs0c  = load32(vi.io + VID_GDSC_CTL);
+	const uint32_t mvs0c2 = load32(vi.io + VID_GDSC_CTL + 4u);
+	const uint32_t mvs0   = load32(vi.io + VID_CC + 0x80a8u);
+	const uint32_t mvs0_2 = load32(vi.io + VID_CC + 0x80a8u + 4u);
+	if ((mvs0c & (V_BIT31 | 3u)) != 1u || (mvs0c2 & (1u << 16)) != 0 ||
+	    (mvs0 & (V_BIT31 | 3u)) != 1u || (mvs0_2 & (1u << 16)) != 0) {
+		VLOG("boot idle: skip (mvs0c %#x/%#x mvs0 %#x/%#x)", mvs0c, mvs0c2, mvs0, mvs0_2);
+		return;
+	}
+	/* Lucid EVO / Taycan EKO_T PLLs off: MODE LOCK(bit31)=0, OUT(bit0)=0, OPMODE(+4, bits 1:0)=0 (STANDBY). */
+	for (unsigned n = 0; n < 4; n++) {
+		const uint32_t mode = load32(vi.io + VID_PLL_MODE(n));
+		const uint32_t op   = load32(vi.io + VID_PLL_MODE(n) + 4u);
+		if ((mode & (V_BIT31 | 1u)) != 0 || (op & 3u) != 0) {
+			VLOG("boot idle: skip (pll%u %#x/%#x)", n, mode, op);
+			return;
+		}
+	}
+	if (a0 & 1u) {
+		(void)sm8850_gcc_update32((volatile uint32_t *)reg_axi0, 1u, 0);
+	}
+	if (a1 & 1u) {
+		(void)sm8850_gcc_update32((volatile uint32_t *)reg_axi1, 1u, 0);
+	}
+	VLOG("boot idle: axi0 %#x->%#x axi1 %#x->%#x (mvs0c %#x/%#x mvs0 %#x/%#x)",
+	    a0, load32(reg_axi0), a1, load32(reg_axi1), mvs0c, mvs0c2, mvs0, mvs0_2);
+}
+#endif
+
 /* LegacyDisplayProbe.cpp, once. */
 void
 wuji_video_init(void)
@@ -1389,5 +1451,8 @@ wuji_video_init(void)
 	if (DECODER) {
 		sysctl_register_oid(&paravirt_oid);
 	}
+#endif
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX && !defined(WUJI_VIDEO_HOST_TEST)
+	clear_boot_axi();
 #endif
 }

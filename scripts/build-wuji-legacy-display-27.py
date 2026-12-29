@@ -650,9 +650,17 @@ if with_gpu and not MACOS:
     (GPU_OUT / 'wuji_gpu_fw.h').write_text(text)
 if with_gpu:
     gpu_flags = ('-I', str(GPU_OUT), '-Wno-unused-function', '-Wno-unused-parameter', '-Wno-sign-compare', '-Wno-missing-field-initializers')
+    gpu_deps = {}
+    if MACOS:
+        gpu_headers = [ROOT / 'kits/wuji/WujiDeepGpuPort.h', *(ROOT / f'kits/ArmSmmu4K/ArmSmmu4K{part}.h' for part in ('Program', 'Context', ''))]
+        gpu_hashes = {p.name: (p.resolve(), sha(p)) for p in gpu_headers}
     for path in [ROOT / 'kits/wuji' / s for s in ('WujiGpu.c', 'WujiGpuPerf.c', 'WujiGpuShim.c', 'QcomQmp.c')] + \
             sorted((ROOT / 'kits/ArmSmmu4K').glob('ArmSmmu4K*.c')):
-        compile_c(path, GPU_OUT / (path.stem + '.o'), 'bsd/DEVELOPMENT/wuji_ufs.o.json', gpu_flags)
+        port = MACOS and path.name in ('WujiGpu.c', 'WujiGpuPerf.c')
+        flags = (*gpu_flags, '-MD', '-MF', '-') if port else gpu_flags
+        deps = compile_c(path, GPU_OUT / (path.stem + '.o'), 'bsd/DEVELOPMENT/wuji_ufs.o.json', flags)
+        if port:
+            gpu_deps[path] = deps
         gpu_objects.append(GPU_OUT / (path.stem + '.o'))
     # display120 (kits/wuji/WujiDpu.c + WujiDpuPresent.cpp, wuji-f bit 0x8): needs ArmSmmu4K and pandora_gpu_issued/wait from WujiGpu.c.
     compile_c(ROOT / 'kits/wuji/WujiDpu.c', GPU_OUT / 'WujiDpu.o', 'bsd/DEVELOPMENT/wuji_ufs.o.json', gpu_flags)
@@ -768,19 +776,30 @@ KEXT_FLAGS = ['-target', TRIPLE, '-mkernel', '-O2', '-std=gnu11', '-ffreestandin
 
 
 def compile_kext(src, dst, _recipe, extra):
-    """A C file of a component. XNU generates code the same way, but none of its headers and options is here, nor a path of this machine in the object:
+    """A C or C++ file of a component. XNU generates code the same way, but none of its headers and options is here, nor a path of this machine in the object:
     gpl_source() gives away what makes the same one again. For it the command and what the compiler opened are noted as build-ath12k-wifi.py does."""
-    command = [KEXT_CLANG, '-c', *KEXT_FLAGS, *extra, '-MD', '-MF', '-', str(src), '-o', str(dst)]
+    flags = KEXT_FLAGS if Path(src).suffix == '.c' else [*KEXT_FLAGS, '-std=gnu++20', '-fno-exceptions', '-fno-rtti', '-fno-threadsafe-statics']
+    command = [KEXT_CLANG, '-c', *flags, *extra, '-MD', '-MF', '-', str(src), '-o', str(dst)]
     dependencies = run(command)
     if '-E' not in extra:
         Path(dst).with_suffix('.inputs.json').write_text(json.dumps({'command': command, 'dependencies': files_in(dependencies)}))
     return dependencies
 
 
+def check_gpu_port(src, dependencies):
+    """Check the actual -MD paths as well as the bytes pinned before compiling the kernel's GPU objects."""
+    files = [Path(f) for f in files_in(dependencies)]
+    for name, (path, digest) in gpu_hashes.items():
+        opened = [p.resolve() for p in files if p.name == name]
+        require(opened == [path] and sha(path) == digest, f'{src.name}: missing or different {name}: {opened}')
+
+
 def interface(block, compiler, src, *recipe, flags):
     """A hash of a component's header (package/WujiComponent.h) and of all that it includes of ours, which the kernel and the component share: as the
     compiler names the files it opens (-MD) for this very source with the options of its real compilation, so wherever it finds them."""
     dependencies = compiler(src, '/dev/null', *recipe, [*flags, '-E', '-MD', '-MF', '-', '-Wno-unused-command-line-argument'])
+    if block == 'Deep':
+        check_gpu_port(src, dependencies)
     files, names, found = [Path(f) for f in files_in(dependencies)], [f'Wuji{block}Component.h'], b''
     require(names[0] in [f.name for f in files], f'{src} does not include {names[0]}')
     for name in names:
@@ -789,6 +808,8 @@ def interface(block, compiler, src, *recipe, flags):
             require(re.fullmatch(rb'(\W|\b(defined|__cplusplus|\w+_H)\b)*', conditions), f'{name} depends on a macro, which the hash does not show')
             found += b'%s %d\n' % (name.encode(), len(text)) + text
             names += sorted({Path(i.decode()).name for i in re.findall(rb'^\s*#\s*include\s*"([^"]+)"', text, re.M)}.difference(names))
+    if block == 'Deep':
+        require(gpu_hashes.keys() <= set(names), f'{src.name}: GPU headers outside the interface hash')
     return f'-DWUJI_{block.upper()}_INTERFACE=0x{hashlib.sha256(found).hexdigest()[:16]}ull'
 
 
@@ -1323,9 +1344,24 @@ if MACOS:
     sleep_config = OUT / 'WujiSleepConfig.c'
     sleep_config.write_text('#if !CONFIG_SLEEP || HIBERNATION\n#error "the timed sleep needs CONFIG_SLEEP=1 and HIBERNATION=0"\n#endif\n')
     compile_c(sleep_config, OUT / 'WujiSleepConfig.o')
-    compile_cpp(ROOT / 'kits/wuji/WujiSleep.cpp', OUT / 'WujiSleep.o', ['-fno-jump-tables'])
+    sleep_flags = ['-fno-jump-tables', '-I', str(ROOT / 'kits/ArmSmmu4K')]
+    compile_cpp(ROOT / 'kits/wuji/WujiSleep.cpp', OUT / 'WujiSleep.o', sleep_flags)
     data_const_strings(OUT / 'WujiSleep.o')
     input_objects.append(OUT / 'WujiSleep.o')
+    # Its deeper states (kits/wuji/WujiDeep.cpp and a file for each device that has to rest, boot-arg wuji-deep=1): the component
+    # wuji.component.sleep, none of it under the GPL. QcomSmem.c once more, for itself.
+    deep_sources = [ROOT / 'kits/wuji/WujiDeep.cpp', *(ROOT / f'kits/wuji/WujiDeep{name}.c' for name in ('Display', 'Gpu', 'Media', 'Radio', 'Sound', 'Usb')),
+                    ROOT / 'kits/wuji/QcomSmem.c']
+    (OUT / 'deep').mkdir(exist_ok=True)
+    for src in deep_sources:
+        deps = compile_kext(src, OUT / f'deep/{src.stem}.o', None, [])
+        if src.name == 'WujiDeepGpu.c':
+            gpu_deps[src] = deps
+    require({src.name for src in gpu_deps} == {'WujiGpu.c', 'WujiGpuPerf.c', 'WujiDeepGpu.c'}, 'missing GPU port object')
+    for src, deps in gpu_deps.items():
+        check_gpu_port(src, deps)
+    component('Deep', 'sleep', [OUT / f'deep/{src.stem}.o' for src in deep_sources], [], [],
+              [(compile_kext, deep_sources[0], None, []), (compile_cpp, ROOT / 'kits/wuji/WujiSleep.cpp', sleep_flags)])
 archive = OUT / 'libNativeLegacyDisplay.late.a'
 archive.unlink(missing_ok=True)
 run(['xcrun', 'ar', 'rcs', archive, late, OUT / 'original-bindings.o', OUT / 'original-addresses.o',
@@ -1369,7 +1405,10 @@ sources = [
     WIFI / 'tools/source-lock.json', *sorted(WIFI_PATCHES.glob('*.patch')),
 ]
 if MACOS:
-    sources += [WUJI_DEVICE / f'components/{name}' for name in ('WujiKext.h', 'bluetooth/WujiBtKext.c', 'video/WujiVideoKext.c', 'wifi/WujiWifiKext.c')]
+    sources += [WUJI_DEVICE / f'components/{name}' for name in ('WujiKext.h', 'bluetooth/WujiBtKext.c', 'sleep/WujiDeepKext.c', 'video/WujiVideoKext.c', 'wifi/WujiWifiKext.c')]
+    sources += [*deep_sources, *gpu_headers, ROOT / 'kits/wuji/WujiGpu.c', ROOT / 'kits/wuji/WujiGpuPerf.c',
+                *(ROOT / f'kits/wuji/WujiDeep{name}' for name in ('.h', 'Alarm.h', 'Component.c', 'Component.h', 'Plan.h', 'Stats.h', 'Ufs.h', 'Votes.h')),
+                ROOT / 'kits/wuji/Sm8850Platform/Sm8850RpmhSleep.h']
     sources += [ROOT / f'kits/wuji/{name}' for name in ('WujiBtComponent.c', 'WujiVideoComponent.c', 'WujiWifiComponent.c', 'WujiPmicGlink.cpp', 'WujiPmicGlink.h', 'WujiPmicGlinkCore.h', 'WujiDp.cpp', 'WujiDp.h', 'WujiDpHw.h', 'WujiDpProto.h', 'WujiMdpClock.c', 'WujiMdpClock.h', 'WujiDsiLink.c', 'WujiDsiLink.h')]
     sources += [*(ROOT / f'kits/wuji/{name}' for name in ('WujiSleep.cpp', 'WujiSleep.h', 'WujiSleepCore.h', 'WujiPark.h', 'WujiTorch.c', 'WujiHaptic.c', 'WujiDpAudio.c')),
                 ROOT / 'kits/wuji/ShengEthernet.cpp', ROOT / 'kits/wuji/WifiAwdlIoucRing.h',

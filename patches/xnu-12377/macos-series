@@ -123,3 +123,13 @@ macos-0124-wuji-outside-table-gate.patch
 macos-0125-wuji-outside-late-audit.patch
 macos-0126-wuji-owner-stamp.patch
 macos-0127-wuji-power-off.patch
+macos-0128-wuji-sleep-clock.patch
+macos-0129-wuji-halt-owns.patch
+macos-0130-wuji-sleep-memory.patch
+macos-0131-wuji-halt-disk.patch
+macos-0132-wuji-shutdown-notice.patch
+macos-0133-wuji-sleep-headless.patch
+macos-0134-uncached-dram-normal.patch
+macos-0135-batch-cache-flush-noncacheable.patch
+macos-0136-pac-auth-no-trap.patch
+macos-0137-serial-cpu-boot.patch

@@ -294,9 +294,9 @@ link_write(const struct link_row *row, const struct link_row *end, bool fast)
 	}
 }
 
-/* The PLL off, everything written, on again and locked. Both roots are on the crystal. */
+/* The PLL off, everything written, on again and locked. Both roots are on the crystal. cold: the PHY has lost its power, so its lanes say nothing yet. */
 static bool
-pll_to(bool fast)
+pll_to(bool fast, bool cold)
 {
 	phy_wr(0x14, phy_rd(0x14) & ~0x20u);
 	phy_wr(0x3c, 0);
@@ -304,7 +304,7 @@ pll_to(bool fast)
 	phy_wr(0x528, 0);
 	phy_wr(0x24, phy_rd(0x24) & ~0x20u);
 	delay(1);
-	if (!(phy_rd(0x140) & 1u) || !(phy_rd(0x1ac) & 1u) || !lanes_still()) {
+	if (!(phy_rd(0x140) & 1u) || !(phy_rd(0x1ac) & 1u) || !(cold || lanes_still())) {
 		LINK_LOG("the PHY is not ready: 140 %x, 1ac %x, 14c %x\n", phy_rd(0x140), phy_rd(0x1ac), phy_rd(0x14c));
 		return false;
 	}
@@ -359,7 +359,7 @@ wuji_link_switch(uint32_t mbps)
 	if (good) {
 		stopped = true;
 		step = "the PLL";
-		good = pll_to(fast);
+		good = pll_to(fast, false);
 	}
 	if (good) {
 		step = "the clocks do not start";
@@ -379,8 +379,37 @@ wuji_link_switch(uint32_t mbps)
 		return EFAULT;
 	}
 	/* Once, and all of it from where it can be told: what ran out of time may still have happened since. */
-	good = (!stopped || (clocks_off() && pll_to(!fast))) && clocks_on(gates, !fast) && wuji_link_rate() == from;
+	good = (!stopped || (clocks_off() && pll_to(!fast, false))) && clocks_on(gates, !fast) && wuji_link_rate() == from;
 	LINK_LOG("back to %u: %s\n", from, good ? "done" : "NOT done, nothing touches it any more until the next boot");
 	return good ? EIO : EFAULT;
+}
+
+bool
+wuji_link_rest(void)
+{
+	if (!clocks_off()) {
+		return false;
+	}
+	phy_wr(0x1c, 0);
+	phy_wr(0x3c, 0);
+	return true;
+}
+
+/* What wuji_link_switch leaves out for a PHY that kept its power comes first: its reference, 500 us, and that it says it is there. */
+bool
+wuji_link_start(uint32_t mbps)
+{
+	const bool fast = mbps == 1489u;
+	phy_wr(0x1ac, 1);
+	for (unsigned us = 0; us < 1500u && (us < 500u || !(phy_rd(0x140) & 1u)); us += 5u) {
+		delay(5);
+	}
+	if (!clocks_off()) {
+		return false;
+	}
+	for (unsigned i = 0; i < COUNT(link_ratio); i++) {
+		cc_wr(link_ratio[i][0], link_ratio[i][1]);
+	}
+	return pll_to(fast, true) && clocks_on(0, fast) && wuji_link_rate() == mbps;
 }
 #pragma clang attribute pop

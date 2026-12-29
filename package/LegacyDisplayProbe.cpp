@@ -707,7 +707,7 @@ extern "C" void wuji_cell_init(void);             // WujiCell.cpp (macOS, boot-a
 extern "C" void wuji_extdisp_start(void);         // WujiExtDisplay.cpp (macOS, boot-arg wuji-dp=2): a second display, unplugged; nothing else without it
 extern "C" void wuji_torch_init(void);            // WujiTorch.c (macOS): registers kern.wuji_torch; no hardware without the boot-arg wuji-torch=1
 extern "C" void wuji_haptic_init(void);           // WujiHaptic.c (macOS): nothing at all without the boot-arg wuji-haptic=1; with it kern.wuji_haptic and a thread, no hardware yet
-extern "C" void wuji_video_init(void);            // WujiVideo.c: registers kern.wuji_video only; no thread, no hardware
+extern "C" void wuji_video_init(void);            // WujiVideo.c: registers kern.wuji_video; on macOS clears boot-idle GCC video AXI0/AXI1 clocks only if domains/PLLs are off; no thread
 // New features start late and one at a time, each named first (WUJI_LOG): apfs-103 and apfs-105 hung within a second of the
 // late probe, before the disk log or the USB serial console (wuji-f 0x1) could show which one. By 40 s the console is live, so the
 // last name before a hang is the culprit.
@@ -846,7 +846,7 @@ void native_legacy_display_late_probe(void) {
     wuji_usb_xdci_start();
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
     // Our components in the boot collection (components/), before anything asks for one: 0 is started, 0xdc000001 is not in this collection.
-    static const char *const components[] = {"wuji.component.bluetooth", "wuji.component.video", "wuji.component.wifi", "wuji.component.sample"};
+    static const char *const components[] = {"wuji.component.bluetooth", "wuji.component.video", "wuji.component.wifi", "wuji.component.sleep", "wuji.component.sample"};
     for (const char *name : components) WUJI_LOG("wuji: component %s 0x%x\n", name, OSKext::loadKextWithIdentifier(name, false));
 #endif
     // Before launchd and MobileGestaltHelper's cache rebuild (~61 s), as sheng publishes it at the late probe: Settings' Wi-Fi row.

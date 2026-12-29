@@ -16,6 +16,7 @@
 #include <IOKit/IOLib.h>
 #include <pexpert/pexpert.h>
 #include "Sm8850Platform/Sm8850Rpmh.h"
+#include "WujiSleep.h"
 
 extern int boot_diag_request;
 extern volatile int boot_diag_status;
@@ -247,6 +248,7 @@ static int wuji_rpmh SYSCTL_HANDLER_ARGS {
     return SYSCTL_OUT(req, words, sizeof words);
   }
   if (req->newlen >= sizeof text) return EINVAL;
+  if (wuji_sleep_holds()) return EBUSY;   // the round's own votes are the ones to come back to
   int result = SYSCTL_IN(req, text, req->newlen);
   if (result || text[0] == '{') return result ? result : wuji_aoss_send(text);
   const int n = sscanf(text, format, name, &x, &y);
@@ -328,7 +330,6 @@ SNS_TEXT(d_smooth, "1: the touch boost's CPU floors while pictures follow one an
 SYSCTL_PROC(_kern, OID_AUTO, wuji_smooth, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, wuji_smooth_rw, "I", d_smooth);
 #endif
 
-#include "WujiSleep.h"
 // kern.wuji_guard: write N and the tablet resets itself N seconds later unless 0 is written before; read the seconds left. For a script to
 // arm before a step that may cost it the console. kern.wuji_deadman: the same of the guard that org.unixnu.wuji-deadman keeps from running out.
 extern int boot_reset_guard(unsigned, uint32_t) __attribute__((weak_import));
@@ -459,24 +460,27 @@ volatile uint32_t wuji_sleep_hold;     // here, where both systems have it: the 
 // kern.wuji_sleep (WujiSleep.cpp), only with wuji-sleep=1 or 2: "N" puts the whole machine to sleep for N seconds, "hang" for good, "ok ROUND
 // NUMBER" from the computer, with the number the log gave after the wake, takes back the reset that is armed meanwhile. "key 0" to "key 3": by itself. Read:
 // the last round, a line for each part of it.
+// kern.wuji_deep: the same machine's deep sleep (WujiDeep.cpp), "DEPTH SECONDS [timer|rtc] [DEVICE]", also only with wuji-deep=1; its round is confirmed there.
 static int wuji_sleep SYSCTL_HANDLER_ARGS {
-#pragma unused(oidp, arg1, arg2)
+#pragma unused(oidp, arg1)
   if (req->newptr) {
     char word[32] = {0};
     if (req->newlen >= sizeof word) return EINVAL;
     const int error = SYSCTL_IN(req, word, req->newlen);
-    return error ? error : wuji_sleep_command(word);
+    return error ? error : arg2 ? wuji_deep_command(word) : wuji_sleep_command(word);
   }
   char *text = IOMallocData(WUJI_SLEEP_TEXT);
   if (!text) return ENOMEM;
   size_t length = 0;
-  int error = wuji_sleep_text(text, WUJI_SLEEP_TEXT, &length);
+  int error = (arg2 ? wuji_deep_show : wuji_sleep_text)(text, WUJI_SLEEP_TEXT, &length);
   if (!error) error = SYSCTL_OUT(req, text, length + 1);
   IOFreeData(text, WUJI_SLEEP_TEXT);
   return error;
 }
 SNS_TEXT(d_sleep, "Timed sleep: write seconds, or ok ROUND NUMBER; read the last round");
 SYSCTL_PROC(_kern, OID_AUTO, wuji_sleep, CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, wuji_sleep, "A", d_sleep);
+SNS_TEXT(d_deep, "Deep sleep: write DEPTH SECONDS [timer|rtc] [DEVICE]; read the last round");
+SYSCTL_PROC(_kern, OID_AUTO, wuji_deep, CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 1, wuji_sleep, "A", d_deep);
 #endif
 
 extern void native_wifi_logf(int, const char *, ...) __attribute__((weak_import));

@@ -133,6 +133,9 @@ wuji_dpu_flags(void)
 	if (!PE_parse_boot_argn(arg, &v, sizeof(v)) || !(v & WUJI_F_DISPLAY120)) {
 		return 0;
 	}
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+	v &= ~WUJI_F_DPU_SCANOUT;   /* macOS: no legacy dump or ownership request, even with the old boot bit */
+#endif
 	return v;
 }
 
@@ -584,6 +587,10 @@ wuji_dpu_te_hz(void)
 	return dpu_te_hz;
 }
 
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+static const struct { bool ready; } sc = {false};
+bool wuji_dpu_ready(void) { return sc.ready; }
+#else
 /* ---------------- Zero-copy hardware scanout (pudding_dpu.c:304-825) ---------------- */
 
 struct sc_pipe {
@@ -1119,6 +1126,8 @@ wuji_dpu_counts(uint64_t out[8])
 	out[6] = sc.maps;
 	out[7] = sc.map_failures;
 }
+
+#endif
 
 /* Pictures sent to the panel since the bootloader (the interface's own counter), for the "wuji power" row. */
 uint32_t

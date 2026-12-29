@@ -61,6 +61,7 @@ template <class Io> struct Cold {
     Io io;
     uint32_t seen;
     bool supplied;                              // the PHYs' supply, in this boot
+    bool voted;                                 // an RPMh vote was asked for L4F: failure after this is not side-effect-free
     bool open;                                  // the controller has answered in this attempt
     struct {uint32_t domain, bcr, branch[kBranches], source[2], reference, hs;} found;
 
@@ -76,32 +77,41 @@ template <class Io> struct Cold {
     bool no(unsigned step, uint32_t a = 0, uint32_t b = 0) {COLD_LOG("S%u FAILED: %08x %08x", step, a, b); return false;}
     void soon(Win w) {
         if (seen >> w & 1u) return;
-        seen |= 1u << w;
+        __atomic_store_n(&seen, seen | 1u << w, __ATOMIC_RELAXED);
         io.soon(kPlace[w].pa);
     }
 
+    // How long ready() may sleep before its first looks, HsPhy's the last of them; Dwc's was at the start. Anybody's to ask.
+    uint32_t looksMs() const {return __atomic_load_n(&seen, __ATOMIC_RELAXED) >> HsPhy & 1 ? 0 : 2400;}
     // S1 and S2 for L4F, which feeds both PHYs, once a boot. For the display, too, with wuji_port0_take held as here.
-    bool phySupply(uint32_t waitMs) {
+    // step: 0 = S1+S2, 1 = S1 only (unmarked, before any first look), 2 = S2 only (votePhy, after CAS).
+    __attribute__((noinline)) bool phySupply(uint32_t waitMs, unsigned step = 0) {
         if (supplied) return true;
-        const int known = io.known(kRail[0].name);
-        uint8_t v = 0;
-        int ready;
-        for (uint32_t ms = 0; (ready = io.get(kRail[0].ppid, 0x04, &v)) == -1 && ms < waitMs; ms += 100) io.pause(100000);
-        if (known || ready) return no(1, (uint32_t)known, (uint32_t)ready);
-        v = 0;
-        const int kept = io.unmark(&v);
-        COLD_LOG("S1: the next boot's mark was %02x: %d", v, kept);
-        if (kept) return no(1, (uint32_t)kept, v);
-        return supplied = rail(kRail[0]);
+        if (step != 2) {
+            const int known = io.known(kRail[0].name);
+            uint8_t v = 0;
+            int ready;
+            for (uint32_t ms = 0; (ready = io.get(kRail[0].ppid, 0x04, &v)) == -1 && ms < waitMs; ms += 100) io.pause(100000);
+            if (known || ready) return no(1, (uint32_t)known, (uint32_t)ready);
+            v = 0;
+            const int kept = io.unmark(&v);
+            COLD_LOG("S1: the next boot's mark was %02x: %d", v, kept);
+            if (kept) return no(1, (uint32_t)kept, v);
+        }
+        return step == 1 || (supplied = rail(kRail[0]));
     }
+    __attribute__((always_inline)) bool unmarked(uint32_t waitMs) {return phySupply(waitMs, 1);}
+    __attribute__((always_inline)) bool votePhy() {return phySupply(0, 2);}
     // S2: a first vote replaces the boot loader's, so never less than there is. Nothing is voted for what does not look like a supply.
     bool rail(const Rail &x) {
+        voted = false;
         uint8_t type, status, low, high, on;
         if (io.get(x.ppid, 0x04, &type) || io.get(x.ppid, 0x08, &status) || io.get(x.ppid, 0x40, &low) || io.get(x.ppid, 0x41, &high) ||
             io.get(x.ppid, 0x46, &on)) return no(2, x.ppid);
         const uint32_t is = (uint32_t)high << 8 | low, mv = (on & 0x80) && is > x.mv && is <= x.most ? is : x.mv;
         COLD_LOG("S2: %s type %02x status %02x enable %02x, %u mV; vote %u mV", x.name, type, status, on, is, mv);
         if (type != 0x04) return no(2, x.ppid, type);
+        voted = true;
         if (const int error = io.vote(x.name, mv)) return no(2, x.ppid, (uint32_t)error);
         for (unsigned us = 0;; us += 100) {
             if (io.get(x.ppid, 0x46, &on) || io.get(x.ppid, 0x08, &status)) return no(2, x.ppid);
@@ -142,6 +152,12 @@ template <class Io> struct Cold {
         COLD_LOG("S0: sources: master %08x %08x, utmi %08x %08x, USB 3 aux %08x %08x; GPIO 66 %08x %08x", rd(Gcc, RcgMaster), rd(Gcc, RcgMaster + 4),
                  rd(Gcc, RcgUtmi), rd(Gcc, RcgUtmi + 4), rd(Gcc, RcgAux), rd(Gcc, RcgAux + 4), rd(PinAux, 0), rd(PinAux, 4));
         return allowed == 0xf || no(0, allowed);           // the firmware may have switched the controller off
+    }
+    bool ready() {
+        if (!look() || !on() || !io.map(Dwc) || !io.map(HsPhy)) return false;
+        soon(Dwc);
+        soon(HsPhy);
+        return true;
     }
     // A domain in transition is neither permission to read DWC3 nor permission to reset it.
     enum Power {Unsafe, Down, Up};
@@ -201,7 +217,7 @@ template <class Io> struct Cold {
         io.wr(Dwc, Dalepena, 0);
         for (int i = 0; i < count; i++) io.wr(Dwc, Gevntsiz0 + 16 * i, 1u << 31);
         if (!on() || inherited(true) != count) return no(14);
-        seen |= 1u << Dwc;       // survey already named and accessed this window
+        __atomic_store_n(&seen, seen | 1u << Dwc, __ATOMIC_RELAXED);       // survey already named and accessed this window
         return collapse();
     }
 
@@ -360,6 +376,17 @@ template <class Io> struct Cold {
         }
         COLD_LOG("SWITCHED OFF for the test, level %u: domain %08x %08x master %08x", level, rd(Gcc, Gdscr), rd(Gcc, CfgGdscr), rd(Gcc, 0x18));
         return true;
+    }
+
+    // The deep sleep, the port stopped before it and phySupply() and look() done: as start() finds a controller that the firmware has switched off,
+    // the USB 2 PHY in its reset as well. The supplies stay: the display's PHY has one of them.
+    bool rest() {
+        if (!on() || !halt()) return no(20, rd(Gcc, Gdscr));
+        open = false;                               // undo() need not halt it again
+        found = {1, 0, {}, {rd(Gcc, RcgMaster + 4), rd(Gcc, RcgUtmi + 4)}, 0, 1};
+        if (!undo()) return false;
+        for (uint8_t b : kBranch) if (!(rd(Gcc, b) & kOff)) return no(21, b, rd(Gcc, b));
+        return powerState() == Down;
     }
 
     // With wuji_port0_take held. level: 0, or off()'s. True: the controller is a silent device, and wuji_usb_cdc_init may have it.

@@ -1,0 +1,84 @@
+diff --git a/bsd/kern/kern_xxx.c b/bsd/kern/kern_xxx.c
+--- a/bsd/kern/kern_xxx.c
++++ b/bsd/kern/kern_xxx.c
+@@ -545,10 +545,17 @@
+ extern int wuji_data_disk_changed(void);
+ extern int wuji_ufs_sleep_quiesce(uint32_t ms);
+ extern bool wuji_shutdown_claim(uint32_t ms);
++extern int (*wuji_sleep_pm_hook)(int event, uint32_t round);
++enum { WUJI_HALT_DISK = 4, WUJI_DEVICES_HELD = 5 }; /* WujiSleep.cpp */
+ 
+ static void
+ wuji_stop_devices(void)
+ {
++	/* Also called by held restart and autoreset. A resume may still be asynchronous. */
++	int (*hook)(int, uint32_t) = os_atomic_load(&wuji_sleep_pm_hook, acquire);
++	if (hook && (!wuji_shutdown_claim(0) || hook(WUJI_DEVICES_HELD, 0))) {
++		return;
++	}
+ 	if (&wuji_audio_quiesce) {
+ 		wuji_audio_quiesce();
+ 	}
+@@ -623,7 +630,13 @@
+ 	/* A guard can stop pings during device shutdown. Include even that time in the 14 s budget. */
+ 	const uint64_t limit = wuji_power_arm(timer, 13500, "prepare", UINT64_MAX);
+ 	/* A held halt masks autoreset; never wait on that path or touch a sleeping device. */
+-	if (!wuji_shutdown_claim(5000)) {
++	int (*hook)(int, uint32_t) = os_atomic_load(&wuji_sleep_pm_hook, acquire);
++	if (hook) {
++		/* In-flight Files/UFS only. A modem or panel may need a minute to come back.
++		 * Keep the prepare timer armed. The sleep worker cannot start a later sync. */
++		(void)wuji_shutdown_claim(0);
++		(void)hook(WUJI_HALT_DISK, 0);
++	} else if (!wuji_shutdown_claim(5000)) {
+ 		boot_reset_finish(0);
+ 	}
+ 	const int off = (int32_t)wuji_psci(0x8400000aULL, 0x84000008ULL, 0) >= 0;
+@@ -631,7 +644,7 @@
+ 	wuji_reboot_replay();
+ 	wuji_reboot_held = 1;
+ 	int error = 0;
+-	if (!off) {
++	if (!off && !hook) {
+ 		printf("wuji-power: SYSTEM_OFF unsupported, resetting\n");
+ 	} else {
+ 		if (!(opt & RB_NOSYNC)) {
+@@ -655,7 +668,7 @@
+ 	if (log_error) {
+ 		printf("wuji-power: log %d, resetting\n", log_error);
+ 	}
+-	if (!off || error || log_error) {
++	if ((!off && !hook) || error || log_error) {
+ 		boot_reset_finish(0);
+ 	}
+ 	due = wuji_power_arm(timer, 3500, "UFS", limit);
+@@ -666,7 +679,7 @@
+ 		printf("wuji-power: UFS error %d or late Data write, resetting\n", error);
+ 		boot_reset_finish(0);
+ 	}
+-	boot_reset_finish(1);
++	boot_reset_finish(off);
+ }
+ 
+ static void
+diff --git a/iokit/Kernel/IOPMrootDomain.cpp b/iokit/Kernel/IOPMrootDomain.cpp
+--- a/iokit/Kernel/IOPMrootDomain.cpp
++++ b/iokit/Kernel/IOPMrootDomain.cpp
+@@ -967,7 +967,7 @@
+ boolean_t
+ IOPMRootDomainGetWillShutdown(void)
+ {
+-	return gWillShutdown != 0;
++	return os_atomic_load(&gWillShutdown, acquire) != 0;
+ }
+ 
+ #if defined(__arm64__)
+@@ -3375,7 +3375,7 @@
+ 			const uint32_t bound = wuji_sleep_bound;
+ 			const bool held = bound && os_atomic_cmpxchg(&wuji_sleep_permit, bound, 0, acq_rel);
+ 			const bool good = held && os_atomic_load(&wuji_power_owner, acquire) == kWujiOwnerSleep &&
+-			    !wujiUrgent && !systemShutdown && !os_atomic_load(&gWillShutdown, relaxed);
++			    !wujiUrgent && !systemShutdown && !os_atomic_load(&gWillShutdown, acquire);
+ 			if (wuji_sleep_pm_hook(good ? kWujiPMEnter : kWujiPMCancelled, bound & 0x7fff) && good) {
+ 				getPlatform()->sleepKernel();
+ 			}

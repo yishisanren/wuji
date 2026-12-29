@@ -1,0 +1,28 @@
+diff --git a/iokit/Kernel/IOPMrootDomain.cpp b/iokit/Kernel/IOPMrootDomain.cpp
+--- a/iokit/Kernel/IOPMrootDomain.cpp
++++ b/iokit/Kernel/IOPMrootDomain.cpp
+@@ -1006,7 +1006,10 @@
+ static void
+ IOPMRootDomainWillShutdown(void)
+ {
+-	const bool first = OSCompareAndSwap(0, 1, &gWillShutdown);
++	/* An early device or disk claim requests shutdown but sends no service notification. */
++	static uint32_t notified;
++	os_atomic_store(&gWillShutdown, 1u, release);
++	const bool first = os_atomic_cmpxchg(&notified, 0u, 1u, acq_rel);
+ #if defined(__arm64__)
+ 	if (wuji_sleep_pm_hook != NULL) {
+ 		wujiShutdownOwns();
+diff --git a/bsd/kern/kern_xxx.c b/bsd/kern/kern_xxx.c
+--- a/bsd/kern/kern_xxx.c
++++ b/bsd/kern/kern_xxx.c
+@@ -655,7 +655,8 @@
+ 		} else if ((error = wuji_data_disk_sync()) != 0) {
+ 			printf("wuji-power: Data sync %d, resetting\n", error);
+ 		} else {
+-			printf("wuji-power: opt 0x%x Data synced, SYSTEM_OFF pending UFS flush\n", opt);
++			printf("wuji-power: opt 0x%x Data synced, %s pending UFS flush\n", opt,
++			    off ? "SYSTEM_OFF" : "SYSTEM_OFF unsupported, reset");
+ 		}
+ 	}
+ 	wuji_power_check(timer, limit, "prepare");

@@ -30,6 +30,7 @@
 #define COUNTER_MAX_FREQUENCY UINT64_C(1000000000)
 
 _Static_assert(WUJI_USB_ARENA_BYTES == DWC3_DMA_BYTES + DWC3_CONTEXT_BYTES, "arena layout");
+_Static_assert(WUJI_USB_CDC_CUT == DWC3_RX_CUT, "one mark");
 
 /* The module's state, without the arrays (they live in the caller's arena) and the private-domain and identity leases. */
 static volatile unsigned int usb_busy;

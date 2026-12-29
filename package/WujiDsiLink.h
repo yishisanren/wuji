@@ -21,6 +21,11 @@ bool wuji_link_errors(uint32_t seen[5], bool first);
  * EIO: it did not go and the one from before is back. EFAULT: neither works, the link's clocks may stand still and nothing may touch it until the next
  * boot. ENXIO: it is at neither, nothing was written; but the one from before the last change is always tried, once. */
 int wuji_link_switch(uint32_t mbps);
+/* For the deep sleep (WujiDeepDisplay.c), once wuji_link_rate has said one of the two and it is quiet. rest: the link's clocks and its PLL off. start: all of
+ * it anew at that rate, whatever has become of the PHY and of DISP_CC meanwhile, but for the hardware's own gates, which stay off; DISP_CC's crystal and
+ * the bus clock run. false: once more, or it is lost. */
+bool wuji_link_rest(void);
+bool wuji_link_start(uint32_t mbps);
 #ifdef __cplusplus
 }
 #endif

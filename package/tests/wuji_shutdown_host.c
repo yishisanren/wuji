@@ -76,6 +76,26 @@ static void advance(int ms) {
     if (due && due<=end) { clock_ns=due; due=0; timer_fn(NULL,timer_arg); }
     clock_ns=end;
 }
+/* Drive the real root-domain owner at deterministic points in the syscall. */
+static uint32_t gWillShutdown;
+static int let_go, try_sleep, stolen, waiting;
+void wuji_sleep_disown(void);
+static void IOSleep(unsigned ms) {
+    advance(ms);
+    if (!gWillShutdown) abort();
+    waiting += ms;
+    if (let_go && waiting >= let_go) { event('u'); wuji_sleep_disown(); }
+}
+#include "ownership.inc"
+static int has_drivers, disk_busy_ms;
+static int sleep_hook(int event, uint32_t round) {
+    if (event==5) return has_drivers;
+    if (event!=4) abort();
+    while (waiting<disk_busy_ms) IOSleep(5);
+
+    return 1;
+}
+int (*wuji_sleep_pm_hook)(int, uint32_t);
 static thread_call_t thread_call_allocate(void (*fn)(void*,void*),void *a) {timer_fn=fn; return no_timer?NULL:&due;}
 static int thread_call_enter1_delayed(thread_call_t t,void *a,uint64_t when) {timer_arg=a;due=when;return 0;}
 static int thread_call_cancel(thread_call_t t) {int r=!!due;due=0;return r;}
@@ -89,10 +109,11 @@ static void thread_block(int c){if(!pending)finish(HELD); advance(pending); if(c
 static void thread_deallocate(void *t){}
 static int kernel_thread_start(void (*f)(void*,int),void *a,thread_t *t){return fail_worker;}
 static int PE_parse_boot_argn(char *name,int *v,size_t size){*v=strstr(name,"hold")?hold:boot;return 1;}
-static int reboot_kernel(int opt,char *msg){finish((opt&RB_PANIC)?PANIC:NATIVE);}
+static void IOPMRootDomainWillShutdown(void);
+static int reboot_kernel(int opt,char *msg){if(!(opt&RB_PANIC))IOPMRootDomainWillShutdown();finish((opt&RB_PANIC)?PANIC:NATIVE);}
 static void wuji_reboot_replay(void){event('p');}
 static void wuji_torch_restart(void){}
-static void wuji_audio_quiesce(void){event('a');}
+static void wuji_audio_quiesce(void){if(try_sleep)stolen=wuji_sleep_own();event('a');}
 static void boot_reset_watchdog_stop(void);
 static void wuji_cell_reset(void){
     event('c');
@@ -136,6 +157,9 @@ static void wuji_log_flush_body(int final){
     event(final?'l':'b'); advance(log_ms); wuji_log_hdr.final=final;wuji_log_hdr.errors+=log_bad;
     strcpy(saved,lines);
 }
+static uint32_t gSleepOrShutdownPending, notifications;
+#define OSCompareAndSwap(old,new,p) os_atomic_cmpxchg(p,old,new,acq_rel)
+#include "normal.inc"
 #include "power.inc"
 static int ask(int flags) {
     int r=setjmp(env); if(r)return r;
@@ -149,6 +173,25 @@ static int platform(int type){int r=setjmp(env);return r?r:platform_halt_restart
 #define test(label) if(!strcmp(name,label))
 static int one(const char *name){
     wuji_autoreset_secs=900; platform_off_available=platform_reset_available=1;
+    if(!strncmp(name,"prepare-",8)){
+        wuji_sleep_pm_hook=sleep_hook; has_drivers=1;
+        check(wuji_sleep_own());
+        if(!strcmp(name,"prepare-files")) disk_busy_ms=5200;
+        if(!strcmp(name,"prepare-disk")) disk_busy_ms=3000;
+        if(!strcmp(name,"prepare-last")) disk_busy_ms=300;
+        if(!strcmp(name,"prepare-resuming")) wuji_sleep_disown();
+        sync_ms=1100;data_ms=300;log_ms=220;disk_ms=2000;
+        off_ret=1;
+        check(run(RB_HALT)==RESET2);
+        check(gWillShutdown && !strpbrk(trace,"ac") && strstr(trace,"vd") && strstr(trace,"lqOW"));
+        check(waiting==disk_busy_ms && reached-200*NSEC_PER_SEC < 13500*NSEC_PER_MSEC && frozen);
+        return 0;
+    }
+    test("restart-busy"){wuji_sleep_pm_hook=sleep_hook;has_drivers=1;check(wuji_sleep_own());check(run(0)==RESET2);check(gWillShutdown&&!strpbrk(trace,"ac"));}
+    test("sleep-stop"){check(wuji_sleep_own());let_go=300;check(run(RB_HALT)==OFF);check(strstr(trace,"u")&&strchr(trace,'u')<strchr(trace,'a')&&waiting==300);}
+    test("wake-disk"){check(wuji_sleep_own());let_go=700;check(run(RB_UPSDELAY)==OFF);check(waiting==700&&strchr(trace,'u')&&strchr(trace,'u')<strchr(trace,'d')&&strchr(trace,'u')<strchr(trace,'q'));}
+    test("halt-sleep"){try_sleep=1;check(run(RB_HALT)==OFF);check(gWillShutdown&&!stolen&&!wuji_sleep_own());}
+    test("sleep-stuck"){check(wuji_sleep_own());check(run(RB_HALT)==RESET2);check(waiting>0&&waiting<13500&&stopped&&!strpbrk(trace,"acvdlqO"));}
     test("shutdown"){check(run(RB_HALT)==OFF);check(strstr(trace,"vd")&&strstr(trace,"lqO")&&frozen&&stopped);check(strchr(trace,'a')&&strchr(trace,'c'));check(reached-stopped<5*NSEC_PER_SEC);}
     test("restart"){check(run(0)==RESET2);check(!strchr(trace,'O')&&!strchr(trace,'v'));check(reached-stopped>=5*NSEC_PER_SEC);check(strstr(saved,"end of log"));}
     test("cancel"){check(tick()==END);check(!trace[0]);clock_ns=200*NSEC_PER_SEC;check(run(0)==RESET2);}
@@ -162,6 +205,7 @@ static int one(const char *name){
     test("halt-first"){check(run(RB_HALT)==OFF);wuji_autoreset_note_reboot();check(tick()==END);check(!strchr(trace,'W'));}
     test("timeout"){wuji_autoreset_secs=1;check(tick()==RESET2);check(strstr(saved,"timeout"));check(ask(RB_HALT)==HELD);}
     test("snapshot"){wuji_snapshot_taken=1;check(tick()==RESET2);check(strstr(saved,"crash-loop"));}
+    test("unsupported-hook"){wuji_sleep_pm_hook=sleep_hook;no_off=1;check(run(RB_HALT)==RESET2);check(strstr(saved,"SYSTEM_OFF unsupported, reset") && strstr(trace,"vdslqW"));}
     test("unsupported"){no_off=1;check(run(RB_HALT)==RESET2);check(strstr(saved,"unsupported"));check(!strchr(trace,'q')&&!strchr(trace,'O'));}
     test("off-return"){off_ret=1;check(run(RB_HALT)==RESET2);check(strstr(trace,"qOW")&&strstr(lines,"returned"));check(strchr(trace,'l')==strrchr(trace,'l'));}
     test("off-zero"){off_ret=2;no_warm=1;check(run(RB_HALT)==RESET);check(strstr(trace,"qOR"));}
@@ -187,12 +231,27 @@ static int one(const char *name){
     test("no-worker"){fail_worker=1;wuji_autoreset_start();check(ask(RB_HALT)==OFF);}
     test("no-timer"){no_timer=1;check(run(RB_HALT)==RESET2);check(!strchr(trace,'O'));}
     test("diagnostic"){wuji_autoreset_secs=0;check(ask(RB_HALT)==HELD);check(!strchr(trace,'O'));}
+    if(!strncmp(name,"notify-",7)){
+        wuji_sleep_pm_hook=sleep_hook;
+        if(!strcmp(name,"notify-direct")){
+            hold=0;
+            check(ask(0)==NATIVE);
+            check(notifications==1 && gSleepOrShutdownPending==1);
+        } else if(!strcmp(name,"notify-halt")) {check(run(RB_HALT)==OFF);}
+        else if(!strcmp(name,"notify-restart")) {check(run(0)==RESET2);}
+        else if(!strcmp(name,"notify-auto")) {wuji_autoreset_secs=1;check(tick()==RESET2);}
+        else {wuji_sleep_pm_hook=NULL;}
+        check(!wuji_sleep_pm_hook || gWillShutdown);
+        IOPMRootDomainWillShutdown();
+        IOPMRootDomainWillShutdown();
+        check(gWillShutdown && notifications==1 && gSleepOrShutdownPending==1);
+    }
     test("native"){hold=0;check(ask(RB_HALT)==NATIVE);check(!stopped);}
     test("final"){wuji_log_flush_final();wuji_log_flush(FALSE);wuji_log_flush_emergency();check(!strcmp(trace,"l"));}
     return 0;
 }
 int main(void){
-    char tests[]="shutdown restart cancel mac-denied auth panic ups nosync quick serial-first halt-first timeout snapshot unsupported off-return off-zero all-return platform-halt platform-ups platform-notice vfs-fail data-fail log-fail disk-fail write-race guard-late serial-late snapshot-late snapshot-first platform-late clock sync-late log-late disk-late no-worker no-timer diagnostic native final";
+    char tests[]="notify-direct notify-halt notify-restart notify-auto notify-plain prepare-before prepare-half prepare-files prepare-disk prepare-last prepare-resuming restart-busy sleep-stop wake-disk halt-sleep sleep-stuck shutdown restart cancel mac-denied auth panic ups nosync quick serial-first halt-first timeout snapshot unsupported-hook unsupported off-return off-zero all-return platform-halt platform-ups platform-notice vfs-fail data-fail log-fail disk-fail write-race guard-late serial-late snapshot-late snapshot-first platform-late clock sync-late log-late disk-late no-worker no-timer diagnostic native final";
     int failed=0,n=0;
     for(char *name=strtok(tests," ");name;name=strtok(NULL," ")){
         pid_t child=fork(); if(child<0)return 2;

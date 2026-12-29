@@ -13,6 +13,7 @@
 #define DWC3_CONTEXT_BYTES 20480u
 #define DWC3_TX_BYTES 16384u
 #define DWC3_RX_BYTES 512u
+#define DWC3_RX_CUT 0x18u   /* wuji: CAN, in what dwc3_read gives: the port was closed here, or the link lost */
 
 /* Copied at init; no SoC configuration, OS headers or platform IDs here.
  * Each string must contain 1..31 printable ASCII characters. */

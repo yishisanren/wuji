@@ -1,0 +1,33 @@
+From: yzddmr6 <46088090+yzddmr6@users.noreply.github.com>
+Subject: [PATCH] arm64: start the CPUs one at a time (SM8850/Qualcomm PSCI wake stability)
+
+diff --git a/osfmk/kern/processor.c b/osfmk/kern/processor.c
+index 3e35085..7396c4c 100644
+--- a/osfmk/kern/processor.c
++++ b/osfmk/kern/processor.c
+@@ -1346,10 +1346,6 @@ processor_boot(
+ 	} else {
+ 		processor->last_startup_reason = REASON_SYSTEM;
+ 
+-		/*
+-		 * We don't wait for startup to finish, so all CPUs can start
+-		 * in parallel.
+-		 */
+ 		processor_dostartup(processor, true);
+ 	}
+ 
+@@ -1357,6 +1353,14 @@ processor_boot(
+ 
+ 	lck_mtx_unlock(&processor_updown_lock);
+ 	lck_mtx_unlock(&cluster_powerdown_lock);
++
++	/*
++	 * Qualcomm PSCI: one CPU at a time, as Linux starts them. A CPU powered on while the firmware
++	 * still powers on another one may never wake from its first CPU_SUSPEND.
++	 */
++	if (processor != master_processor) {
++		processor_wait_for_start(processor, PROCESSOR_FIRST_BOOT);
++	}
+ }
+ 
+ /*

@@ -40,7 +40,7 @@ if 'OLD' not in sys.argv[3]:
     (out / 'mdp.inc').write_text(s)
     subprocess.run([sys.executable, '-I', sys.argv[4], d / 'WujiDsiLink.c', out / 'link.inc'], check=True)
     s = (d / 'WujiDpuPresent.cpp').read_text()
-    (out / 'present.inc').write_text(cut(s, '#if defined(XNU_TARGET_OS_OSX)', 'namespace {') + 'namespace {\n' + cut(s, 'void startThread(', 'extern "C" void wuji_dpu_note_prepare'))
+    (out / 'present.inc').write_text(cut(s, '#if defined(XNU_TARGET_OS_OSX)', 'namespace {') + 'namespace {\n' + cut(s, 'void startThread(', '#if !defined(XNU_TARGET_OS_OSX) || !XNU_TARGET_OS_OSX\nextern "C" void wuji_dpu_note_prepare'))
     s = (d / 'BootDiagExport.c').read_text()
     (out / 'sysctl.inc').write_text(cut(s, 'static int wuji_panel_hz SYSCTL', 'SNS_TEXT(d_panel_hz'))
 PY

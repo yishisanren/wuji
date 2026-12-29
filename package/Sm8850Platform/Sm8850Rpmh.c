@@ -3,6 +3,7 @@
  * are wuji's (WujiWifi.c pw_rpmh_write1_locked / TouchProbe.cpp rpmhVote, folded into one place). State lives on the heap (the
  * kernel's __DATA is nearly full): one pointer here. */
 #include "Sm8850Rpmh.h"
+#include "Sm8850RpmhSleep.h"
 #include <stdbool.h>
 #include <sys/errno.h>
 #include <IOKit/IOLib.h>
@@ -26,6 +27,10 @@ struct rpmh_owner {
 	unsigned commands;        /* commands per TCS, at most 4 (qcom_rpmh_active_request) */
 	int state;                /* 0 unchecked, 1 ready, < 0: -errno for good */
 	uint32_t requests, timeouts;
+	uint32_t ddr[2], low[2], normal[2];
+	bool claimed, raw_ddr;
+	uint32_t seen_count;      /* above WUJI_RPMH_SEEN: some were not kept */
+	struct wuji_rpmh_seen seen[WUJI_RPMH_SEEN];
 	struct {
 		uint32_t address, vote[RpmhUsers];
 		uint8_t users;            /* bit u: user u votes */
@@ -114,13 +119,42 @@ rpmh_find_locked(struct rpmh_owner *o, const char *name, QcomRpmhResource *out)
 	}
 }
 
+static uint32_t rpmh_boot_vote(struct rpmh_owner *, uint32_t);
+
+/* With the other cores off, no event source is guaranteed after PSCI standby. */
+static uint64_t
+rpmh_ticks(void)
+{
+	uint64_t tick;
+	__asm__ volatile("isb; mrs %0, cntvct_el0" : "=r"(tick));
+	return tick;
+}
+
+static void
+rpmh_spin(unsigned us)
+{
+	uint64_t hz;
+	__asm__ volatile("mrs %0, cntfrq_el0" : "=r"(hz));
+	if (!hz) hz = 19200000u;
+	const uint64_t ticks = (hz * us + 999999u) / 1000000u;
+	const uint64_t start = rpmh_ticks();
+	while (rpmh_ticks() - start < ticks) {}
+}
+
+static void
+rpmh_saw(struct rpmh_owner *o, uint32_t address, uint32_t value)
+{
+	uint32_t i = 0;
+	while (i < o->seen_count && i < WUJI_RPMH_SEEN && o->seen[i].address != address) i++;
+	if (i < WUJI_RPMH_SEEN) o->seen[i] = (struct wuji_rpmh_seen){address, value};
+	if (i >= o->seen_count) o->seen_count = i + 1u;
+}
+
 /* wuji's TCS rule (TouchProbe.cpp rpmhVote, WujiBt.cpp rhSend): idle (status != 0), nothing programmed (control, enable, wait 0) and
  * no done latched. */
 static int
-rpmh_write_locked(struct rpmh_owner *o, const uint32_t *addresses, const uint32_t *values, unsigned count, unsigned *tcs_out)
+rpmh_send(struct rpmh_owner *o, const uint32_t *addresses, const uint32_t *values, unsigned count, unsigned *tcs_out, unsigned *retries)
 {
-	int err = rpmh_init_locked(o);
-	if (err) return err;
 	if (!count || count > o->commands) return EINVAL;
 	const QcomRscLayout *l = &o->layout;
 	int chosen = -1;
@@ -130,7 +164,7 @@ rpmh_write_locked(struct rpmh_owner *o, const uint32_t *addresses, const uint32_
 		    !(rd(o, RSC_TCS_BLOCK + l->irq_status) & (1u << t))) chosen = (int)t;
 	}
 	if (chosen < 0) {
-		WUJI_LOG("wuji rpmh: %#x: no free ACTIVE TCS (%u requests, %u timed out)\n", addresses[0], o->requests, o->timeouts);
+		if (!retries) WUJI_LOG("wuji rpmh: %#x: no free ACTIVE TCS (%u requests, %u timed out)\n", addresses[0], o->requests, o->timeouts);
 		return EBUSY;
 	}
 	const unsigned t = (unsigned)chosen;
@@ -145,19 +179,31 @@ rpmh_write_locked(struct rpmh_owner *o, const uint32_t *addresses, const uint32_
 	for (unsigned i = 0; i < n; i++) wr(o, RSC_TCS_BLOCK + w[i].offset, w[i].value);
 	bool done = false;
 	uint32_t cs[4] = {0, 0, 0, 0};
-	for (unsigned us = 0; us < RSC_WAIT_US && !done; us++) {
+	for (unsigned us = 0, rechecks = 0; !done; us++) {
+		if (us == RSC_WAIT_US) {
+			/* Recheck the SAME trigger. A later low vote could undo a restore on another TCS. */
+			if (!retries || rechecks++ >= 2) break;
+			++*retries;
+			us = 0;
+		}
 		bool all = true;
 		for (unsigned c = 0; c < count; c++) {
 			cs[c] = rd(o, b + l->cmd_stride * c + l->cmd_data + 4u);   /* CMD_STATUS follows CMD_DATA in both layouts */
 			all = all && cs[c] != 0xffffffffu && (cs[c] & CMD_ISSUED_COMPLETED) == CMD_ISSUED_COMPLETED;
 		}
-		done = all && rd(o, b + l->status) != 0;
-		if (!done) IODelay(1);
+		if (all) {
+			const uint32_t status = rd(o, b + l->status);
+			done = status && (!retries || status != 0xffffffffu);
+		}
+		if (!done) {
+			if (retries) rpmh_spin(1);
+			else IODelay(1);
+		}
 	}
 	if (!done) {
 		/* A triggered request is not torn down under the RSC: the TCS stays claimed and later requests pick another. */
 		o->timeouts++;
-		WUJI_LOG("wuji rpmh: %#x=%#x (%u commands) TCS%u not complete in 100 ms: cmd-status %#x/%#x/%#x/%#x, left claimed\n",
+		if (!retries) WUJI_LOG("wuji rpmh: %#x=%#x (%u commands) TCS%u not complete in 100 ms: cmd-status %#x/%#x/%#x/%#x, left claimed\n",
 		    addresses[0], values[0], count, t, cs[0], cs[1], cs[2], cs[3]);
 		return ETIMEDOUT;
 	}
@@ -165,7 +211,16 @@ rpmh_write_locked(struct rpmh_owner *o, const uint32_t *addresses, const uint32_
 	for (unsigned i = 0; i < m; i++) wr(o, RSC_TCS_BLOCK + w[i].offset, w[i].value);
 	wr(o, b + l->wait_for_cmpl, 0);   /* sheng's finish leaves it; the free rule above wants it clear */
 	wr(o, RSC_TCS_BLOCK, irq_en);
+	for (unsigned c = 0; c < count; c++) rpmh_saw(o, addresses[c], values[c]);
 	return 0;
+}
+
+static int
+rpmh_write_locked(struct rpmh_owner *o, const uint32_t *addresses, const uint32_t *values, unsigned count, unsigned *tcs_out)
+{
+	if (o->claimed) return EBUSY;
+	const int err = rpmh_init_locked(o);
+	return err ? err : rpmh_send(o, addresses, values, count, tcs_out, NULL);
 }
 
 int
@@ -188,6 +243,9 @@ wuji_rpmh_write(const uint32_t *addresses, const uint32_t *values, unsigned coun
 	if (!addresses || !values) return EINVAL;
 	IOLockLock(o->lock);
 	const int err = rpmh_write_locked(o, addresses, values, count, tcs);
+	/* A raw diagnostic write has no user in the aggregator. Leave it alone for this boot. */
+	if (!err) for (unsigned i = 0; i < count; i++)
+		if (rpmh_boot_vote(o, addresses[i])) o->raw_ddr = true;
 	IOLockUnlock(o->lock);
 	return err;
 }
@@ -244,6 +302,91 @@ rpmh_boot_vote(struct rpmh_owner *o, uint32_t address)
 	if (WUJI_RPMH_SLAVE(address) != WUJI_RPMH_BCM) return 0;
 	if ((rpmh_find_locked(o, "SH0", &r) || r.address != address) && (rpmh_find_locked(o, "MC0", &r) || r.address != address)) return 0;
 	return 3u << 29 | 1168u << 14 | 9139u;
+}
+
+/* wuji DT /soc/ddr-freq-table and kgsl qcom,bus-table-ddr (kB/s). Same BCM conversion
+ * as WujiGpu.c gpu_level7. Keep the boot average; only lower the peak. */
+int
+wuji_ddr_claim(unsigned mode)
+{
+	static const uint32_t kbps[] = {10687500, 8171875, 5285156};  /* 2736, 2092, 1353 MHz */
+	if (mode < 2 || mode > 4) return EINVAL;
+	struct rpmh_owner *o = rpmh_get();
+	if (!o) return ENOMEM;
+	IOLockLock(o->lock);
+	int err = o->claimed || o->raw_ddr || o->timeouts ? EBUSY : 0;
+	for (unsigned i = 0; !err && i < 2; i++) {
+		QcomRpmhResource r;
+		err = rpmh_find_locked(o, i ? "MC0" : "SH0", &r);
+		if (err) break;
+		uint32_t boot = rpmh_boot_vote(o, r.address);
+		/* cmd-db BCM aux starts with le32 unit, le16 width. Refuse incomplete data. */
+		if (!boot || r.level_count < 3 || (i && r.address == o->ddr[0])) {err = EINVAL; break;}
+		uint32_t unit = r.levels[0] | (uint32_t)r.levels[1] << 16;
+		const unsigned bus = i ? 4 : 16;
+		/* Both BCMs in the wuji boot log encode the first DT row as 0x64c. */
+		if (!unit || (2136718ull * r.levels[2] / bus) * 1000 / unit != 0x64c) {err = EINVAL; break;}
+		const uint64_t peak = ((uint64_t)kbps[mode - 2] * r.levels[2] / bus) * 1000 / unit;
+		if (peak <= ((boot >> 14) & 0x3fff) || peak >= (boot & 0x3fff)) {err = EINVAL; break;}
+		for (unsigned j = 0; j < RPMH_SHARED; j++)
+			if (o->shared[j].address == r.address && o->shared[j].users) err = EBUSY;
+		o->ddr[i] = r.address;
+		o->normal[i] = boot;
+		o->low[i] = (boot & ~0x3fffu) | (uint32_t)peak;
+	}
+	if (!err) o->claimed = true;
+	IOLockUnlock(o->lock);
+	return err;
+}
+
+int
+wuji_rpmh_sleep_claim(struct wuji_rpmh_sleep *out)
+{
+	struct rpmh_owner *o = rpmh_get();
+	if (!o) return ENOMEM;
+	IOLockLock(o->lock);
+	int err = rpmh_init_locked(o);
+	if (!err) err = o->claimed || o->timeouts ? EBUSY : o->seen_count > WUJI_RPMH_SEEN ? ENOSPC : 0;
+	if (!err) {
+		const uint32_t config = rd(o, 0x0c);
+		*out = (struct wuji_rpmh_sleep){.rsc = o->rsc, .tcs_block = RSC_TCS_BLOCK, .sets = config >> (6u * RSC_DRV) & 0x3fu, .commands = config >> 27,
+		    .layout = o->layout, .count = o->seen_count};
+		for (uint32_t i = 0; i < o->seen_count; i++) out->seen[i] = o->seen[i];
+		o->claimed = true;
+	}
+	IOLockUnlock(o->lock);
+	return err;
+}
+
+void
+wuji_rpmh_sleep_release(void)
+{
+	wuji_ddr_release();
+}
+
+void
+wuji_ddr_release(void)
+{
+	struct rpmh_owner *o = rpmh;
+	if (!o) return;
+	IOLockLock(o->lock);
+	o->claimed = false;
+	IOLockUnlock(o->lock);
+}
+
+/* Only the boot core runs. No lock, allocation or logging in the wait. */
+int
+wuji_ddr_write(int restore, unsigned *retries)
+{
+	struct rpmh_owner *o = rpmh;
+	if (!o || !o->claimed) return ENODEV;
+	if (!retries) return EINVAL;
+	for (unsigned busy = 0; ; busy++) {
+		int err = rpmh_send(o, o->ddr, restore ? o->normal : o->low, 2, NULL, retries);
+		if (err != EBUSY || !restore || busy >= 2) return err;
+		++*retries;
+		rpmh_spin(100);
+	}
 }
 
 /* The higher of two votes: of a BCM's average and of its peak, each. An ARC's is one number below the average's bits. */

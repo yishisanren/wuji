@@ -1,0 +1,72 @@
+--- a/osfmk/kern/clock.c
++++ b/osfmk/kern/clock.c
+@@ -288,6 +288,10 @@
+ 	struct bintime          basesleep;
+ #endif /* ENABLE_LEGACY_CLOCK_CODE */
+ } clock_calend;
++
++#if defined(__arm64__) && !HAS_CONTINUOUS_HWCLOCK && ENABLE_LEGACY_CLOCK_CODE
++static uint64_t wuji_last_abstime_offset;  /* protected by clock_lock */
++#endif
+ 
+ static uint64_t ticks_per_sec; /* ticks in a second (expressed in abs time) */
+ 
+@@ -1075,6 +1079,10 @@
+ 
+ 	commpage_disable_timestamp();
+ 
++#if defined(__arm64__) && !HAS_CONTINUOUS_HWCLOCK && ENABLE_LEGACY_CLOCK_CODE
++	wuji_last_abstime_offset = ml_get_abstime_offset();
++#endif
++
+ 	utc_offset_secs = secs;
+ 	utc_offset_microsecs = microsecs;
+ 
+@@ -1154,7 +1162,7 @@
+ #endif
+ }
+ 
+-#if HAS_CONTINUOUS_HWCLOCK
++#if HAS_CONTINUOUS_HWCLOCK || defined(__arm64__)
+ 
+ static void
+ scale_sleep_time(void)
+@@ -1181,6 +1189,9 @@
+ 	bintime_add(&clock_calend.bintime, &sleep_time);
+ }
+ 
++#endif
++
++#if HAS_CONTINUOUS_HWCLOCK
+ static void
+ clock_wakeup_calendar_hwclock(void)
+ {
+@@ -1315,6 +1326,28 @@
+ 	struct clock_calend clock_calend_cp1 = clock_calend;
+ #endif /* DEVELOPMENT || DEBUG */
+ 
++#if defined(__arm64__) && !HAS_CONTINUOUS_HWCLOCK
++	/*
++	 * wuji timed sleep (macos-0095): cpu_timebase_init() discounts
++	 * the sleeping ticks from absolute time. Use only this round's
++	 * change. Advance the baseline even on a cancelled round or RTC
++	 * fallback: the calendar and CPU may no longer agree on totals.
++	 * Keep the RTC sample above as an independent check. The upper
++	 * bound is the 7200 s trial limit plus 20 s for transitions.
++	 */
++	extern int (*wuji_sleep_pm_hook)(int, uint32_t);
++	uint64_t offset = ml_get_abstime_offset();
++	uint64_t slept = wuji_last_abstime_offset - offset;
++	wuji_last_abstime_offset = offset;
++	if (!has_monotonic_clock && __atomic_load_n(&wuji_sleep_pm_hook, __ATOMIC_ACQUIRE) &&
++	    slept <= 7220 * ticks_per_sec) {
++		mach_absolutetime_last_sleep = slept;
++		mach_absolutetime_asleep += slept;
++		scale_sleep_time();
++		goto done;
++	}
++#endif
++
+ 	/*
+ 	 * We normally expect the UTC/monotonic clock to be always-on and produce
+ 	 * greater readings than the sys counter.  There may be corner cases

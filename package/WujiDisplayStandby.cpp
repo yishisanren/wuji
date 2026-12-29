@@ -303,8 +303,8 @@ bool dsiReady() {return native_backlight_stats[0] >= 3 && ((uint32_t)native_back
 
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
 // The link's clocks run: whoever is not this file's thread may look at DSI0 and INTF1. Not while they are changed, if they are lost, or before they were looked
-// at after the machine's sleep. With st->lock held.
-bool linkKnown(const StandbyState *st) {return !st->moving && !st->lost && !st->check;}
+// at after the machine's sleep; nor in it, once all is still, for the deep one takes the display's power then (WujiDeepDisplay.c). With st->lock held.
+bool linkKnown(const StandbyState *st) {return !st->moving && !st->lost && !st->check && !st->still;}
 #else
 bool linkKnown(const StandbyState *) {return true;}
 #endif

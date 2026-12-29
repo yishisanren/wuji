@@ -8,6 +8,17 @@ def part(src, a, b):
     start = src.index(a)
     return src[start:src.index(b, start + len(a))]
 
+pm = (xnu/'iokit/Kernel/IOPMrootDomain.cpp').read_text()
+owner = part(pm, 'enum { kWujiOwnerNone', '#endif')
+owner += part(pm, 'extern "C" bool\nwuji_sleep_own(', '\nIOReturn\nIOPMrootDomain::wujiSleepSystem')
+if 'wuji_shutdown_claim(' in pm:
+    owner += part(pm, 'extern "C" bool\nwuji_shutdown_claim(', '\n/* wuji: returns only as the owner.')
+(out/'ownership.inc').write_text(owner.replace('extern "C" ', ''))
+# The real normal PM entry after early claims, including the arm64 owner wait.
+normal = part(pm, 'static void\nwujiShutdownOwns(void)', '\n#endif')
+normal += '\n' + part(pm, 'static void\nIOPMRootDomainWillShutdown(void)', '\nextern "C" IONotifier')
+normal = normal.replace('#if defined(__arm64__)', '#if 1').replace('IOService::willShutdown();','++notifications;')
+(out/'normal.inc').write_text(normal)
 k = (xnu/'bsd/kern/kern_xxx.c').read_text()
 p = (pkg/'BootReset.c').read_text()
 u = (xnu/'bsd/dev/wuji_ufs.c').read_text()

@@ -13,9 +13,10 @@
 //   pmHook                  xnu patch macos-0095, on the power manager's work loop. Enter: programs are suspended, all cores still run:
 //                           the last looks and the disk; its 0 leaves the cores alone and goes through the wake as it is
 //   waitBegins/Tick/Ends    ArmCpu's board calls: the boot core with interrupts off and no other core running: no lock, no log
+// kern.wuji_deep is such a round too, with the depth its writer asks for: at the places WujiDeepComponent.h lists it goes through WujiDeep.cpp.
 // Every failure before the cores stop starts the drivers again. What cannot be trusted afterwards (a core, the interrupt enables, the disk, the
 // signals between the cores) stops the watchdog's pings: the hypervisor resets the tablet 30 s later.
-// From before the first driver stops until the disk is back after the wake, or everything is after a round given up, a shutdown waits (wuji_sleep_own):
+// From before the first driver stops until the disk is back and resume calls have returned, or everything is after a round given up, a shutdown waits (wuji_sleep_own):
 // 20 s, then it asks for a reset instead (macos-0095).
 // One round owns the machine from the request until everything is known to be back and none of its threads is left (wuji_sleep_hold): until then
 // no other round begins, and the drivers refuse to start what the sleep does not stop. The reset armed at the start is only ever shortened. It is
@@ -38,6 +39,8 @@
 #include "WujiLog.h"
 #endif
 #include "BootResetCore.h"
+#include "Sm8850Platform/Sm8850Rpmh.h"
+#include "WujiDeepComponent.h"
 #include "WujiDp.h"
 #include "WujiPmicGlink.h"
 #include "WujiSleep.h"
@@ -73,6 +76,8 @@ extern "C" {
 int armcpu_sleep_register(const struct armcpu_sleep_board *);
 int armcpu_sleep_set_seconds(uint32_t);
 extern void (*armcpu_sleep_fault_hook)(uint32_t);
+extern bool (*armcpu_sleep_power_hook)(bool, int32_t, uint32_t, uint32_t);
+extern int32_t (*armcpu_sleep_deep_hook)(void);
 extern volatile struct armcpu_sleep_stats armcpu_sleep_stats;
 extern volatile uint32_t armcpu_sleep_stage[8], armcpu_sleep_on[8], armcpu_sleep_wfi_count;
 extern volatile int32_t armcpu_sleep_off_rc[8], armcpu_sleep_on_rc[8];
@@ -85,6 +90,7 @@ IOReturn wuji_sleep_submit(uint32_t round);
 void wuji_sleep_revoke(uint32_t round);
 bool wuji_sleep_own(void);
 void wuji_sleep_disown(void);
+void boot_reset_finish(int off) __attribute__((noreturn));        // BootReset.c: does not touch the disk
 int wuji_ufs_sleep_quiesce(uint32_t ms);
 int wuji_ufs_sleep_resume(void);
 boolean_t wuji_ufs_sleep_free(void);
@@ -119,6 +125,7 @@ extern volatile uint64_t native_audio_requests[17];
 void wuji_gpu_hold(bool on);
 bool wuji_gpu_quiet(void), wuji_gpu_woke(void), wuji_gpu_up(void), wuji_gpu_worked(void);
 void wuji_gpu_slept(void);
+int wuji_gpu_there(void);
 bool wuji_video_busy(void), wuji_cam_busy(void), wuji_torch_busy(void), wuji_haptic_busy(void);
 bool wuji_mpss_runs(void), wuji_mpss_idle(void), wuji_mpss_still(void);
 int wuji_mpss_sleep(uint32_t limit), wuji_mpss_woke(void);     // WujiMpss.c
@@ -139,7 +146,7 @@ namespace {
 }())
 #define SL_CONST __attribute__((section("__DATA_CONST,__const")))
 
-enum {PmCancelled = 1, PmEnter, PmWoke};                       // macos-0095
+enum {PmCancelled = 1, PmEnter, PmWoke, PmHaltDisk, PmDevicesHeld};                       // macos-0095
 enum Part {Cores, Modem, Wifi, Display, Touch, Sensors, Audio, Battery, Files, Gpu, Usb, Disk, Parts};
 constexpr char kParts[Parts][8] SL_CONST = {"cores", "modem", "wifi", "display", "touch", "sensors", "audio", "battery", "files", "gpu", "usb", "disk"};
 constexpr char kStages[WslStages][12] SL_CONST = {"idle", "queued", "quieting", "quiet", "entering", "asleep", "waking", "restoring", "awake",
@@ -150,7 +157,10 @@ constexpr uint32_t kStopAllMs = 26000;
 // By itself (autoSleep): so long after the display went dark, for so long, and after a round that came to nothing or was refused no sooner than that.
 constexpr uint32_t kAskedMs = 5000, kDarkMs = 60000, kClaimMs = 10000, kAutoS = 3600, kLowS = 600, kAgainMs = 300000, kThriceMs = 1800000, kRefusedMs = 10000;
 constexpr uint32_t kTries = 2, kTryS = 900;                    // on top of the seconds of each
-constexpr uint32_t kAckUs = 28000000, kDiskMs = 3000, kUsbRestartMs = 10000;
+constexpr uint32_t kDeepBackMs = 20000, kPortMs = 8000;        // before kBackMs begins: awakeS(); for the computer to open the port again
+constexpr uint32_t kAckUs = 28000000, kDiskMs = 3000, kUsbRestartMs = 10000, kGpuMs = 500, kLinesMs = 1000, kUndoMs = 2000 /* matches WujiDeepDisplay.c UndoMs */, kPmMs = 35000;
+static_assert(kGpuMs + kDiskMs + kDeepBackMs + kPortMs + kLinesMs + 2500 <= kPmMs, "XNU would panic before the reset");
+static_assert(kStopAllMs + kUndoMs + kDiskMs + kDeepBackMs + kPortMs + kLinesMs <= kAckUs / 1000 + kPmMs, "the same, nobody having answered in time");
 static_assert(kStopAllMs + 2000 <= kAckUs / 1000, "the root domain would not wait for the last part");
 static_assert(WSL_QUEUE_MS + kStopAllMs + WSL_QUIET_MS + WSL_GUARD_ENTER_S * 1000 < WSL_GUARD_S * 1000, "a round that takes all of its time would not sleep");
 // And to work again. They start together, so they all have until the same moment, kBackMs after that: a tablet that is reset without need is worse
@@ -193,11 +203,19 @@ struct Dark {
 // The Wi-Fi's bytes since then, a look every second.
 constexpr uint32_t kLooks = 64;
 struct Traffic {uint64_t bytes[kLooks], at[kLooks]; uint32_t n;};
+struct Power {
+    unsigned mode, active, ok, failed, downRetries, upRetries;
+    int32_t rc, claim, down, up;
+};
 struct State {
-    IOLock *lock;
+    unsigned powerMode;                                       // "power 0..4", latched once for a round
+    Power power;
+    bool deep;                                                 // kern.wuji_deep's round
+    wuji_deep_ask ask;                                         // all 0 for any other
+    IOLock *lock, *deepLock;
     wsl w;
-    bool registered, ackOwed, slept, hang;
-    volatile uint32_t faults;                                  // the cores (ArmCpu's bits), 0x100 the disk, 0x200 the USB, 0x400 the signals between cores
+    bool registered, ackOwed, slept, hang, deepGone;
+    volatile uint32_t faults;                                  // the cores (ArmCpu's bits), 0x100 the disk, 0x200 the USB, 0x400 IPIs, 0x800 DDR, 0x1000 what the deep sleep took
     void *ackRef;
     const char *why;                                           // what refused or failed, for the reader
     int32_t stopped[Parts], back[Parts];                       // -1: not asked
@@ -255,6 +273,7 @@ int guardShrink(uint32_t seconds) {
     const uint32_t left = boot_reset_guard_left(BR_GUARD_SLEEP);
     return !left ? (int)BR_GUARD_OVER : left > seconds ? boot_reset_guard(BR_GUARD_SLEEP, seconds) : 0;
 }
+uint32_t awakeS() {return WSL_GUARD_AWAKE_S + (gS->deep ? kDeepBackMs / 1000 : 0);}
 // Seconds to the first reset that somebody else has armed, 0: none. It comes in the sleep too: from then on the watchdog gets no pings.
 uint32_t otherReset() {
     uint32_t first = 0;
@@ -273,10 +292,35 @@ void notePing(Ping *p, bool allowed) {
     *p = {(uint32_t)((counter() - s->feed.from) * 1000 / counterHz()), allowed ? boot_reset_watchdog_ping() : -1};
     if (p->rc && !s->bad++) s->first = *p;
 }
+// Called only in the verified single-core wait, with IRQs masked. A timed-out low
+// trigger could still land after another TCS restored the votes. Never resume then.
+bool waitPower(bool enter, int32_t rc, uint32_t ok, uint32_t failed) {
+    Power &p = gS->power;
+    if (gS->deep) {
+        if (enter) return !wuji_deep_enter();
+        (void)wuji_deep_leave();
+        return true;
+    }
+    if (enter) {
+        if (p.mode >= 2) p.down = wuji_ddr_write(0, &p.downRetries);
+        if (p.mode == 1 || !p.down) {p.active = p.mode; return true;}
+        if (p.down != ETIMEDOUT) return false;                   // not triggered; leave the wait
+    } else {
+        p.rc = rc;
+        p.ok = ok;
+        p.failed = failed;
+        if (p.active < 2) return true;
+        p.up = wuji_ddr_write(1, &p.upRetries);
+        if (!p.up) return true;
+    }
+    untrusted(0x800);
+    for (;;) waitOn();                                         // no CPU_ON, disk or drivers before reset
+}
 void waitBegins() {
     State *s = gS;
-    const bool ok = wsl_feed_begin(&s->feed, s->w.seconds, counter(), counterHz());
-    notePing(&s->begin, !guardShrink(s->w.seconds + WSL_GUARD_ENTER_S) && ok);
+    const uint32_t most = s->w.seconds + s->ask.backup;
+    const bool ok = wsl_feed_begin(&s->feed, most, counter(), counterHz());
+    notePing(&s->begin, !guardShrink(most + WSL_GUARD_ENTER_S) && ok);
 }
 void waitTick() {
     State *s = gS;
@@ -287,7 +331,7 @@ void waitTick() {
 void waitEnds() {
     State *s = gS;
     const bool ok = wsl_feed_end(&s->feed, counter());
-    notePing(&s->end, !guardShrink(WSL_GUARD_AWAKE_S) && ok);
+    notePing(&s->end, !guardShrink(awakeS()) && ok);
     // The key's line is off by now: a press since the wait last looked has woken the machine as well, and is not told to macOS either.
     if (wuji_key_state == 1) s->keyAtEnd = wuji_key_wakes();
     // Before a thread runs again: the governors begin anew instead of taking the sleep for load or idleness.
@@ -300,7 +344,7 @@ int wakes(uint32_t intid) {
     State *s = gS;
     if (intid != WUJI_KEY_INTID) return 0;
     s->raised++;
-    if (wuji_key_wakes()) return 1;
+    if (wuji_key_wakes() || (s->deep && wuji_deep_alarm())) return 1;
     const uint64_t now = counter();
     s->noise = now - s->noiseAt < counterHz() ? s->noise + 1 : 1;
     s->noiseAt = now;
@@ -424,6 +468,7 @@ int stopPart(unsigned part, uint32_t limit) {
         return err ? err : gSyncError;
     }
     case Gpu:
+        if (const int none = gS->deep ? wuji_gpu_there() : 0) return none;   // or its silence after the wake would pass for "it works"
         wuji_gpu_hold(true);
         return waitFor(nowMs() + limit, wuji_gpu_quiet);
     case Usb: {
@@ -534,11 +579,45 @@ void acknowledge() {
     IOLockUnlock(s->lock);
     if (owed) acknowledgeSleepWakeNotification(ref);
 }
+// What the deep sleep took comes back before the disk goes on and before any driver touches it: on the power manager's thread, which holds the disk, or,
+// for a round that got no further than its first steps, on the worker's. If it does not come back nothing goes on, neither a driver nor the disk: a reset.
+bool ours(uint32_t round) {
+    State *s = gS;
+    IOLockLock(s->lock);
+    const bool is = s->deep && round == s->w.round && s->w.stage >= WslQuieting && s->w.stage <= WslRestoring;
+    IOLockUnlock(s->lock);
+    return is;
+}
+void freeze() {
+    if (!gS->diskHeld && (__atomic_exchange_n(&gSyncBusy, 1u, __ATOMIC_ACQ_REL) || wuji_ufs_sleep_quiesce(kDiskMs))) boot_reset_finish(0);
+}
+__attribute__((minsize, noinline)) void deepBack(uint32_t round) {
+    State *s = gS;
+    if (!round && !s->deep) return;
+    IOLockLock(s->deepLock);
+    const char *lost = nullptr;
+    int err = 0;
+    if (!round || ours(round)) {
+        if (s->deepGone) freeze();
+        err = wuji_deep_back(kDeepBackMs, &lost);
+        if (s->deepGone && !err) err = EIO;
+    }
+    if (!err) {IOLockUnlock(s->deepLock); return;}
+    because(lost);
+    untrusted(0x1000);
+    WUJI_LOG("wuji sleep: round %u: %s did not come back: %d: a reset, without the disk\n", gS->w.round, lost ? lost : SC("-"), err);
+    if (!s->deepGone) freeze();
+    (void)waitFor(nowMs() + kPortMs, [] {return !usbState();});
+    IOSleep(kLinesMs);                                         // the console's last lines
+    boot_reset_finish(0);
+}
 void startAgain() {
     State *s = gS;
     const bool own = s->own, alone = s->alone;                 // the next round's, once this one is over
-    (void)guardShrink(WSL_GUARD_AWAKE_S);                      // one that never slept as well: what is wrong now is not to be found out two hours later
+    (void)guardShrink(awakeS());                               // one that never slept as well: what is wrong now is not to be found out two hours later
+    deepBack(0);
     startParts();
+    if (s->slept) wuji_sleep_disown();  // After diskBack and all wake requests, before waiting for the display.
     const uint64_t began = nowMs(), until = began + kBackMs;
     // The watchdog bites 30 s after the last ping that was taken, whatever else is back. What is not on the disk yet goes there first. After a fault it
     // is meant to.
@@ -559,7 +638,7 @@ void startAgain() {
         if (err || s->back[part] < 0) record(s->back, s->backMs, part, err, began);
         // A tablet in somebody's hands is not reset for what it can be used without; it only sleeps by itself no more. The modem costs nobody anything
         // but the mobile network, and it is never what is wrong with the round.
-        const bool spared = err && (part == Modem || (own && (part == Usb || part == Sensors || part == Audio || (part == Wifi && wuji_wifi_woke() == -1))));
+        const bool spared = err && ((part == Modem && !s->deep) || (own && (part == Usb || part == Sensors || part == Audio || (part == Wifi && wuji_wifi_woke() == -1))));
         if (spared && part != Modem) {
             IOLockLock(s->lock);
             s->keyOff = kParts[part];
@@ -567,7 +646,7 @@ void startAgain() {
         }
         good = good && (!err || spared);
         if (!err) continue;
-        if (part != Modem) because(kParts[part]);
+        if (!spared || part != Modem) because(kParts[part]);
         WUJI_LOG("wuji sleep: round %u: %s is not back: %d\n", s->w.round, kParts[part], err);
     }
     uint32_t number = 0;
@@ -584,12 +663,16 @@ void startAgain() {
     }
     wsl_restored(&s->w, s->slept, good, nowMs());
     const wsl w = s->w;
+    if (s->deep) {
+        const wuji_deep_wake wake = {armcpu_sleep_stats.last_reason, armcpu_sleep_stats.last_intid, s->keyAtEnd};
+        wuji_deep_end(w.stage == WslAwake ? WujiDeepAwake : w.stage == WslCancelled ? WujiDeepCancelled : WujiDeepFailed, w.result, s->why, s->slept ? &wake : nullptr);
+    }
     const bool down = s->slept;                                // the next round, which clears it, may begin once this one is over
     if (w.stage == WslAwake) {
         do read_random(&number, sizeof number); while (!number);
         s->number = number;
     }
-    wuji_sleep_disown();                                       // a round that slept has let go already (pmHook)
+    wuji_sleep_disown();                                       // a round that slept has let go already (startParts)
     if (w.stage == WslCancelled) release();
     IOLockUnlock(s->lock);
     WUJI_LOG("wuji sleep: round %u %s: result %d, drivers %s, faults %#x, reset in %u s\n", w.round, kStages[w.stage], w.result,
@@ -631,6 +714,15 @@ void stopAll() {
         if (err == EBUSY && calledOff() == ECANCELED) err = ECANCELED;
         if (err) because(kParts[part]);
     }
+    if (!err && s->deep) {
+        const char *why = nullptr;
+        IOLockLock(s->deepLock);
+        const uint64_t now = nowMs();
+        err = wuji_deep_rest(now < until ? (uint32_t)(until - now) : 0, &why);
+        s->deepGone = err == EIO;
+        IOLockUnlock(s->deepLock);
+        if (err) because(why);
+    }
     if (!err && nowMs() > until) {because(SC("time")); err = ETIMEDOUT;}
     IOLockLock(s->lock);
     err = wsl_stopped(&s->w, err, nowMs());
@@ -638,6 +730,8 @@ void stopAll() {
     if (err) {
         WUJI_LOG("wuji sleep: round %u given up: %s: %d\n", s->w.round, s->why ? s->why : SC("asked"), err);
         wuji_sleep_revoke(s->w.round);
+        if (s->deep) (void)guardShrink(awakeS());
+        deepBack(0);
     } else {
         WUJI_LOG("wuji sleep: round %u: drivers stopped\n", s->w.round);
     }
@@ -740,6 +834,7 @@ bool readAlong(uint32_t spell, bool trying) {return !(spell & 1) && !trying && !
 // word that it will sleep with "do not sleep", for a moment each, in every round, and with a few KB now and then. A transfer that had begun before kept
 // the round from starting.
 int calledOff() {
+    if (IOPMRootDomainGetWillShutdown()) {because(SC("shutdown")); return ECANCELED;}
     State *s = gS;
     IOLockLock(s->lock);
     const int abort = s->w.abort;
@@ -778,12 +873,18 @@ int lastLooks() {
     State *s = gS;
     if (!boot_reset_watchdog_alive(15)) {because(SC("watchdog")); return ENXIO;}
     if (boot_reset_guard_left(BR_GUARD_SLEEP) < s->w.seconds + WSL_GUARD_ENTER_S || resetWithin(s->w.seconds + WSL_GUARD_ENTER_S)) {because(SC("time")); return ETIMEDOUT;}
-    if (waitFor(nowMs() + 500, wuji_gpu_quiet)) {because(kParts[Gpu]); return EBUSY;}
-    if (const int err = usbNeeded(s->own)) {because(kParts[Usb]); return err;}
+    if (waitFor(nowMs() + kGpuMs, wuji_gpu_quiet)) {because(kParts[Gpu]); return EBUSY;}
+    if (const int err = s->deep && wuji_usb_stats[0] == 5 ? 0 : usbNeeded(s->own)) {because(kParts[Usb]); return err;}      // 5: WujiDeepUsb.c has switched it off
     const uint64_t from = nowMs();
+    // Share the sync worker's interlock until diskBack. Shutdown can take it even
+    // while other drivers are waiting, and retains it through the final flush.
+    if (__atomic_exchange_n(&gSyncBusy, 1u, __ATOMIC_ACQ_REL)) {because(SC("shutdown")); return ECANCELED;}
     const int err = wuji_ufs_sleep_quiesce(kDiskMs);
     record(s->stopped, s->stoppedMs, Disk, err, from);
-    if (err) {because(kParts[Disk]); return err;}
+    if (err) {
+        __atomic_store_n(&gSyncBusy, 0u, __ATOMIC_RELEASE);
+        because(kParts[Disk]); return err;
+    }
     s->diskHeld = true;
     // Last of all, for all of this took its time. A shutdown that has come meanwhile waits for this round to end.
     if (IOPMRootDomainGetWillShutdown()) {because(SC("shutdown")); return ECANCELED;}
@@ -794,8 +895,18 @@ int lastLooks() {
     s->w.seconds = lasts;                                      // it may have come down to fewer since
     IOLockUnlock(s->lock);
     if (const int key = keyQuiet(false)) {because(SC("key")); return key;}   // from here on it is the wait that finds it
+    if (s->power.mode >= 2) {
+        s->power.claim = wuji_ddr_claim(s->power.mode);
+        if (s->power.claim) {because(SC("ddr")); return s->power.claim;}
+    }
+    const char *why = nullptr;
+    if (const int err = s->deep ? wuji_deep_last(&why) : 0) {because(why); return err;}
     armcpu_sleep_stats.last_reason = 0;                        // the last round's
-    if (armcpu_sleep_set_seconds(s->hang ? kNever : s->w.seconds) || (s->hang && armcpu_sleep_register(&kHang))) {because(kParts[Cores]); return ENXIO;}
+    if (armcpu_sleep_set_seconds(s->hang ? kNever : s->w.seconds + s->ask.backup) || (s->hang && armcpu_sleep_register(&kHang))) {because(kParts[Cores]); return ENXIO;}
+    if (s->deep) __atomic_store_n(&armcpu_sleep_deep_hook, &wuji_deep_wait, __ATOMIC_RELEASE);
+    if (s->power.mode || s->deep) __atomic_store_n(&armcpu_sleep_power_hook, &waitPower, __ATOMIC_RELEASE);
+    // PmWoke also runs for a declined entry and releases the DDR claim before diskBack.
+    if (IOPMRootDomainGetWillShutdown()) {because(SC("shutdown")); return ECANCELED;}
     return 0;
 }
 void diskBack() {
@@ -804,10 +915,17 @@ void diskBack() {
     s->diskHeld = false;
     const uint64_t from = nowMs();
     const int err = wuji_ufs_sleep_resume();
+    __atomic_store_n(&gSyncBusy, 0u, __ATOMIC_RELEASE);
     record(s->back, s->backMs, Disk, err, from);
     if (err) untrusted(0x100);
 }
 int pmHook(int event, uint32_t round) {
+    if (event == PmDevicesHeld) return wuji_sleep_holds();
+    if (event == PmHaltDisk) {
+        // A held halt is terminal. Its independent 13.5 s timer bounds this wait.
+        while (__atomic_exchange_n(&gSyncBusy, 1u, __ATOMIC_ACQ_REL)) IOSleep(5);
+        return 1;
+    }
     State *s = gS;
     if (!s) return event == PmWoke;
     if (event == PmCancelled) {
@@ -833,12 +951,18 @@ int pmHook(int event, uint32_t round) {
     }
     // Woke: also after an Enter that answered 0. Whatever happened, a person's wake: the screen, not the dark one.
     const Clocks after = clocks();
+    if (s->diskHeld && (s->power.mode || s->deep)) {
+        __atomic_store_n(&armcpu_sleep_power_hook, nullptr, __ATOMIC_RELEASE);
+        __atomic_store_n(&armcpu_sleep_deep_hook, nullptr, __ATOMIC_RELEASE);
+        if (!s->power.claim) wuji_ddr_release();                // also if ArmCpu never reached its wait
+    }
+    if (ours(round)) deepBack(round);
     diskBack();
     IOLockLock(s->lock);
-    if (s->slept) wuji_sleep_disown();                         // one that did not sleep still has its drivers to bring back (startAgain)
     const uint32_t reason = armcpu_sleep_stats.last_reason;
     if (s->noise >= kNoise) s->keyOff = SC("noise");
-    if (wsl_woke(&s->w, round, reason == kWokeByTimer || reason == kWokeByLine, nowMs())) {
+    // A deep state that the firmware refused ends the wait without a reason: nothing is lost, and WujiDeep.cpp calls the round what it is.
+    if (wsl_woke(&s->w, round, reason == kWokeByTimer || reason == kWokeByLine || (s->deep && !reason), nowMs())) {
         s->after = after;
         ring();
     }
@@ -852,7 +976,7 @@ int pmHook(int event, uint32_t round) {
 // The reset of wuji-autoreset comes 30 s before the deadline, and the time asleep does not count.
 int admission(uint32_t seconds, bool alone, bool own, const char **why) {
     *why = SC("setup");
-    if (!gS->registered || faults()) return ENXIO;
+    if (!__atomic_load_n(&gS->registered, __ATOMIC_ACQUIRE) || faults()) return ENXIO;
     *why = SC("watchdog");
     if (!boot_reset_watchdog_alive(15)) return ENXIO;
     *why = SC("time");
@@ -879,12 +1003,13 @@ int admission(uint32_t seconds, bool alone, bool own, const char **why) {
     *why = nullptr;
     return 0;
 }
-int begin(uint32_t seconds, bool hang, bool alone, bool own) {
+int begin(uint32_t seconds, bool hang, bool alone, bool own, const wuji_deep_ask *deep = nullptr) {
     State *s = gS;
     // The round's from here on: the drivers start nothing that admission has looked at. One that is not over, or ended badly, keeps its story.
     uint32_t none = 0;
     if (!__atomic_compare_exchange_n(&wuji_sleep_hold, &none, 1u, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) return EBUSY;
     IOLockLock(s->lock);
+    if (deep && s->powerMode) {release(); IOLockUnlock(s->lock); return EBUSY;}
     for (unsigned i = 0; i < Parts; ++i) {s->stopped[i] = s->back[i] = -1; s->stoppedMs[i] = s->backMs[i] = 0;}
     s->alone = alone;
     s->own = own;
@@ -893,8 +1018,17 @@ int begin(uint32_t seconds, bool hang, bool alone, bool own) {
     IOLockUnlock(s->lock);
     const char *why = nullptr;
     int err = admission(seconds, alone, own, &why);
+    if (deep) {                                                // it keeps a refusal's story too
+        IOLockLock(s->deepLock);
+        s->deepGone = false;
+        const int no = wuji_deep_begin(deep, s->w.round >= WSL_ROUNDS ? 1 : s->w.round + 1, err, &why);
+        IOLockUnlock(s->deepLock);
+        if (!err) err = no;
+    }
     IOLockLock(s->lock);
     s->why = why;
+    s->deep = deep != nullptr;
+    s->ask = deep ? *deep : wuji_deep_ask{};
     if (!err) err = wsl_begin(&s->w, seconds, nowMs());
     if (err) {
         release();
@@ -907,8 +1041,9 @@ int begin(uint32_t seconds, bool hang, bool alone, bool own) {
     s->feed = wsl_feed{};
     s->begin = s->end = s->first = Ping{0, -1};
     s->pings = s->bad = s->number = s->batteryAsk = 0;
-    s->slept = false;
+    s->slept = s->keyAtEnd = false;
     s->hang = hang;
+    s->power = Power{hang ? 0u : s->powerMode, 0, 0, 0, 0, 0, 0, -1, -1, -1};
     // Under the lock: a round that fails here is over before anyone hears of it.
     err = boot_reset_guard(BR_GUARD_SLEEP, seconds + WSL_GUARD_S);
     bool armed = err == BR_GUARD_OVER;                         // some reset is on its way: nothing takes it back
@@ -921,6 +1056,7 @@ int begin(uint32_t seconds, bool hang, bool alone, bool own) {
     }
     if (err) {
         wsl_refused(&s->w, err, armed, nowMs());
+        if (deep) wuji_deep_end(WujiDeepCancelled, err, s->why, nullptr);
         if (!armed) release();
     }
     ring();
@@ -942,6 +1078,7 @@ int confirm(uint32_t round, uint32_t number) {
     if (!err) {
         err = boot_reset_guard(BR_GUARD_SLEEP, 0);
         wsl_confirmed(&s->w, err, nowMs());
+        if (!err && s->deep) wuji_deep_end(WujiDeepConfirmed, 0, nullptr, nullptr);
         if (!err) release();
     }
     IOLockUnlock(s->lock);
@@ -1033,7 +1170,7 @@ void worker(void *, wait_result_t) {
     if (rc || !notifier) return;
     if ((rc = armcpu_sleep_set_seconds(0))) {WUJI_LOG("wuji sleep: NOT ready: this ArmCpu has no timed sleep (%d)\n", rc); return;}
     IOLockLock(s->lock);
-    s->registered = true;
+    __atomic_store_n(&s->registered, true, __ATOMIC_RELEASE);
     for (;;) {
         IOLockUnlock(s->lock);
         autoSleep();
@@ -1078,6 +1215,14 @@ void putParts(Text *t, const char *name, const int32_t *rc, const uint32_t *ms) 
 extern "C" int wuji_sleep_command(const char *text) {
     if (!gS) return ENOTSUP;
     uint32_t value = 0, number = 0;
+    if (!strncmp(text, SC("power "), 6)) {
+        if (text[6] < '0' || text[6] > '4' || (text[7] && (text[7] != '\n' || text[8]))) return EINVAL;
+        IOLockLock(gS->lock);
+        const int err = wuji_sleep_holds() ? EBUSY : 0;
+        if (!err) gS->powerMode = text[6] - '0';
+        IOLockUnlock(gS->lock);
+        return err;
+    }
     const int what = wsl_parse(text, &value, &number);
     if (what >= 4) {
         IOLockLock(gS->lock);
@@ -1089,6 +1234,19 @@ extern "C" int wuji_sleep_command(const char *text) {
         if (!value) (void)wuji_user_input();
     }
     return !what ? EINVAL : what >= 4 ? 0 : what == 2 ? confirm(value, number) : begin(value, what == 3, false, false);
+}
+
+// kern.wuji_deep: 0, the round is on its way as with "N"; "ok" goes to kern.wuji_sleep.
+extern "C" int wuji_deep_command(const char *text) {
+    wuji_deep_ask ask;
+    if (const int err = wuji_deep_parse(text, &ask)) return err;
+    return !gS ? ENOTSUP : begin(ask.seconds, false, false, false, &ask);
+}
+extern "C" int wuji_deep_show(char *text, size_t size, size_t *length) {
+    Text t = {text, size, wuji_deep_text(text, size, gS && __atomic_load_n(&gS->registered, __ATOMIC_ACQUIRE))};
+    if (!t.n) put(&t, SC("deep v=1 ready=0 component=0 tag=0 passed_timer=0 passed_rtc=0\nend\n"));
+    *length = t.n;
+    return 0;
 }
 
 // ---- for the Wi-Fi's thread and the modem's parking, and for wuji_user_input() ----
@@ -1136,6 +1294,9 @@ extern "C" int wuji_sleep_text(char *text, size_t size, size_t *length) {
         s->dark.wait, s->dark.after > nowMs() ? s->dark.after - nowMs() : 0, s->dark.givenUp, wuji_inputs, s->keyMost, s->dark.minutes,
         s->dark.cpu, s->dark.serial, s->dark.rate, s->dark.why ? s->dark.why : SC("-"));
     put(&t, SC("picture fresh=%u asked=%u heard=%u\n"), native_legacy_picture[0], native_legacy_picture[1], native_legacy_picture[2]);
+    const Power &p = s->power;
+    put(&t, SC("power=%u active=%u psci_rc=%d psci_ok=%u psci_fail=%u ddr_claim=%d ddr_down=%d ddr_up=%d down_retry=%u up_retry=%u\n"),
+        s->powerMode, p.active, p.rc, p.ok, p.failed, p.claim, p.down, p.up, p.downRetries, p.upRetries);
     IOLockUnlock(s->lock);
     *length = t.n;
     return 0;
@@ -1145,8 +1306,9 @@ extern "C" void wuji_sleep_probe(void) {
     unsigned on = 0;
     if (gS || !PE_parse_boot_argn(SC("wuji-sleep"), &on, sizeof on) || (on != 1 && on != 2)) return;
     State *s = static_cast<State *>(IOMallocZero(sizeof(State)));
+    if (s) s->power.claim = s->power.down = s->power.up = -1;
     if (s && on == 2) s->keyMode = 2;
-    if (s && (s->lock = IOLockAlloc()) && native_legacy_freeze_init()) gS = s;
+    if (s && (s->lock = IOLockAlloc()) && (s->deepLock = IOLockAlloc()) && native_legacy_freeze_init()) gS = s;
     armcpu_sleep_fault_hook = cpuFault;
     __atomic_store_n(&wuji_sleep_pm_hook, pmHook, __ATOMIC_RELEASE);   // from here on nothing but a round can put the system to sleep
     if (!gS) return;

@@ -55,4 +55,4 @@ if LC_ALL=C grep -aFq -e "$HOME/" -e "$tree/" -e "$device/" -e "$gop/" -e "$QCA_
     echo "Local build path in kernel-base.macho. Check the compiler flags and rebuild." >&2
     exit 1
 fi
-shasum -a 256 "$base" "$tree/build/native-legacy-display/qca-bluetooth/src/out"/{WujiBluetooth.a,WujiVideo.a,WujiWifi.a,wuji-gpl-source.tar.xz}
+shasum -a 256 "$base" "$tree/build/native-legacy-display/qca-bluetooth/src/out"/{WujiBluetooth.a,WujiSleep.a,WujiVideo.a,WujiWifi.a,wuji-gpl-source.tar.xz}

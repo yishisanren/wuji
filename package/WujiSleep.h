@@ -12,6 +12,8 @@ void wuji_sleep_probe(void);                        /* LegacyDisplayProbe.cpp, o
 /* kern.wuji_sleep (BootDiagExport.c). */
 int wuji_sleep_command(const char *text);           /* "N", "ok ROUND NUMBER", "hang", "key N [SECONDS]" or "try N SECONDS"; only asks, never waits for the sleep */
 int wuji_sleep_text(char *text, size_t size, size_t *length);
+int wuji_deep_command(const char *text);            /* kern.wuji_deep: "DEPTH SECONDS [timer|rtc]" (WujiDeepComponent.h) */
+int wuji_deep_show(char *text, size_t size, size_t *length);
 #define WUJI_SLEEP_TEXT 3072u
 /* Not 0 from the moment a round is asked for until it is over: nothing that the sleep does not stop may begin meanwhile. A driver looks with
  * its own lock held and answers EBUSY; WujiSleep.cpp sets it first and then asks each driver, under that lock, whether it is busy. */

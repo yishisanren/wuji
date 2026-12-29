@@ -2,7 +2,7 @@
 ___bzero ___stack_chk_fail ___stack_chk_guard _IODelay _IOLog _IOSleep _PE_parse_boot_argn _bzero _crc32 _memcmp _memcpy _memmove _memset _printf
 _snprintf _sscanf _strchr _strcmp _strlen _strncpy _strrchr _strtoul _version_major _vsnprintf
 # Handing over a component's table (package/WujiComponent.h)
-_wuji_bt_register _wuji_video_register _wuji_wifi_register
+_wuji_bt_register _wuji_deep_register _wuji_video_register _wuji_wifi_register
 # Memory and registers (package/WujiMemory.h)
 _wuji_memory _wuji_memory_clean _wuji_memory_free _wuji_memory_physical _wuji_memory_uncached _wuji_registers
 # The SMMU, the power votes and the boot arguments for the Wi-Fi (package/WujiWifiComponent.h)
@@ -13,3 +13,12 @@ _wuji_audio_file _wuji_audio_file_free _wuji_video_account _wuji_video_admit _wu
 _wuji_video_faulted _wuji_video_flush _wuji_video_is_lost _wuji_video_lines _wuji_video_load _wuji_video_load_due _wuji_video_lock _wuji_video_lost
 _wuji_video_now _wuji_video_promise _wuji_video_receive _wuji_video_release _wuji_video_room _wuji_video_runs _wuji_video_seal _wuji_video_send
 _wuji_video_session_id _wuji_video_thread _wuji_video_unclaim _wuji_video_unlock
+# The deep sleep: power votes, the PMIC's bus, the firmware's calls and the reset (package/WujiDeep.cpp)
+_armcpu_psci_call _boot_reset_finish _wuji_rpmh_sleep_claim _wuji_rpmh_sleep_release _wuji_rpmh_write _wuji_scm_call _wuji_spmi_open _wuji_spmi_read8
+_wuji_spmi_write8 _wuji_usb_rest _wuji_usb_restart
+# Its devices: the radios' supplies and clocks (U9), the audio and touch buses' votes (U10), the GPU's interrupt and address map (U8)
+_ArmSmmu4KSyncContextTlb _armcpu_spi_mask _sm8850_gcc_update32 _sm8850_geni_uart18_vote _wuji_rpmh_vote _wuji_rpmh_vrm_enable _wuji_rpmh_vrm_on
+_wuji_wcn_power_owners _wuji_wcn_power_put
+_wuji_gpu_gate_v2 _wuji_gpu_view_v2 _wuji_gpu_irq_v2 _wuji_gpu_lock_v2 _ArmSmmu4KInvalidateAllOwnedContext
+# the built-in display's transfers and link (package/WujiDeepDisplay.c)
+_wuji_dpu_still _wuji_link_quiet _wuji_link_rate _wuji_link_rest _wuji_link_start

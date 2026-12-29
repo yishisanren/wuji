@@ -15,6 +15,7 @@ PY
 cut_out WujiGpu.c 'struct gpu_opp {' '/* cmd-db aux data' > "$O/tables.inc"
 grep -E '^#define (DCVS_|GMU_|HFI_|RBBM_STATUS_A8XX|UCHE_CLIENT)' "$P/WujiGpu.c" > "$O/defines.inc"
 cut_out WujiGpu.c 'enum { GMU_RING_PAD_WORD' '/* a8xx_hfi_send_perf_table. */' > "$O/hfi.inc"
+cut_out WujiGpu.c '/*\n * The door (wuji_gpu_hold)' '#if XNU_TARGET_OS_OSX\n/* The macOS desktop' > "$O/door.inc" 2>/dev/null || :   # (sources of before the door)
 cut_out WujiGpu.c 'static uint32_t gpu_fault_fsr' 'static uint64_t\ngpu_busy_ticks(void)' > "$O/fault.inc"
 cut_out WujiGpu.c '/* The lowest level up to TOP whose' 'static int\ngpu_boot_level(void)' > "$O/threads.inc"
 cut_out WujiGpu.c '/* The last fence the ring retired' '/* The lowest level up to TOP whose' > "$O/vote.inc"

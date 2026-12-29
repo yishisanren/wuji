@@ -187,6 +187,9 @@ extern vm_offset_t ml_io_map_unmappable(vm_offset_t, vm_size_t, uint32_t);
 #include "WujiIdle.h"
 #include "WujiGpuPerf.h"        /* the GPU interrupt's attach (armcpu_spi_attach) */
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+#include "WujiDeepGpuPort.h"
+static struct wuji_gpu_view_v2 gpu_view;        /* its epoch and state are the driver's own; resources published once at bring-up */
+static uint32_t gpu_view_bits;                  /* one-shot bring-up flags: ZAP_OK, AOSS_ACCEPTED, ACD_DONE, CLX_DONE */
 extern const uint8_t *wuji_gpu_firmware(const char *, uint64_t *);
 #define gpu_fw_lookup_embedded wuji_gpu_firmware
 #else
@@ -297,6 +300,16 @@ pandora_scm_call(uint64_t fn, uint64_t arginfo, uint64_t x2, uint64_t x3, uint64
 	pg_scm_smc(fn, arginfo, x2, x3, 0, 0, &r);
 	*a0 = r.a0;
 	*a1 = r.a1;
+}
+
+/* For wuji.component.sleep (WujiDeep.cpp): the firmware's answer, 0 is good, and its first value. */
+int64_t wuji_scm_call(uint64_t fn, uint64_t arginfo, uint64_t x2, uint64_t x3, uint64_t *value);
+int64_t
+wuji_scm_call(uint64_t fn, uint64_t arginfo, uint64_t x2, uint64_t x3, uint64_t *value)
+{
+	uint64_t a0;
+	pandora_scm_call(fn, arginfo, x2, x3, &a0, value);
+	return (int64_t)a0;
 }
 
 static void
@@ -1085,6 +1098,12 @@ gpu_fw_file(const char *name, uint64_t *size)
 		printf("[PUGPU]: %s: kalloc_data(%llu) failed\n", name, len);
 		return NULL;
 	}
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+	struct wuji_gpu_firmware_v2 *fw = name[9] == 'g' ? &gpu_view.gmu_fw : name[9] == 's' ? &gpu_view.sqe_fw : NULL;
+	if (fw) {
+		*fw = (struct wuji_gpu_firmware_v2){ (uint64_t)(uintptr_t)blob, len };
+	}
+#endif
 	memcpy(buf, blob, (size_t)len);
 	*size = len;
 	return buf;
@@ -1403,8 +1422,22 @@ static uint32_t hfi_seq;
 /* A GPU SMMU fault, the GMU's own fault bits or a firmware error packet: latched, and no vote goes out after it in this boot. */
 #define GPU_BAD_SMMU 1u
 #define GPU_BAD_GMU  2u
+/* The SMMU did not say that it has forgotten this range: the GPU may reach what was mapped there for the rest of this boot. Nothing is mapped,
+ * unmapped, given back or submitted any more, and nobody gets the client's number or window (GPU_BO_QUARANTINE). */
+#define GPU_BAD_TLB  4u
 static uint32_t gpu_bad;
-static void gpu_latch(uint32_t why) { (void)__atomic_fetch_or(&gpu_bad, why, __ATOMIC_RELAXED); }
+static void gpu_latch(uint32_t why) { (void)__atomic_fetch_or(&gpu_bad, why, __ATOMIC_RELEASE); }
+static bool gpu_torn(void) { return (__atomic_load_n(&gpu_bad, __ATOMIC_ACQUIRE) & GPU_BAD_TLB) != 0; }
+/* First unconfirmed TLBI failure: latched once for the rest of this boot, never overwritten. */
+struct gpu_quarantine_rec {
+	bool latched;
+	bool scanout_off;
+	int client;
+	uint32_t opens;
+	unsigned window;
+	uint64_t iova, bytes, prefix, spare_pa, nc_lo, nc_hi;
+};
+static struct gpu_quarantine_rec gpu_quarantine __attribute__((used));
 
 /* cmd-db aux data of a .lvl resource: u16 levels. */
 static unsigned
@@ -1498,13 +1531,14 @@ hfi_inval(const void *va, size_t len)
  * the same values for these levels), a bit in enable_by_level and the value, in level order. Boot-arg wuji-gpu-acd=0: off.
  */
 #include "QcomQmp.h"
+/* WujiAudioPas.c: everybody's for this mailbox, from the handshake to the answer. Refuse before mapping or writing if absent. */
+extern lck_mtx_t wuji_aoss_lock __attribute__((weak_import));
 #define GMU_CMD_FEATURE_CTRL 11u
 #define GMU_CMD_ACD_TABLE    7u
 #define GMU_FEAT_ACD         12u
 #define WUJI_AOSS_PA 0xc300000u
 #define WUJI_IPCC_PA 0x1106000u
-static vm_offset_t gpu_ipcc_va;
-static uint32_t gpu_acd_on;
+static vm_offset_t gpu_aoss_va, gpu_ipcc_va;
 static void gpu_kick_aop(void *ctx) { (void)ctx; *(volatile uint32_t *)(gpu_ipcc_va + 0x0c) = 0; }
 static bool hfi_send(uint32_t id, uint32_t *msg, uint32_t dwords);
 
@@ -1512,24 +1546,31 @@ static bool
 gpu_aoss_acd(void)
 {
 	static QcomQmp q;
-	vm_offset_t aoss = ml_io_map(WUJI_AOSS_PA, 0x1000);
+	if (!&wuji_aoss_lock) {
+		return false;
+	}
+	if (!gpu_aoss_va) gpu_aoss_va = ml_io_map(WUJI_AOSS_PA, 0x1000);
 	if (!gpu_ipcc_va) gpu_ipcc_va = ml_io_map(WUJI_IPCC_PA, 0x1000);
-	if (!aoss || !gpu_ipcc_va) return false;
-	qcom_qmp_init(&q, (volatile uint32_t *)aoss, 0x400, gpu_kick_aop, NULL);
+	if (!gpu_aoss_va || !gpu_ipcc_va) return false;
+	lck_mtx_lock(&wuji_aoss_lock);
+	qcom_qmp_init(&q, (volatile uint32_t *)gpu_aoss_va, 0x400, gpu_kick_aop, NULL);
 	int st = QcomQmpIdle;
 	for (unsigned t = 0; t < 1000 && (st = qcom_qmp_step(&q)) != QcomQmpOpen && st >= 0; t++) delay(1000);
-	if (st != QcomQmpOpen) {
-		printf("[PUGPU]: ACD: AOSS QMP channel not open (state %d)\n", st);
-		return false;
+	const bool open = st == QcomQmpOpen;
+	if (open) {
+		st = qcom_qmp_send(&q, "{class: gpu, res: acd, val: 1}");
+		for (unsigned t = 0; t < 1000 && st == QcomQmpSending; t++) { delay(1000); st = qcom_qmp_step(&q); }
 	}
-	st = qcom_qmp_send(&q, "{class: gpu, res: acd, val: 1}");
-	for (unsigned t = 0; t < 1000 && st == QcomQmpSending; t++) { delay(1000); st = qcom_qmp_step(&q); }
-	if (st != QcomQmpOpen) {
-		qcom_qmp_abandon(&q);
-		printf("[PUGPU]: ACD: AOSS did not take the message (state %d)\n", st);
-		return false;
+	/* Without an answer the message stays (WujiMpss.c qmp_send_locked): a late one would else be taken for the next message's. */
+	lck_mtx_unlock(&wuji_aoss_lock);
+	if (st == QcomQmpOpen) {
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+		gpu_view_bits |= WUJI_GPU_AOSS_ACCEPTED;
+#endif
+		return true;
 	}
-	return true;
+	printf("[PUGPU]: ACD: AOSS %s (state %d)\n", open ? "did not take the message" : "QMP channel not open", st);
+	return false;
 }
 
 static void
@@ -1556,7 +1597,9 @@ gpu_acd_enable(void)
 	}
 	table[2] = mask; table[4] = n;
 	bool ok2 = ok && hfi_send(GMU_CMD_ACD_TABLE, table, 5 + 32);
-	gpu_acd_on = ok2;
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+	if (ok2) gpu_view_bits |= WUJI_GPU_ACD_DONE;
+#endif
 	printf("[PUGPU]: ACD: AOSS told, FEATURE_CTRL %s, table (%u levels, mask %05x) %s\n", ok ? "ACKED" : "NOT ACKED", n,
 	    mask, ok2 ? "ACKED" : "NOT ACKED");
 }
@@ -1612,6 +1655,9 @@ gpu_clx_enable(void)
 	ctrl2[1] = GMU_FEAT_IFF_PCLX; ctrl2[2] = 1; ctrl2[3] = 0;
 	const bool ok3 = ok2 && hfi_send(GMU_CMD_FEATURE_CTRL, ctrl2, 4);
 	const bool ok4 = ok3 && hfi_send(GMU_CMD_TABLE, lim, (uint32_t)(sizeof(lim) / 4));
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+	if (ok4) gpu_view_bits |= WUJI_GPU_CLX_DONE;
+#endif
 	printf("[PUGPU]: CLX: FEATURE_CTRL %s, table %s; IFF_PCLX %s, limits table %s\n", ok ? "ACKED" : "NOT ACKED",
 	    ok2 ? "ACKED" : "NOT ACKED", ok3 ? "ACKED" : "NOT ACKED", ok4 ? "ACKED" : "NOT ACKED");
 }
@@ -2061,6 +2107,11 @@ static struct gmu_buf gpu_bufs[] = {
 };
 #define GPU_NBUFS (sizeof(gpu_bufs) / sizeof(gpu_bufs[0]))
 
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+_Static_assert(GMU_NBUFS == sizeof(((struct wuji_gpu_view_v2 *)0)->gmu_bufs) / sizeof(struct wuji_gpu_buffer_v2), "GMU buffers");
+_Static_assert(GPU_NBUFS == sizeof(((struct wuji_gpu_view_v2 *)0)->gpu_bufs) / sizeof(struct wuji_gpu_buffer_v2), "GPU buffers");
+#endif
+
 static bool
 gpu_level9(void)
 {
@@ -2118,7 +2169,7 @@ gpu_level9(void)
 #define GMU_AHB_FENCE_STATUS      0x23b13u
 #define GMU_AO_GPU_CX_BUSY_STATUS 0x23b0cu
 
-static uint32_t ring_wptr;
+static uint32_t ring_wptr, ring_kicked;
 
 static uint32_t
 gr(uint32_t dw)
@@ -2158,14 +2209,13 @@ static void
 ring_kick(void)
 {
 	/* wuji: only the dwords put since the last kick (ring_put is the ring's only writer), not the whole ring each time. */
-	static uint32_t kicked;
-	if (ring_wptr >= kicked) {
-		clean_dcache64((addr64_t)gpu_bufs[0].pa + 4ull * kicked, 4u * (ring_wptr - kicked), TRUE);
+	if (ring_wptr >= ring_kicked) {
+		clean_dcache64((addr64_t)gpu_bufs[0].pa + 4ull * ring_kicked, 4u * (ring_wptr - ring_kicked), TRUE);
 	} else {
-		clean_dcache64((addr64_t)gpu_bufs[0].pa + 4ull * kicked, (unsigned)gpu_bufs[0].bytes - 4u * kicked, TRUE);
+		clean_dcache64((addr64_t)gpu_bufs[0].pa + 4ull * ring_kicked, (unsigned)gpu_bufs[0].bytes - 4u * ring_kicked, TRUE);
 		clean_dcache64((addr64_t)gpu_bufs[0].pa, 4u * ring_wptr, TRUE);
 	}
-	kicked = ring_wptr;
+	ring_kicked = ring_wptr;
 	__asm__ volatile ("dsb sy" ::: "memory");
 	unsigned tries = 0;
 	do {
@@ -2267,7 +2317,7 @@ gpu_level10(void)
 
 	/* a8xx_cp_init */
 	gpu_step("CP: CP_THREAD_CONTROL + CP_ME_INIT");
-	ring_wptr = 0;
+	ring_wptr = ring_kicked = 0;
 	ring_put(pkt7(0x17, 1));                /* CP_THREAD_CONTROL */
 	ring_put(0x08000000);                   /* concurrent binning off */
 	ring_put(pkt7(0x48, 7));                /* CP_ME_INIT */
@@ -2364,6 +2414,10 @@ pandora_pas_load_auth(const char *file, unsigned pas, uint64_t mem_pa, uint64_t 
 	if (!md) {
 		return ENOMEM;
 	}
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+	gpu_view.zap_fw = (struct wuji_gpu_firmware_v2){ (uint64_t)(uintptr_t)blob, fsize };
+	gpu_view.zap_metadata = (struct wuji_gpu_buffer_v2){ md, md_pa, 0, md_size, 0, 0 };
+#endif
 	if ((uint64_t)ehdr_size > fsize || (uint64_t)ph[hash].p_offset + hash_size > fsize) {
 		return EINVAL;
 	}
@@ -2429,10 +2483,20 @@ pandora_pas_load_auth(const char *file, unsigned pas, uint64_t mem_pa, uint64_t 
 				dst[w] = src[w];
 			}
 			__asm__ volatile ("dsb sy" ::: "memory");
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+			gpu_view.zap_device = (struct wuji_gpu_buffer_v2){ dev, mem_pa, 0, region, 0, 0 };
+			gpu_view.zap_staging = (struct wuji_gpu_buffer_v2){ (uintptr_t)stage, 0, 0, region, 0, 0 };
+#endif
 			gpu_step("zap: segments stored");
 		}
 	}
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+	if (err) {
+		kfree_data(stage, region);
+	}
+#else
 	kfree_data(stage, region);
+#endif
 	if (err) {
 		return err;
 	}
@@ -2596,14 +2660,17 @@ smmu_tlb_legacy(struct smmu_ctx *c)
 	return st == ArmSmmu4KSuccess;
 }
 
-/* Invalidate [iova, iova + bytes) of context C in the SMMU's TLB and wait for it. */
+/* Invalidate [iova, iova + bytes) of context C in the SMMU's TLB and wait for it. false: GPU_BAD_TLB, for good. */
 static bool
 smmu_tlb_inv(struct smmu_ctx *c, uint64_t iova, uint64_t bytes)
 {
 	const uint64_t pages = bytes >> 12;
 	ArmSmmu4KProgramResult r;
 	if (smmu_legacy_on()) {
-		return smmu_tlb_legacy(c);
+		if (smmu_tlb_legacy(c)) {
+			return true;
+		}
+		goto torn;
 	}
 	if (pages > SMMU_TLBI_PAGES) {
 		ArmSmmu4KStatus st = ArmSmmu4KSyncContextTlb(&smmu_io, c->cb, c->ctx.asid, 0, 1000, &r);
@@ -2612,8 +2679,9 @@ smmu_tlb_inv(struct smmu_ctx *c, uint64_t iova, uint64_t bytes)
 		}
 		if (st != ArmSmmu4KSuccess) {
 			printf("[PUGPU]: TLB invalidate (ASID %u) for bank %u: status %d\n", c->ctx.asid, c->bank, st);
+			goto torn;
 		}
-		return st == ArmSmmu4KSuccess;
+		return true;
 	}
 	/* The kit's TLBIVAL of each page for the ASID, TLBSYNC and 1000 quick looks at TLBSTATUS (SMMU_TLBI_PAGES is its
 	 * ArmSmmu4KTlbPageLimit). */
@@ -2627,7 +2695,7 @@ smmu_tlb_inv(struct smmu_ctx *c, uint64_t iova, uint64_t bytes)
 	}
 	if (st != ArmSmmu4KTimeout) {
 		printf("[PUGPU]: TLB invalidate (ASID %u) for bank %u: status %d\n", c->ctx.asid, c->bank, st);
-		return false;
+		goto torn;
 	}
 	/* wuji: a sync still running after the quick looks: up to about 10 ms more at 1 us a look before the caller keeps the memory. */
 	for (unsigned i = 0; i < 10000; i++) {
@@ -2638,7 +2706,13 @@ smmu_tlb_inv(struct smmu_ctx *c, uint64_t iova, uint64_t bytes)
 		}
 		delay(1);
 	}
-	printf("[PUGPU]: TLB sync for bank %u did not finish (%llu pages at %#llx)\n", c->bank, pages, iova);
+torn:
+	if (!gpu_quarantine.latched) {
+		gpu_quarantine.iova = iova;
+		gpu_quarantine.prefix = bytes;
+	}
+	printf("[PUGPU]: TLB: bank %u may still know %#llx+%#llx; no more GPU until the next boot\n", c->bank, iova, bytes);
+	gpu_latch(GPU_BAD_SMMU | GPU_BAD_TLB);
 	return false;
 }
 
@@ -2671,13 +2745,6 @@ static uint32_t gpu_hw_coherent = 0;
 extern boolean_t pmap_valid_address(uint64_t addr);
 /* The display's scanout (set by the user client when it hands the scanout out): never coherent, whatever the pmap says. */
 static uint64_t gpu_nc_lo, gpu_nc_hi;
-void pandora_gpu_set_noncoherent(uint64_t pa, uint64_t bytes);
-void
-pandora_gpu_set_noncoherent(uint64_t pa, uint64_t bytes)
-{
-	gpu_nc_lo = pa;
-	gpu_nc_hi = pa + bytes;
-}
 uint32_t pandora_gpu_coherent(void);
 uint32_t
 pandora_gpu_coherent(void)
@@ -2751,7 +2818,7 @@ smmu_map_pages(struct smmu_ctx *c, uint64_t iova, uint64_t pa, const uint64_t *p
 	}
 	smmu_clean_run(run, run_end);
 	__asm__ volatile ("dsb sy" ::: "memory");
-	return !smmu_legacy_on() || smmu_tlb_legacy(c);
+	return !smmu_legacy_on() || smmu_tlb_inv(c, iova, bytes);
 }
 
 /* The buffer pool: physically contiguous, 1 GiB asked (myron: big, before anything else runs),
@@ -3156,6 +3223,89 @@ gpu_level13(void)
 LCK_GRP_DECLARE(gpu_lck_grp, "pandora_gpu");
 LCK_MTX_DECLARE(gpu_lock, &gpu_lck_grp);
 
+/*
+ * The door (wuji_gpu_hold): while the machine goes to sleep and until it is back, nobody touches the GPU, its GMU or its SMMU, nor their tables.
+ * Who wants to takes gpu_lock here and not directly, and waits. gpu_held falls only with WUJI_GPU_RUN: whatever wuji_gpu_gate_v2 has
+ * begun is over by then.
+ */
+static bool gpu_held;
+static uint64_t gpu_epoch;      /* how often it was shut */
+
+/* Under the lock, given up while waiting: nothing read before it is still true. */
+static __attribute__((noinline, minsize)) void
+gpu_door(void)
+{
+	while (gpu_held) {
+		(void)lck_mtx_sleep(&gpu_lock, LCK_SLEEP_DEFAULT, (event_t)&gpu_held, THREAD_UNINT);
+	}
+}
+
+static __attribute__((noinline, minsize)) void
+gpu_enter(void)
+{
+	lck_mtx_lock(&gpu_lock);
+	gpu_door();
+}
+
+/* For who maps, unmaps or allocates: 0 with the lock, or ENXIO without it. */
+static __attribute__((noinline, minsize)) int
+gpu_admit(void)
+{
+	gpu_enter();
+	if (!gpu_torn()) {
+		return 0;
+	}
+	lck_mtx_unlock(&gpu_lock);
+	return ENXIO;
+}
+
+/* (noinline, all of these: the kernel's text has 6 KiB left) */
+static __attribute__((noinline)) void
+gpu_leave(void)
+{
+	lck_mtx_unlock(&gpu_lock);
+}
+
+/*
+ * The voting thread is the one that uses the GPU without the lock: DCVS, the governor, the test or the busy row. It counts here (gpu_thread starts it so)
+ * but while it sleeps, and it has to sleep through these two. A shut door needs not wake it. false: the machine began to sleep meanwhile, and
+ * what was measured before, or was about to be voted, is void. (gpu_watch does all it does under the lock.)
+ */
+static uint32_t gpu_bg;
+static uint64_t gpu_bg_epoch;
+
+/* Wait on MS ms on &gpu_chan (ms > 0), or on a wait already asserted by the caller (ms == 0). */
+static __attribute__((noinline, minsize)) bool
+gpu_bg_block(unsigned ms)
+{
+	if (ms) {
+		uint64_t deadline;
+		clock_interval_to_deadline(ms, NSEC_PER_MSEC, &deadline);
+		(void)assert_wait_deadline(&gpu_chan, THREAD_UNINT, deadline);
+	}
+	const uint64_t epoch = gpu_bg_epoch;
+	const bool closed = __atomic_load_n(&gpu_held, __ATOMIC_ACQUIRE) ||
+	    __atomic_load_n(&gpu_epoch, __ATOMIC_ACQUIRE) != epoch;
+	(void)__atomic_sub_fetch(&gpu_bg, 1, __ATOMIC_RELEASE);
+	if (closed) {
+		(void)clear_wait(current_thread(), THREAD_AWAKENED);
+	} else {
+		thread_block(THREAD_CONTINUE_NULL);
+	}
+	gpu_enter();
+	(void)__atomic_add_fetch(&gpu_bg, 1, __ATOMIC_RELAXED);
+	const bool same = epoch == gpu_epoch;
+	gpu_bg_epoch = gpu_epoch;
+	gpu_leave();
+	return same;
+}
+
+static inline bool
+gpu_bg_sleep(unsigned ms)
+{
+	return gpu_bg_block(ms);
+}
+
 #if XNU_TARGET_OS_OSX
 /* The macOS desktop had 15 processes with a Metal device before the first application was opened, and refused the rest. */
 #define GPU_MAX_BOS       16384u    /* PUDDING_GPU_TOKENS (WujiAdrenoUserClient.cpp) is the same number */
@@ -3177,7 +3327,7 @@ struct gpu_bo {
 	uint32_t meta_len;
 	char meta[64];
 	uint32_t map_seq;               /* 0327: the last fence issued when it was mapped */
-	uint32_t scope, scope_from, scope_to;   /* the last submission whose list named it, and the 4K pages it named */
+	uint32_t scope, scope_from, scope_to;   /* the last submission whose list named it, and the 4K pages it named (GPU_BO_QUARANTINE: the client) */
 };
 /* wuji: allocated by pandora_gpu_init (576 KiB): as a static array it outgrew the kernel's __DATA slot in the 24A446 fileset layout. */
 static struct gpu_bo *gpu_bos;
@@ -3192,30 +3342,31 @@ extern void pandora_gpu_retain_ref(void *ref);
 #define GPU_SYS_CHARGE(bytes)   (((uint64_t)(bytes) + PAGE_MASK) & ~(uint64_t)PAGE_MASK)     /* whole kernel pages */
 static uint64_t gpu_sys_bytes, gpu_sys_limit;   /* taken now (gpu_lock) and at most (pandora_gpu_init) */
 
-/* Under the lock: take a buffer's GPU mapping away; false when the TLB invalidate did not finish. */
+/* Under the lock, after GPU_BAD_TLB: B keeps its address, its pages and its pin, and nobody finds it any more. */
+#define GPU_BO_QUARANTINE (-3)
+static void gpu_bo_quarantine(struct gpu_bo *b);
+
+/* Under the lock: take a buffer's GPU mapping away; false when the TLB invalidate did not finish: then it is in quarantine. */
 static bool
 gpu_bo_unmap(struct gpu_bo *b)
 {
-	bool ok = true;
-	if (b->iova) {
-		ok = smmu_unmap(&gpu_smmu, b->iova, b->bytes);
-		b->iova = 0;
+	if (b->iova && !smmu_unmap(&gpu_smmu, b->iova, b->bytes)) {
+		gpu_bo_quarantine(b);
+		return false;
 	}
-	return ok;
+	b->iova = 0;
+	return true;
 }
 
-/* Under the lock: free the slot; GIVE_BACK returns its memory (the pool range, the import's pinned pages). wuji: without
- * it the memory stays taken for good, since the GPU may still reach it. */
+/* Under the lock: free the slot and return its memory (the pool range, the import's pinned pages). It is not mapped any more. */
 static void
-gpu_bo_drop(struct gpu_bo *b, bool give_back)
+gpu_bo_drop(struct gpu_bo *b)
 {
 	if (b->pages) {
 		kfree_data(b->pages, (vm_size_t)(b->bytes >> 12) * sizeof(uint64_t));
-		if (give_back) {
-			pandora_gpu_release_ref(b->ref);
-			gpu_sys_bytes -= b->sys ? GPU_SYS_CHARGE(b->bytes) : 0;
-		}
-	} else if (give_back) {
+		pandora_gpu_release_ref(b->ref);
+		gpu_sys_bytes -= b->sys ? GPU_SYS_CHARGE(b->bytes) : 0;
+	} else {
 		gpu_pool_free(b->off, b->bytes);
 	}
 	b->pages = NULL;
@@ -3224,10 +3375,14 @@ gpu_bo_drop(struct gpu_bo *b, bool give_back)
 }
 
 /* Under the lock: unmap and give back a buffer, from the pool or imported. */
-static void
+static __attribute__((noinline)) bool
 gpu_bo_release(struct gpu_bo *b)
 {
-	gpu_bo_drop(b, gpu_bo_unmap(b));
+	const bool ok = gpu_bo_unmap(b);
+	if (ok) {
+		gpu_bo_drop(b);
+	}
+	return ok;
 }
 
 /*
@@ -3239,14 +3394,15 @@ gpu_bo_release(struct gpu_bo *b)
 #define GPU_BO_PENDING  (-2)    /* being zeroed by pandora_gpu_bo_alloc outside the lock */
 static uint32_t gpu_zombies;
 static bool gpu_fence_done(uint32_t seq);
+int pandora_gpu_wait(uint64_t fence, uint64_t timeout_ns);
 
-static void
+static __attribute__((noinline)) void
 gpu_bo_reap(void)
 {
 	for (unsigned i = 0; gpu_zombies && i < gpu_bo_limit; i++) {
 		struct gpu_bo *b = &gpu_bos[i];
 		if (b->used && b->client == GPU_BO_ZOMBIE && gpu_fence_done(b->map_seq)) {
-			gpu_bo_drop(b, true);
+			gpu_bo_drop(b);
 			gpu_zombies--;
 		}
 	}
@@ -3261,6 +3417,66 @@ static struct {
 	uint32_t before[2];             /* the fences before `fence`, the newest first (gpu_pace) */
 	bool slow;                      /* its submissions run for long: one at a time (gpu_pace) */
 } gpu_clients[GPU_MAX_CLIENTS];
+
+/* gpu_door for CLIENT, whose number was given out OPENS times when the caller last knew it: 0, EBADF, closed meanwhile, or ENXIO as gpu_admit. */
+static __attribute__((noinline, minsize)) int
+gpu_door_as(int client, uint32_t opens)
+{
+	gpu_door();
+	return !gpu_clients[client].used || gpu_clients[client].opens != opens ? EBADF : gpu_torn() ? ENXIO : 0;
+}
+
+/* Take gpu_lock and snapshot CLIENT's live generation BEFORE any door wait, sleep, copy or allocation.
+ * ADMIT: also pass the door and verify !torn. 0 with lock held, else EBADF/ENXIO unlocked. */
+static __attribute__((noinline, minsize)) int
+gpu_snap_lock(int client, uint32_t *opens, bool admit)
+{
+	lck_mtx_lock(&gpu_lock);
+	int err = gpu_clients[client].used ? 0 : EBADF;
+	if (!err) {
+		*opens = gpu_clients[client].opens;
+		if (admit) {
+			err = gpu_door_as(client, *opens);
+		}
+	}
+	if (err) {
+		gpu_leave();
+	}
+	return err;
+}
+
+/* Under gpu_lock (CLIENT snapped at OPENS): pass the door and wait until CLIENT's latest fence (or *FENCE_OUT floor, for close) retires.
+ * Retries if the client submits newer work while unlocked. Returns 0 (done), EBUSY (still pending after wait), EBADF (closed/reused), ENXIO (torn). */
+static __attribute__((noinline, minsize)) int
+gpu_wait_client(int client, uint32_t opens, uint32_t *fence_out)
+{
+	uint32_t floor = fence_out ? *fence_out : 0, waited = 0;
+	int w = 0;
+	for (;;) {
+		const int err = gpu_door_as(client, opens);
+		if (err) {
+			return err;
+		}
+		const uint32_t own = gpu_clients[client].fence;
+		if (own && (!floor || (int32_t)(own - floor) > 0)) {
+			floor = own;
+		}
+		if (fence_out) {
+			*fence_out = floor;
+		}
+		if (!floor || gpu_fence_done(floor)) {
+			return 0;
+		}
+		if (w && floor == waited) {
+			return EBUSY;
+		}
+		waited = floor;
+		gpu_leave();
+		w = pandora_gpu_wait(floor, 2000000000ull);
+		lck_mtx_lock(&gpu_lock);
+	}
+}
+
 static struct {
 	int pid;                        /* the process this window was given to last */
 	uint64_t left;                  /* when it closed its last connection */
@@ -3364,7 +3580,32 @@ smmu_leaf_at(struct smmu_ctx *c, uint64_t va)
  * pandora_gpu_submit: a buffer that is mapped meanwhile gets the spare page too.
  */
 static uint64_t gpu_spare_pa;                   /* one page nobody reads, from pandora_gpu_init */
-static bool gpu_scanout_off, gpu_scanout_stale; /* away; and the TLB may not know yet of the last change */
+static bool gpu_scanout_off;                    /* away */
+
+static __attribute__((noinline, minsize)) void
+gpu_bo_quarantine(struct gpu_bo *b)
+{
+	const int c = b->client;
+	if (!gpu_quarantine.latched) {
+		gpu_quarantine.latched = true;
+		gpu_quarantine.scanout_off = gpu_scanout_off;
+		gpu_quarantine.client = c;
+		if (c >= 0 && c < (int)GPU_MAX_CLIENTS) {
+			gpu_quarantine.opens = gpu_clients[c].opens;
+			gpu_quarantine.window = gpu_clients[c].window;
+		}
+		gpu_quarantine.iova = b->iova;
+		gpu_quarantine.bytes = b->bytes;
+		if (!gpu_quarantine.prefix) {
+			gpu_quarantine.prefix = b->bytes;
+		}
+		gpu_quarantine.spare_pa = gpu_spare_pa;
+		gpu_quarantine.nc_lo = gpu_nc_lo;
+		gpu_quarantine.nc_hi = gpu_nc_hi;
+	}
+	b->scope = (uint32_t)c;
+	b->client = GPU_BO_QUARANTINE;
+}
 
 /* Under the lock: point mapped buffer B at its own pages or at the spare one, if it is the scanout. false: the TLB sync did not finish. */
 static bool
@@ -3383,25 +3624,38 @@ gpu_scanout_point(const struct gpu_bo *b)
 	return smmu_tlb_inv(&gpu_smmu, b->iova, b->bytes);
 }
 
+void pandora_gpu_set_noncoherent(uint64_t pa, uint64_t bytes);
+void
+pandora_gpu_set_noncoherent(uint64_t pa, uint64_t bytes)
+{
+	if (!gpu_admit()) {
+		gpu_nc_lo = pa;
+		gpu_nc_hi = pa + bytes;
+		gpu_leave();
+	}
+}
+
 /* ON false: from a true return on, no GPU command writes the scanout. ON true: they do again; the caller knows that none of an earlier frame
- * is left. false: the TLB did not answer in time, ask again. Nothing to do when it is so already. */
+ * is left. false: the TLB did not answer in time, and the GPU takes nothing more (GPU_BAD_TLB). Nothing to do when it is so already. */
 bool pandora_gpu_scanout(bool on);
 bool
 pandora_gpu_scanout(bool on)
 {
+	if (gpu_admit()) {
+		return false;
+	}
 	bool ok = true;
-	lck_mtx_lock(&gpu_lock);
-	if (gpu_ready && (gpu_scanout_off == on || gpu_scanout_stale)) {
+	if (gpu_ready && gpu_scanout_off == on) {
 		gpu_scanout_off = !on;
-		for (unsigned i = 0; i < gpu_bo_limit; i++) {
-			if (gpu_bos[i].used) {
-				ok &= gpu_scanout_point(&gpu_bos[i]);
+		for (unsigned i = 0; ok && i < gpu_bo_limit; i++) {
+			if (gpu_bos[i].used && !gpu_scanout_point(&gpu_bos[i])) {
+				gpu_bo_quarantine(&gpu_bos[i]);
+				ok = false;
 			}
 		}
-		gpu_scanout_stale = !ok;
 		GPU_LOG("[PUGPU]: the GPU may write the scanout: %d (TLB told: %d)\n", on, ok);
 	}
-	lck_mtx_unlock(&gpu_lock);
+	gpu_leave();
 	return ok;
 }
 
@@ -3422,7 +3676,7 @@ gpu_bo_get(int client, uint64_t handle)
 	return &gpu_bos[idx];
 }
 
-static bool
+static __attribute__((noinline)) bool
 gpu_fence_done(uint32_t seq)
 {
 	const volatile uint32_t *mem = (const volatile uint32_t *)(gpu_bufs[2].va + MEMPTRS_OFF);
@@ -3482,20 +3736,50 @@ gpu_frame_note(void)
 	const uint64_t now = mach_absolute_time();
 	const uint32_t k = r % GPU_HIST;
 	if (__atomic_load_n(&gpu_sub_seq[k], __ATOMIC_ACQUIRE) == r) {
-		const uint64_t start = MAX(gpu_sub_abs[k], gpu_frame_retire_abs);
+		const uint64_t start = MAX(gpu_sub_abs[k], __atomic_load_n(&gpu_frame_retire_abs, __ATOMIC_ACQUIRE));
 		if (now > start && now - start > __atomic_load_n(&gpu_frame_longest_abs, __ATOMIC_RELAXED)) {
 			__atomic_store_n(&gpu_frame_longest_abs, now - start, __ATOMIC_RELAXED);
 		}
 	}
 	gpu_frame_retire_seq = r;
-	gpu_frame_retire_abs = now;
+	__atomic_store_n(&gpu_frame_retire_abs, now, __ATOMIC_RELEASE);
 }
 
-/* In the GPU's interrupt filter (primary interrupt context): 0, or 1 to turn the line off. */
-int pandora_gpu_irq(void);
-int
-pandora_gpu_irq(void)
+/* Shared with WujiGpuPerf.c (wuji_gpu_irq_v2): bit 31 closed, bits 26:0 in-flight handlers. */
+uint32_t wuji_gpu_irq_gate;
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+_Static_assert(WUJI_GPU_IRQ_CLOSED == (1u << 31) && WUJI_GPU_IRQ_COUNT == (1u << 27) - 1, "irq gate bits");
+#endif
+
+bool wuji_gpu_irq_enter(void);
+__attribute__((noinline)) bool
+wuji_gpu_irq_enter(void)
 {
+	uint32_t in = __atomic_load_n(&wuji_gpu_irq_gate, __ATOMIC_RELAXED);
+	do {
+		if (in >= ((1u << 27) - 1)) {
+			return false;
+		}
+	} while (!__atomic_compare_exchange_n(&wuji_gpu_irq_gate, &in, in + 1, true, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED));
+	return true;
+}
+
+void wuji_gpu_irq_exit(void);
+__attribute__((noinline)) void
+wuji_gpu_irq_exit(void)
+{
+	(void)__atomic_fetch_sub(&wuji_gpu_irq_gate, 1, __ATOMIC_RELEASE);
+}
+
+/* Second-layer gated interrupt handler: -1 when closed (zero register access), 0 normal, 1 after 64 empty in a row. */
+int pandora_gpu_irq_gate(void);
+int
+pandora_gpu_irq_gate(void)
+{
+	if (!wuji_gpu_irq_enter()) {
+		return -1;
+	}
+	int rc = 0;
 	const uint32_t st = gr(RBBM_INT_0_STATUS);
 	gpu_irq_count++;
 	if (st == 0) {
@@ -3504,21 +3788,31 @@ pandora_gpu_irq(void)
 			__atomic_store_n(&gpu_irq_on, false, __ATOMIC_RELEASE);
 			gpu_irq_state = 3;
 			thread_wakeup((event_t)&gpu_fence_chan);
-			return 1;
+			rc = 1;
 		}
-		return 0;
-	}
-	gpu_irq_empty_run = 0;
-	gw(RBBM_INT_CLEAR_CMD, st);
-	if (st & RBBM_INT_CP_CACHE_FLUSH_TS) {
-		gpu_irq_fences++;
-		if (__atomic_load_n(&gpu_gov_frames, __ATOMIC_RELAXED)) {
-			gpu_frame_note();       /* gpu-hyper */
+	} else {
+		gpu_irq_empty_run = 0;
+		gw(RBBM_INT_CLEAR_CMD, st);
+		if (st & RBBM_INT_CP_CACHE_FLUSH_TS) {
+			gpu_irq_fences++;
+			if (__atomic_load_n(&gpu_gov_frames, __ATOMIC_RELAXED)) {
+				gpu_frame_note();       /* gpu-hyper */
+			}
+			thread_wakeup((event_t)&gpu_fence_chan);
 		}
-		thread_wakeup((event_t)&gpu_fence_chan);
+		gpu_irq_other |= st & ~RBBM_INT_CP_CACHE_FLUSH_TS;
 	}
-	gpu_irq_other |= st & ~RBBM_INT_CP_CACHE_FLUSH_TS;
-	return 0;
+	wuji_gpu_irq_exit();
+	return rc;
+}
+
+/* In the GPU's interrupt filter (primary interrupt context): 0 (including when closed), or 1 to turn the line off. */
+int pandora_gpu_irq(void);
+int
+pandora_gpu_irq(void)
+{
+	const int rc = pandora_gpu_irq_gate();
+	return rc < 0 ? 0 : rc;
 }
 
 /* Once both the GPU (level 14) and the event source (PandoraAdrenoGpu::start) are there. */
@@ -3560,6 +3854,21 @@ pandora_gpu_irq_refuse(void)
 	thread_wakeup((event_t)&gpu_fence_chan);
 }
 
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+/* wuji (WujiGpuPerf.c, wuji_gpu_irq_v2): on and state, as in its result. AGAIN: the empty interrupts are counted from the beginning. */
+uint32_t pandora_gpu_irq_mode(bool again);
+__attribute__((noinline, minsize)) uint32_t
+pandora_gpu_irq_mode(bool again)
+{
+	if (again) {
+		gpu_irq_empty_run = 0;
+		__atomic_store_n(&gpu_frame_retire_abs, mach_absolute_time(), __ATOMIC_RELEASE);
+	}
+	return (__atomic_load_n(&gpu_irq_on, __ATOMIC_ACQUIRE) ? WUJI_GPU_IRQ_ON : 0) |
+	       (uint32_t)__atomic_load_n(&gpu_irq_state, __ATOMIC_ACQUIRE) << WUJI_GPU_IRQ_SHIFT;
+}
+#endif
+
 /* wuji (WujiGpuPerf.c): interrupts, fence interrupts, empty ones, waiter sleeps, fences found done after a timed-out sleep, state. */
 void pandora_gpu_irq_stats(uint64_t out[6]);
 void
@@ -3598,7 +3907,7 @@ pandora_gpu_wait(uint64_t fence, uint64_t timeout_ns)
 		while (!gpu_fence_done(seq)) {
 			absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
 			if (ns >= timeout_ns) {
-				return ETIMEDOUT;
+				return timeout_ns && gpu_fence_done(seq) ? 0 : ETIMEDOUT;
 			}
 			delay((int)MIN(step, (timeout_ns - ns) / 1000 + 1));   /* (no + 999: a UINT64_MAX timeout wrapped to 0) */
 			step = MIN(step * 2, 256ull);
@@ -3612,7 +3921,7 @@ pandora_gpu_wait(uint64_t fence, uint64_t timeout_ns)
 	while (!gpu_fence_done(seq)) {
 		now = mach_absolute_time();
 		if (now >= end) {
-			return ETIMEDOUT;
+			return timeout_ns && gpu_fence_done(seq) ? 0 : ETIMEDOUT;
 		}
 		(void)assert_wait_deadline((event_t)&gpu_fence_chan, THREAD_UNINT, MIN(end, now + slice));
 		if (gpu_fence_done(seq)) {
@@ -3639,7 +3948,7 @@ int
 pandora_gpu_open(void)
 {
 	int c = -1;
-	lck_mtx_lock(&gpu_lock);
+	gpu_enter();
 	/* 0332: 15 windows of 4 GiB with a 36-bit GPU context; the 32-bit layout has 4 (gpu_window32). */
 	const unsigned clients = gpu_smmu.tcfg.input_bits >= 36 ? GPU_MAX_CLIENTS : 4;
 	/* Windows are per process, not per connection: Turnip-darwin keeps one address heap per process for all its devices
@@ -3670,7 +3979,7 @@ pandora_gpu_open(void)
 			window = (int)(w % clients);
 		}
 	}
-	for (unsigned i = 0; gpu_ready && window >= 0 && i < clients && c < 0; i++) {
+	for (unsigned i = 0; gpu_ready && !gpu_torn() && window >= 0 && i < clients && c < 0; i++) {
 		if (!gpu_clients[i].used) {
 			gpu_clients[i].used = true;
 			gpu_clients[i].opens++;
@@ -3686,7 +3995,7 @@ pandora_gpu_open(void)
 			c = (int)i;
 		}
 	}
-	lck_mtx_unlock(&gpu_lock);
+	gpu_leave();
 	if (c >= 0) {
 		printf("[PUGPU]: client %d (%s) window %#llx+%#llx\n", c, gpu_clients[c].name, gpu_clients[c].va_start,
 		    gpu_clients[c].va_size);
@@ -3711,24 +4020,25 @@ void pandora_gpu_close(int client);
 void
 pandora_gpu_close(int client)
 {
-	const uint32_t before = gpu_seqno;
-	(void)pandora_gpu_wait(before, 2000000000ull);
-	lck_mtx_lock(&gpu_lock);
-	/* wuji: what the wait left running (or the client's own later work) keeps its buffers' memory until it retires
-	 * (gpu_bo_reap), unmapped meanwhile. */
-	const uint32_t own = gpu_clients[client].fence;
-	const uint32_t fence = (int32_t)(own - before) > 0 ? own : before;
-	const bool idle = gpu_fence_done(fence);
+	uint32_t opens;
+	if (gpu_snap_lock(client, &opens, false)) {
+		return;
+	}
+	uint32_t fence = gpu_seqno;
+	const int werr = gpu_wait_client(client, opens, &fence);
+	if (werr && werr != EBUSY) {
+		gpu_leave();
+		return;
+	}
+	const bool idle = !werr;
 	gpu_bo_reap();
 	unsigned n = 0, kept = 0;
-	for (unsigned i = 0; i < gpu_bo_limit; i++) {
+	for (unsigned i = 0; !gpu_torn() && i < gpu_bo_limit; i++) {
 		struct gpu_bo *b = &gpu_bos[i];
 		if (b->used && b->client == client) {
 			if (idle) {
-				gpu_bo_release(b);
-			} else if (!gpu_bo_unmap(b)) {
-				gpu_bo_drop(b, false);
-			} else {
+				(void)gpu_bo_release(b);
+			} else if (gpu_bo_unmap(b)) {
 				b->client = GPU_BO_ZOMBIE;
 				b->map_seq = fence;
 				gpu_zombies++;
@@ -3737,10 +4047,12 @@ pandora_gpu_close(int client)
 			n++;
 		}
 	}
-	gpu_clients[client].used = false;
-	gpu_windows[gpu_clients[client].window].left = mach_absolute_time();
-	lck_mtx_unlock(&gpu_lock);
-	printf("[PUGPU]: client %d closed, %u buffers freed\n", client, n);
+	if (!gpu_torn()) {
+		gpu_clients[client].used = false;
+		gpu_windows[gpu_clients[client].window].left = mach_absolute_time();
+	}
+	gpu_leave();
+	printf("[PUGPU]: client %d %s, %u buffers freed\n", client, gpu_torn() ? "stays (the TLB)" : "closed", n);
 	if (kept) {
 		GPU_LOG("[PUGPU]: client %d: GPU busy at close, %u buffers kept until fence %u\n", client, kept, fence);
 	}
@@ -3756,7 +4068,7 @@ pandora_gpu_close(int client)
  */
 static unsigned gpu_bo_cursor;
 
-static unsigned
+static __attribute__((noinline)) unsigned
 gpu_bo_free_slot(void)
 {
 	/* wuji: among the first gpu_bo_limit slots, which every submission walks; more of them once those are mostly taken. */
@@ -3783,10 +4095,13 @@ pandora_gpu_bo_alloc(int client, uint64_t bytes, uint32_t align_log2, bool conti
 	if (!bytes || (bytes & 0xfff) || bytes > (256ull << 20) || align_log2 < 12 || align_log2 > 24) {
 		return EINVAL;
 	}
-	int err = ENOMEM;
-	lck_mtx_lock(&gpu_lock);
+	uint32_t opens;
+	int err = gpu_snap_lock(client, &opens, true);
+	if (err) {
+		return err;
+	}
+	err = ENOMEM;
 	gpu_bo_reap();
-	const uint32_t opens = gpu_clients[client].opens;
 	const unsigned i = gpu_bo_free_slot();   /* 0331 */
 	const uint64_t off = i < GPU_MAX_BOS ? gpu_pool_alloc(bytes, 1ull << align_log2) : ~0ull;
 	if (off == ~0ull && i < GPU_MAX_BOS && !contiguous && gpu_sys_bytes + GPU_SYS_CHARGE(bytes) <= gpu_sys_limit) {
@@ -3795,19 +4110,25 @@ pandora_gpu_bo_alloc(int client, uint64_t bytes, uint32_t align_log2, bool conti
 		struct gpu_bo *b = &gpu_bos[i];
 		*b = (struct gpu_bo){ .used = true, .sys = true, .client = GPU_BO_PENDING, .bytes = bytes };
 		gpu_sys_bytes += GPU_SYS_CHARGE(bytes);
-		lck_mtx_unlock(&gpu_lock);
+		gpu_leave();
 		uint64_t *pages = kalloc_data((vm_size_t)(bytes >> 12) * sizeof(uint64_t), Z_WAITOK);
 		void *ref = pages ? pandora_gpu_sys_alloc(bytes, pages) : NULL;
 		lck_mtx_lock(&gpu_lock);
+		const int gone = gpu_door_as(client, opens);
+		b = &gpu_bos[i];
 		if (!ref) {
 			kfree_data(pages, (vm_size_t)(bytes >> 12) * sizeof(uint64_t));
 			gpu_sys_bytes -= GPU_SYS_CHARGE(bytes);
 			b->used = false;
+			if (gone) {
+				err = gone;
+			}
 		} else {
 			b->pages = pages;
 			b->ref = ref;
-			if (!gpu_clients[client].used || gpu_clients[client].opens != opens) {     /* closed meanwhile */
-				gpu_bo_drop(b, true);
+			if (gone) {
+				gpu_bo_drop(b);
+				err = gone;
 			} else {
 				b->client = client;
 				b->gen = ++gpu_bo_gen;
@@ -3822,11 +4143,14 @@ pandora_gpu_bo_alloc(int client, uint64_t bytes, uint32_t align_log2, bool conti
 		 * client maps it write-combined and the GPU reads it non-cacheably. wuji: zeroed without the lock (up to
 		 * 256 MiB held every submission up), the slot taken but no one's (GPU_BO_PENDING) meanwhile. */
 		*b = (struct gpu_bo){ .used = true, .client = GPU_BO_PENDING, .off = off, .bytes = bytes };
-		lck_mtx_unlock(&gpu_lock);
+		gpu_leave();
 		gpu_pool_zero(off, bytes);
 		lck_mtx_lock(&gpu_lock);
-		if (!gpu_clients[client].used || gpu_clients[client].opens != opens) {     /* closed meanwhile */
-			gpu_bo_drop(b, true);
+		const int gone = gpu_door_as(client, opens);
+		b = &gpu_bos[i];
+		if (gone) {
+			gpu_bo_drop(b);
+			err = gone;
 		} else {
 			b->client = client;
 			b->gen = ++gpu_bo_gen;
@@ -3849,7 +4173,7 @@ pandora_gpu_bo_alloc(int client, uint64_t bytes, uint32_t align_log2, bool conti
 			    (unsigned long long)(free_max >> 20));
 		}
 	}
-	lck_mtx_unlock(&gpu_lock);
+	gpu_leave();
 	return err;
 }
 
@@ -3874,8 +4198,11 @@ gpu_map_coherent(const struct gpu_bo *b, uint32_t perm)
 int
 pandora_gpu_bo_map(int client, uint64_t handle, uint64_t iova, uint32_t perm)
 {
-	int err = 0;
-	lck_mtx_lock(&gpu_lock);
+	uint32_t opens;
+	int err = gpu_snap_lock(client, &opens, true);
+	if (err) {
+		return err;
+	}
 	struct gpu_bo *b = gpu_bo_get(client, handle);
 	uint64_t ws = gpu_clients[client].va_start, we = ws + gpu_clients[client].va_size;
 	/* wuji: no iova + bytes, which wraps for a large iova and let a mapping outside the window through */
@@ -3894,11 +4221,16 @@ pandora_gpu_bo_map(int client, uint64_t handle, uint64_t iova, uint32_t perm)
 		b->perm = perm;
 		b->map_seq = gpu_seqno;
 		gpu_clients[client].maps++;
-		if (gpu_scanout_off) {
-			(void)gpu_scanout_point(b);     /* no command knows the address yet: nothing of it is in the TLB */
+		if (gpu_scanout_off && !gpu_scanout_point(b)) {
+			err = ENXIO;
 		}
 	}
-	lck_mtx_unlock(&gpu_lock);
+	if (gpu_torn()) {       /* half mapped and not taken back, or the scanout still there */
+		b->iova = iova;
+		gpu_bo_quarantine(b);
+		err = ENXIO;
+	}
+	gpu_leave();
 	return err;
 }
 
@@ -3919,25 +4251,27 @@ int pandora_gpu_bo_free(int client, uint64_t handle);
 int
 pandora_gpu_bo_free(int client, uint64_t handle)
 {
-	const uint32_t own = gpu_clients[client].fence;
-	if (own != 0 && pandora_gpu_wait(own, 2000000000ull)) {
-		return EBUSY;
+	uint32_t opens;
+	int err = gpu_snap_lock(client, &opens, false);
+	if (err) {
+		return err;
 	}
-	int err = 0;
-	lck_mtx_lock(&gpu_lock);
-	struct gpu_bo *b = gpu_bo_get(client, handle);
-	if (!b) {
-		err = EINVAL;
-	} else if (b->leases) {
-		err = EBUSY;
-	} else {
-		gpu_freed[gpu_freed_next++ % GPU_FREED] = (struct gpu_freed){ .handle = handle, .iova = b->iova,
-			                                                     .bytes = b->bytes, .client = client,
-			                                                     .seq = gpu_seqno, .abs = mach_absolute_time() };
-		gpu_bo_release(b);
-		gpu_clients[client].frees++;
+	err = gpu_wait_client(client, opens, NULL);
+	if (!err) {
+		struct gpu_bo *b = gpu_bo_get(client, handle);
+		if (!b) {
+			err = EINVAL;
+		} else if (b->leases) {
+			err = EBUSY;
+		} else {
+			gpu_freed[gpu_freed_next++ % GPU_FREED] = (struct gpu_freed){ .handle = handle, .iova = b->iova,
+				                                                     .bytes = b->bytes, .client = client,
+				                                                     .seq = gpu_seqno, .abs = mach_absolute_time() };
+			err = gpu_bo_release(b) ? 0 : ENXIO;
+			gpu_clients[client].frees += !err;
+		}
 	}
-	lck_mtx_unlock(&gpu_lock);
+	gpu_leave();
 	return err;
 }
 
@@ -3960,7 +4294,7 @@ pandora_gpu_bo_lease(int client, uint64_t handle, int delta, uint32_t *token, ui
 		*bytes = b->bytes;
 		*leases = b->leases;
 	}
-	lck_mtx_unlock(&gpu_lock);
+	gpu_leave();
 	return err;
 }
 
@@ -3980,25 +4314,32 @@ pandora_gpu_bo_import(int client, const uint64_t *pages, uint32_t n, void *ref, 
 	if (!n || n > (256u << 20) >> 12) {
 		return EINVAL;
 	}
+	uint32_t opens;
+	int err = gpu_snap_lock(client, &opens, false);
+	if (err) {
+		return err;
+	}
+	gpu_leave();
 	uint64_t *copy = kalloc_data(n * sizeof(uint64_t), Z_WAITOK);
 	if (!copy) {
 		return ENOMEM;
 	}
 	memcpy(copy, pages, n * sizeof(uint64_t));
-	int err = ENOMEM;
 	lck_mtx_lock(&gpu_lock);
+	err = gpu_door_as(client, opens);
 	gpu_bo_reap();
-	const unsigned i = gpu_bo_free_slot();   /* 0331 */
+	const unsigned i = err ? GPU_MAX_BOS : gpu_bo_free_slot();   /* 0331 */
 	if (i < GPU_MAX_BOS) {
 		struct gpu_bo *b = &gpu_bos[i];
 		*b = (struct gpu_bo){ .used = true, .client = client, .gen = ++gpu_bo_gen,
 			              .bytes = (uint64_t)n << 12, .pages = copy, .ref = ref,
 			              .readonly = readonly };
 		*handle = ((uint64_t)b->gen << 32) | (i + 1);
-		err = 0;
 		gpu_clients[client].imports++;
+	} else if (!err) {
+		err = ENOMEM;
 	}
-	lck_mtx_unlock(&gpu_lock);
+	gpu_leave();
 	if (err) {
 		kfree_data(copy, n * sizeof(uint64_t));
 	}
@@ -4024,7 +4365,7 @@ pandora_gpu_token_phys(int client, uint32_t token, uint64_t *pa, uint64_t *bytes
 			err = 0;
 		}
 	}
-	lck_mtx_unlock(&gpu_lock);
+	gpu_leave();
 	return err;
 }
 
@@ -4044,7 +4385,7 @@ pandora_gpu_bo_meta(int client, uint64_t handle, bool set, char *text, uint32_t 
 		memcpy(text, b->meta, b->meta_len);
 		*len = b->meta_len;
 	}
-	lck_mtx_unlock(&gpu_lock);
+	gpu_leave();
 	return err;
 }
 
@@ -4095,7 +4436,7 @@ static uint64_t gpu_last_submit_abs;
 static uint32_t gpu_reuse_lines;
 static uint64_t gpu_reuse_count, gpu_resubmit_count;
 
-static void
+static __attribute__((always_inline)) inline void
 gpu_reuse_check(int client, const uint64_t *ib, const uint32_t *dw, unsigned n)
 {
 	const volatile uint32_t *mem = (const volatile uint32_t *)(gpu_bufs[2].va + MEMPTRS_OFF);
@@ -4190,16 +4531,16 @@ pandora_gpu_check_handles(int client, const uint64_t *handle, const uint64_t *io
 		    gpu_seqno + 1, i, n, (unsigned long long)iova[i], (unsigned long long)bytes[i],
 		    (unsigned long long)handle[i], what, now, freed, gpu_stale_count);
 	}
-	lck_mtx_unlock(&gpu_lock);
+	gpu_leave();
 }
 
-/* wuji: the ring is one FIFO, so what an app queues ahead is what the desktop waits for: an input method's model queued ten submissions of
+/* wuji: the ring is one FIFO, so what an app queues ahead is what the desktop waits for: a third-party keyboard's model queued ten submissions of
  * seconds each and no frame was drawn for 50 s. An app has at most three submissions on the ring, and one once it was seen to wait
  * more than 50 ms for its own; the display's process is not held. With gpu_lock held, given up while waiting: 0, or EBADF when the
  * client was closed meanwhile. Off with wuji-gpu-pace=0.
  * shortcut: a single submission still runs to its end, upgrade to CP preemption (KGSL adreno_gen8_preempt.c) if that is too long. */
 static int
-gpu_pace(int client)
+gpu_pace(int client, uint32_t opens)
 {
 	static int pace = -1;
 	if (pace < 0) {
@@ -4207,7 +4548,6 @@ gpu_pace(int client)
 		(void)PE_parse_boot_argn("wuji-gpu-pace", &on, sizeof(on));
 		pace = on;
 	}
-	const uint32_t opens = gpu_clients[client].opens;
 	const char *name = gpu_clients[client].name;
 	if (!pace || !strcmp(name, "WindowServer") || !strcmp(name, "backboardd")) {
 		return 0;
@@ -4216,14 +4556,15 @@ gpu_pace(int client)
 	/* (looked at again after each wait: another thread of the app may have submitted meanwhile) */
 	while ((seq = gpu_clients[client].slow ? gpu_clients[client].fence : gpu_clients[client].before[1]) != 0 &&
 	    !gpu_fence_done(seq)) {
-		lck_mtx_unlock(&gpu_lock);
+		gpu_leave();
 		const uint64_t t0 = mach_absolute_time();
 		uint64_t ns;
 		const int err = pandora_gpu_wait(seq, 10ull * NSEC_PER_SEC);
 		absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
 		lck_mtx_lock(&gpu_lock);
-		if (!gpu_clients[client].used || gpu_clients[client].opens != opens) {
-			return EBADF;
+		const int gone = gpu_door_as(client, opens);
+		if (gone) {
+			return gone;
 		}
 		if (err) {
 			return 0;       /* the GPU hangs or was reset: as without this rule, the fence check tells the app */
@@ -4238,20 +4579,7 @@ gpu_pace(int client)
 	return 0;
 }
 
-/* The machine's sleep (wuji_gpu_hold): no submission gets on the ring. With gpu_lock held, given up while waiting; as gpu_pace. */
-static bool gpu_held;
-static int
-gpu_hold_wait(int client)
-{
-	const uint32_t opens = gpu_clients[client].opens;
-	while (gpu_held) {
-		(void)lck_mtx_sleep(&gpu_lock, LCK_SLEEP_DEFAULT, (event_t)&gpu_held, THREAD_UNINT);
-		if (!gpu_clients[client].used || gpu_clients[client].opens != opens) {
-			return EBADF;
-		}
-	}
-	return 0;
-}
+static int gpu_last_client = -1;
 
 /* wuji: ACCESS is the submit manifest's list when it is complete, else NULL: 16 bytes each, handle, first 4 KiB page, page count with the
  * read and write bits on top (NativeAdrenoAbiSubmitAccessLegacy). The flush walk then looks only at those pages. A page left out keeps
@@ -4265,6 +4593,12 @@ pandora_gpu_submit(int client, const uint64_t *iova, const uint64_t *bytes, cons
 	if (!n || n > GPU_MAX_IBS) {
 		return EINVAL;
 	}
+	uint32_t opens;
+	int err = gpu_snap_lock(client, &opens, false);
+	if (err) {
+		return err;
+	}
+	gpu_leave();
 	uint64_t t0 = mach_absolute_time();
 	/* Off the kernel stack: 128 IBs (0194). */
 	uint64_t *ib = kalloc_data(n * sizeof(uint64_t), Z_WAITOK);
@@ -4277,9 +4611,9 @@ pandora_gpu_submit(int client, const uint64_t *iova, const uint64_t *bytes, cons
 	uint64_t t_alloc = mach_absolute_time();
 	lck_mtx_lock(&gpu_lock);
 	const uint64_t t_pace = mach_absolute_time();
-	int err = gpu_pace(client);
+	err = gpu_door_as(client, opens);
 	if (!err) {
-		err = gpu_hold_wait(client);
+		err = gpu_pace(client, opens);
 	}
 	const uint64_t t_locked = mach_absolute_time();
 	t0 += t_locked - t_pace;        /* (the times below are the submission's own) */
@@ -4414,13 +4748,13 @@ pandora_gpu_submit(int client, const uint64_t *iova, const uint64_t *bytes, cons
 		 * counters, on-chip timestamps, context state). Before, only a client's first submission had it, and
 		 * backboardd and the posters took turns on the ring with each other's state (UniXNU Adreno740 8ef8b84
 		 * found hangs from the same gap). Off with pandora_gpu_ctxsw=0. */
-		static int ctxsw = -1, last = -1;
+		static int ctxsw = -1;
 		if (ctxsw < 0) {
 			ctxsw = 1;
 			(void)PE_parse_boot_argn("pandora_gpu_ctxsw", &ctxsw, sizeof(ctxsw));
 		}
-		const bool reset = gpu_clients[client].reset || (ctxsw && last >= 0 && client != last);
-		last = client;
+		const bool reset = gpu_clients[client].reset || (ctxsw && gpu_last_client >= 0 && client != gpu_last_client);
+		gpu_last_client = client;
 		*fence = gpu_submit(ib, dw, n, thread, reset);
 		__atomic_store_n(&gpu_submitted_seqno, (uint32_t)*fence, __ATOMIC_RELEASE);
 		gpu_sub_abs[(uint32_t)*fence % GPU_HIST] = mach_absolute_time();     /* gpu-hyper: the frame-time rule */
@@ -4472,7 +4806,7 @@ pandora_gpu_submit(int client, const uint64_t *iova, const uint64_t *bytes, cons
 			gpu_stat_lock = gpu_stat_lookup = gpu_stat_ring = gpu_stat_flush = gpu_stat_bos = gpu_stat_entries = gpu_stat_looks = gpu_stat_scoped = 0;
 		}
 	}
-	lck_mtx_unlock(&gpu_lock);
+	gpu_leave();
 	kfree_data(ib, n * sizeof(uint64_t));
 	kfree_data(dw, n * sizeof(uint32_t));
 	return err;
@@ -4483,12 +4817,14 @@ uint64_t pandora_gpu_timestamp(void);
 uint64_t
 pandora_gpu_timestamp(void)
 {
-	lck_mtx_lock(&gpu_lock);
+	if (gpu_admit()) {
+		return 0;
+	}
 	uint32_t hi = gr(0x8e8), lo = gr(0x8e7), hi2 = gr(0x8e8);
 	if (hi2 != hi) {
 		lo = gr(0x8e7);
 	}
-	lck_mtx_unlock(&gpu_lock);
+	gpu_leave();
 	return ((uint64_t)hi2 << 32) | lo;
 }
 
@@ -4728,6 +5064,65 @@ gpu_level15(void)
 
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
 static bool gpu_full;   /* level 15 was done and the self-test passed: what gpu_ready does not say */
+
+static __attribute__((noinline, minsize)) void
+gpu_view_bank(struct wuji_gpu_bank_v2 *d, const struct smmu_ctx *s, uint32_t sid, uint32_t slot)
+{
+	d->tva = s->tva;
+	d->root_pa = s->tables.root_physical;
+	d->tpages = s->tpages;
+	d->tnext = s->tnext;
+	d->bank = s->bank;
+	d->cb = s->cb;
+	d->asid = s->ctx.asid;
+	d->sid = sid;
+	d->slot = slot;
+	d->input_bits = s->tcfg.input_bits;
+	d->output_bits = s->tcfg.output_bits;
+	d->id0 = s->ctx.id0;
+	d->id2 = s->ctx.id2;
+	d->coherent_walk = s->ctx.coherent_walk;
+	d->stall_on_fault = s->ctx.stall_on_fault;
+	d->continue_after_fault = s->ctx.continue_after_fault;
+	d->ttbr0_switched = s->ctx.ttbr0_switched;
+	d->leaf_budget = (uint32_t)s->tcfg.leaf_budget;
+	d->table_pages = (uint32_t)s->tables.table_pages;
+	d->leaf_pages = (uint32_t)s->tables.leaf_pages;
+	d->start_level = s->tables.start_level;
+	d->upper_region = s->tables.upper_region;
+	d->mair0 = (uint32_t)s->tables.mair;
+	d->mair1 = (uint32_t)(s->tables.mair >> 32);
+}
+
+static __attribute__((noinline, minsize)) void
+gpu_view_bufs(struct wuji_gpu_buffer_v2 *d, const struct gmu_buf *s, unsigned n)
+{
+	for (unsigned i = 0; i < n; i++, d++, s++) {
+		d->va = s->va;
+		d->pa = s->pa;
+		d->iova = s->iova;
+		d->bytes = s->bytes;
+		d->perm = s->perm;
+		d->reserved = 0;
+	}
+}
+
+/* Publish one-shot bring-up resource metadata into the resident view before releasing gpu_full. */
+static __attribute__((noinline, minsize)) void
+gpu_view_publish(void)
+{
+	gpu_view.gpu = gpu_regs;
+	gpu_view.gmu = gpu_gmu;
+	gpu_view.gpucc = gpu_cc;
+	gpu_view.smmu = gpu_smmu_va;
+	gpu_view.gcc52 = gpu_gcc52;
+	gpu_view.aoss = gpu_aoss_va;
+	gpu_view.ipcc = gpu_ipcc_va;
+	gpu_view_bank(&gpu_view.gmu_bank, &gmu_smmu, GMU_SID, GMU_SLOT);
+	gpu_view_bank(&gpu_view.gpu_bank, &gpu_smmu, GPU_SID, GPU_SLOT);
+	gpu_view_bufs(gpu_view.gmu_bufs, gmu_bufs, GMU_NBUFS);
+	gpu_view_bufs(gpu_view.gpu_bufs, gpu_bufs, GPU_NBUFS);
+}
 #endif
 
 /* Level 14: hold OOB GPU_SET, open the user interface, and use it once from the kernel the way
@@ -4790,7 +5185,10 @@ gpu_level14(bool rest)
 		pandora_gpu_close(c);
 	}
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
-	gpu_full = rest && good;
+	if (rest && good) {
+		gpu_view_publish();
+		__atomic_store_n(&gpu_full, true, __ATOMIC_RELEASE);
+	}
 #endif
 	return good;
 }
@@ -5041,14 +5439,24 @@ gpu_hang_dump(uint32_t ring)
  * any GPU SMMU context fault (FSR, FAR, FSYNR0 of bank 0; cleared once logged); a line only when
  * something changed. Which process renders through the GPU, and whether the GPU faults on it.
  */
-static void
+static __attribute__((noinline, minsize)) void
 gpu_watch(void)
 {
 	char (*last)[160] = kalloc_data(GPU_MAX_CLIENTS * sizeof(*last), Z_WAITOK_ZERO_NOFAIL);   /* 20 KiB on macOS: not on the stack */
 	uint32_t last_ring = ~0u, last_fsr = 0, dumped = ~0u, last_issued = 0;
+	uint64_t epoch = __atomic_load_n(&gpu_epoch, __ATOMIC_ACQUIRE);
 	for (unsigned t = 0; ; t++) {   /* 0193: as long as the system runs (lines only on change) */
 		gpu_sleep(5000);
-		lck_mtx_lock(&gpu_lock);
+		gpu_enter();
+		if (gpu_epoch != epoch) {
+			last_ring = dumped = ~0u;
+			last_issued = gpu_seqno;
+			epoch = gpu_epoch;
+		}
+		if (gpu_torn()) {
+			gpu_leave();
+			continue;
+		}
 		gpu_bo_reap();   /* wuji: buffers of closed clients whose work has retired since */
 		/* 0219: how much of each window is mapped, and of the pool taken (allocations; imports are the caller's pages). */
 		uint64_t mapped[GPU_MAX_CLIENTS] = {}, pooled = 0;
@@ -5100,7 +5508,7 @@ gpu_watch(void)
 		}
 		last_fsr = fsr;   /* bit 10 stays set from boot on (bb2 log); log changes only */
 		last_issued = gpu_seqno;
-		lck_mtx_unlock(&gpu_lock);
+		gpu_leave();
 	}
 }
 
@@ -5193,7 +5601,7 @@ gpu_busy_ticks(void)
 }
 
 /* The last fence the ring retired (memptrs, as gpu_watch reads it). */
-static uint32_t
+static __attribute__((noinline)) uint32_t
 gpu_retired(void)
 {
 	const volatile uint32_t *mem = (const volatile uint32_t *)(gpu_bufs[2].va + MEMPTRS_OFF);
@@ -5246,7 +5654,7 @@ gpu_level_for(uint64_t hz, uint32_t top)
  */
 static bool gpu_level_unknown;     /* a vote was not acked, or a fault was latched (gpu_vote_lost) */
 
-static void
+static __attribute__((noinline, minsize)) void
 gpu_busy_thread(void *arg, wait_result_t result)
 {
 	(void)arg;
@@ -5261,13 +5669,19 @@ gpu_busy_thread(void *arg, wait_result_t result)
 	uint64_t last_busy = gpu_busy_ticks(), last_t = mach_absolute_time(), win_busy = 0, win_ns = 0, peak = 0;
 	uint32_t last_seq = gpu_seqno, over50 = 0, over90 = 0;
 	for (unsigned s = 1; ; s++) {
-		gpu_sleep(1000);
+		const bool same = gpu_bg_sleep(1000);
 		const uint64_t busy = gpu_busy_ticks(), t = mach_absolute_time();
 		uint64_t ns = 0;
 		absolutetime_to_nanoseconds(t - last_t, &ns);
 		const uint64_t busy_ns = MIN(ns, (busy - last_busy) * 625 / 12);   /* 52.083 ns per XO tick */
 		last_busy = busy;
 		last_t = t;
+		if (!same) {
+			last_seq = gpu_seqno;
+			win_busy = win_ns = peak = 0;
+			over50 = over90 = 0;
+			continue;
+		}
 		win_busy += busy_ns;
 		win_ns += ns;
 		const uint64_t permille = ns ? busy_ns * 1000 / ns : 0;
@@ -5366,7 +5780,7 @@ gpu_vote(uint32_t want, uint32_t *at)
 
 enum { GT_OFF, GT_ON, GT_DEAD };
 static uint32_t gt_state, gt_cap;       /* the test thread's: whether a write is taken, and the highest level it may name */
-static uint64_t gt_mail;                /* a count of writes << 32 | the last value */
+static uint64_t gt_mail, gt_done;       /* write count << 32 | value; last mail fully settled (not leased or pending vote) */
 
 /*
  * The end of the votes in this boot; does not return. A vote was not acked: the GMU may or may not have moved, so one try for 500 MHz
@@ -5379,20 +5793,20 @@ gpu_vote_lost(const char *who, uint32_t level)
 	__atomic_store_n(&gt_state, GT_DEAD, __ATOMIC_RELEASE);
 	if (!gpu_fault_seen()) {
 		GPU_LOG("[PUGPU] %s: VOTE LOST: no ack, the GPU's real level is unknown; one try for 500 MHz ddr %u, or the cap\n", who, GT_HOME_DDR);
-		gpu_sleep(200);         /* the line out over USB first */
+		const bool same = gpu_bg_sleep(200);    /* the line out over USB first */
 		const struct gt_step home = gt_home(gpu_cap());
-		const bool ok = gpu_vote_raw(home.level, home.ddr, gpu_now_ms() + GT_VOTE_MS);
+		const bool ok = same && gpu_vote_raw(home.level, home.ddr, gpu_now_ms() + GT_VOTE_MS);
 		GPU_LOG("[PUGPU] %s: that try, level %u ddr %u: ack %d; the real level stays unknown, no more votes until the next boot\n", who,
 		    home.level, home.ddr, ok);
 	}
 	if (gpu_bad) {
-		GPU_LOG("[PUGPU] FAULT LATCHED (%s): %u (1 SMMU, 2 GMU); no more votes until the next boot\n", who, gpu_bad);
+		GPU_LOG("[PUGPU] FAULT LATCHED (%s): %u (1 SMMU, 2 GMU, 4 its TLB); no more votes until the next boot\n", who, gpu_bad);
 	}
 	gpu_gmu_health("votes over, last ack", MAX(level, 1u));
 	gpu_busy_thread(NULL, THREAD_AWAKENED);
 }
 
-static void
+static __attribute__((noinline, minsize)) void
 gpu_dcvs_thread(void *arg, wait_result_t result)
 {
 	(void)arg;
@@ -5428,7 +5842,7 @@ gpu_dcvs_thread(void *arg, wait_result_t result)
 		uint64_t deadline;
 		clock_interval_to_deadline(doze ? 1000u : DCVS_TICK_MS, NSEC_PER_MSEC, &deadline);
 		(void)assert_wait_deadline(&gpu_dcvs_chan, THREAD_UNINT, deadline);
-		thread_block(THREAD_CONTINUE_NULL);
+		const bool same = gpu_bg_block(0);
 		if (gpu_fault_seen()) {   /* 0324 */
 			gpu_vote_lost("DCVS", cur);
 		}
@@ -5449,7 +5863,16 @@ gpu_dcvs_thread(void *arg, wait_result_t result)
 		const uint64_t busy_ns = MIN(ns, (busy - last_busy) * 625 / 12);   /* 52.083 ns per XO tick */
 		last_busy = busy;
 		last_t = t;
-		if (!ns || __atomic_exchange_n(&gpu_slept, false, __ATOMIC_RELAXED)) {
+		if (__atomic_exchange_n(&gpu_slept, false, __ATOMIC_RELAXED) || !same) {
+			idle_since = t;
+			run_ns = boost_until = boost_hz = win_busy = win_ns = 0;
+			down = hold = changes = boosts = 0;
+			doze = false;
+			for (uint32_t l = 1; l < NGPU; l++) at_level[l] = 0;
+			(void)__atomic_exchange_n(&gpu_dcvs_kick, 0, __ATOMIC_RELAXED);
+			continue;
+		}
+		if (!ns) {
 			continue;
 		}
 		win_busy += busy_ns;
@@ -5597,7 +6020,7 @@ gov_to(uint32_t *at, uint32_t index, uint32_t *votes)
 	return true;
 }
 
-static void
+static __attribute__((noinline, minsize)) void
 gpu_gov_thread(void *arg, wait_result_t result)
 {
 	(void)arg;
@@ -5617,7 +6040,7 @@ gpu_gov_thread(void *arg, wait_result_t result)
 	    "frame %u us; from %u MHz\n", gpu_opps[rest - 1].hz / 1000000, gpu_opps[least - 1].hz / 1000000, gpu_opps[wake - 1].hz / 1000000,
 	    gpu_opps[top - 1].hz / 1000000, GOV_LOOK_MS, GOV_FRAME_US, gpu_opps[at - 1].hz / 1000000);
 	for (;;) {
-		bool rested = false;
+		bool rested = false, same;
 		uint64_t deadline;
 		if (quiet >= GOV_IDLE_LOOKS) {
 			if (!gov_to(&at, rest, &votes)) {
@@ -5628,13 +6051,13 @@ gpu_gov_thread(void *arg, wait_result_t result)
 			if (__atomic_load_n(&gpu_seqno, __ATOMIC_RELAXED) != submitted) {
 				clear_wait(current_thread(), THREAD_AWAKENED);
 			}
-			thread_block(THREAD_CONTINUE_NULL);
+			same = gpu_bg_block(0);
 			(void)__atomic_exchange_n(&gpu_dcvs_kick, 0, __ATOMIC_RELAXED);
 			rested = true;
 		} else {
 			clock_interval_to_deadline(GOV_LOOK_MS, NSEC_PER_MSEC, &deadline);
 			(void)assert_wait_deadline(&gpu_dcvs_chan, THREAD_UNINT, deadline);
-			thread_block(THREAD_CONTINUE_NULL);
+			same = gpu_bg_block(0);
 		}
 		if (gpu_fault_seen()) {   /* 0324 */
 			break;
@@ -5645,6 +6068,17 @@ gpu_gov_thread(void *arg, wait_result_t result)
 		then = now;
 		const uint64_t took_ns = MIN(ns, (busy - last_busy) * 625 / 12);   /* 52.083 ns per XO tick */
 		last_busy = busy;
+		if (!same) {
+			(void)__atomic_exchange_n(&gpu_frame_longest_abs, 0, __ATOMIC_RELAXED);
+			(void)__atomic_exchange_n(&gpu_dcvs_kick, 0, __ATOMIC_RELAXED);
+			quiet = down = down_most = stuck = votes = frames = 0;
+			submitted = __atomic_load_n(&gpu_seqno, __ATOMIC_RELAXED);
+			done = gpu_retired();
+			worked_ns = 0;
+			for (uint32_t l = 1; l < NGPU; l++) ms_at[l] = 0;
+			said = now;
+			continue;
+		}
 		ms_at[at] += ns / NSEC_PER_MSEC;
 		worked_ns += took_ns;
 		absolutetime_to_nanoseconds(__atomic_exchange_n(&gpu_frame_longest_abs, 0, __ATOMIC_RELAXED), &longest_ns);
@@ -5744,7 +6178,7 @@ gpu_gov_thread(void *arg, wait_result_t result)
  * DDR 2 (or the cap) voted, when the lease ends or a level is over a cap; caps, lease, a newer write and faults are asked for again
  * right before each message (gt_may, gpu_fault_seen). That needs this thread and the GMU alive: it is no hardware watchdog.
  */
-static int
+static __attribute__((noinline, minsize)) int
 wuji_gpu_test SYSCTL_HANDLER_ARGS
 {
 	struct gt_req r;
@@ -5752,23 +6186,22 @@ wuji_gpu_test SYSCTL_HANDLER_ARGS
 	if (!req->newptr) {
 		return EPERM;
 	}
-	const uint32_t state = __atomic_load_n(&gt_state, __ATOMIC_ACQUIRE);
-	if (state != GT_ON) {
-		return state == GT_DEAD ? EIO : ENOTSUP;
-	}
 	const int error = sysctl_handle_int(oidp, &v, 0, req);
 	if (error) {
 		return error;
 	}
-	if (v && !gt_parse((uint32_t)v, &r)) {
-		return EINVAL;
+	gpu_enter();
+	const uint32_t state = __atomic_load_n(&gt_state, __ATOMIC_ACQUIRE);
+	int rc = state != GT_ON ? (state == GT_DEAD ? EIO : ENOTSUP) :
+	    gpu_torn() ? ENXIO :
+	    v && !gt_parse((uint32_t)v, &r) ? EINVAL :
+	    v && MAX(r.s[0].level, r.s[1].level) > __atomic_load_n(&gt_cap, __ATOMIC_RELAXED) ? EBUSY : 0;
+	if (!rc) {
+		const uint64_t writes = (__atomic_load_n(&gt_mail, __ATOMIC_RELAXED) >> 32) + 1;
+		__atomic_store_n(&gt_mail, writes << 32 | (uint32_t)v, __ATOMIC_RELEASE);
 	}
-	if (v && MAX(r.s[0].level, r.s[1].level) > __atomic_load_n(&gt_cap, __ATOMIC_RELAXED)) {
-		return EBUSY;
-	}
-	const uint64_t writes = (__atomic_load_n(&gt_mail, __ATOMIC_RELAXED) >> 32) + 1;
-	__atomic_store_n(&gt_mail, writes << 32 | (uint32_t)v, __ATOMIC_RELEASE);
-	return 0;
+	gpu_leave();
+	return rc;
 }
 SYSCTL_DECL(_kern);
 SYSCTL_PROC(_kern, OID_AUTO, wuji_gpu_test, CTLTYPE_INT | CTLFLAG_WR | CTLFLAG_LOCKED | CTLFLAG_MASKED, NULL, 0, wuji_gpu_test, "I", "");
@@ -5793,13 +6226,19 @@ gpu_test_vote(uint32_t n, struct gt *g, struct gt_step to, uint64_t seen)
 	}
 	GPU_LOG("[PUGPU] GT %u: %u/%u -> %u/%u, %u message(s), quiet %d; submitted %u retired %u\n", n, gpu_opps[g->at.level - 1].hz / 1000000,
 	    g->at.ddr, gpu_opps[to.level - 1].hz / 1000000, to.ddr, parts, quiet, gpu_seqno, gpu_retired());
-	gpu_sleep(200);
+	if (!gpu_bg_sleep(200)) {
+		return true;
+	}
 	if (quiet) {
 		lck_mtx_lock(&gpu_lock);        /* no submission until the ack */
+		if (gpu_held || gpu_epoch != gpu_bg_epoch) {
+			gpu_leave();
+			return true;
+		}
 		const uint64_t from = gpu_now_ms();
 		while ((int32_t)(gpu_seqno - gpu_retired()) > 0) {
 			if (gpu_now_ms() - from >= 200) {
-				lck_mtx_unlock(&gpu_lock);
+				gpu_leave();
 				GPU_LOG("[PUGPU] GT stop: vote %u not sent, the ring did not empty in 200 ms; submitted %u retired %u\n", n, gpu_seqno,
 				    gpu_retired());
 				gt_not_quiet(g, gpu_now_ms());
@@ -5821,7 +6260,7 @@ gpu_test_vote(uint32_t n, struct gt *g, struct gt_step to, uint64_t seen)
 		gt_acked(&g->at, m[done++]);
 	}
 	if (quiet) {
-		lck_mtx_unlock(&gpu_lock);
+		gpu_leave();
 	}
 	if (!may) {
 		GPU_LOG("[PUGPU] GT %u: held back after %u of %u: a cap, the lease or a newer write\n", n, done, parts);
@@ -5831,7 +6270,7 @@ gpu_test_vote(uint32_t n, struct gt *g, struct gt_step to, uint64_t seen)
 	return ok;
 }
 
-static void
+static __attribute__((noinline, minsize)) void
 gpu_test_thread(void *arg, wait_result_t result)
 {
 	(void)arg;
@@ -5842,11 +6281,16 @@ gpu_test_thread(void *arg, wait_result_t result)
 	struct gt g = { .at = { (uint8_t)gpu_fixed_perf, (uint8_t)gpu_fixed_bw } };
 	uint64_t seen = 0, last_busy = gpu_busy_ticks(), beat = gpu_now_ms();
 	uint32_t votes = 0;
+	__atomic_store_n(&gt_done, 0, __ATOMIC_RELEASE);
 	GPU_LOG("[PUGPU] GT: ready at %u MHz ddr %u: no vote until kern.wuji_gpu_test is written\n", gpu_opps[g.at.level - 1].hz / 1000000, g.at.ddr);
 	for (;;) {
 		uint64_t now = gpu_now_ms();
-		gpu_sleep(g.run && g.r.every_ms ? (g.next_ms > now ? (unsigned)MIN(100ull, g.next_ms - now) : 1u) : 100u);
+		const bool same = gpu_bg_sleep(g.run && g.r.every_ms ? (g.next_ms > now ? (unsigned)MIN(100ull, g.next_ms - now) : 1u) : 100u);
 		now = gpu_now_ms();
+		if (!same) {
+			last_busy = gpu_busy_ticks();
+			beat = now;
+		}
 		if (gpu_fault_seen()) {
 			gpu_vote_lost("GT", g.at.level);
 		}
@@ -5874,6 +6318,9 @@ gpu_test_thread(void *arg, wait_result_t result)
 				gpu_vote_lost("GT", g.at.level);
 			}
 		}
+		if (!g.run && want.level == g.at.level && want.ddr == g.at.ddr) {
+			__atomic_store_n(&gt_done, seen, __ATOMIC_RELEASE);
+		}
 		if (now - beat >= 1000 || why != GT_GO) {
 			const uint64_t busy = gpu_busy_ticks(), ms = MAX(1ull, now - beat);
 			GPU_LOG("[PUGPU] GT row: %u/%u, run %d lease %llu s, %u votes, busy %llu%%, submitted %u retired %u; cap %u (%u/%u) gpu %d batt %d "
@@ -5887,6 +6334,7 @@ gpu_test_thread(void *arg, wait_result_t result)
 	}
 }
 
+static __attribute__((noinline)) int gpu_boot_level(void);
 static int
 gpu_boot_level(void)
 {
@@ -5965,21 +6413,22 @@ gpu_thread(void *arg, wait_result_t result)
 															(void)PE_parse_boot_argn("pandora_gpu_metal", &metal, sizeof(metal));
 															uint32_t fixed = 0;
 															const bool has_fixed = PE_parse_boot_argn("pandora_gpu_perf", &fixed, sizeof(fixed));
-															if (u && !gpu_legacy && (gpu_wf & WUJI_F_GPU_GOV)) {
-																/* gpu-hyper: the governor, or with a fixed level kern.wuji_gpu_test */
-																thread_t gov;
-																if (kernel_thread_start(has_fixed ? gpu_test_thread : gpu_gov_thread, NULL, &gov) == KERN_SUCCESS) {
-																	thread_deallocate(gov);
-																}
-															} else if (u && !has_fixed) {
-																thread_t dcvs;   /* 0197 */
-																if (kernel_thread_start(gpu_dcvs_thread, NULL, &dcvs) == KERN_SUCCESS) {
-																	thread_deallocate(dcvs);
-																}
-															} else if (u) {
-																thread_t busy;   /* b10 P11: read-only busy row */
-																if (kernel_thread_start(gpu_busy_thread, NULL, &busy) == KERN_SUCCESS) {
-																	thread_deallocate(busy);
+															if (u) {
+																/* gpu-hyper: the governor, or with a fixed level kern.wuji_gpu_test; else DCVS (0197), or
+																 * with a fixed level the read-only busy row (b10 P11) */
+																const bool gov = !gpu_legacy && (gpu_wf & WUJI_F_GPU_GOV);
+																thread_t t;
+																gpu_enter();    /* not into a sleep that has found the GPU quiet */
+																gpu_bg_epoch = gpu_epoch;
+																__atomic_store_n(&gpu_bg, 1, __ATOMIC_RELEASE);
+																gpu_leave();
+																if (kernel_thread_start(gov ? has_fixed ? gpu_test_thread : gpu_gov_thread :
+																    has_fixed ? gpu_busy_thread : gpu_dcvs_thread, NULL, &t) == KERN_SUCCESS) {
+																	thread_deallocate(t);
+																} else {
+																	lck_mtx_lock(&gpu_lock);
+																	__atomic_store_n(&gpu_bg, 0, __ATOMIC_RELEASE);
+																	gpu_leave();
 																}
 															}
 															if (u && metal) {
@@ -6062,31 +6511,9 @@ pudding_gpu_init(void)
 }
 
 /* ---- the whole machine's sleep (WujiSleep.cpp) ---- */
-#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
-static uint32_t gpu_held_seqno;   /* what it had finished as the hold ended */
-#endif
-/* on: from the return, no submission gets on the ring; they wait for the off. */
+/* on: from the return, nobody is past the door (gpu_enter); they wait for the off. */
 void wuji_gpu_hold(bool on);
-void
-wuji_gpu_hold(bool on)
-{
-	lck_mtx_lock(&gpu_lock);
-	gpu_held = on;
-#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
-	gpu_held_seqno = gpu_ready ? gpu_retired() : 0;
-#endif
-	thread_wakeup((event_t)&gpu_held);
-	lck_mtx_unlock(&gpu_lock);
-}
-
-/* Everything submitted is done. Under wuji_gpu_hold it stays so. */
 bool wuji_gpu_quiet(void);
-bool
-wuji_gpu_quiet(void)
-{
-	return !gpu_ready || (int32_t)(gpu_seqno - gpu_retired()) <= 0;
-}
-
 /* As the wait ends, before any thread runs again: no lock, no log. */
 void wuji_gpu_slept(void);
 void
@@ -6094,14 +6521,83 @@ wuji_gpu_slept(void)
 {
 	__atomic_store_n(&gpu_slept, true, __ATOMIC_RELEASE);
 }
+/* After the wake. false: the GPU, its GMU or its SMMU reports a fault. */
+bool wuji_gpu_woke(void);
 
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
-/* There is a GPU, and it works: a round that nobody confirms needs one. */
-bool wuji_gpu_up(void);
+/*
+ * One round: hold(true) with a new epoch; the sleep component (wuji_gpu_gate_v2), if it ever switches the GPU off, PARKING, OFF, RESTORING, READY;
+ * hold(false). It alone opens the door again, and only from RUN or READY.
+ */
+static uint32_t gpu_held_seqno;                 /* what the ring had finished as the hold ended */
+
+static uint32_t gpu_state(void) { return __atomic_load_n(&gpu_view.state, __ATOMIC_ACQUIRE); }
+static __attribute__((noinline, minsize)) bool gpu_move(uint32_t from, uint32_t to) { return __atomic_compare_exchange_n(&gpu_view.state, &from, to, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE); }
+
+__attribute__((noinline, minsize)) void
+wuji_gpu_hold(bool on)
+{
+	lck_mtx_lock(&gpu_lock);
+	if (on) {
+		__atomic_store_n(&gpu_epoch, gpu_epoch + !gpu_held, __ATOMIC_RELEASE);
+		__atomic_store_n(&gpu_view.epoch, gpu_epoch, __ATOMIC_RELEASE);
+	} else {
+		on = !gpu_move(WUJI_GPU_READY, WUJI_GPU_RUN) && gpu_state() != WUJI_GPU_RUN;    /* off, half way or dead: it stays shut */
+		if (!on) {
+			__atomic_store_n(&gpu_frame_retire_abs, mach_absolute_time(), __ATOMIC_RELEASE);
+		}
+	}
+	gpu_held_seqno = gpu_ready ? gpu_retired() : 0;
+	__atomic_store_n(&gpu_held, on, __ATOMIC_RELEASE);
+	thread_wakeup((event_t)&gpu_held);
+	if (on) {
+		thread_wakeup(&gpu_dcvs_chan);
+		thread_wakeup(&gpu_chan);
+	}
+	gpu_leave();
+}
+
+/* Under the lock: in this state nothing uses the GPU, and everything submitted is done. */
+static __attribute__((noinline, minsize)) bool
+gpu_still(void)
+{
+	return gpu_state() == WUJI_GPU_RUN && __atomic_load_n(&gpu_full, __ATOMIC_ACQUIRE) && !gpu_torn() &&
+	    !__atomic_load_n(&gpu_bg, __ATOMIC_ACQUIRE) && (int32_t)(gpu_seqno - gpu_retired()) <= 0;
+}
+
+/* Under wuji_gpu_hold it stays so. Never waits for the lock: whoever has it is not quiet. */
 bool
+wuji_gpu_quiet(void)
+{
+	const uint32_t state = gpu_state();
+	if (state == WUJI_GPU_OFF || state == WUJI_GPU_READY || gpu_boot_level() <= 0) {
+		return true;
+	}
+	if (!lck_mtx_try_lock(&gpu_lock)) {
+		return false;
+	}
+	const bool still = gpu_still();
+	gpu_leave();
+	return still;
+}
+
+/* There is a GPU, and it works: a round that nobody confirms needs one. No register is read behind the door. */
+bool wuji_gpu_up(void);
+__attribute__((noinline, minsize)) bool
 wuji_gpu_up(void)
 {
-	return gpu_ready && !gpu_fault_seen();
+	lck_mtx_lock(&gpu_lock);
+	const bool up = !gpu_held && __atomic_load_n(&gpu_full, __ATOMIC_ACQUIRE) && !gpu_torn() && !gpu_fault_seen();
+	gpu_leave();
+	return up;
+}
+
+/* For a sleep that has to know: 0 it works; ENOTSUP this start was not to have it; ENXIO it has not come up, is held, or has a fault. */
+int wuji_gpu_there(void);
+int
+wuji_gpu_there(void)
+{
+	return wuji_gpu_up() ? 0 : gpu_boot_level() > 0 ? ENXIO : ENOTSUP;
 }
 
 /* It does not stand still: since the hold ended nothing was submitted, or some of it is done. */
@@ -6109,17 +6605,101 @@ bool wuji_gpu_worked(void);
 bool
 wuji_gpu_worked(void)
 {
-	return !gpu_ready || (int32_t)(gpu_seqno - gpu_held_seqno) <= 0 || (int32_t)(gpu_retired() - gpu_held_seqno) > 0;
+	return gpu_boot_level() <= 0 || (__atomic_load_n(&gpu_full, __ATOMIC_ACQUIRE) && !gpu_torn() && !__atomic_load_n(&gpu_held, __ATOMIC_ACQUIRE) &&
+	    ((int32_t)(gpu_seqno - gpu_held_seqno) <= 0 || (int32_t)(gpu_retired() - gpu_held_seqno) > 0));
 }
-#endif
 
-/* After the wake. false: the GPU, its GMU or its SMMU reports a fault. */
-bool wuji_gpu_woke(void);
+bool
+wuji_gpu_woke(void)
+{
+	return gpu_boot_level() <= 0 || wuji_gpu_up();
+}
+
+/* Only the separately linked sleep component imports these three. One try, no waiting. A rebuilt GPU cannot be taken over yet: no COMMIT, and
+ * so no way from RESTORING to READY. */
+__attribute__((used)) __attribute__((noinline, minsize)) int
+wuji_gpu_gate_v2(uint64_t epoch, uint32_t from, uint32_t to, const struct wuji_gpu_resume_v2 *commit)
+{
+	static const uint8_t next[] = {
+		1u << WUJI_GPU_PARKING, 1u << WUJI_GPU_OFF | 1u << WUJI_GPU_RESTORING | 1u << WUJI_GPU_READY, 1u << WUJI_GPU_RESTORING,
+	};
+	if (commit || epoch != __atomic_load_n(&gpu_view.epoch, __ATOMIC_ACQUIRE)) {
+		return ENOTSUP;
+	}
+	if (to == WUJI_GPU_DEAD) {      /* whoever has the lock: nothing may come after it */
+		return from - 1 < WUJI_GPU_READY && gpu_move(from, to) ? 0 : ENOTSUP;
+	}
+	if (from >= sizeof(next) || to > WUJI_GPU_READY || !(next[from] >> to & 1)) {
+		return ENOTSUP;
+	}
+	if (!lck_mtx_try_lock(&gpu_lock)) {
+		return EBUSY;
+	}
+	const bool gt_idle = __atomic_load_n(&gt_mail, __ATOMIC_ACQUIRE) == __atomic_load_n(&gt_done, __ATOMIC_ACQUIRE);
+	const bool may = epoch == gpu_epoch && (from || (gpu_held && gpu_still() && !gpu_bad && !gpu_level_unknown && gt_idle));
+	const int err = may && gpu_move(from, to) ? 0 : ENOTSUP;
+	if (!err && !from) {
+		gpu_view.seq = gpu_seqno;
+		gpu_view.wptr = ring_wptr;
+		gpu_view.kicked = ring_kicked;
+		gpu_view.hfi_seq = hfi_seq;
+		gpu_view.perf = gpu_fixed_perf;
+		gpu_view.bw = gpu_fixed_bw;
+		gpu_view.gmu_bank.tnext = gmu_smmu.tnext;
+		gpu_view.gpu_bank.tnext = gpu_smmu.tnext;
+	}
+	gpu_leave();
+	return err;
+}
+
+/* Epoch, state, flags, and resident one-shot bring-up resource metadata (published by gpu_view_publish). */
+__attribute__((used)) __attribute__((noinline, minsize)) const struct wuji_gpu_view_v2 *
+wuji_gpu_view_v2(void)
+{
+	const uint32_t flags = gpu_view_bits | (gpu_boot_level() > 0 ? WUJI_GPU_REQUESTED : WUJI_GPU_DISABLED) |
+	    (__atomic_load_n(&gpu_full, __ATOMIC_ACQUIRE) ? WUJI_GPU_FULL : 0) |
+	    (__atomic_load_n(&gpu_held, __ATOMIC_ACQUIRE) ? WUJI_GPU_HELD : 0) |
+	    (__atomic_load_n(&gpu_bad, __ATOMIC_ACQUIRE) || gpu_level_unknown ? WUJI_GPU_BAD : 0) |
+	    (gpu_zap_ok ? WUJI_GPU_ZAP_OK : 0) |
+	    (&wuji_aoss_lock ? WUJI_GPU_LOCKS : 0);
+	__atomic_store_n(&gpu_view.flags, flags, __ATOMIC_RELEASE);
+	return &gpu_view;
+}
+
+/* No caller has been approved. */
+__attribute__((used)) int
+wuji_gpu_lock_v2(uint32_t which, uint32_t take)
+{
+	(void)which; (void)take;
+	return ENOTSUP;
+}
+#else
+void
+wuji_gpu_hold(bool on)
+{
+	lck_mtx_lock(&gpu_lock);
+	__atomic_store_n(&gpu_epoch, gpu_epoch + (on && !gpu_held), __ATOMIC_RELEASE);
+	__atomic_store_n(&gpu_held, on, __ATOMIC_RELEASE);
+	thread_wakeup((event_t)&gpu_held);
+	if (on) {
+		thread_wakeup(&gpu_dcvs_chan);
+		thread_wakeup(&gpu_chan);
+	}
+	gpu_leave();
+}
+
+bool
+wuji_gpu_quiet(void)
+{
+	return !gpu_ready || (int32_t)(gpu_seqno - gpu_retired()) <= 0;
+}
+
 bool
 wuji_gpu_woke(void)
 {
 	return !gpu_ready || !gpu_fault_seen();
 }
+#endif
 
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
 /*
@@ -6138,6 +6718,18 @@ static struct {
 	vm_offset_t va;                 /* the commands */
 } gpu_dp;
 
+/* gpu_fault_seen, past the door; quarantine refuses without reading MMIO. */
+static bool
+gpu_dp_fault(void)
+{
+	if (gpu_admit()) {
+		return true;
+	}
+	const bool bad = gpu_fault_seen();
+	gpu_leave();
+	return bad;
+}
+
 /* ENOTSUP, EPERM: not on this machine as it is, *WHY. Whatever fails, all of it is given back. */
 int wuji_gpu_blocks(const uint64_t pa[2], uint64_t bytes, const char **why);
 int
@@ -6145,7 +6737,7 @@ wuji_gpu_blocks(const uint64_t pa[2], uint64_t bytes, const char **why)
 {
 	int ctxsw = 1, c = -1;
 	(void)PE_parse_boot_argn("pandora_gpu_ctxsw", &ctxsw, sizeof(ctxsw));
-	*why = !gpu_full ? "the GPU's start or its self-test is not complete" : gpu_fault_seen() ? "the GPU has reported a fault" :
+	*why = !__atomic_load_n(&gpu_full, __ATOMIC_ACQUIRE) ? "the GPU's start or its self-test is not complete" : gpu_dp_fault() ? "the GPU has reported a fault" :
 	    gpu_chip_id != 0x44050a31u ? "another GPU than the A840 with three slices" : !ctxsw ? "pandora_gpu_ctxsw is off" :
 	    gpu_hw_coherent ? "wuji-gpu-hwcoh is on" : NULL;
 	if (*why || gpu_dp.open) {
@@ -6196,6 +6788,9 @@ wuji_gpu_blocks(const uint64_t pa[2], uint64_t bytes, const char **why)
 static int
 gpu_dp_run(const uint32_t *ib, uint32_t n)
 {
+	if (gpu_admit()) {
+		return ENXIO;
+	}
 	volatile uint32_t *to = (volatile uint32_t *)gpu_dp.va;
 	const uint64_t bytes = n * sizeof(uint32_t);
 	uint64_t fence;
@@ -6204,8 +6799,9 @@ gpu_dp_run(const uint32_t *ib, uint32_t n)
 	}
 	*(volatile uint64_t *)(gpu_dp.va + GPU_DP_BEGUN) = *(volatile uint64_t *)(gpu_dp.va + GPU_DP_ENDED) = ~0ull;
 	gpu_pool_sync(gpu_dp.off, 0x1000, true);
+	gpu_leave();
 	const int err = pandora_gpu_submit(gpu_dp.client, &gpu_dp.base, &bytes, NULL, 1, NULL, 0, &fence);
-	return err ? err : pandora_gpu_wait(fence, 5 * NSEC_PER_SEC) ? ETIMEDOUT : gpu_fault_seen() ? EIO : 0;
+	return err ? err : pandora_gpu_wait(fence, 5 * NSEC_PER_SEC) ? ETIMEDOUT : gpu_dp_fault() ? EIO : 0;
 }
 
 /* VALUE[i] to AT[i], in bytes from the first block's beginning; at most 8. */

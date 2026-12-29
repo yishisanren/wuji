@@ -26,7 +26,7 @@ extern "C" {
 #define WUJI_RPMH_SLAVE(address) (((address) >> 16) & 7u)
 
 /* All return 0 or a positive errno: ENODEV (no RSC DRV 2 of a known layout, or no cmd-db), ENOMEM, ENOENT (name not in cmd-db),
- * EINVAL, EBUSY (no free ACTIVE TCS), ETIMEDOUT (triggered, not completed in 100 ms). Thread context only (a mutex). */
+ * EINVAL, EBUSY (no free ACTIVE TCS), ETIMEDOUT (triggered, not completed in 100 ms). Thread context only (a mutex), except wuji_ddr_write. */
 int wuji_rpmh_find(const char *name, QcomRpmhResource *out);
 /* One active request of count (1..4) commands, in order; *tcs (may be NULL) gets the TCS it ran in. */
 int wuji_rpmh_write(const uint32_t *addresses, const uint32_t *values, unsigned count, unsigned *tcs);
@@ -38,10 +38,16 @@ int wuji_rpmh_vrm_enable(const char *name, uint32_t enable);
 /* An ARC (slave 3) vote: the index of the first level at or above level (qcom_rpmh_level_index); *index (may be NULL) gets it. Its
  * callers count as one user, RpmhOthers: among themselves the last one wins, but never below a vote of the users below. */
 int wuji_rpmh_arc(const char *name, uint32_t level, uint32_t *index);
+/* Claim/release the ACTIVE channel in thread context. Only CPU 0, with all other cores off,
+ * may use the two prepared commands between them. A timed out trigger must never be overtaken. */
+int wuji_ddr_claim(unsigned mode);
+void wuji_ddr_release(void);
+int wuji_ddr_write(int restore, unsigned *retries);
+
 /* A vote of a user of its own, for an ARC (as above) or a BCM (level: average and peak, at most 0x3fff). Written is the highest of all
  * users' votes. Level 0 withdraws: down to the highest of the rest, or nothing written when nobody else is recorded. A first vote
  * replaces the boot loader's, which cannot be read: vote UINT32_MAX, the top, where something else may hang on the resource. SH0 and MC0,
- * the way to the memory, are never below what the boot loader voted, which is known, and a withdrawal goes back to it. */
+ * the way to the memory, return to the boot vote on withdrawal. Only the single-core timed wait may go below it. */
 enum rpmh_user { RpmhOthers, RpmhCamera, RpmhVideo, RpmhModem, RpmhDisplay, RpmhUsers };
 int wuji_rpmh_vote(enum rpmh_user user, const char *name, uint32_t level);
 #ifdef __cplusplus

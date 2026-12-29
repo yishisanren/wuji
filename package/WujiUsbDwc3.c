@@ -143,6 +143,14 @@ static void rx_push(struct dwc3 *d, const uint8_t *bytes, size_t count)
     d->rx_used += (uint32_t)accepted;
     d->rx_overflow += count - accepted;
 }
+/* wuji: whoever was sending is gone. The mark goes the way of the bytes, so that the reader drops what it has of an unfinished line, and neither a
+ * whole line before it nor the first bytes of the next open. Into a full ring in place of the last byte. */
+static void rx_cut(struct dwc3 *d)
+{
+    uint8_t cut = DWC3_RX_CUT;
+    if (d->rx_used == DWC3_RX_BYTES) { d->rx_head = (d->rx_head + DWC3_RX_BYTES - 1u) % DWC3_RX_BYTES; d->rx_used--; }
+    rx_push(d, &cut, 1);
+}
 static int wait_mask(struct dwc3 *d, uint32_t reg, uint32_t mask, uint32_t want)
 {
     unsigned i;
@@ -277,6 +285,7 @@ static int set_configuration(struct dwc3 *d, unsigned value)
     if (d->configured && end_noncontrol(d)) return -4;
     d->configured = (uint8_t)value;
     d->dtr = 0;
+    rx_cut(d);
     wr(d, DWC3_DALEPENA, 3u | (value ? ((1u << EP_NOTIFY) | (1u << EP_OUT) |
                                        (1u << EP_IN)) : 0u));
     return 0;
@@ -316,6 +325,7 @@ static int setup_request(struct dwc3 *d)
     } else if (s[0] == 1 && s[1] == 11 && value == 0 && index < 2 && length == 0) {
         ok = 1;
     } else if (s[0] == 0x21 && s[1] == 0x22 && index == 0 && length == 0 && value <= 3) {
+        if (d->dtr && !(value & 1)) rx_cut(d);
         d->dtr = (uint8_t)(value & 1);
         trace(d, DWC3_TRACE_READY, d->configured, d->dtr); ok = 1;
     } else if (s[0] == 0xa1 && s[1] == 0x21 && index == 0 && value == 0 && length == 7) {
@@ -405,6 +415,7 @@ static int device_event(struct dwc3 *d, unsigned event)
     if (event == DWC3_DEVT_USBRST || event == DWC3_DEVT_DISCONN) {
         d->configured = d->dtr = d->zlp_pending = 0;
         rx_reset(d);
+        rx_cut(d);
         if (end_noncontrol(d)) return -4;
         /* EP0 SETUP/STATUS have special hardware rules; only an active DATA
          * transfer needs ENDTRANSFER before resetting the control state. */

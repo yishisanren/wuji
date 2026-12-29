@@ -80,13 +80,13 @@ wuji_wcn_power_get(unsigned radio)
 	if (!o) return ENOMEM;
 	IOLockLock(o->lock);
 	const unsigned bit = 1u << radio;
-	if (o->owners & bit) {IOLockUnlock(o->lock); return 0;}
+	/* An owner that asks again had a put that failed half way (WujiBt.cpp powerOff): what is on nobody knows, so it votes all of its own once more. */
 	uint32_t mine = 0;
 	unsigned already = 0;
 	int err = 0;
 	for (unsigned i = 0; i < WCN_VOTES && !err; i++) {
 		if (!(wcn_votes[i].radios & bit)) continue;
-		if (o->voted & (1u << i)) {already++; continue;}
+		if (!(o->owners & bit) && (o->voted & (1u << i))) {already++; continue;}
 		err = wcn_vote(i, true);
 		if (!err) {o->voted |= 1u << i; mine |= 1u << i;}
 	}

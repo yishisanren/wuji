@@ -20,10 +20,10 @@ mutant '	phy_wr(0x528, 0);
 	phy_wr(0x24' '	phy_wr(0x24'
 mutant '	phy_wr(0x24, phy_rd(0x24) & ~0x20u);
 	delay(1);' '	phy_wr(0x24, phy_rd(0x24) & ~0x20u);'
-mutant 'if (!(phy_rd(0x140) & 1u) || !(phy_rd(0x1ac) & 1u) || !lanes_still()) {' 'if (!(phy_rd(0x1ac) & 1u) || !lanes_still()) {'
-mutant 'if (!(phy_rd(0x140) & 1u) || !(phy_rd(0x1ac) & 1u) || !lanes_still()) {' 'if ((phy_rd(0x140) & 1u) || !(phy_rd(0x1ac) & 1u) || !lanes_still()) {'
-mutant 'if (!(phy_rd(0x140) & 1u) || !(phy_rd(0x1ac) & 1u) || !lanes_still()) {' 'if (!(phy_rd(0x140) & 1u) || !lanes_still()) {'
-mutant 'if (!(phy_rd(0x140) & 1u) || !(phy_rd(0x1ac) & 1u) || !lanes_still()) {' 'if (!(phy_rd(0x140) & 1u) || !(phy_rd(0x1ac) & 1u)) {'
+mutant 'if (!(phy_rd(0x140) & 1u) || !(phy_rd(0x1ac) & 1u) || !(cold || lanes_still())) {' 'if (!(phy_rd(0x1ac) & 1u) || !(cold || lanes_still())) {'
+mutant 'if (!(phy_rd(0x140) & 1u) || !(phy_rd(0x1ac) & 1u) || !(cold || lanes_still())) {' 'if ((phy_rd(0x140) & 1u) || !(phy_rd(0x1ac) & 1u) || !(cold || lanes_still())) {'
+mutant 'if (!(phy_rd(0x140) & 1u) || !(phy_rd(0x1ac) & 1u) || !(cold || lanes_still())) {' 'if (!(phy_rd(0x140) & 1u) || !(cold || lanes_still())) {'
+mutant 'if (!(phy_rd(0x140) & 1u) || !(phy_rd(0x1ac) & 1u) || !(cold || lanes_still())) {' 'if (!(phy_rd(0x140) & 1u) || !(phy_rd(0x1ac) & 1u)) {'
 mutant '	phy_wr(0x128, 1);
 ' ''
 mutant '	phy_wr(0x28, 0x80);
@@ -108,9 +108,9 @@ mutant '	if (undo) {
 		return EFAULT;
 	}
 ' ''
-mutant '(!stopped || (clocks_off() && pll_to(!fast)))' '((void)stopped, clocks_off() && pll_to(!fast))'
-mutant '(!stopped || (clocks_off() && pll_to(!fast)))' '((void)stopped, pll_to(!fast))'
-mutant '(!stopped || (clocks_off() && pll_to(!fast)))' '((void)stopped, true)'
+mutant '(!stopped || (clocks_off() && pll_to(!fast, false)))' '((void)stopped, clocks_off() && pll_to(!fast, false))'
+mutant '(!stopped || (clocks_off() && pll_to(!fast, false)))' '((void)stopped, pll_to(!fast, false))'
+mutant '(!stopped || (clocks_off() && pll_to(!fast, false)))' '((void)stopped, true)'
 mutant 'clocks_on(gates, !fast) && wuji_link_rate() == from' 'clocks_on(gates, !fast)'
 mutant 'clocks_on(gates, !fast) && wuji_link_rate() == from' 'clocks_on(0, !fast) && wuji_link_rate() == from'
 mutant 'clocks_on(gates, !fast) && wuji_link_rate() == from' 'clocks_on(gates, fast) && wuji_link_rate() == from'

@@ -122,7 +122,9 @@ int wuji_usb_cdc_service(const char *ring, uint64_t ring_bytes, uint64_t *pos, u
 /* Queue bytes for the host (a marker line), only while the port is open and only what fits now; returns how many were taken
  * (the caller sends the rest later: nothing is counted as dropped). */
 size_t wuji_usb_cdc_write(const void *bytes, size_t count);
-/* What the host has sent, at most COUNT bytes; 0 when there is none or another caller holds the core this instant. */
+/* What the host has sent, at most COUNT bytes; 0 when there is none or another caller holds the core this instant. A WUJI_USB_CDC_CUT among
+ * them: the host closed the port here, or the link was lost: what came before it and has no end will never get one. */
+#define WUJI_USB_CDC_CUT 0x18
 size_t wuji_usb_cdc_read(void *bytes, size_t count);
 /* How many times the host has opened the port: rising edges of DTR in SET_CONTROL_LINE_STATE, counted inside the core's
  * event handling (so a close and reopen within one pass still counts). A bus reset, a disconnect or SET_CONFIGURATION clears

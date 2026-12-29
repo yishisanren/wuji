@@ -1,0 +1,96 @@
+diff --git a/bsd/kern/kern_xxx.c b/bsd/kern/kern_xxx.c
+index a281d98..a155fbb 100644
+--- a/bsd/kern/kern_xxx.c
++++ b/bsd/kern/kern_xxx.c
+@@ -544,6 +544,7 @@ extern int wuji_sync_volumes(void);
+ extern int wuji_data_disk_sync(void);
+ extern int wuji_data_disk_changed(void);
+ extern int wuji_ufs_sleep_quiesce(uint32_t ms);
++extern bool wuji_shutdown_claim(uint32_t ms);
+ 
+ static void
+ wuji_stop_devices(void)
+@@ -621,6 +622,10 @@ wuji_power_off(int opt)
+ 	}
+ 	/* A guard can stop pings during device shutdown. Include even that time in the 14 s budget. */
+ 	const uint64_t limit = wuji_power_arm(timer, 13500, "prepare", UINT64_MAX);
++	/* A held halt masks autoreset; never wait on that path or touch a sleeping device. */
++	if (!wuji_shutdown_claim(5000)) {
++		boot_reset_finish(0);
++	}
+ 	const int off = (int32_t)wuji_psci(0x8400000aULL, 0x84000008ULL, 0) >= 0;
+ 	wuji_stop_devices();
+ 	wuji_reboot_replay();
+diff --git a/iokit/Kernel/IOPMrootDomain.cpp b/iokit/Kernel/IOPMrootDomain.cpp
+index 0202c7d..25e1d24 100644
+--- a/iokit/Kernel/IOPMrootDomain.cpp
++++ b/iokit/Kernel/IOPMrootDomain.cpp
+@@ -583,6 +583,7 @@ int (*wuji_sleep_pm_hook)(int event, uint32_t round);
+ IOReturn wuji_sleep_submit(uint32_t round);
+ void wuji_sleep_revoke(uint32_t round);
+ bool wuji_sleep_own(void);
++bool wuji_shutdown_claim(uint32_t ms);
+ void wuji_sleep_disown(void);
+ void wuji_autoreset_note_reboot(void);  /* bsd/kern/kern_xxx.c: no ping of the watchdog from here on, and a reset 5 s later */
+ }
+@@ -970,17 +971,30 @@ IOPMRootDomainGetWillShutdown(void)
+ }
+ 
+ #if defined(__arm64__)
+-/* wuji: returns only as the owner. A round that does not let go within 20 s (they stand still while the cores are off) is stuck: a reset, and
+- * nothing of the shutdown runs, however late the round does let go. */
+-static void
+-wujiShutdownOwns(void)
++/* The held halt bypasses IOPMRootDomainWillShutdown. Its own timer decides how to reset. */
++extern "C" bool
++wuji_shutdown_claim(uint32_t ms)
+ {
+-	for (int i = 0; i < 200; i++) {
++	os_atomic_store(&gWillShutdown, 1u, release);
++	for (;;) {
+ 		if (os_atomic_cmpxchg(&wuji_power_owner, kWujiOwnerNone, kWujiOwnerShutdown, acq_rel) ||
+ 		    os_atomic_load(&wuji_power_owner, acquire) == kWujiOwnerShutdown) {
+-			return;
++			return true;
++		}
++		if (ms < 100) {
++			return false;
+ 		}
+-		IOSleep( 100 );
++		IOSleep(100);
++		ms -= 100;
++	}
++}
++
++/* wuji: returns only as the owner. The normal PM path retains its 20 s guard. */
++static void
++wujiShutdownOwns(void)
++{
++	if (wuji_shutdown_claim(20000)) {
++		return;
+ 	}
+ 	wuji_autoreset_note_reboot();
+ 	for (;;) {
+@@ -3097,7 +3111,7 @@ wuji_sleep_submit(uint32_t round)
+ {
+ 	const uint32_t reason = WUJI_SLEEP_REASON | round;
+ 
+-	if (!gRootDomain || !round || round > 0x7fff) {
++	if (!gRootDomain || !round || round > 0x7fff || os_atomic_load(&gWillShutdown, acquire)) {
+ 		return kIOReturnNotReady;
+ 	}
+ 	if (!os_atomic_cmpxchg(&wuji_sleep_permit, 0, reason, acq_rel)) {
+@@ -3124,10 +3138,11 @@ wuji_sleep_revoke(uint32_t round)
+ extern "C" bool
+ wuji_sleep_own(void)
+ {
+-	return os_atomic_cmpxchg(&wuji_power_owner, kWujiOwnerNone, kWujiOwnerSleep, acq_rel);
++	return !os_atomic_load(&gWillShutdown, acquire) &&
++	       os_atomic_cmpxchg(&wuji_power_owner, kWujiOwnerNone, kWujiOwnerSleep, acq_rel);
+ }
+ 
+-/* Everything the round had stopped is back, or, after a sleep, the disk is. A shutdown's hold is not touched. */
++/* Everything the round had stopped is back, or the disk is back and every resume has been dispatched. A shutdown's hold is not touched. */
+ extern "C" void
+ wuji_sleep_disown(void)
+ {

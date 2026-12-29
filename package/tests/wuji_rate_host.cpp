@@ -524,6 +524,15 @@ extern "C" {volatile uint32_t wuji_dpu_survey; bool wuji_dpu_survey_end(void) {r
 #include "WujiDisplayStandby.cpp"
 
 #ifndef OLD
+// Between the two the deep sleep may have the display without power: nobody touches any of it.
+static int displaySleeps(uint32_t ms) {
+    const int e = wuji_display_sleep(ms);
+    if (!e) gHandsOff = true;
+    return e;
+}
+static void displayWakes() {gHandsOff = false; wuji_display_wake();}
+#define wuji_display_sleep displaySleeps
+#define wuji_display_wake displayWakes
 static bool linkSeen() {return gState->rate.link;}
 // WujiDpuPresent.cpp's survey thread around WujiDpu.c's real change to one transfer per tear effect.
 struct PE_Video {unsigned long v_baseAddr, v_rowBytes, v_width, v_height, v_depth;};

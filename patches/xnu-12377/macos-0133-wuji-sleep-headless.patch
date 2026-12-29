@@ -1,0 +1,164 @@
+wuji: allow permitted headless timed sleep while systemBooting
+
+In minimal/headless macOS profiles (no pudding_gpu/pandora_gpu > 0, or
+com.apple.loginwindow disabled via BootWatchdogPolicy's 200-byte disable-jobs
+and not overridden by enable-jobs), desktop startup never delivers
+"System Boot Complete" to IOPMrootDomain, leaving systemBooting true
+indefinitely and causing checkSystemSleepAllowed() to reject
+kern.wuji_sleep/kern.wuji_deep rounds.
+
+Never forge kPowerEventSystemBootCompleted or clear global systemBooting.
+Instead, detect headless boot once in IOPMrootDomain::start() matching
+WujiGpu.c's gpu_boot_level() and BootWatchdogPolicy.c's jobs[200] rules, and:
+- allow systemBooting in checkSystemSleepAllowed() only for permitted wuji rounds
+  (sleepReason >= WUJI_SLEEP_REASON with wuji_sleep_pm_hook active) on headless
+  boots, after permit, userDisabledAllSleep, and shutdown checks;
+- carry a PM-work-loop-only wuji_woke_booting flag from powerChangeDone()
+  kWujiPMWoke into handleOurPowerChangeStart() so the wake transition runs
+  kSystemTransitionWake and immediately clears the flag;
+- keep acceptSystemWakeEvents(Disable) balanced at kIOPMTracePointWakeCapabilityClients
+  only during kSystemTransitionWake while systemBooting on headless boots.
+
+Desktop boots (wuji_headless == false), non-wuji sleeps, rejected rounds, and
+systemShutdown/gWillShutdown remain completely unchanged.
+
+diff --git a/iokit/Kernel/IOPMrootDomain.cpp b/iokit/Kernel/IOPMrootDomain.cpp
+--- a/iokit/Kernel/IOPMrootDomain.cpp
++++ b/iokit/Kernel/IOPMrootDomain.cpp
+@@ -591,6 +591,43 @@
+  * driver is back; or a shutdown, from before it tells anyone, for good. */
+ enum { kWujiOwnerNone, kWujiOwnerSleep, kWujiOwnerShutdown };
+ static uint32_t wuji_power_owner;
++#if defined(XNU_TARGET_OS_OSX)
++static bool wuji_headless;      /* boot has no desktop (no GPU boot-arg or loginwindow disabled) */
++static bool wuji_woke_booting;  /* PM work loop only: waking from a headless wuji sleep while systemBooting */
++
++static bool
++wuji_jobs_valid(const char *s)
++{
++	for (const char *c = s; *c; ++c) {
++		if (!((*c >= 'a' && *c <= 'z') || (*c >= 'A' && *c <= 'Z') ||
++		    (*c >= '0' && *c <= '9') || *c == '.' || *c == '-' || *c == ',')) {
++			return false;
++		}
++	}
++	return true;
++}
++
++static bool
++wuji_jobs_has(const char *s, size_t cap, const char *target, bool reject_trunc_tail)
++{
++	const size_t tlen = strlen(target);
++	const size_t slen = strlen(s);
++	const bool maybe_trunc = slen >= cap - 1;
++	for (const char *p = s; *p; ) {
++		const char *q = p;
++		while (*q && *q != ',') {
++			q++;
++		}
++		if ((size_t)(q - p) == tlen && strncmp(p, target, tlen) == 0) {
++			if (!reject_trunc_tail || *q == ',' || !maybe_trunc) {
++				return true;
++			}
++		}
++		p = *q ? q + 1 : q;
++	}
++	return false;
++}
++#endif
+ #endif
+ static uint32_t         gSwdPanic = 1;
+ static uint32_t         gSwdSleepTimeout = 0;
+@@ -1836,6 +1873,30 @@
+ 	PE_parse_boot_argn("swd_timeout", &gSwdSleepWakeTimeout, sizeof(gSwdSleepWakeTimeout));
+ 	PE_parse_boot_argn("haltmspanic", &gHaltTimeMaxPanic, sizeof(gHaltTimeMaxPanic));
+ 	PE_parse_boot_argn("haltmslog", &gHaltTimeMaxLog, sizeof(gHaltTimeMaxLog));
++
++#if defined(__arm64__) && defined(XNU_TARGET_OS_OSX)
++	{
++		int gpu = 0;
++		if (!PE_parse_boot_argn("pudding_gpu", &gpu, sizeof(gpu))) {
++			(void)PE_parse_boot_argn("pandora_gpu", &gpu, sizeof(gpu));
++		}
++		bool no_login = false;
++		char jobs[200] = {};
++		char enable_jobs[200] = {};
++		const bool has_dis = PE_parse_boot_argn("disable-jobs", jobs, sizeof(jobs));
++		const bool has_ena = PE_parse_boot_argn("enable-jobs", enable_jobs, sizeof(enable_jobs));
++		jobs[sizeof(jobs) - 1] = '\0';
++		enable_jobs[sizeof(enable_jobs) - 1] = '\0';
++		if (has_dis && wuji_jobs_valid(jobs) && (!has_ena || wuji_jobs_valid(enable_jobs))) {
++			const bool dis_login = wuji_jobs_has(jobs, sizeof(jobs), "com.apple.loginwindow", true);
++			const bool ena_trunc = has_ena && strlen(enable_jobs) >= sizeof(enable_jobs) - 1;
++			const bool ena_login = has_ena &&
++			    (ena_trunc || wuji_jobs_has(enable_jobs, sizeof(enable_jobs), "com.apple.loginwindow", false));
++			no_login = dis_login && !ena_login;
++		}
++		wuji_headless = (gpu <= 0) || no_login;
++	}
++#endif
+ 
+ 	_aotMode = gAOTMode;
+ 	_aotLingerTime = gAOTLingerTimeMS;
+@@ -3571,6 +3632,11 @@
+ 		if (wuji_sleep_pm_hook != NULL && wuji_sleep_pm_hook(kWujiPMWoke, os_atomic_xchg(&wuji_sleep_bound, 0, acq_rel) & 0x7fff)) {
+ 			isRTCAlarmWake = true;
+ 			fullWakeReason = kFullWakeReasonLocalUser;
++#if defined(XNU_TARGET_OS_OSX)
++			if (wuji_headless && systemBooting) {
++				wuji_woke_booting = true;
++			}
++#endif
+ 			requestUserActive(this, "wuji timed wake");
+ 		} else
+ #endif
+@@ -6731,12 +6797,22 @@
+ 	}
+ 	// 2. Going to sleep (cancellation still possible).
+ 	else if (newPowerState < currentPowerState) {
++#if defined(__arm64__) && defined(XNU_TARGET_OS_OSX)
++		wuji_woke_booting = false;
++#endif
+ 		setSystemTransitionTypeGated(kSystemTransitionSleep);
+ 	}
+ 	// 3. Woke from (idle or demand) sleep.
+-	else if (!systemBooting &&
++	else if ((!systemBooting
++#if defined(__arm64__) && defined(XNU_TARGET_OS_OSX)
++	    || wuji_woke_booting
++#endif
++	    ) &&
+ 	    (changeFlags & kIOPMSelfInitiated) &&
+ 	    (newPowerState > currentPowerState)) {
++#if defined(__arm64__) && defined(XNU_TARGET_OS_OSX)
++		wuji_woke_booting = false;
++#endif
+ 		setSystemTransitionTypeGated(kSystemTransitionWake);
+ 
+ 		_desiredCapability = kIOPMSystemCapabilityCPU | kIOPMSystemCapabilityNetwork;
+@@ -8039,7 +8115,12 @@
+ 			break;
+ 		}
+ 
++#if defined(__arm64__) && defined(XNU_TARGET_OS_OSX)
++		if ((systemBooting && !(wuji_headless && sleepReason >= WUJI_SLEEP_REASON && wuji_sleep_pm_hook != NULL)) ||
++		    systemShutdown || gWillShutdown) {
++#else
+ 		if (systemBooting || systemShutdown || gWillShutdown) {
++#endif
+ 			err = kPMSystemRestartBootingInProgress; // 2. restart or shutdown in progress
+ 			break;
+ 		}
+@@ -10201,6 +10282,12 @@
+ void
+ IOPMrootDomain::tracePoint( uint8_t point )
+ {
++#if defined(__arm64__) && defined(XNU_TARGET_OS_OSX)
++	if (kIOPMTracePointWakeCapabilityClients == point && systemBooting && wuji_headless &&
++	    _systemTransitionType == kSystemTransitionWake) {
++		acceptSystemWakeEvents(kAcceptSystemWakeEvents_Disable);
++	}
++#endif
+ 	if (systemBooting) {
+ 		return;
+ 	}

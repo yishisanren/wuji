@@ -26,12 +26,22 @@
 #include <IOKit/IOReturn.h>
 #include "WujiLog.h"
 #include "WujiGpuPerf.h"
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+#include "WujiDeepGpuPort.h"
+#endif
 
-/* WujiGpu.c (pudding 0216, plus wuji's refuse and stats). */
+/* WujiGpu.c (pudding 0216, plus wuji's refuse, two-layer gate, and stats). */
 int pandora_gpu_irq(void);
+int pandora_gpu_irq_gate(void);
 void pandora_gpu_irq_attach(void (*enable)(void));
 void pandora_gpu_irq_refuse(void);
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+uint32_t pandora_gpu_irq_mode(bool again);
+#endif
 void pandora_gpu_irq_stats(uint64_t out[6]);
+extern uint32_t wuji_gpu_irq_gate;
+bool wuji_gpu_irq_enter(void);
+void wuji_gpu_irq_exit(void);
 /* UniXNU drivers/ArmCpu/ArmCpu.cpp, declared as package/WujiSoccp.cpp declares it. */
 extern int armcpu_spi_attach(uint32_t, bool, void (*)(void *), void *, uint32_t *, uint64_t *) __attribute__((weak_import));
 extern int armcpu_spi_mask(uint32_t, bool) __attribute__((weak_import));
@@ -49,21 +59,48 @@ static void
 wuji_gpu_irq(void *context)
 {
 	(void)context;
-	const int off = pandora_gpu_irq();   /* RBBM_INT_0_STATUS read and cleared, fence waiters woken; 1 after 64 empty in a row */
-	const uint64_t now = mach_absolute_time();
-	if (now - irq_window_abs >= irq_second_abs) {
-		irq_window_abs = now;
-		irq_in_window = 0;
+	if (!wuji_gpu_irq_enter()) {
+		return;
 	}
-	const bool storm = ++irq_in_window > WUJI_GPU_IRQ_STORM;
-	if (off || storm) {
-		if (armcpu_spi_mask) {
-			(void)armcpu_spi_mask(WUJI_GPU_INTID, true);
+	const int off = pandora_gpu_irq_gate(); /* second layer on the same word: <0 when closed mid-call */
+	if (off >= 0) {
+		const uint64_t now = mach_absolute_time();
+		if (now - irq_window_abs >= irq_second_abs) {
+			irq_window_abs = now;
+			irq_in_window = 0;
 		}
-		irq_storms += storm;
-		pandora_gpu_irq_refuse();   /* also after pandora_gpu_irq's own 64-empty stop: state 3 then off, never left on */
+		const bool storm = ++irq_in_window > WUJI_GPU_IRQ_STORM;
+		if (off || storm) {
+			if (armcpu_spi_mask) {
+				(void)armcpu_spi_mask(WUJI_GPU_INTID, true);
+			}
+			irq_storms += storm;
+			pandora_gpu_irq_refuse();   /* also after pandora_gpu_irq's own 64-empty stop: state 3 then off, never left on */
+		}
 	}
+	wuji_gpu_irq_exit();
 }
+
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+/* For wuji.component.sleep, one thread: the line as it is now. OPEN only when it is closed and nobody is inside; what was given up stays so. */
+__attribute__((used)) uint32_t
+wuji_gpu_irq_v2(uint32_t action)
+{
+	const bool open = action == WUJI_GPU_IRQ_OPEN;
+	if (action > WUJI_GPU_IRQ_OPEN || (open && __atomic_load_n(&wuji_gpu_irq_gate, __ATOMIC_ACQUIRE) != WUJI_GPU_IRQ_CLOSED)) {
+		return WUJI_GPU_IRQ_ERROR;
+	}
+	/* The count before the mode: with nobody inside, no handler can still give the line up. */
+	const uint32_t gate = open ? 0 : __atomic_or_fetch(&wuji_gpu_irq_gate, action ? WUJI_GPU_IRQ_CLOSED : 0, __ATOMIC_ACQ_REL);
+	const uint32_t mode = pandora_gpu_irq_mode(open);
+	if (open) {
+		irq_window_abs = mach_absolute_time();
+		irq_in_window = 0;
+		__atomic_store_n(&wuji_gpu_irq_gate, 0, __ATOMIC_RELEASE);
+	}
+	return gate | mode | (irq_attached ? WUJI_GPU_IRQ_ATTACHED : 0);
+}
+#endif
 
 /* gpu_irq_start (level 14 on the GPU thread, no lock held, GX on, the stale status cleared): attach the line, or refuse. */
 static void

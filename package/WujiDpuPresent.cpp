@@ -34,13 +34,14 @@ int pandora_gpu_wait(uint64_t fence, uint64_t timeout_ns);  // WujiGpu.c: 0, ETI
 }
 
 namespace {
+constexpr unsigned kSurveyDelayMs = 4000;
+#if !defined(XNU_TARGET_OS_OSX) || !XNU_TARGET_OS_OSX
 constexpr uint32_t kBgrx8888 = 1;            // NativeGOPWire.h NGP_BGRX8888
 constexpr unsigned kSlots = 6;               // <= WujiDpu.c SC_SLOTS (8)
 constexpr unsigned kMaxPages = 8192;         // one 32 MiB slot of 4 KiB pages
 constexpr uint64_t kFenceNs = 50000000ull;   // pudding: pandora_gpu_wait(issued, 50 ms)
 constexpr uint32_t kLatchMs = 50;
 constexpr uint64_t kPrepareNs = 4000000ull;  // prepare is only on the CPU paths (NativeLegacyDisplay.cpp:1562/1597/1682/1701), never before an offer
-constexpr unsigned kSurveyDelayMs = 4000;    // startThread: the survey after the late probe's other starts
 
 struct Frame {
     void *display;
@@ -70,6 +71,7 @@ struct State {
     uint64_t stats[11];
 };
 State g;   // zero-filled (__bss): the native __DATA has no room for initialized state
+#endif
 }  // namespace
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
 // 0: no survey on this boot, or it ended too late, 1: to come or running, 2: done, 3: still running, but it took too long and writes nothing any more,
@@ -95,6 +97,7 @@ bool wuji_dpu_survey_end(void) {return mach_absolute_time() >= surveyUntil && su
 #endif
 namespace {
 
+#if !defined(XNU_TARGET_OS_OSX) || !XNU_TARGET_OS_OSX
 void release(Slot &s) {
     if (!s.memory) return;
     wuji_dpu_unmap(s.iova, s.npages);
@@ -241,6 +244,8 @@ void worker(void *, wait_result_t) {
     }
 }
 
+#endif
+
 void startThread(void *, wait_result_t) {
     // The late probe starts this thread right before pudding_gpu_init, after the USB, backlight and touch starts (LegacyDisplayProbe.cpp):
     // the survey waits until those are done (the GPU's in about 0.4 s, apfs-101), so its reads never interleave with their bring-up
@@ -248,10 +253,12 @@ void startThread(void *, wait_result_t) {
     WUJI_LOG("wuji dpu: survey in %u ms\n", kSurveyDelayMs);
     IOSleep(kSurveyDelayMs);
     PE_Video video = {};
-    const uint32_t flags = wuji_dpu_flags();
     if (!PE_current_console(&video) && video.v_baseAddr && video.v_depth == 32) {
-        const uint64_t fb = video.v_baseAddr, bytes = (uint64_t)video.v_rowBytes * video.v_height;
+        const uint64_t fb = video.v_baseAddr;
         wuji_dpu_probe(fb);
+#if !defined(XNU_TARGET_OS_OSX) || !XNU_TARGET_OS_OSX
+        const uint32_t flags = wuji_dpu_flags();
+        const uint64_t bytes = (uint64_t)video.v_rowBytes * video.v_height;
         if ((flags & WUJI_F_DPU_SCANOUT) && SURVEY_WRITES()) {
             g.shown = g.previous = -1;
             g.flags = flags;
@@ -268,6 +275,7 @@ void startThread(void *, wait_result_t) {
             }
             SURVEY_WROTE();
         }
+#endif
     } else {
         WUJI_LOG("wuji dpu: no 32-bit boot framebuffer: nothing done\n");
     }
@@ -284,6 +292,7 @@ extern "C" void wuji_dpu_start(void) {
     else SURVEY(0u);
 }
 
+#if !defined(XNU_TARGET_OS_OSX) || !XNU_TARGET_OS_OSX
 extern "C" void wuji_dpu_note_prepare(void) {
     if (!__atomic_load_n(&g.on, __ATOMIC_ACQUIRE) || ml_at_interrupt_context() || !ml_get_interrupts_enabled()) return;
     IOLockLock(g.lock);
@@ -320,3 +329,9 @@ extern "C" bool wuji_dpu_offer(IOService *presenter, void *display, IOMemoryDesc
 
 // The pipes read the programs' surfaces themselves: the whole machine's sleep does not stop that, and refuses.
 extern "C" bool wuji_dpu_scanout_on(void) {return __atomic_load_n(&g.on, __ATOMIC_ACQUIRE);}
+#else
+// macOS: no scanout worker. LegacyDisplayProbe and sleep retain their normal hand-off.
+extern "C" void wuji_dpu_note_prepare(void) {}
+extern "C" bool wuji_dpu_offer(IOService *, void *, IOMemoryDescriptor *, uint64_t, uint32_t, uint32_t, uint32_t, uint64_t) {return false;}
+extern "C" bool wuji_dpu_scanout_on(void) {return false;}
+#endif

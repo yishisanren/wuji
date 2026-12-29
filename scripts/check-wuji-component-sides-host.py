@@ -48,9 +48,11 @@ SOURCES = ['package/WujiComponent.h', 'package/WujiBtComponent.h', 'package/Wuji
            *(str(p.relative_to(REPO)) for p in sorted((REPO / 'package/qcom_iris').rglob('*.[ch]'))),
            *(f'package/{n}' for n in ('WujiWifiComponent.h', 'WujiWifiComponent.c', 'WujiWifi.h', 'WujiWifi.c', 'WujiWifiPcieData.h', 'WujiWifiProbe.cpp', 'WujiWifiPark.h', 'WifiNet.cpp', 'WifiAwdl.cpp',
                                       'WujiMemory.h', 'WujiMemory.c', 'WujiWcnPower.h', 'QcomRpmh.h', 'Sm8850Platform/Sm8850Rpmh.h', 'Sm8850Platform/Sm8850GeniUart.h', 'BootLog.c', 'BootDiagExport.c',
-                                      'ShengEthernet.cpp', 'WujiSourceDefaults.c')), 'components/wifi/WujiWifiKext.c', 'patches/Ath12kWifi/series', 'scripts/build-ath12k-wifi.py']
+                                      'ShengEthernet.cpp', 'WujiSourceDefaults.c')), 'components/wifi/WujiWifiKext.c', 'patches/Ath12kWifi/series', 'scripts/build-ath12k-wifi.py',
+           *(str(p.relative_to(REPO)) for p in sorted(REPO.glob('package/WujiDeep*'))), 'components/sleep/WujiDeepKext.c', 'package/WujiSleep.cpp', 'package/WujiSleep.h', 'package/QcomSmem.c', 'package/QcomSmem.h',
+           'package/QcomRpmh.c', 'package/Sm8850Platform/Sm8850RpmhSleep.h', 'package/WujiMemory.h', 'package/WujiGpu.c', 'package/WujiGpuPerf.c']
 GPL_VIDEO = ['IrisBuffers.o', 'IrisHfi.o', 'IrisSession.o', 'WujiVideoDecode.o', 'WujiVideoMedia.o', 'iris_vpu_buffer.o']
-HERE = ['qbt_core.c', 'qbt_linux.c', 'btqca.c', 'WujiBtComponent.c', 'WujiBtKext.c', 'WujiVideoComponent.c', 'WujiVideoKext.c', 'WujiWifiComponent.c', 'WujiWifiKext.c', 'WujiWifi.c', *(f'{n[:-2]}.c' for n in GPL_VIDEO)]   # no header of XNU but those below
+HERE = ['qbt_core.c', 'qbt_linux.c', 'btqca.c', 'WujiBtComponent.c', 'WujiBtKext.c', 'WujiVideoComponent.c', 'WujiVideoKext.c', 'WujiWifiComponent.c', 'WujiWifiKext.c', 'WujiWifi.c', 'WujiDeepComponent.c', *(f'{n[:-2]}.c' for n in GPL_VIDEO)]   # no header of XNU but those below
 HEADERS = {   # what the sources take from XNU, for the arm64e objects; on the host only the first
     'IOKit/IOLib.h': '#pragma once\n#include <stdarg.h>\n#ifdef __cplusplus\nextern "C"\n#endif\nvoid IOLogv(const char *, va_list);\n',
     'string.h': '#pragma once\n#include <stddef.h>\nvoid *memcpy(void *, const void *, size_t); void *memset(void *, int, size_t); void *memmove(void *, const void *, size_t);\n'
@@ -91,8 +93,8 @@ def between(text, begin, end):
     return text[at:text.index(end, at)]
 
 
-def build(top, macos, name, video=None, wifi=False):
-    """The Bluetooth part of the build script, or with video, which is WUJI_VIDEO on its command line, the video part, or the Wi-Fi's; with stand-ins for its compile helpers and for ar."""
+def build(top, macos, name, video=None, wifi=False, sleep=False):
+    """The Bluetooth part of the build script, or with video, which is WUJI_VIDEO on its command line, the video part, or the Wi-Fi's, or the deep sleep's; with stand-ins for its compile helpers and for ar."""
     script, options = ((top / 'scripts' / n).read_text() for n in ('build-wuji-legacy-display-27.py', 'build-wuji-c.py'))
     root = top / name
     (root / 'kits').mkdir(parents=True, exist_ok=True)
@@ -108,10 +110,10 @@ def build(top, macos, name, video=None, wifi=False):
             compiled[Path(dst)] = Path(src), extra
         if Path(src).name not in HERE:   # needs XNU's headers
             if '-MD' in extra:   # which it opens can be said without them
-                extra = [*extra[:extra.index('-E')], '-M', '-MG', '-Wno-unused-command-line-argument']
+                extra = [*extra[:extra.index('-E' if '-E' in extra else '-MD')], '-M', '-MG', '-Wno-unused-command-line-argument']
             else:
                 src = top / 'empty.c'
-        return subprocess.check_output(['clang', *flags, '-DKERNEL', f'-DXNU_TARGET_OS_OSX={macos:d}', '-I', str(top / 'kernel'), '-I', str(root / 'kits/wuji'),
+        return subprocess.check_output(['clang', *flags, '-DKERNEL', '-DCONFIG_SLEEP=1', '-DHIBERNATION=0', f'-DXNU_TARGET_OS_OSX={macos:d}', '-I', str(top / 'kernel'), '-I', str(root / 'kits/wuji'),
                                         *(['-I', str(root / 'kits/ArmSmmu4K')] if cc_only else []), *extra, '-c', str(src), '-o', '-' if '-MG' in extra else str(dst)])
 
     def run(cmd, **kw):
@@ -128,9 +130,18 @@ def build(top, macos, name, video=None, wifi=False):
     space = dict(__file__=str(top / 'scripts/build-wuji-legacy-display-27.py'), ROOT=root, OUT=out, MACOS=macos, Path=Path, os=os, sys=sys, re=re, struct=struct, shutil=shutil, hashlib=hashlib, compile_c=compile_c, run=run, require=require, json=json, shlex=shlex, TRIPLE=flags[1],
                  llvm=Path('/usr/bin'), compile_cpp=lambda src, dst, extra=(): compile_c(src, dst, '', extra, False), input_objects=[], print=lambda *_: None, sha=lambda p: hashlib.sha256(Path(p).read_bytes()).hexdigest())
     os.environ['QCA_BLUETOOTH_DIR'] = str(OPTIONS.qca)
-    if wifi:
+    if wifi or sleep:
         for header in OPTIONS.smmu.glob('*.h'):
             write(root / 'kits/ArmSmmu4K' / header.name, header.read_text())
+    if sleep:
+        space.update(GPU_OUT=out, gpu_objects=[])
+        exec('if 1:\n' + between(script, '    gpu_flags = (', '    # display120'), space)
+        compiled.clear()
+        exec(between(script, "WUJI_DEVICE = (ROOT / 'kits/wuji')", '\n# wuji sensors') + '\nif 1:\n' +
+             between(script, '    sleep_flags = [', '    data_const_strings(OUT / \'WujiSleep.o\')') +
+             between(script, '    deep_sources = [', "\narchive = OUT / 'libNative"), space)
+        return types.SimpleNamespace(**{k: space.get(k) for k in ('input_objects', 'bt_src', 'components', 'gpu_deps', 'check_gpu_port')}, compiled=compiled, out=out, root=root)
+    if wifi:
         for header in (OPTIONS.wifi / 'out/wuji-src/include').glob('*.h'):   # the module as it comes; its script lays the patched ones out
             write(root / 'module/include' / header.name, header.read_text() + MORE.replace('more', header.stem))
         os.environ['ATH12K_WIFI_DIR'] = str(root / 'module')
@@ -206,6 +217,107 @@ def _(top):
     linked = [p.name for p in b.input_objects]
     if linked != ['qbt_core.o', 'qbt_linux.o', 'qbt_transport.o', 'btqca.o', 'Sm8850GeniUart.o', 'Sm8850Gcc.o', 'WujiBtCore.o', 'QcaBtFirmware.o', 'WujiBt.o'] or list(b.bt_src.glob('out/*.a')):
         return f'the kernel gets {linked}'
+
+
+@case('sleep build', ('构建，深睡组件', 'macOS'))
+def _(top):
+    b = build(top, True, 'sleep', sleep=True)
+    if [p.name for p in b.input_objects] != ['WujiDeepComponent.o']:
+        return f'the kernel gets {[p.name for p in b.input_objects]}'
+    archive, folder = b.bt_src / 'out/WujiSleep.a', b.out / 'members'
+    if b.components != {'sleep': hashlib.sha256(archive.read_bytes()).hexdigest()}:
+        return f'the report has {b.components}'
+    folder.mkdir(exist_ok=True)
+    members = subprocess.check_output(['llvm-ar', 't', archive], text=True).split()
+    subprocess.run(['llvm-ar', 'x', archive], cwd=folder, check=True)
+    devices = sorted(p.stem + '.o' for p in REPO.glob('package/WujiDeep*.c') if p.stem != 'WujiDeepComponent')
+    if sorted(members) != sorted(['WujiDeepKext.o', 'WujiDeep.o', 'QcomSmem.o', *devices]):
+        return f'the archive has {members}'
+    for source in [b.compiled[p][0] for p in b.compiled if p.stem not in ('WujiDeepKext', 'WujiSleep')]:
+        if not re.search(r'SPDX-License-Identifier: BSD-2-Clause-Patent\b', (REPO / 'package' / source.name).read_text().split('\n', 1)[0]):
+            return f'{source.name}: licence'
+    names = lambda option: {line.split()[-1] for m in members for line in subprocess.check_output(['llvm-nm', option, folder / m], text=True).splitlines() if line.strip()}
+    public = {w for line in (top / 'components/exports.txt').read_text().splitlines() for w in line.split('#')[0].split()}
+    if missing := names('--undefined-only') - names('--defined-only') - public:
+        return f'not in exports.txt: {missing}'
+    imports = {'_wuji_gpu_gate_v2', '_wuji_gpu_view_v2', '_wuji_gpu_irq_v2', '_wuji_gpu_lock_v2', '_ArmSmmu4KInvalidateAllOwnedContext'}
+    if missing := imports - (names('--undefined-only') - names('--defined-only')):
+        return f'GPU imports stripped or defined in the component: {missing}'
+    providers = [top / 'package/WujiGpu.c', top / 'package/WujiGpuPerf.c', OPTIONS.smmu / 'ArmSmmu4KProgram.c']
+    if missing := imports - {f'_{s}' for p in providers for s in gives(p, ['-DXNU_TARGET_OS_OSX=1'])}:
+        return f'kernel definitions missing: {missing}'
+    if str(b.root / 'kits/ArmSmmu4K') not in b.compiled[b.out / 'WujiSleep.o'][1]:
+        return 'WujiSleep.cpp: no kit path'
+    if len(set(hashes(b, ('WujiDeepComponent.o', 'WujiDeepKext.o')))) != 1:
+        return 'the two sides differ'
+
+
+@case('sleep: GPU port', ('构建，深睡组件', 'GPU'))
+def _(top):
+    own = copy(top, 'gpu-port')
+    b = build(own, True, 'same', sleep=True)
+    port = own / 'package/WujiDeepGpuPort.h'
+    original = port.read_text()
+    # Another file with identical bytes, then another version at the original path.
+    shadow = own / 'other' / port.name
+    write(shadow, original)
+    for source, deps in b.gpu_deps.items():
+        for name in (port.name, 'ArmSmmu4KProgram.h', 'ArmSmmu4KContext.h', 'ArmSmmu4K.h'):
+            try:
+                b.check_gpu_port(source, deps.replace(name.encode(), b'missing.h'))
+            except SystemExit:
+                continue
+            return f'{source.name}: accepted missing {name}'
+        try:
+            b.check_gpu_port(source, deps.replace(b'kits/wuji/WujiDeepGpuPort.h', b'../other/WujiDeepGpuPort.h'))
+        except SystemExit:
+            continue
+        return f'{source.name}: accepted a different path'
+    tag, = hashes(b, ('WujiDeepComponent.o',))
+    tags = [tag]
+    for label, old, new in (('bit', 'WUJI_GPU_HELD = 1u << 3', 'WUJI_GPU_HELD = 1u << 10'),
+                            ('prototype', 'uint32_t action', 'uint64_t action'),
+                            ('offset', 'state, flags, seq', 'flags, state, seq')):
+        changed = original.replace(old, new)
+        if label == 'offset':  # A consistent new layout. A stale assertion must fail separately.
+            changed = changed.replace('view, state, 8', 'view, state, 12').replace('view, flags, 12', 'view, flags, 8')
+        port.write_text(changed)
+        for source, deps in b.gpu_deps.items():
+            try:
+                b.check_gpu_port(source, deps)
+            except SystemExit:
+                continue
+            return f'{source.name}: accepted a changed {label}'
+        other = build(own, True, label, sleep=True)
+        tags.extend(hashes(other, ('WujiDeepComponent.o',)))
+    if len(set(tags)) != 4:
+        return 'a changed bit, prototype or field offset did not change the deep interface'
+    port.write_text(original)
+    # Exercise the kernel's real register function with each mismatched tag and each new size slot.
+    write(b.out / 'register.c', r'''
+#include <assert.h>
+#include "WujiDeepComponent.c"
+void IOLogv(const char *format, va_list ap) {(void)format; (void)ap;}
+int main(void) {
+    struct wuji_deep_table offer = {WUJI_DEEP_INTERFACE, {WUJI_DEEP_STRUCTURES(WUJI_SIZE)}};
+    const uint64_t wrong[] = {@tags@};
+    for (unsigned i = 0; i < 3; ++i) {
+        offer.interface = wrong[i];
+        assert(wuji_deep_register(&offer) && !wuji_deep_there());
+    }
+    offer.interface = WUJI_DEEP_INTERFACE;
+    assert(offer.sizes[2] == sizeof(struct wuji_gpu_view_v2) && offer.sizes[3] == sizeof(struct wuji_gpu_resume_v2));
+    for (unsigned i = 2; i < 4; ++i) {
+        offer.sizes[i]++;
+        assert(wuji_deep_register(&offer) && !wuji_deep_there());
+        offer.sizes[i]--;
+    }
+    assert(!wuji_deep_register(&offer) && wuji_deep_there());
+}
+'''.replace('@tags@', ', '.join(t.split('=')[1] for t in tags[1:])))
+    subprocess.run(['clang', '-Werror', '-std=gnu11', tag, '-I', top / 'host', '-I', own / 'package', '-I', OPTIONS.smmu,
+                    b.out / 'register.c', '-o', b.out / 'register'], check=True)
+    subprocess.run([b.out / 'register'], check=True)
 
 
 def hashes(b, names=('WujiBtComponent.o', 'WujiBtKext.o')):
@@ -293,9 +405,9 @@ def _(top):
                 raise KeyError(name)
             return Path('/nowhere')
     shared = {f'/root/kits/wuji/{n}' for n in ('WujiComponent.h', 'WujiBtComponent.h', 'WujiVideoComponent.h', 'WujiVideoMedia.h', 'WujiWifiComponent.h', 'WujiKernel.h', 'WujiMemory.h')}
-    own = {'/device/components/WujiKext.h', *(f'/device/components/{n}/Wuji{b}Kext.c' for n, b in (('bluetooth', 'Bt'), ('video', 'Video'), ('wifi', 'Wifi')))}
+    own = {'/device/components/WujiKext.h', *(f'/device/components/{n}/Wuji{b}Kext.c' for n, b in (('bluetooth', 'Bt'), ('video', 'Video'), ('wifi', 'Wifi'), ('sleep', 'Deep')))}
     for macos in (False, True):
-        known, names = dict(ROOT=Path('/root'), WUJI_DEVICE=Path('/device'), MACOS=macos, BUILD='', Path=Path, __file__='/nowhere/x'), Other(video_sources=[])
+        known, names = dict(ROOT=Path('/root'), WUJI_DEVICE=Path('/device'), MACOS=macos, BUILD='', Path=Path, __file__='/nowhere/x'), Other(video_sources=[], deep_sources=[], gpu_headers=[])
         exec('sources = [' + between(script, '\nsources = [', "\n(OUT / 'build-report.json')").split('sources = [', 1)[1], known, names)
         table = {str(p) for p in names['sources']}
         if not shared <= table or own & table != (own if macos else set()):
@@ -958,6 +1070,7 @@ def program(top, ipados=False):
 # ---- the video core's two switches and the decoder's functions, running here
 
 VIDEO_KERNEL = r'''
+#define WUJI_VIDEO_HOST_TEST 1
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -1558,6 +1671,12 @@ V, H, P, W, M = 'package/WujiVideo.c', 'package/WujiVideoComponent.h', 'package/
 C, B, K, T, S = 'package/WujiComponent.h', 'package/WujiBtComponent.h', 'components/WujiKext.h', 'package/WujiBt.cpp', 'scripts/build-wuji-legacy-display-27.py'
 NOW = between((REPO / V).read_text(), 'uint64_t        /* the Wi-Fi', '#if WUJI_VIDEO\n/* ----')
 MUTATIONS = [
+    ('sleep: stale offset', 'package/WujiDeepGpuPort.h', 'state, flags, seq', 'flags, state, seq', 'sleep build'),
+    ('sleep: missing export', 'components/exports.txt', '_wuji_gpu_gate_v2 ', '', 'sleep build'),
+    ('sleep: missing definition', 'package/WujiGpuPerf.c', 'wuji_gpu_irq_v2(', 'lost_irq(', 'sleep build'),
+    ('sleep: no import', 'package/WujiDeepGpu.c', 'REQUIRE_GPU(wuji_gpu_view_v2);', '', 'sleep build'),
+    ('sleep: GPU without the port', 'package/WujiGpu.c', '#include "WujiDeepGpuPort.h"', '', 'sleep build'),
+    ('sleep: wrong kit path', S, "sleep_flags = ['-fno-jump-tables', '-I', str(ROOT / 'kits/ArmSmmu4K')]", "sleep_flags = ['-fno-jump-tables']", 'sleep build'),
     ('no look for the table', C, 'if (!t) return otherwise; ', '', 'absent boot 1'),
     ('hash not compared', C, 'offer->interface == INTERFACE && ', '', 'interface boot 1'),
     ('sizes not compared', C, '!memcmp(offer->sizes, sizes, sizeof sizes)', 'sizes[0]', 'size0 boot 1'),

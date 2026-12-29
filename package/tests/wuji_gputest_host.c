@@ -163,7 +163,12 @@ static bool dark_;   /* 32 of kern.wuji_idle: the DVFS line every 10 s stays awa
 static bool wuji_dark(int32_t bit) { return dark_ && bit == 32; }
 #include "tables.inc"
 #define printf(...) say(__VA_ARGS__)
+static int gpu_chan;
 #include "hfi.inc"
+#define LCK_SLEEP_DEFAULT 0
+typedef void *event_t;
+static int lck_mtx_sleep(int *l, int mode, event_t e, int how) { abort(); }   // nobody shuts the door here
+#include "door.inc"
 #include "fault.inc"
 #include "vote.inc"
 #include "threads.inc"

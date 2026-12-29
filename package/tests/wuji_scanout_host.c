@@ -21,6 +21,10 @@ typedef struct { bool held; } lck_mtx_t;
 static lck_mtx_t gpu_lock;
 static void lck_mtx_lock(lck_mtx_t *l) { CHECK(!l->held); l->held = true; }
 static void lck_mtx_unlock(lck_mtx_t *l) { CHECK(l->held); l->held = false; }
+#define LCK_SLEEP_DEFAULT 0
+#define THREAD_UNINT 0
+typedef void *event_t;
+static int lck_mtx_sleep(lck_mtx_t *l, int mode, event_t e, int how) { abort(); }   // nobody shuts the door here
 static bool PE_parse_boot_argn(const char *name, void *to, int n) { (void)name; memset(to, 0, n); return false; }
 boolean_t pmap_valid_address(uint64_t addr) { return addr < 0xb0000000u; }
 
@@ -73,10 +77,11 @@ static unsigned buffer(uint64_t first, unsigned n, bool mixed) {    // imported:
 }
 static void start(const char *name) {
     static ArmSmmu4KRange none = { 0x100000, 0x81000000u, 0x1000, ArmSmmu4KRead | ArmSmmu4KWrite, 0, 2 };
-    test_name = name; memset(cpu, 0, sizeof cpu); memset(mem, 0, sizeof mem); memset(bos, 0, sizeof bos); next_bo = tlb_n = 0; silent = false; gpu_scanout_off = gpu_scanout_stale = false; gpu_ready = true;
+    test_name = name; memset(cpu, 0, sizeof cpu); memset(mem, 0, sizeof mem); memset(bos, 0, sizeof bos); next_bo = tlb_n = 0; silent = false; gpu_scanout_off = false; gpu_bad = 0; gpu_ready = true;
     gpu_smmu = (struct smmu_ctx){ .tcfg = { 39, 40, kPool, 1 }, .tva = (vm_offset_t)cpu, .tpages = kTables, .cb = kCb }; gpu_smmu.ctx.asid = kAsid;
     CHECK(ArmSmmu4KBuild(&gpu_smmu.tcfg, &none, 1, cpu, kTables, &gpu_smmu.tables) == ArmSmmu4KSuccess); gpu_smmu.tnext = (unsigned)gpu_smmu.tables.table_pages; memcpy(mem, cpu, sizeof mem);
-    smmu_io = (ArmSmmu4KIo){ NULL, 0x20000, rd32, NULL, wr32, wr64, barrier }; gpu_spare_pa = kSpare; gpu_clients[1].va_start = kWindow; gpu_clients[1].va_size = 1ull << 32; gpu_bo_limit = 8;
+    smmu_io = (ArmSmmu4KIo){ NULL, 0x20000, rd32, NULL, wr32, wr64, barrier }; gpu_spare_pa = kSpare; gpu_clients[1].used = true; gpu_clients[1].va_start = kWindow; gpu_clients[1].va_size = 1ull << 32; gpu_bo_limit = 8;
+    memset(&gpu_quarantine, 0, sizeof gpu_quarantine);
     pandora_gpu_set_noncoherent(kPanel, kPanelPages * 0x1000ull);
 }
 int main(void) {
@@ -87,11 +92,11 @@ int main(void) {
         CHECK(!pandora_gpu_bo_map(1, whole, kWindow + 0x1f0000, 3)); CHECK(!pandora_gpu_bo_map(1, part, kWindow + 0x8000000, 3)); CHECK(!pandora_gpu_bo_map(1, other, kWindow + 0x10000000, 3)); CHECK(!pandora_gpu_bo_map(1, 3, kWindow + 0x18000000, 3));
         everywhere(&panel, &spare); CHECK(panel == kPanelPages + 300 && !spare); static uint64_t was[kTables * 512]; memcpy(was, cpu, sizeof was);
         cleans = asked = 0; CHECK(pandora_gpu_scanout(true) && !cleans && !asked); if (round & 1) tlb_n = 0;
-        silent = round >= 4; CHECK(pandora_gpu_scanout(false) == !silent); if (silent) { CHECK(!pandora_gpu_scanout(false)); silent = false; CHECK(pandora_gpu_scanout(false)); }   // it did not answer: not certain, and asked again
+        silent = round == 4; CHECK(pandora_gpu_scanout(false) == !silent); if (silent) { silent = false; asked = cleans = 0; CHECK(!pandora_gpu_scanout(false) && !pandora_gpu_scanout(true) && gpu_torn() && !asked && !cleans); continue; }   // it did not answer: not certain, and never again in this start
         everywhere(&panel, &spare); CHECK(!panel && spare == kPanelPages + 300); cleans = asked = 0; CHECK(pandora_gpu_scanout(false) && !cleans && !asked);
         // Mapped meanwhile: the panel, and a surface.
         const unsigned late = buffer(kPanel, 100, false), mine = buffer(0x89000000u, 50, true); CHECK(!pandora_gpu_bo_map(1, late, kWindow + 0x20000000, 3)); CHECK(!pandora_gpu_bo_map(1, mine, kWindow + 0x28000000, 1)); to_panel = 0; everywhere(&panel, &spare); CHECK(!panel && spare == kPanelPages + 400);
-        silent = round >= 4; CHECK(pandora_gpu_scanout(true) == !silent); silent = false; CHECK(pandora_gpu_scanout(true)); everywhere(&panel, &spare); CHECK(panel == kPanelPages + 400 && !spare);
+        silent = round == 5; CHECK(pandora_gpu_scanout(true) == !silent); if (silent) { silent = false; CHECK(!pandora_gpu_scanout(true) && gpu_torn()); continue; } CHECK(pandora_gpu_scanout(true)); everywhere(&panel, &spare); CHECK(panel == kPanelPages + 400 && !spare);
         CHECK(!smmu_leaf(&gpu_smmu, kWindow + 0x1ef000) && !smmu_leaf(&gpu_smmu, 1ull << 39) && smmu_leaf(&gpu_smmu, kWindow + 0x1f0000) >> 53 == 3);
         for (unsigned i = late; i <= mine; i++) { const uint64_t at = bos[i].iova; bos[i].iova = 0; CHECK(smmu_unmap(&gpu_smmu, at, bos[i].bytes)); } for (unsigned i = 0; i < kTables * 512; i++) if (was[i]) CHECK(cpu[i] == was[i] && mem[i] == was[i]);   // to the last bit
     }

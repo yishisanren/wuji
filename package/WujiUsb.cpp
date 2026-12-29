@@ -277,6 +277,7 @@ __attribute__((minsize)) int survey() {
 #endif
     dwcDump(kLater, false);
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+    __atomic_store_n(&gCold.seen, gCold.seen | 1u << wuji_usb_cold::Dwc, __ATOMIC_RELAXED);
     if (inspect) {
         const int last = gCold.inherited();
         if (first == gCold.Invalid || last == gCold.Invalid || (first > 0 && last > 0 && first != last)) return refused();
@@ -424,6 +425,7 @@ void takeInput() {
     char in[64];
     const size_t n = wuji_usb_cdc_read(in, sizeof in);
     for (size_t i = 0; i < n; i++) {
+        if (in[i] == WUJI_USB_CDC_CUT) {used = 0; continue;}         // half a line of a program or a link that is gone
         if (in[i] != '\n' && in[i] != '\r') {
             if (used < sizeof line - 1) line[used++] = in[i];
             continue;
@@ -495,10 +497,7 @@ int Serve::pass() {
         const int events = wuji_usb_cdc_service(ring, kRingBytes, &pos, noteSent < noteBytes || end < pos ? pos : end);
         seen = total;
         if (events < 0) return -1;
-        // Half a line, or a number, of before a disconnect or a bus reset.
-        // shortcut: only once a round was asked for, or the port would differ from the one without this file's rounds; drop the
-        // condition when that no longer matters (a "res" and an "et" of two links then make no "reset" either).
-        if (gRound && links != wuji_usb_cdc_links()) {gLineUsed = 0; gAck[0] = 0;}
+        if (links != wuji_usb_cdc_links()) gAck[0] = 0;         // a number of before a disconnect or a bus reset
         links = wuji_usb_cdc_links();
         takeInput();
         wuji_usb_stats[6] = ++passes;
@@ -1280,28 +1279,64 @@ bool readersGone() {
 // The whole machine's sleep (WujiSleep.cpp) asks for this when the controller did not come through it: off the bus and on again, once, with
 // the steps of "stop N". Its own reset may be gone before this is over, or although it failed (partBack's caller spares the port with the key):
 // where a port that fails means a reset, after a round, the USB guard is armed as well.
-enum : uint32_t {RestartNone, RestartAsked, RestartGood, RestartBad};
+enum : uint32_t {RestartNone, RestartGood, RestartBad, RestRefused, RestartAsked, RestAsked, RestartBusy, RestBusy};
+constexpr uint32_t kOffMs = 800;
 uint32_t gRestart;                  // atomic
+__attribute__((minsize, noinline)) bool moved(uint32_t from, uint32_t to) {return __atomic_compare_exchange_n(&gRestart, &from, to, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);}
+bool gOff;                          // the USB thread's: since restTurn, no register of the controller answers, and the port is ours
 constexpr unsigned kRestartWait = 30;   // s: how long a failed port waits to be asked
+struct SameStage {                      // what is shown stays the last round's
+    const char *was;
+    SameStage() {IOLockLock(gHostLock); was = gHost.stage; IOLockUnlock(gHostLock);}
+    ~SameStage() {IOLockLock(gHostLock); gHost.stage = was; IOLockUnlock(gHostLock);}
+};
+// Not true: a reset is on its way. Before the first round nothing is armed: disarming what is not armed only asks for that.
+bool guarded(uint32_t s) {return !&boot_reset_guard || boot_reset_guard(BR_GUARD_USB, s) == BR_GUARD_DONE;}
+// The deep sleep, depth 4 (WujiDeepUsb.c): off the bus, and the controller without power or clocks until restartTurn. First what can fail while the
+// port still runs: then it goes on as it was.
+__attribute__((minsize, noinline)) void restTurn() {
+    const SameStage same;
+    uint32_t said = RestRefused, from = RestAsked;
+    const bool ours = !wuji_port0_take(1000);
+    if (ours && guarded(kGuardRest)) {
+        if (__atomic_load_n(&gRestart, __ATOMIC_ACQUIRE) == RestAsked && gCold.unmarked(0) && gCold.ready() && wuji_sleep_holds() && moved(RestAsked, RestBusy)) from = RestBusy;
+        if (from == RestBusy) {
+            if (gCold.votePhy()) {
+                gOff = true;
+                wuji_usb_stats[0] = 5;
+                said = stopPort() && gCold.rest() ? RestartGood : RestartBad;
+            } else if (gCold.voted) said = RestartBad;
+        }
+        if (!guarded(0) && from == RestBusy) said = RestartBad;
+    }
+    if (ours && !gOff) wuji_port0_give();
+    WUJI_LOG("wuji usb: switched off for the sleep: %d\n", said == RestartGood);
+    (void)moved(from, said);
+}
 // failed: the core is gone; waits for the question while a round of the sleep is on. True: the port runs again.
-bool restartTurn(Serve &s, bool failed) {
-    for (unsigned ms = 0; __atomic_load_n(&gRestart, __ATOMIC_ACQUIRE) != RestartAsked; ms += 20) {
-        if (!failed || !wuji_sleep_holds() || ms >= kRestartWait * 1000) return !failed;
+__attribute__((minsize)) bool restartTurn(Serve &s, bool failed) {
+    bool mine = false;
+    for (unsigned ms = 0;; ms += 20) {
+        const uint32_t asked = __atomic_load_n(&gRestart, __ATOMIC_ACQUIRE);
+        if (asked == RestartAsked && (mine = moved(RestartAsked, RestartBusy))) break;
+        if (asked == RestAsked) {
+            if (failed || gOff || !wuji_sleep_holds()) (void)moved(RestAsked, RestRefused);
+            else restTurn();
+        }
+        if (gOff && !wuji_sleep_holds()) break;                 // the round is over, and nobody has asked
+        if (!gOff && (!failed || !wuji_sleep_holds() || ms >= kRestartWait * 1000)) return !failed;
         IOSleep(20);
     }
-    IOLockLock(gHostLock);
-    const char *const was = gHost.stage;
-    IOLockUnlock(gHostLock);
+    const SameStage same;
     uint64_t at = 0;
-    // Not true: a reset is on its way. Before the first round nothing is armed: disarming what is not armed only asks for that.
-    const auto guarded = [](uint32_t s) {return !&boot_reset_guard || boot_reset_guard(BR_GUARD_USB, s) == BR_GUARD_DONE;};
-    const bool up = guarded(gRound ? kGuardRest : 0) && stopPort() && startPort(s, at) && guarded(0);
-    IOLockLock(gHostLock);
-    gHost.stage = was;                  // the last round's, not this one's
-    IOLockUnlock(gHostLock);
+    bool up = true;
+    if (gOff) up = (gPlatform.cold = gCold.start(0)) && wuji_usb_cdc_repark();      // start: under a guard of its own
+    up = up && guarded(gRound ? kGuardRest : 0) && (gOff || stopPort()) && startPort(s, at) && guarded(0);
+    if (gOff) wuji_port0_give();
+    gOff = false;
     if (up) wuji_usb_stats[0] = 3;
     WUJI_LOG("wuji usb: started again after the sleep: %d\n", up);
-    __atomic_store_n(&gRestart, up ? RestartGood : RestartBad, __ATOMIC_RELEASE);
+    if (mine) (void)moved(RestartBusy, up ? RestartGood : RestartBad);
     return up;
 }
 #else
@@ -1490,15 +1525,27 @@ extern "C" bool wuji_usb_settled(void) {
     }
     return true;
 }
-extern "C" int wuji_usb_restart(uint32_t limit) {
+__attribute__((minsize)) static int turn(uint32_t what, uint32_t busy, uint32_t limit) {
     if (!wuji_usb_idle()) return EBUSY;     // and stays so: the sleep holds
-    __atomic_store_n(&gRestart, (uint32_t)RestartAsked, __ATOMIC_RELEASE);
-    for (uint32_t ms = 0; __atomic_load_n(&gRestart, __ATOMIC_ACQUIRE) == RestartAsked; ms += 20) {
-        if (ms >= limit) return ETIMEDOUT;
+    const uint32_t off = what == RestAsked ? kOffMs : 0, looks = off ? gCold.looksMs() : 0;
+    uint32_t ms = 0, said;
+    for (;; ms += 20) {
+        if ((said = __atomic_load_n(&gRestart, __ATOMIC_ACQUIRE)) < RestartAsked) {
+            if (ms + off + looks >= limit) return ETIMEDOUT;
+            if (moved(said, what)) break;
+        }
+        if (ms >= limit) return EIO;
         IOSleep(20);
     }
-    return __atomic_load_n(&gRestart, __ATOMIC_ACQUIRE) == RestartGood ? 0 : EIO;
+    for (; (said = __atomic_load_n(&gRestart, __ATOMIC_ACQUIRE)) == what || said == busy; ms += 20) {
+        if (said == what && ms + off >= limit && moved(what, RestartNone)) return ETIMEDOUT;
+        if (ms >= limit) return EIO;
+        IOSleep(20);
+    }
+    return said == RestartGood ? 0 : said == RestRefused ? ENOTSUP : EIO;
 }
+extern "C" int wuji_usb_restart(uint32_t limit) {return turn(RestartAsked, RestartBusy, limit);}
+extern "C" int wuji_usb_rest(uint32_t limit) {return !gHostLock ? ENXIO : wuji_usb_stats[0] != 3 ? EBUSY : turn(RestAsked, RestBusy, limit);}
 // The lock keeps the port served, the caller's port the role as it is, for some 200 us. In the host role the clock is the UTMI side's already.
 // Asked of the hardware and not of gHost.busy: a round is busy as a device too, for up to 40 s. survey()'s conditions, against a port that has
 // just lost its power and still counts as served.

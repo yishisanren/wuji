@@ -32,7 +32,10 @@ void sm8850_apps_smmu_unlock(void) {IOLockUnlock(smmu_lock);}
 bool sm8850_gcc_update32(volatile uint32_t *reg,uint32_t clear,uint32_t set) {
     if(!reg)return false;
     IOLock *lock=get_gcc_lock();if(!lock)return false;
-    IOLockLock(lock);*reg=(*reg&~clear)|set;
+    IOLockLock(lock);
+    uint32_t cur=*reg;
+    if(cur==0xffffffffu){IOLockUnlock(lock);return false;}
+    *reg=(cur&~clear)|set;
     __asm__ volatile("dsb sy" ::: "memory");
     bool ok=(*reg&set)==set && (*reg&(clear&~set))==0;
     IOLockUnlock(lock);return ok;
